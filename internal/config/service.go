@@ -1,0 +1,159 @@
+package config
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+type ServiceConfig struct {
+	Stage        string                    `json:"stage"`
+	Region       string                    `json:"region"`
+	Name         string                    `json:"name"`
+	Type         string                    `json:"type"`
+	Role         string                    `json:"role"`
+	Observability string                   `json:"observability"`
+	Runtime      string                    `json:"runtime"`
+	Architecture string                    `json:"architecture"`
+	Timeout      int                       `json:"timeout"`
+	MemorySize   int                       `json:"memorySize"`
+	BuildTags    string                    `json:"buildTags"`
+	Environment  map[string]string         `json:"environment"`
+	Layers       []string                  `json:"layers"`
+	VPC          *VPCConfig                `json:"vpc"`
+	Tags         map[string]string         `json:"tags"`
+	Deploy       *DeployConfig             `json:"deploy"`
+	Functions    map[string]FunctionConfig `json:"functions"`
+}
+
+type VPCConfig struct {
+	SecurityGroupIDs []string `json:"securityGroupIds"`
+	SubnetIDs        []string `json:"subnetIds"`
+}
+
+type DeployConfig struct {
+	Groups []string        `json:"groups"`
+	Skip   map[string]bool `json:"skip"`
+}
+
+type FunctionConfig struct {
+	MemorySize             *int              `json:"memorySize,omitempty"`
+	Timeout                *int              `json:"timeout,omitempty"`
+	Concurrency            *int              `json:"concurrency,omitempty"`
+	ProvisionedConcurrency *int              `json:"provisionedConcurrency,omitempty"`
+	Role                   string            `json:"role,omitempty"`
+	Environment            map[string]string `json:"environment,omitempty"`
+	Destinations           *Destinations     `json:"destinations,omitempty"`
+	Events                 []map[string]any  `json:"events,omitempty"`
+}
+
+type Destinations struct {
+	OnFailure string `json:"onFailure,omitempty"`
+	OnSuccess string `json:"onSuccess,omitempty"`
+}
+
+type ResolvedFunction struct {
+	AWSName                string
+	SourceDir              string
+	Timeout                int
+	MemorySize             int
+	Role                   string
+	Environment            map[string]string
+	Layers                 []string
+	VPC                    *VPCConfig
+	Concurrency            *int
+	ProvisionedConcurrency *int
+	Destinations           *Destinations
+	Architecture           string
+	Runtime                string
+	BuildTags              string
+	Events                 []map[string]any
+}
+
+func (s *ServiceConfig) FunctionAWSName(funcKey string) string {
+	return fmt.Sprintf("%s-%s-%s", s.Name, s.Stage, funcKey)
+}
+
+func (s *ServiceConfig) ResolveFunction(funcKey string) (ResolvedFunction, error) {
+	fn, ok := s.Functions[funcKey]
+	if !ok {
+		return ResolvedFunction{}, fmt.Errorf("function %q not found in service config", funcKey)
+	}
+
+	resolved := ResolvedFunction{
+		AWSName:      s.FunctionAWSName(funcKey),
+		Timeout:      s.Timeout,
+		MemorySize:   s.MemorySize,
+		Role:         s.Role,
+		Architecture: s.Architecture,
+		Runtime:      s.Runtime,
+		BuildTags:    s.BuildTags,
+		VPC:          s.VPC,
+	}
+
+	env := make(map[string]string, len(s.Environment))
+	for k, v := range s.Environment {
+		env[k] = v
+	}
+	resolved.Environment = env
+
+	if fn.Timeout != nil {
+		resolved.Timeout = *fn.Timeout
+	}
+	if fn.MemorySize != nil {
+		resolved.MemorySize = *fn.MemorySize
+	}
+	if fn.Role != "" {
+		resolved.Role = fn.Role
+	}
+	if fn.Concurrency != nil {
+		resolved.Concurrency = fn.Concurrency
+	}
+	if fn.ProvisionedConcurrency != nil {
+		resolved.ProvisionedConcurrency = fn.ProvisionedConcurrency
+	}
+	if fn.Destinations != nil {
+		resolved.Destinations = fn.Destinations
+	}
+
+	for k, v := range fn.Environment {
+		resolved.Environment[k] = v
+	}
+
+	resolved.Layers = s.Layers
+	resolved.Events = fn.Events
+
+	return resolved, nil
+}
+
+func FindSourceDir(serviceDir, funcKey string) (string, error) {
+	cmdDir := filepath.Join(serviceDir, "cmd")
+
+	var found string
+
+	err := filepath.WalkDir(cmdDir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+
+		if d.IsDir() && d.Name() == funcKey {
+			mainPath := filepath.Join(path, "main.go")
+			if _, statErr := os.Stat(mainPath); statErr == nil {
+				found = path
+				return filepath.SkipAll
+			}
+		}
+
+		return nil
+	})
+
+	if err != nil {
+		return "", fmt.Errorf("searching for function source: %w", err)
+	}
+
+	if found == "" {
+		return "", fmt.Errorf("source directory for function %q not found under %s", funcKey, cmdDir)
+	}
+
+	return found, nil
+}

@@ -1,0 +1,12 @@
+# yaml-language-server: $schema=https://devenv.sh/devenv.schema.json
+inputs:
+  nixpkgs:
+    url: github:cachix/devenv-nixpkgs/rolling
+
+  draftea-pkgs:
+    url: git+ssh://git@github.com/Drafteame/nixpkgs?rev=40dfa0c3b3d51609871bf99c91388bc9ef16901c
+    inputs:
+      nixpkgs:
+        follows: nixpkgs
+
+allow_unfree: true
