@@ -146,10 +146,8 @@ func (d *Deployer) Deploy(ctx context.Context, params DeployParams) (*DeployResu
 		}
 	}
 
-	if len(params.Events) > 0 {
-		if err := d.syncEvents(ctx, logf, params.FunctionName, params.Alias, functionArn, aliasArn, params.Events); err != nil {
-			return nil, fmt.Errorf("syncing events: %w", err)
-		}
+	if err := d.syncEvents(ctx, logf, params.FunctionName, params.Alias, functionArn, aliasArn, params.Events); err != nil {
+		return nil, fmt.Errorf("syncing events: %w", err)
 	}
 
 	if params.Destinations != nil {
