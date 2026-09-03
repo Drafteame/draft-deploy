@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	ebtypes "github.com/aws/aws-sdk-go-v2/service/eventbridge/types"
@@ -355,84 +356,109 @@ func (d *Deployer) ensureLambdaPermission(ctx context.Context, functionName, ali
 }
 
 func (d *Deployer) removeStaleEventBridgeRules(ctx context.Context, logf LogFunc, functionName, alias string, desiredRuleNames map[string]bool) error {
-	prefixes := []string{
-		functionName + "-schedule-",
-		functionName + "-eb-",
+	policyOutput, err := d.lambda.GetPolicy(ctx, &lambda.GetPolicyInput{
+		FunctionName: aws.String(functionName),
+		Qualifier:    aws.String(alias),
+	})
+	if err != nil {
+		var notFound *types.ResourceNotFoundException
+		if errors.As(err, &notFound) {
+			return nil
+		}
+
+		return fmt.Errorf("getting function policy: %w", err)
 	}
 
-	for _, prefix := range prefixes {
-		var nextToken *string
+	var policy struct {
+		Statement []struct {
+			Sid       string `json:"Sid"`
+			Condition struct {
+				ArnLike map[string]string `json:"ArnLike"`
+			} `json:"Condition"`
+		} `json:"Statement"`
+	}
 
-		for {
-			input := &eventbridge.ListRulesInput{
-				NamePrefix: aws.String(prefix),
-			}
-			if nextToken != nil {
-				input.NextToken = nextToken
-			}
+	if err := json.Unmarshal([]byte(aws.ToString(policyOutput.Policy)), &policy); err != nil {
+		return fmt.Errorf("parsing function policy: %w", err)
+	}
 
-			result, err := d.eventbridge.ListRules(ctx, input)
-			if err != nil {
-				return fmt.Errorf("listing rules with prefix %s: %w", prefix, err)
-			}
-
-			for _, rule := range result.Rules {
-				name := aws.ToString(rule.Name)
-				if desiredRuleNames[name] {
-					continue
-				}
-
-				logf("  Removing stale rule: %s", name)
-
-				targets, err := d.eventbridge.ListTargetsByRule(ctx, &eventbridge.ListTargetsByRuleInput{
-					Rule: aws.String(name),
-				})
-				if err != nil {
-					return fmt.Errorf("listing targets for rule %s: %w", name, err)
-				}
-
-				if len(targets.Targets) > 0 {
-					var ids []string
-					for _, t := range targets.Targets {
-						ids = append(ids, aws.ToString(t.Id))
-					}
-
-					_, err = d.eventbridge.RemoveTargets(ctx, &eventbridge.RemoveTargetsInput{
-						Rule: aws.String(name),
-						Ids:  ids,
-					})
-					if err != nil {
-						return fmt.Errorf("removing targets for rule %s: %w", name, err)
-					}
-				}
-
-				_, err = d.eventbridge.DeleteRule(ctx, &eventbridge.DeleteRuleInput{
-					Name: aws.String(name),
-				})
-				if err != nil {
-					return fmt.Errorf("deleting rule %s: %w", name, err)
-				}
-
-				statementID := fmt.Sprintf("eb-%s", name)
-
-				_, err = d.lambda.RemovePermission(ctx, &lambda.RemovePermissionInput{
-					FunctionName: aws.String(functionName),
-					Qualifier:    aws.String(alias),
-					StatementId:  aws.String(statementID),
-				})
-				if err != nil {
-					var notFound *types.ResourceNotFoundException
-					if !errors.As(err, &notFound) {
-						return fmt.Errorf("removing permission for rule %s: %w", name, err)
-					}
-				}
-			}
-
-			if result.NextToken == nil {
-				break
-			}
-			nextToken = result.NextToken
+	for _, stmt := range policy.Statement {
+		if !strings.HasPrefix(stmt.Sid, "eb-") {
+			continue
 		}
+
+		ruleName := strings.TrimPrefix(stmt.Sid, "eb-")
+		if desiredRuleNames[ruleName] {
+			continue
+		}
+
+		sourceArn := stmt.Condition.ArnLike["AWS:SourceArn"]
+		eventBusName := eventBusFromRuleArn(sourceArn)
+
+		logf("  Removing stale rule: %s", ruleName)
+
+		listInput := &eventbridge.ListTargetsByRuleInput{
+			Rule:         aws.String(ruleName),
+			EventBusName: eventBusName,
+		}
+
+		targets, err := d.eventbridge.ListTargetsByRule(ctx, listInput)
+		if err != nil {
+			return fmt.Errorf("listing targets for rule %s: %w", ruleName, err)
+		}
+
+		if len(targets.Targets) > 0 {
+			var ids []string
+			for _, t := range targets.Targets {
+				ids = append(ids, aws.ToString(t.Id))
+			}
+
+			_, err = d.eventbridge.RemoveTargets(ctx, &eventbridge.RemoveTargetsInput{
+				Rule:         aws.String(ruleName),
+				EventBusName: eventBusName,
+				Ids:          ids,
+			})
+			if err != nil {
+				return fmt.Errorf("removing targets for rule %s: %w", ruleName, err)
+			}
+		}
+
+		_, err = d.eventbridge.DeleteRule(ctx, &eventbridge.DeleteRuleInput{
+			Name:         aws.String(ruleName),
+			EventBusName: eventBusName,
+		})
+		if err != nil {
+			return fmt.Errorf("deleting rule %s: %w", ruleName, err)
+		}
+
+		_, err = d.lambda.RemovePermission(ctx, &lambda.RemovePermissionInput{
+			FunctionName: aws.String(functionName),
+			Qualifier:    aws.String(alias),
+			StatementId:  aws.String(stmt.Sid),
+		})
+		if err != nil {
+			var notFound *types.ResourceNotFoundException
+			if !errors.As(err, &notFound) {
+				return fmt.Errorf("removing permission for rule %s: %w", ruleName, err)
+			}
+		}
+	}
+
+	return nil
+}
+
+// eventBusFromRuleArn extracts the event bus name from an EventBridge rule ARN.
+// Default bus: arn:aws:events:region:account:rule/rule-name → nil
+// Custom bus:  arn:aws:events:region:account:rule/bus-name/rule-name → "bus-name"
+func eventBusFromRuleArn(arn string) *string {
+	parts := strings.SplitN(arn, ":rule/", 2)
+	if len(parts) != 2 {
+		return nil
+	}
+
+	if idx := strings.LastIndex(parts[1], "/"); idx != -1 {
+		bus := parts[1][:idx]
+		return aws.String(bus)
 	}
 
 	return nil
