@@ -1,0 +1,8 @@
+# IDE
+.idea/
+
+# devenv
+.devenv/
+
+# compiled binary
+/draft-deploy
