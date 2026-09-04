@@ -1,3 +1,4 @@
+// Package build compiles Lambda functions and prepares their embedded config.
 package build
 
 import (
@@ -6,8 +7,9 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
+
+	"github.com/Drafteame/draft-deploy/internal/pkg/exec"
 )
 
 type Builder struct {
@@ -28,8 +30,11 @@ func New(sourcePath, buildTags, goarch string) *Builder {
 	}
 }
 
+// BuildAndPackage compiles the function into a bootstrap binary and zips it.
+// The zip lives in a fresh temp dir; the caller owns its removal
+// (os.RemoveAll(filepath.Dir(zipPath))).
 func (b *Builder) BuildAndPackage(ctx context.Context) (string, error) {
-	tmpDir, err := os.MkdirTemp("", "idp-deploy-*")
+	tmpDir, err := os.MkdirTemp("", "draft-deploy-*")
 	if err != nil {
 		return "", fmt.Errorf("creating temp dir: %w", err)
 	}
@@ -37,63 +42,55 @@ func (b *Builder) BuildAndPackage(ctx context.Context) (string, error) {
 	binaryPath := filepath.Join(tmpDir, "bootstrap")
 
 	if err := b.compile(ctx, binaryPath); err != nil {
-		os.RemoveAll(tmpDir)
+		_ = os.RemoveAll(tmpDir)
 		return "", err
 	}
 
 	zipPath := filepath.Join(tmpDir, "bootstrap.zip")
 
-	if err := b.createZip(binaryPath, zipPath); err != nil {
-		os.RemoveAll(tmpDir)
+	if err := createZip(binaryPath, zipPath); err != nil {
+		_ = os.RemoveAll(tmpDir)
 		return "", err
 	}
 
-	os.Remove(binaryPath)
+	_ = os.Remove(binaryPath)
 
 	return zipPath, nil
 }
 
 func (b *Builder) compile(ctx context.Context, outputPath string) error {
-	args := []string{
-		"build",
-		"-ldflags=-s -w",
-		"-tags", b.buildTags,
-		"-o", outputPath,
-		".",
+	script := fmt.Sprintf(`cd %q && go build -ldflags="-s -w" -tags %q -o %q .`,
+		b.sourcePath, b.buildTags, outputPath)
+
+	envs := map[string]string{
+		"CGO_ENABLED": "0",
+		"GOOS":        "linux",
+		"GOARCH":      b.goarch,
 	}
 
-	cmd := exec.CommandContext(ctx, "go", args...)
-	cmd.Dir = b.sourcePath
-	cmd.Env = append(os.Environ(),
-		"CGO_ENABLED=0",
-		"GOOS=linux",
-		"GOARCH="+b.goarch,
-	)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-
-	if err := cmd.Run(); err != nil {
+	if _, err := exec.CommandContext(ctx, script, exec.WithEnvs(envs)); err != nil {
 		return fmt.Errorf("go build: %w", err)
 	}
 
 	return nil
 }
 
-func (b *Builder) createZip(binaryPath, zipPath string) error {
+func createZip(binaryPath, zipPath string) (err error) {
 	zipFile, err := os.Create(zipPath)
 	if err != nil {
 		return fmt.Errorf("creating zip file: %w", err)
 	}
-	defer zipFile.Close()
-
-	w := zip.NewWriter(zipFile)
-	defer w.Close()
+	defer func() {
+		if cerr := zipFile.Close(); cerr != nil && err == nil {
+			err = fmt.Errorf("closing zip file: %w", cerr)
+		}
+	}()
 
 	binary, err := os.Open(binaryPath)
 	if err != nil {
 		return fmt.Errorf("opening binary: %w", err)
 	}
-	defer binary.Close()
+	defer func() { _ = binary.Close() }()
 
 	info, err := binary.Stat()
 	if err != nil {
@@ -109,6 +106,8 @@ func (b *Builder) createZip(binaryPath, zipPath string) error {
 	header.Method = zip.Deflate
 	header.SetMode(0755)
 
+	w := zip.NewWriter(zipFile)
+
 	writer, err := w.CreateHeader(header)
 	if err != nil {
 		return fmt.Errorf("creating zip entry: %w", err)
@@ -116,6 +115,11 @@ func (b *Builder) createZip(binaryPath, zipPath string) error {
 
 	if _, err := io.Copy(writer, binary); err != nil {
 		return fmt.Errorf("writing to zip: %w", err)
+	}
+
+	// Close flushes the central directory; ignoring it yields a truncated archive.
+	if err := w.Close(); err != nil {
+		return fmt.Errorf("finalizing zip: %w", err)
 	}
 
 	return nil

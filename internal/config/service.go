@@ -1,29 +1,31 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 )
 
 type ServiceConfig struct {
-	Stage        string                    `json:"stage"`
-	Region       string                    `json:"region"`
-	Name         string                    `json:"name"`
-	Type         string                    `json:"type"`
-	Role         string                    `json:"role"`
-	Observability string                   `json:"observability"`
-	Runtime      string                    `json:"runtime"`
-	Architecture string                    `json:"architecture"`
-	Timeout      int                       `json:"timeout"`
-	MemorySize   int                       `json:"memorySize"`
-	BuildTags    string                    `json:"buildTags"`
-	Environment  map[string]string         `json:"environment"`
-	Layers       []string                  `json:"layers"`
-	VPC          *VPCConfig                `json:"vpc"`
-	Tags         map[string]string         `json:"tags"`
-	Deploy       *DeployConfig             `json:"deploy"`
-	Functions    map[string]FunctionConfig `json:"functions"`
+	Stage         string                    `json:"stage"`
+	Region        string                    `json:"region"`
+	Name          string                    `json:"name"`
+	Type          string                    `json:"type"`
+	Role          string                    `json:"role"`
+	Observability string                    `json:"observability"`
+	Runtime       string                    `json:"runtime"`
+	Architecture  string                    `json:"architecture"`
+	Timeout       int                       `json:"timeout"`
+	MemorySize    int                       `json:"memorySize"`
+	BuildTags     string                    `json:"buildTags"`
+	Environment   map[string]string         `json:"environment"`
+	Layers        []string                  `json:"layers"`
+	VPC           *VPCConfig                `json:"vpc"`
+	Tags          map[string]string         `json:"tags"`
+	Deploy        *DeployConfig             `json:"deploy"`
+	Alias         string                    `json:"alias"`
+	Functions     map[string]FunctionConfig `json:"functions"`
 }
 
 type VPCConfig struct {
@@ -54,6 +56,7 @@ type Destinations struct {
 
 type ResolvedFunction struct {
 	AWSName                string
+	Alias                  string
 	SourceDir              string
 	Timeout                int
 	MemorySize             int
@@ -70,6 +73,16 @@ type ResolvedFunction struct {
 	Events                 []map[string]any
 }
 
+// Parse decodes the JSON rendered from service.pkl.
+func Parse(data []byte) (*ServiceConfig, error) {
+	var cfg ServiceConfig
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return nil, fmt.Errorf("parsing service config: %w", err)
+	}
+
+	return &cfg, nil
+}
+
 func (s *ServiceConfig) FunctionAWSName(funcKey string) string {
 	return fmt.Sprintf("%s-%s-%s", s.Name, s.Stage, funcKey)
 }
@@ -80,8 +93,14 @@ func (s *ServiceConfig) ResolveFunction(funcKey string) (ResolvedFunction, error
 		return ResolvedFunction{}, fmt.Errorf("function %q not found in service config", funcKey)
 	}
 
+	// Triggers, permissions and provisioned concurrency all hang off the alias.
+	if s.Alias == "" {
+		return ResolvedFunction{}, fmt.Errorf("function %q has no alias: `alias` is missing in service.pkl", funcKey)
+	}
+
 	resolved := ResolvedFunction{
 		AWSName:      s.FunctionAWSName(funcKey),
+		Alias:        s.Alias,
 		Timeout:      s.Timeout,
 		MemorySize:   s.MemorySize,
 		Role:         s.Role,

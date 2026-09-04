@@ -6,16 +6,16 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/lambda/types"
 
 	"github.com/Drafteame/draft-deploy/internal/config"
+	"github.com/Drafteame/draft-deploy/internal/pkg/format"
+	"github.com/Drafteame/draft-deploy/internal/pkg/log"
 )
 
 // LogFunc logs a formatted message, typically with a function-specific prefix.
@@ -43,9 +43,9 @@ type DeployParams struct {
 }
 
 type DeployResult struct {
-	Version      string
-	Created      bool
-	PrunedCount  int
+	Version     string
+	Created     bool
+	PrunedCount int
 }
 
 type Deployer struct {
@@ -53,16 +53,12 @@ type Deployer struct {
 	eventbridge *eventbridge.Client
 }
 
-func New(ctx context.Context, region string) (*Deployer, error) {
-	cfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(region))
-	if err != nil {
-		return nil, fmt.Errorf("loading AWS config: %w", err)
-	}
-
+// New builds a Deployer on top of an already-loaded AWS config.
+func New(cfg aws.Config) *Deployer {
 	return &Deployer{
 		lambda:      lambda.NewFromConfig(cfg),
 		eventbridge: eventbridge.NewFromConfig(cfg),
-	}, nil
+	}
 }
 
 func GoArch(architecture string) string {
@@ -71,23 +67,6 @@ func GoArch(architecture string) string {
 	}
 
 	return "arm64"
-}
-
-// PrefixLogger returns a LogFunc that prefixes every line with [prefix].
-func PrefixLogger(prefix string) LogFunc {
-	return func(format string, args ...any) {
-		fmt.Printf("[%s] %s\n", prefix, fmt.Sprintf(format, args...))
-	}
-}
-
-// ShortARN extracts the resource name from an ARN string.
-func ShortARN(arn string) string {
-	parts := strings.Split(arn, ":")
-	if len(parts) > 0 {
-		return parts[len(parts)-1]
-	}
-
-	return arn
 }
 
 func (d *Deployer) Deploy(ctx context.Context, params DeployParams) (*DeployResult, error) {
@@ -110,6 +89,11 @@ func (d *Deployer) Deploy(ctx context.Context, params DeployParams) (*DeployResu
 		}
 	}
 
+	// On an existing function the alias still points at the previous version,
+	// whose provisioned concurrency is READY — so it's safe to touch it now.
+	// Moving the alias below re-provisions on the new version and leaves it
+	// IN_PROGRESS; any PC or alias update during that window is rejected with
+	// ResourceConflictException.
 	if !created {
 		if params.ProvisionedConcurrency != nil {
 			logf("Setting provisioned concurrency to %d", *params.ProvisionedConcurrency)
@@ -138,6 +122,7 @@ func (d *Deployer) Deploy(ctx context.Context, params DeployParams) (*DeployResu
 		return nil, fmt.Errorf("ensuring alias: %w", err)
 	}
 
+	// A brand-new alias has nothing in progress, so PC can go right after it.
 	if created && params.ProvisionedConcurrency != nil {
 		logf("Setting provisioned concurrency to %d", *params.ProvisionedConcurrency)
 
@@ -161,7 +146,7 @@ func (d *Deployer) Deploy(ctx context.Context, params DeployParams) (*DeployResu
 	if params.KeepVersions > 0 {
 		pruned, err := d.pruneVersions(ctx, logf, params.FunctionName, params.KeepVersions)
 		if err != nil {
-			logf("Warning: version pruning failed: %v", err)
+			log.Warnf("%s: version pruning failed: %v", params.FunctionName, err)
 		} else {
 			prunedCount = pruned
 		}
@@ -387,22 +372,20 @@ func (d *Deployer) syncTags(ctx context.Context, functionArn string, desired map
 }
 
 func (d *Deployer) syncDestinations(ctx context.Context, logf LogFunc, functionName, alias string, dest *config.Destinations) error {
-	qualifier := functionName + ":" + alias
-
 	input := &lambda.PutFunctionEventInvokeConfigInput{
-		FunctionName:      aws.String(qualifier),
+		FunctionName:      aws.String(functionName + ":" + alias),
 		DestinationConfig: &types.DestinationConfig{},
 	}
 
 	if dest.OnFailure != "" {
-		logf("Setting destination onFailure → %s", ShortARN(dest.OnFailure))
+		logf("Setting destination onFailure → %s", format.ShortARN(dest.OnFailure))
 		input.DestinationConfig.OnFailure = &types.OnFailure{
 			Destination: aws.String(dest.OnFailure),
 		}
 	}
 
 	if dest.OnSuccess != "" {
-		logf("Setting destination onSuccess → %s", ShortARN(dest.OnSuccess))
+		logf("Setting destination onSuccess → %s", format.ShortARN(dest.OnSuccess))
 		input.DestinationConfig.OnSuccess = &types.OnSuccess{
 			Destination: aws.String(dest.OnSuccess),
 		}

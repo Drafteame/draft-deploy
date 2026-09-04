@@ -1,15 +1,26 @@
 package main
 
 import (
-	"fmt"
+	"context"
 	"os"
+	"os/signal"
+	"syscall"
 
-	"github.com/Drafteame/draft-deploy/cmd"
+	"github.com/Drafteame/draft-deploy/cmd/commands"
+	"github.com/Drafteame/draft-deploy/cmd/commands/deploy"
+	"github.com/Drafteame/draft-deploy/internal/pkg/log"
 )
 
 func main() {
-	if err := cmd.Execute(); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+	// Set up context with signal handling
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	cmd := commands.GetCmd()
+
+	cmd.AddCommand(deploy.GetCmd())
+
+	if err := cmd.ExecuteContext(ctx); err != nil {
+		log.Exit(1, err.Error())
 	}
 }

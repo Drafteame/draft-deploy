@@ -1,0 +1,67 @@
+// Package deploy exposes the `deploy` command.
+package deploy
+
+import (
+	"github.com/spf13/cobra"
+
+	"github.com/Drafteame/draft-deploy/cmd/commands/internal/common"
+	deployaction "github.com/Drafteame/draft-deploy/internal/actions/deploy"
+	"github.com/Drafteame/draft-deploy/internal/pkg/log"
+)
+
+var opts deployaction.Options
+
+var deployCmd = &cobra.Command{
+	Use:   "deploy",
+	Short: "Deploy Lambda functions from PKL service config",
+	Long: `Evaluate service.pkl, build, and deploy Lambda functions.
+
+The service is selected either by path (--service-dir) or by name
+(--service-name), which searches the git repository for a service.pkl
+declaring that name.
+
+Deploy all functions in a service:
+
+  draft-deploy deploy --service-name igaming --stage dev
+  draft-deploy deploy --service-dir ./services/igaming --stage dev
+
+Deploy a single function with an explicit AWS profile:
+
+  draft-deploy deploy --service-name igaming --stage dev --function userwinningsreview --profile draftea-dev
+
+Every function publishes to the Lambda alias defined in service.pkl
+(platform default "live"); all triggers bind to the alias, never to $LATEST.
+
+The deploy flow per function:
+  pkl eval → resolve SSM refs → build → update code → update config → set concurrency → publish version → update alias → sync events`,
+	Run: run,
+}
+
+func init() {
+	f := deployCmd.Flags()
+
+	f.StringVar(&opts.ServiceDir, "service-dir", "", "Path to the service directory containing service.pkl")
+	f.StringVar(&opts.ServiceName, "service-name", "", "Service name as declared in service.pkl, searched from the git root")
+	f.StringVar(&opts.Function, "function", "", "Deploy a single function by key (omit to deploy all)")
+	f.StringVar(&opts.Stage, "stage", "dev", "Deployment stage (feature, dev, prod)")
+	f.StringVar(&opts.Profile, "profile", "", "AWS profile (defaults to AWS_PROFILE / default credentials chain)")
+	f.StringVar(&opts.OtelConfigDir, "otel-config", "", "Path to OTel collector config directory (e.g. config/otel-layer)")
+	f.BoolVar(&opts.DryRun, "dry-run", false, "Print the resolved function config without deploying")
+	f.IntVar(&opts.Parallel, "parallel", 0, "Max parallel function deploys (default: min(numFunctions, numCPU))")
+	f.IntVar(&opts.KeepVersions, "keep-versions", 5, "Number of recent versions to keep per function (0 to disable pruning)")
+
+	deployCmd.MarkFlagsOneRequired("service-dir", "service-name")
+	deployCmd.MarkFlagsMutuallyExclusive("service-dir", "service-name")
+}
+
+func run(cmd *cobra.Command, _ []string) {
+	common.ChDir(cmd)
+
+	if err := deployaction.Exec(cmd.Context(), opts); err != nil {
+		log.Exitf(1, "deploy failed: %v", err)
+	}
+}
+
+func GetCmd() *cobra.Command {
+	return deployCmd
+}

@@ -8,19 +8,20 @@ import (
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
 	ebtypes "github.com/aws/aws-sdk-go-v2/service/eventbridge/types"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/lambda/types"
 
-	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
+	"github.com/Drafteame/draft-deploy/internal/pkg/format"
 )
 
 type sqsEventConfig struct {
-	ARN                  string `json:"arn"`
-	BatchSize            int    `json:"batchSize"`
-	MaximumBatchingWindow *int  `json:"maximumBatchingWindow,omitempty"`
-	FunctionResponseType string `json:"functionResponseType,omitempty"`
-	MaximumConcurrency   *int   `json:"maximumConcurrency,omitempty"`
+	ARN                   string `json:"arn"`
+	BatchSize             int    `json:"batchSize"`
+	MaximumBatchingWindow *int   `json:"maximumBatchingWindow,omitempty"`
+	FunctionResponseType  string `json:"functionResponseType,omitempty"`
+	MaximumConcurrency    *int   `json:"maximumConcurrency,omitempty"`
 }
 
 type kinesisEventConfig struct {
@@ -62,7 +63,7 @@ func (d *Deployer) syncEvents(ctx context.Context, logf LogFunc, functionName, a
 					return fmt.Errorf("parsing SQS event config: %w", err)
 				}
 
-				logf("  SQS → %s", ShortARN(cfg.ARN))
+				logf("  SQS → %s", format.ShortARN(cfg.ARN))
 				desiredARNs[cfg.ARN] = true
 
 				if err := d.syncSQSEvent(ctx, functionName, alias, cfg); err != nil {
@@ -75,7 +76,7 @@ func (d *Deployer) syncEvents(ctx context.Context, logf LogFunc, functionName, a
 					return fmt.Errorf("parsing Kinesis event config: %w", err)
 				}
 
-				logf("  Kinesis → %s", ShortARN(cfg.ARN))
+				logf("  Kinesis → %s", format.ShortARN(cfg.ARN))
 				desiredARNs[cfg.ARN] = true
 
 				if err := d.syncKinesisEvent(ctx, functionName, alias, cfg); err != nil {
@@ -480,7 +481,7 @@ func (d *Deployer) removeStaleEventSourceMappings(ctx context.Context, logf LogF
 			continue
 		}
 
-		logf("  Removing stale event source: %s", ShortARN(arn))
+		logf("  Removing stale event source: %s", format.ShortARN(arn))
 
 		_, err := d.lambda.DeleteEventSourceMapping(ctx, &lambda.DeleteEventSourceMappingInput{
 			UUID: esm.UUID,

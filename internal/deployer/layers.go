@@ -13,6 +13,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/lambda/types"
+
+	"github.com/Drafteame/draft-deploy/internal/pkg/log"
 )
 
 const otelConfigLayerPrefix = "otel-collector-config-"
@@ -32,13 +34,13 @@ func (d *Deployer) EnsureOtelConfigLayer(ctx context.Context, otelConfigDir, sta
 
 	if existing != nil && aws.ToString(existing.Description) == contentHash {
 		arn := aws.ToString(existing.LayerVersionArn)
-		fmt.Printf("OTel config layer %s unchanged (version %d), skipping\n", layerName, existing.Version)
+		log.Infof("OTel config layer %s unchanged (version %d), skipping", layerName, existing.Version)
 		return arn, nil
 	}
 
 	arch := archFromString(architecture)
 
-	fmt.Printf("Publishing new version of layer %s...\n", layerName)
+	log.Infof("Publishing new version of layer %s...", layerName)
 
 	output, err := d.lambda.PublishLayerVersion(ctx, &lambda.PublishLayerVersionInput{
 		LayerName:               aws.String(layerName),
@@ -51,11 +53,11 @@ func (d *Deployer) EnsureOtelConfigLayer(ctx context.Context, otelConfigDir, sta
 	}
 
 	arn := aws.ToString(output.LayerVersionArn)
-	fmt.Printf("Published layer %s version %d\n", layerName, output.Version)
+	log.Successf("Published layer %s version %d", layerName, output.Version)
 
 	if keepVersions > 0 {
 		if err := d.pruneLayerVersions(ctx, layerName, keepVersions); err != nil {
-			fmt.Printf("Warning: layer version pruning failed: %v\n", err)
+			log.Warnf("layer version pruning failed: %v", err)
 		}
 	}
 
@@ -110,7 +112,7 @@ func (d *Deployer) pruneLayerVersions(ctx context.Context, layerName string, kee
 	}
 
 	if pruned > 0 {
-		fmt.Printf("Pruned %d old layer version(s) for %s (keeping %d)\n", pruned, layerName, keep)
+		log.Infof("Pruned %d old layer version(s) for %s (keeping %d)", pruned, layerName, keep)
 	}
 
 	return nil

@@ -1,0 +1,176 @@
+// Package deploy orchestrates a service deploy: resolve the service dir,
+// evaluate its PKL config, build every function and push it to Lambda.
+package deploy
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"runtime"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/Drafteame/draft-deploy/internal/config"
+	"github.com/Drafteame/draft-deploy/internal/deployer"
+	"github.com/Drafteame/draft-deploy/internal/pkg/aws"
+	"github.com/Drafteame/draft-deploy/internal/pkg/build"
+	"github.com/Drafteame/draft-deploy/internal/pkg/log"
+	"github.com/Drafteame/draft-deploy/internal/pkg/pkl"
+)
+
+// Options holds the deploy command inputs. Exactly one of ServiceDir or
+// ServiceName must be set.
+type Options struct {
+	ServiceDir    string
+	ServiceName   string
+	Function      string
+	Stage         string
+	Profile       string
+	OtelConfigDir string
+	DryRun        bool
+	Parallel      int
+	KeepVersions  int
+}
+
+// Exec evaluates the service PKL config and deploys its functions.
+func Exec(ctx context.Context, opts Options) error {
+	serviceDir, err := resolveService(opts.ServiceDir, opts.ServiceName)
+	if err != nil {
+		return err
+	}
+
+	cfg, err := aws.LoadConfig(ctx, opts.Profile)
+	if err != nil {
+		return err
+	}
+
+	accountID, err := aws.GetAccountID(ctx, cfg)
+	if err != nil {
+		return err
+	}
+
+	log.Infof("AWS account: %s, region: %s", accountID, cfg.Region)
+	log.Infof("Evaluating PKL config for stage %s...", opts.Stage)
+
+	svcCfg, err := loadServiceConfig(ctx, serviceDir, opts.Stage, accountID, cfg.Region)
+	if err != nil {
+		return err
+	}
+
+	log.Infof("Service: %s (%d functions)", svcCfg.Name, len(svcCfg.Functions))
+
+	if svcCfg.Deploy != nil && svcCfg.Deploy.Skip[svcCfg.Stage] {
+		log.Warnf("Deploy skipped for stage %s", svcCfg.Stage)
+		return nil
+	}
+
+	funcs, err := selectFunctions(svcCfg, opts.Function)
+	if err != nil {
+		return err
+	}
+
+	if opts.DryRun {
+		return printDryRun(svcCfg, funcs)
+	}
+
+	log.Info("Resolving SSM references...")
+
+	svcCfg.Environment, err = aws.ResolveSSMRefs(ctx, cfg, svcCfg.Environment)
+	if err != nil {
+		return fmt.Errorf("resolving SSM refs: %w", err)
+	}
+
+	log.Info("Building app config...")
+
+	if err := build.AppConfig(ctx, serviceDir, opts.Stage, accountID); err != nil {
+		return fmt.Errorf("building app config: %w", err)
+	}
+
+	d := deployer.New(cfg)
+
+	if opts.OtelConfigDir != "" && len(svcCfg.Layers) > 0 {
+		layerArn, err := d.EnsureOtelConfigLayer(ctx, opts.OtelConfigDir, svcCfg.Stage, svcCfg.Architecture, opts.KeepVersions)
+		if err != nil {
+			return fmt.Errorf("ensuring OTel config layer: %w", err)
+		}
+
+		svcCfg.Layers = append(svcCfg.Layers, layerArn)
+	}
+
+	start := time.Now()
+	results := deployAll(ctx, d, svcCfg, serviceDir, funcs, opts)
+
+	printSummary(results, time.Since(start))
+
+	if failed := countErrors(results); failed > 0 {
+		return fmt.Errorf("%d function(s) failed to deploy", failed)
+	}
+
+	return nil
+}
+
+func loadServiceConfig(ctx context.Context, serviceDir, stage, accountID, region string) (*config.ServiceConfig, error) {
+	raw, err := pkl.Eval(ctx, serviceDir+"/service.pkl", "json",
+		pkl.WithProjectDir(serviceDir),
+		pkl.WithEnvs(map[string]string{
+			"STAGE":       stage,
+			"AWS_ACCOUNT": accountID,
+			"AWS_REGION":  region,
+		}),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("evaluating service config: %w", err)
+	}
+
+	return config.Parse(raw)
+}
+
+// selectFunctions returns the function keys to deploy, sorted for stable output.
+func selectFunctions(svcCfg *config.ServiceConfig, only string) ([]string, error) {
+	keys := slices.Sorted(maps.Keys(svcCfg.Functions))
+
+	if only == "" {
+		return keys, nil
+	}
+
+	if _, ok := svcCfg.Functions[only]; !ok {
+		return nil, fmt.Errorf("function %q not found in service config (available: %v)", only, keys)
+	}
+
+	return []string{only}, nil
+}
+
+func deployAll(ctx context.Context, d *deployer.Deployer, svcCfg *config.ServiceConfig, serviceDir string, funcs []string, opts Options) []*functionResult {
+	if len(funcs) == 1 {
+		return []*functionResult{deployFunction(ctx, d, svcCfg, serviceDir, funcs[0], opts)}
+	}
+
+	maxParallel := opts.Parallel
+	if maxParallel <= 0 {
+		maxParallel = min(runtime.NumCPU(), len(funcs))
+	}
+
+	log.Infof("Deploying %d functions (parallel: %d)", len(funcs), maxParallel)
+
+	results := make([]*functionResult, len(funcs))
+	sem := make(chan struct{}, maxParallel)
+
+	var wg sync.WaitGroup
+
+	for i, key := range funcs {
+		wg.Add(1)
+		sem <- struct{}{}
+
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			results[i] = deployFunction(ctx, d, svcCfg, serviceDir, key, opts)
+		}()
+	}
+
+	wg.Wait()
+
+	return results
+}

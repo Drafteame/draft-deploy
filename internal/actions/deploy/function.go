@@ -1,0 +1,124 @@
+package deploy
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/Drafteame/draft-deploy/internal/config"
+	"github.com/Drafteame/draft-deploy/internal/deployer"
+	"github.com/Drafteame/draft-deploy/internal/pkg/build"
+	"github.com/Drafteame/draft-deploy/internal/pkg/format"
+	"github.com/Drafteame/draft-deploy/internal/pkg/log"
+)
+
+type functionResult struct {
+	funcKey     string
+	awsName     string
+	version     string
+	codeSize    int
+	created     bool
+	duration    time.Duration
+	err         error
+	memorySize  int
+	timeout     int
+	arch        string
+	layers      []string
+	events      []string
+	reserved    *int
+	provisioned *int
+	prunedCount int
+}
+
+func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.ServiceConfig, serviceDir, funcKey string, opts Options) *functionResult {
+	start := time.Now()
+	result := &functionResult{funcKey: funcKey}
+
+	defer func() { result.duration = time.Since(start) }()
+
+	resolved, err := svcCfg.ResolveFunction(funcKey)
+	if err != nil {
+		result.err = err
+		return result
+	}
+
+	result.awsName = resolved.AWSName
+	result.memorySize = resolved.MemorySize
+	result.timeout = resolved.Timeout
+	result.arch = resolved.Architecture
+	result.reserved = resolved.Concurrency
+	result.provisioned = resolved.ProvisionedConcurrency
+	result.layers = resolved.Layers
+	result.events = formatEvents(resolved.Events)
+
+	logf := prefixLogger(funcKey)
+
+	sourceDir, err := config.FindSourceDir(serviceDir, funcKey)
+	if err != nil {
+		result.err = err
+		return result
+	}
+
+	builder := build.New(sourceDir, resolved.BuildTags, deployer.GoArch(resolved.Architecture))
+
+	logf("Compiling (%s)...", resolved.Architecture)
+
+	zipPath, err := builder.BuildAndPackage(ctx)
+	if err != nil {
+		result.err = fmt.Errorf("build: %w", err)
+		return result
+	}
+	defer func() { _ = os.RemoveAll(filepath.Dir(zipPath)) }()
+
+	zipData, err := os.ReadFile(zipPath)
+	if err != nil {
+		result.err = fmt.Errorf("reading zip: %w", err)
+		return result
+	}
+
+	result.codeSize = len(zipData)
+	logf("Compiled (%s)", format.Size(len(zipData)))
+
+	params := deployer.DeployParams{
+		FunctionName:           resolved.AWSName,
+		ZipFile:                zipData,
+		Alias:                  resolved.Alias,
+		Timeout:                resolved.Timeout,
+		MemorySize:             resolved.MemorySize,
+		Role:                   resolved.Role,
+		Runtime:                resolved.Runtime,
+		Architecture:           resolved.Architecture,
+		Environment:            resolved.Environment,
+		VPC:                    resolved.VPC,
+		Layers:                 resolved.Layers,
+		Concurrency:            resolved.Concurrency,
+		ProvisionedConcurrency: resolved.ProvisionedConcurrency,
+		Events:                 resolved.Events,
+		Destinations:           resolved.Destinations,
+		Tags:                   svcCfg.Tags,
+		KeepVersions:           opts.KeepVersions,
+		Logf:                   logf,
+	}
+
+	deployResult, err := d.Deploy(ctx, params)
+	if err != nil {
+		result.err = fmt.Errorf("deploy: %w", err)
+		return result
+	}
+
+	result.version = deployResult.Version
+	result.created = deployResult.Created
+	result.prunedCount = deployResult.PrunedCount
+
+	return result
+}
+
+// prefixLogger returns a LogFunc that tags every line with the function key,
+// so parallel deploys stay readable.
+func prefixLogger(prefix string) deployer.LogFunc {
+	return func(msg string, args ...any) {
+		log.Infof("[%s] %s", prefix, fmt.Sprintf(msg, args...))
+	}
+}
