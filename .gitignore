@@ -6,3 +6,6 @@
 
 # compiled binary
 /draft-deploy
+
+# Local AWS viability-spike artifacts
+.spike/
