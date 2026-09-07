@@ -71,6 +71,14 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		result.err = err
 		return result
 	}
+	healthEnabled := healthSupported(sourceDir, resolved.Events)
+	if err := validateHealthPolicy(svcCfg.Stage, healthEnabled, resolved.AllowUnsafeDeploy); err != nil {
+		result.err = err
+		return result
+	}
+	if !healthEnabled {
+		logf("WARNING: no healthcheck declared; deployment is unsafe")
+	}
 
 	builder := build.New(sourceDir, resolved.BuildTags, deployer.GoArch(resolved.Architecture))
 
@@ -112,7 +120,7 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		Tags:                   svcCfg.Tags,
 		KeepVersions:           opts.KeepVersions,
 		Logf:                   logf,
-		HealthEnabled:          healthSupported(sourceDir, resolved.Events),
+		HealthEnabled:          healthEnabled,
 		HealthPayload:          deployer.BuildHealthPayload(resolved.Events),
 		ForceBlueGreen:         opts.ForceBlueGreen,
 	}
@@ -128,6 +136,13 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 	result.prunedCount = deployResult.PrunedCount
 
 	return result
+}
+
+func validateHealthPolicy(stage string, healthEnabled, allowUnsafeDeploy bool) error {
+	if stage == "prod" && !healthEnabled && !allowUnsafeDeploy {
+		return fmt.Errorf("production deployment requires a healthcheck; set allowUnsafeDeploy: true to acknowledge an exception")
+	}
+	return nil
 }
 
 func healthSupported(sourceDir string, events []map[string]any) bool {

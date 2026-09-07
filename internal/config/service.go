@@ -56,6 +56,7 @@ type FunctionConfig struct {
 	Role                   string            `json:"role,omitempty"`
 	Environment            map[string]string `json:"environment,omitempty"`
 	Destinations           *Destinations     `json:"destinations,omitempty"`
+	AllowUnsafeDeploy      bool              `json:"allowUnsafeDeploy,omitempty"`
 	Events                 []map[string]any  `json:"events,omitempty"`
 }
 
@@ -77,6 +78,7 @@ type ResolvedFunction struct {
 	Concurrency            *int
 	ProvisionedConcurrency *int
 	Destinations           *Destinations
+	AllowUnsafeDeploy      bool
 	Architecture           string
 	Runtime                string
 	BuildTags              string
@@ -109,15 +111,16 @@ func (s *ServiceConfig) ResolveFunction(funcKey string) (ResolvedFunction, error
 	}
 
 	resolved := ResolvedFunction{
-		AWSName:      s.FunctionAWSName(funcKey),
-		Alias:        s.Alias,
-		Timeout:      s.Timeout,
-		MemorySize:   s.MemorySize,
-		Role:         s.Role,
-		Architecture: s.Architecture,
-		Runtime:      s.Runtime,
-		BuildTags:    s.BuildTags,
-		VPC:          s.VPC,
+		AWSName:           s.FunctionAWSName(funcKey),
+		Alias:             s.Alias,
+		Timeout:           s.Timeout,
+		MemorySize:        s.MemorySize,
+		Role:              s.Role,
+		Architecture:      s.Architecture,
+		Runtime:           s.Runtime,
+		BuildTags:         s.BuildTags,
+		VPC:               s.VPC,
+		AllowUnsafeDeploy: fn.AllowUnsafeDeploy,
 	}
 
 	env := make(map[string]string, len(s.Environment))

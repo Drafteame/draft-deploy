@@ -22,3 +22,26 @@ func TestHasHTTPEvent(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateHealthPolicy(t *testing.T) {
+	tests := []struct {
+		name              string
+		stage             string
+		healthEnabled     bool
+		allowUnsafeDeploy bool
+		wantErr           bool
+	}{
+		{name: "dev without healthcheck warns but proceeds", stage: "dev"},
+		{name: "prod with healthcheck", stage: "prod", healthEnabled: true},
+		{name: "prod unsafe exception", stage: "prod", allowUnsafeDeploy: true},
+		{name: "prod without healthcheck", stage: "prod", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateHealthPolicy(tt.stage, tt.healthEnabled, tt.allowUnsafeDeploy)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("validateHealthPolicy() error = %v, wantErr %t", err, tt.wantErr)
+			}
+		})
+	}
+}
