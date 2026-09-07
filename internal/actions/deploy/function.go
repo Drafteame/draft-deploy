@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/Drafteame/draft-deploy/internal/config"
@@ -100,6 +101,8 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		Tags:                   svcCfg.Tags,
 		KeepVersions:           opts.KeepVersions,
 		Logf:                   logf,
+		HealthEnabled:          healthSupported(sourceDir, resolved.Events),
+		HealthPayload:          deployer.BuildHealthPayload(resolved.Events),
 	}
 
 	deployResult, err := d.Deploy(ctx, params)
@@ -113,6 +116,31 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 	result.prunedCount = deployResult.PrunedCount
 
 	return result
+}
+
+func healthSupported(sourceDir string, events []map[string]any) bool {
+	frameV1 := false
+	_ = filepath.WalkDir(sourceDir, func(path string, entry os.DirEntry, err error) error {
+		if err != nil || entry.IsDir() || !strings.HasSuffix(path, ".go") {
+			return nil
+		}
+		data, readErr := os.ReadFile(path)
+		if readErr == nil && strings.Contains(string(data), "projects/framev2/engine") {
+			frameV1 = true
+		}
+		return nil
+	})
+	if frameV1 {
+		return true
+	}
+	for _, event := range events {
+		for eventType := range event {
+			if eventType != "sqs" {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // prefixLogger returns a LogFunc that tags every line with the function key,

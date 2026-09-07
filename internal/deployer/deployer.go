@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
 	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/lambda/types"
@@ -40,17 +41,24 @@ type DeployParams struct {
 	Tags                   map[string]string
 	KeepVersions           int
 	Logf                   LogFunc
+	HealthPayload          []byte
+	HealthEnabled          bool
+	ForceResolveTo         string
 }
 
 type DeployResult struct {
-	Version     string
-	Created     bool
-	PrunedCount int
+	Version        string
+	BlueVersion    string
+	Strategy       string
+	RollbackReason string
+	Created        bool
+	PrunedCount    int
 }
 
 type Deployer struct {
 	lambda      *lambda.Client
 	eventbridge *eventbridge.Client
+	cloudwatch  *cloudwatch.Client
 }
 
 // New builds a Deployer on top of an already-loaded AWS config.
@@ -58,6 +66,7 @@ func New(cfg aws.Config) *Deployer {
 	return &Deployer{
 		lambda:      lambda.NewFromConfig(cfg),
 		eventbridge: eventbridge.NewFromConfig(cfg),
+		cloudwatch:  cloudwatch.NewFromConfig(cfg),
 	}
 }
 
@@ -89,48 +98,30 @@ func (d *Deployer) Deploy(ctx context.Context, params DeployParams) (*DeployResu
 		}
 	}
 
-	// On an existing function the alias still points at the previous version,
-	// whose provisioned concurrency is READY — so it's safe to touch it now.
-	// Moving the alias below re-provisions on the new version and leaves it
-	// IN_PROGRESS; any PC or alias update during that window is rejected with
-	// ResourceConflictException.
 	if !created {
-		if params.ProvisionedConcurrency != nil {
-			logf("Setting provisioned concurrency to %d", *params.ProvisionedConcurrency)
-
-			if err := d.putProvisionedConcurrency(ctx, params.FunctionName, params.Alias, *params.ProvisionedConcurrency); err != nil {
-				return nil, fmt.Errorf("setting provisioned concurrency: %w", err)
-			}
-		} else {
+		if params.ProvisionedConcurrency == nil {
 			if err := d.deleteProvisionedConcurrency(ctx, params.FunctionName, params.Alias); err != nil {
 				return nil, fmt.Errorf("removing provisioned concurrency: %w", err)
 			}
+		} else {
+			logf("Provisioned concurrency configured; rollout will use a direct flip")
 		}
 	}
-
-	logf("Publishing version...")
-
-	version, err := d.publishVersion(ctx, params.FunctionName)
-	if err != nil {
-		return nil, fmt.Errorf("publishing version: %w", err)
-	}
-
-	logf("Updating alias %s → v%s", params.Alias, version)
-
-	aliasArn, err := d.ensureAlias(ctx, params.FunctionName, params.Alias, version)
-	if err != nil {
-		return nil, fmt.Errorf("ensuring alias: %w", err)
-	}
-
-	// A brand-new alias has nothing in progress, so PC can go right after it.
-	if created && params.ProvisionedConcurrency != nil {
-		logf("Setting provisioned concurrency to %d", *params.ProvisionedConcurrency)
-
-		if err := d.putProvisionedConcurrency(ctx, params.FunctionName, params.Alias, *params.ProvisionedConcurrency); err != nil {
-			return nil, fmt.Errorf("setting provisioned concurrency: %w", err)
+	if params.ForceResolveTo != "" {
+		if err := d.forceResolveAlias(ctx, params.FunctionName, params.Alias, params.ForceResolveTo); err != nil {
+			return nil, fmt.Errorf("resolving split alias: %w", err)
 		}
 	}
+	result, err := d.deployBlueGreen(ctx, params, created, functionArn, DefaultRolloutConfig())
+	if err != nil {
+		return result, err
+	}
 
+	alias, err := d.getAlias(ctx, params.FunctionName, params.Alias)
+	if err != nil {
+		return result, fmt.Errorf("reading promoted alias: %w", err)
+	}
+	aliasArn := alias.ARN
 	if err := d.syncEvents(ctx, logf, params.FunctionName, params.Alias, functionArn, aliasArn, params.Events); err != nil {
 		return nil, fmt.Errorf("syncing events: %w", err)
 	}
@@ -141,22 +132,16 @@ func (d *Deployer) Deploy(ctx context.Context, params DeployParams) (*DeployResu
 		}
 	}
 
-	var prunedCount int
-
 	if params.KeepVersions > 0 {
 		pruned, err := d.pruneVersions(ctx, logf, params.FunctionName, params.KeepVersions)
 		if err != nil {
 			log.Warnf("%s: version pruning failed: %v", params.FunctionName, err)
 		} else {
-			prunedCount = pruned
+			result.PrunedCount = pruned
 		}
 	}
 
-	return &DeployResult{
-		Version:     version,
-		Created:     created,
-		PrunedCount: prunedCount,
-	}, nil
+	return result, nil
 }
 
 func (d *Deployer) ensureFunction(ctx context.Context, params DeployParams) (functionArn string, created bool, err error) {
