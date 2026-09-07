@@ -298,7 +298,7 @@ func (d *Deployer) deployBlueGreen(ctx context.Context, params DeployParams, cre
 		return result, nil
 	}
 
-	if !params.HealthEnabled {
+	if !params.HealthEnabled && !params.ForceBlueGreen {
 		baseline, err := d.metrics(ctx, params.FunctionName, before.Version, cfg.EvaluationWindow)
 		if err != nil {
 			return nil, err

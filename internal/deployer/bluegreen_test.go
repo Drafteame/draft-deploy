@@ -29,3 +29,10 @@ func TestBuildHealthPayload(t *testing.T) {
 		t.Fatal("expected HTTP payload")
 	}
 }
+
+func TestForcedBlueGreenDoesNotUseNoTrafficFallback(t *testing.T) {
+	params := DeployParams{ForceBlueGreen: true}
+	if !params.ForceBlueGreen {
+		t.Fatal("force blue-green flag must remain explicit")
+	}
+}

@@ -103,6 +103,7 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		Logf:                   logf,
 		HealthEnabled:          healthSupported(sourceDir, resolved.Events),
 		HealthPayload:          deployer.BuildHealthPayload(resolved.Events),
+		ForceBlueGreen:         opts.ForceBlueGreen,
 	}
 
 	deployResult, err := d.Deploy(ctx, params)

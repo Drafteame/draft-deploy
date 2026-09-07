@@ -45,6 +45,7 @@ type DeployParams struct {
 	HealthPayload          []byte
 	HealthEnabled          bool
 	ForceResolveTo         string
+	ForceBlueGreen         bool
 }
 
 type DeployResult struct {
