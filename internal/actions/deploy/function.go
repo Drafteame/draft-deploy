@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/Drafteame/draft-deploy/internal/config"
@@ -30,6 +31,8 @@ type functionResult struct {
 	reserved    *int
 	provisioned *int
 	prunedCount int
+	skipped     bool
+	skipReason  string
 }
 
 func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.ServiceConfig, serviceDir, funcKey string, opts Options) *functionResult {
@@ -54,6 +57,14 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 	result.events = formatEvents(resolved.Events)
 
 	logf := prefixLogger(funcKey)
+	// HTTP/API Gateway remains opt-out while its blue-green behavior is
+	// designed separately. Do not compile or modify the Lambda in this path.
+	if hasHTTPEvent(resolved.Events) {
+		result.skipped = true
+		result.skipReason = "HTTP deployments are disabled"
+		logf("Skipping: %s", result.skipReason)
+		return result
+	}
 
 	sourceDir, err := config.FindSourceDir(serviceDir, funcKey)
 	if err != nil {
@@ -100,6 +111,9 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		Tags:                   svcCfg.Tags,
 		KeepVersions:           opts.KeepVersions,
 		Logf:                   logf,
+		HealthEnabled:          healthSupported(sourceDir, resolved.Events),
+		HealthPayload:          deployer.BuildHealthPayload(resolved.Events),
+		ForceBlueGreen:         opts.ForceBlueGreen,
 	}
 
 	deployResult, err := d.Deploy(ctx, params)
@@ -113,6 +127,46 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 	result.prunedCount = deployResult.PrunedCount
 
 	return result
+}
+
+func healthSupported(sourceDir string, events []map[string]any) bool {
+	if hasHTTPEvent(events) {
+		return false
+	}
+	frameV1 := false
+	_ = filepath.WalkDir(sourceDir, func(path string, entry os.DirEntry, err error) error {
+		if err != nil || entry.IsDir() || !strings.HasSuffix(path, ".go") {
+			return nil
+		}
+		data, readErr := os.ReadFile(path)
+		if readErr == nil && strings.Contains(string(data), "projects/framev2/engine") {
+			frameV1 = true
+		}
+		return nil
+	})
+	if frameV1 {
+		return true
+	}
+	for _, event := range events {
+		for eventType := range event {
+			if eventType != "sqs" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func hasHTTPEvent(events []map[string]any) bool {
+	for _, event := range events {
+		if _, ok := event["http"]; ok {
+			return true
+		}
+		if _, ok := event["httpApi"]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // prefixLogger returns a LogFunc that tags every line with the function key,

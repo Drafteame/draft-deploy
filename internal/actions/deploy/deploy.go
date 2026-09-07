@@ -22,15 +22,16 @@ import (
 // Options holds the deploy command inputs. Exactly one of ServiceDir or
 // ServiceName must be set.
 type Options struct {
-	ServiceDir    string
-	ServiceName   string
-	Function      string
-	Stage         string
-	Profile       string
-	OtelConfigDir string
-	DryRun        bool
-	Parallel      int
-	KeepVersions  int
+	ServiceDir     string
+	ServiceName    string
+	Function       string
+	Stage          string
+	Profile        string
+	OtelConfigDir  string
+	DryRun         bool
+	Parallel       int
+	KeepVersions   int
+	ForceBlueGreen bool
 }
 
 // Exec evaluates the service PKL config and deploys its functions.
