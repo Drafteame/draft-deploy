@@ -119,21 +119,6 @@ func (d *Deployer) Deploy(ctx context.Context, params DeployParams) (*DeployResu
 		return result, err
 	}
 
-	alias, err := d.getAlias(ctx, params.FunctionName, params.Alias)
-	if err != nil {
-		return result, fmt.Errorf("reading promoted alias: %w", err)
-	}
-	aliasArn := alias.ARN
-	if err := d.syncEvents(ctx, logf, params.FunctionName, params.Alias, functionArn, aliasArn, params.Events); err != nil {
-		return nil, fmt.Errorf("syncing events: %w", err)
-	}
-
-	if params.Destinations != nil {
-		if err := d.syncDestinations(ctx, logf, params.FunctionName, params.Alias, params.Destinations); err != nil {
-			return nil, fmt.Errorf("syncing destinations: %w", err)
-		}
-	}
-
 	if params.KeepVersions > 0 {
 		pruned, err := d.pruneVersions(ctx, logf, params.FunctionName, params.KeepVersions)
 		if err != nil {
