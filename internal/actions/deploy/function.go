@@ -82,6 +82,7 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 	result.codeSize = len(zipData)
 	logf("Compiled (%s)", format.Size(len(zipData)))
 
+	directDeployment := hasHTTPEvent(resolved.Events)
 	params := deployer.DeployParams{
 		FunctionName:           resolved.AWSName,
 		ZipFile:                zipData,
@@ -101,9 +102,10 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		Tags:                   svcCfg.Tags,
 		KeepVersions:           opts.KeepVersions,
 		Logf:                   logf,
-		HealthEnabled:          healthSupported(sourceDir, resolved.Events),
+		HealthEnabled:          !directDeployment && healthSupported(sourceDir, resolved.Events),
 		HealthPayload:          deployer.BuildHealthPayload(resolved.Events),
-		ForceBlueGreen:         opts.ForceBlueGreen,
+		DirectDeployment:       directDeployment,
+		ForceBlueGreen:         opts.ForceBlueGreen && !directDeployment,
 	}
 
 	deployResult, err := d.Deploy(ctx, params)
@@ -120,6 +122,9 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 }
 
 func healthSupported(sourceDir string, events []map[string]any) bool {
+	if hasHTTPEvent(events) {
+		return false
+	}
 	frameV1 := false
 	_ = filepath.WalkDir(sourceDir, func(path string, entry os.DirEntry, err error) error {
 		if err != nil || entry.IsDir() || !strings.HasSuffix(path, ".go") {
@@ -136,12 +141,24 @@ func healthSupported(sourceDir string, events []map[string]any) bool {
 	}
 	for _, event := range events {
 		for eventType := range event {
-			if eventType != "sqs" && eventType != "http" && eventType != "httpApi" {
+			if eventType != "sqs" {
 				return false
 			}
 		}
 	}
 	return true
+}
+
+func hasHTTPEvent(events []map[string]any) bool {
+	for _, event := range events {
+		if _, ok := event["http"]; ok {
+			return true
+		}
+		if _, ok := event["httpApi"]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // prefixLogger returns a LogFunc that tags every line with the function key,
