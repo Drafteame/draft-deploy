@@ -33,10 +33,15 @@ type RolloutConfig struct {
 }
 
 func DefaultRolloutConfig() RolloutConfig {
+	return RolloutConfigForStage("prod")
+}
+
+func RolloutConfigForStage(stage string) RolloutConfig {
+	if stage != "prod" {
+		return RolloutConfig{}
+	}
 	return RolloutConfig{
-		Steps: []int{10, 50, 100},
-		// TODO: introduce explicit per-stage rollout policy when production
-		// deployments are enabled. Until then, dev exercises the full flow.
+		Steps:    []int{10, 50, 100},
 		Interval: 3 * time.Minute,
 		// The MVP has no service-level OBSERVING state yet, so retain a
 		// per-function bake after 100% promotion. Etapa 1 replaces it with
@@ -243,9 +248,6 @@ func (d *Deployer) metrics(ctx context.Context, functionName, alias, version str
 }
 
 func rolloutFailed(metrics versionMetrics, cfg RolloutConfig) bool {
-	if metrics.InvocationDatapoints == 0 {
-		return true
-	}
 	if metrics.Invocations < cfg.MinInvocations {
 		return metrics.Errors > 0
 	}
@@ -317,28 +319,24 @@ func (d *Deployer) deployBlueGreen(ctx context.Context, params DeployParams, cre
 		}
 		return result, nil
 	}
-	if !params.HealthEnabled && !params.ForceBlueGreen {
+	if params.Stage != "prod" {
+		return d.promoteDirect(ctx, params, result, before, version, functionArn)
+	}
+	if len(cfg.Steps) == 0 {
+		return nil, fmt.Errorf("blue-green rollout has no steps for stage %q", params.Stage)
+	}
+
+	requireInvocationDatapoints := false
+	if !params.ForceBlueGreen {
 		baseline, err := d.metrics(ctx, params.FunctionName, params.Alias, before.Version, cfg.EvaluationWindow, cfg.MetricsDelay)
 		if err != nil {
 			return nil, err
 		}
-		if baseline.InvocationDatapoints == 0 {
-			return nil, fmt.Errorf("no CloudWatch invocation datapoints for blue version %s", before.Version)
+		if baseline.InvocationDatapoints == 0 || baseline.Invocations < cfg.MinInvocations {
+			logf("[blue-green] function=%s low-traffic blue-datapoints=%d blue-invocations=%.0f; using direct promotion", params.FunctionName, baseline.InvocationDatapoints, baseline.Invocations)
+			return d.promoteDirect(ctx, params, result, before, version, functionArn)
 		}
-		if baseline.Invocations < cfg.MinInvocations {
-			result.Strategy = "direct"
-			alias, err := d.setAliasTraffic(ctx, params.FunctionName, params.Alias, version, before.Version, before.Revision, 100)
-			if err != nil {
-				return nil, fmt.Errorf("direct green flip: %w", err)
-			}
-			if err := d.finishAliasResources(ctx, params, functionArn, alias.ARN); err != nil {
-				_ = d.rollbackAlias(params.FunctionName, params.Alias, before.Version, version, alias.Revision)
-				return nil, err
-			}
-			logf("No healthcheck and only %.0f blue invocations; performed direct flip", baseline.Invocations)
-			logf("[blue-green] function=%s strategy=direct green=100%%", params.FunctionName)
-			return result, nil
-		}
+		requireInvocationDatapoints = true
 	}
 
 	current := before
@@ -374,7 +372,7 @@ func (d *Deployer) deployBlueGreen(ctx context.Context, params DeployParams, cre
 		}
 		current = updated
 		logf("[blue-green] function=%s green=v%s blue=v%s traffic=%d%%/%d%%", params.FunctionName, version, before.Version, percent, 100-percent)
-		if err := d.waitAndCheck(ctx, params, version, cfg); err != nil {
+		if err := d.waitAndCheck(ctx, params, version, cfg, requireInvocationDatapoints); err != nil {
 			return fail(err)
 		}
 	}
@@ -393,7 +391,7 @@ func (d *Deployer) deployBlueGreen(ctx context.Context, params DeployParams, cre
 				delay = remaining
 			}
 			logf("[blue-green] function=%s bake=checking green=v%s wait=%s remaining=%s", params.FunctionName, version, formatDuration(delay), formatDuration(time.Until(deadline)))
-			if err := d.waitAndCheckDelay(ctx, params, version, cfg, delay); err != nil {
+			if err := d.waitAndCheckDelay(ctx, params, version, cfg, delay, requireInvocationDatapoints); err != nil {
 				return fail(err)
 			}
 			logf("[blue-green] function=%s bake=passed green=v%s remaining=%s", params.FunctionName, version, formatDuration(time.Until(deadline)))
@@ -405,11 +403,31 @@ func (d *Deployer) deployBlueGreen(ctx context.Context, params DeployParams, cre
 	return result, nil
 }
 
-func (d *Deployer) waitAndCheck(ctx context.Context, params DeployParams, version string, cfg RolloutConfig) error {
-	return d.waitAndCheckDelay(ctx, params, version, cfg, cfg.Interval)
+func (d *Deployer) promoteDirect(ctx context.Context, params DeployParams, result *DeployResult, before aliasState, version, functionArn string) (*DeployResult, error) {
+	result.Strategy = "direct"
+	if params.HealthEnabled {
+		if err := d.invokeHealth(ctx, params.FunctionName, version, params.HealthPayload); err != nil {
+			return nil, err
+		}
+		params.Logf("[blue-green] function=%s healthcheck=passed green=v%s", params.FunctionName, version)
+	}
+	alias, err := d.setAliasTraffic(ctx, params.FunctionName, params.Alias, version, before.Version, before.Revision, 100)
+	if err != nil {
+		return nil, fmt.Errorf("direct green flip: %w", err)
+	}
+	if err := d.finishAliasResources(ctx, params, functionArn, alias.ARN); err != nil {
+		_ = d.rollbackAlias(params.FunctionName, params.Alias, before.Version, version, alias.Revision)
+		return nil, err
+	}
+	params.Logf("[blue-green] function=%s strategy=direct green=100%%", params.FunctionName)
+	return result, nil
 }
 
-func (d *Deployer) waitAndCheckDelay(ctx context.Context, params DeployParams, version string, cfg RolloutConfig, delay time.Duration) error {
+func (d *Deployer) waitAndCheck(ctx context.Context, params DeployParams, version string, cfg RolloutConfig, requireInvocationDatapoints bool) error {
+	return d.waitAndCheckDelay(ctx, params, version, cfg, cfg.Interval, requireInvocationDatapoints)
+}
+
+func (d *Deployer) waitAndCheckDelay(ctx context.Context, params DeployParams, version string, cfg RolloutConfig, delay time.Duration, requireInvocationDatapoints bool) error {
 	params.Logf("[blue-green] function=%s check in %s (evaluation window=%s)", params.FunctionName, formatDuration(delay), formatDuration(cfg.EvaluationWindow))
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
@@ -422,7 +440,7 @@ func (d *Deployer) waitAndCheckDelay(ctx context.Context, params DeployParams, v
 	if err != nil {
 		return err
 	}
-	if m.InvocationDatapoints == 0 {
+	if requireInvocationDatapoints && m.InvocationDatapoints == 0 {
 		return fmt.Errorf("no CloudWatch invocation datapoints for green version %s", version)
 	}
 	if rolloutFailed(m, cfg) {

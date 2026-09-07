@@ -29,7 +29,9 @@ func Compile(service *config.ServiceConfig) (Desired, error) {
 	if err != nil {
 		return Desired{}, err
 	}
-	d := Desired{Name: service.Name + "-" + service.Stage}
+	// API Gateway uses info.title as the API name on ReimportApi. Keep the
+	// existing stage-service convention rather than renaming adopted APIs.
+	d := Desired{Name: service.Stage + "-" + service.Name}
 	seen := map[string]string{}
 	for function, cfg := range service.Functions {
 		for _, event := range cfg.Events {
@@ -55,7 +57,7 @@ func Compile(service *config.ServiceConfig) (Desired, error) {
 		}
 	}
 	sort.Slice(d.Routes, func(i, j int) bool { return d.Routes[i].Key < d.Routes[j].Key })
-	d.OpenAPI = openAPI(d, service.HTTPAPI.CORS)
+	d.OpenAPI = openAPI(d, service.HTTPAPI.CORS, service.Region)
 	sum := sha256.Sum256(d.OpenAPI)
 	d.Hash = hex.EncodeToString(sum[:])
 	return d, nil
@@ -79,7 +81,7 @@ func accountFromRole(role string) (string, error) {
 	}
 	return parts[4], nil
 }
-func openAPI(d Desired, cors map[string]any) []byte {
+func openAPI(d Desired, cors map[string]any, region string) []byte {
 	paths := map[string]map[string]any{}
 	for _, r := range d.Routes {
 		if paths[r.Path] == nil {
@@ -97,7 +99,7 @@ func openAPI(d Desired, cors map[string]any) []byte {
 				"httpMethod":           "POST",
 				"connectionType":       "INTERNET",
 				"timeoutInMillis":      30000,
-				"uri":                  "arn:aws:apigateway:" + region(r.FunctionARN) + ":lambda:path/2015-03-31/functions/" + r.FunctionARN + "/invocations",
+				"uri":                  "arn:aws:apigateway:" + region + ":lambda:path/2015-03-31/functions/" + r.FunctionARN + "/invocations",
 			},
 		}
 	}
@@ -107,11 +109,4 @@ func openAPI(d Desired, cors map[string]any) []byte {
 	}
 	out, _ := json.Marshal(doc)
 	return out
-}
-func region(arn string) string {
-	parts := strings.Split(arn, ":")
-	if len(parts) > 3 {
-		return parts[3]
-	}
-	return "us-east-2"
 }

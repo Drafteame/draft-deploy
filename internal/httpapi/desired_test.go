@@ -33,6 +33,9 @@ func TestCompileGeneratesImportableHTTPAPI(t *testing.T) {
 	if _, ok := doc["tags"]; ok {
 		t.Fatal("OpenAPI must not contain API tags; those are reconciled separately")
 	}
+	if title := doc["info"].(map[string]any)["title"]; title != "dev-platform-test" {
+		t.Errorf("OpenAPI title = %#v, want existing API name", title)
+	}
 	operation := doc["paths"].(map[string]any)["/trace"].(map[string]any)["get"].(map[string]any)
 	integration := operation["x-amazon-apigateway-integration"].(map[string]any)
 	for key, want := range map[string]any{

@@ -94,6 +94,7 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 
 	params := deployer.DeployParams{
 		FunctionName:           resolved.AWSName,
+		Stage:                  svcCfg.Stage,
 		ZipFile:                zipData,
 		Alias:                  resolved.Alias,
 		Timeout:                resolved.Timeout,

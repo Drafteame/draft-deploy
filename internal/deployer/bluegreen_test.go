@@ -59,8 +59,11 @@ func TestMetricDimensionsIncludeAliasResource(t *testing.T) {
 	}
 }
 
-func TestDefaultRolloutConfig(t *testing.T) {
-	cfg := DefaultRolloutConfig()
+func TestRolloutConfigForStage(t *testing.T) {
+	if dev := RolloutConfigForStage("dev"); len(dev.Steps) != 0 {
+		t.Errorf("dev rollout steps = %v, want direct flip", dev.Steps)
+	}
+	cfg := RolloutConfigForStage("prod")
 	if got, want := cfg.Steps, []int{10, 50, 100}; !equalSteps(got, want) {
 		t.Errorf("rollout steps = %v, want %v", got, want)
 	}
@@ -83,11 +86,11 @@ func TestMetricWindowUsesDelayedData(t *testing.T) {
 	}
 }
 
-func TestRolloutRejectsMissingInvocationDatapoints(t *testing.T) {
+func TestRolloutDoesNotClassifyMissingDatapointsAsErrors(t *testing.T) {
 	cfg := DefaultRolloutConfig()
 	metrics := versionMetrics{Errors: 0, Invocations: 0, InvocationDatapoints: 0}
-	if !rolloutFailed(metrics, cfg) {
-		t.Fatal("missing datapoints must not be treated as a healthy rollout")
+	if rolloutFailed(metrics, cfg) {
+		t.Fatal("missing datapoints are classified as low traffic before rollout")
 	}
 }
 
