@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,6 +26,7 @@ type LogFunc func(format string, args ...any)
 
 type DeployParams struct {
 	FunctionName           string
+	Stage                  string
 	ZipFile                []byte
 	Alias                  string
 	Timeout                int
@@ -114,7 +116,7 @@ func (d *Deployer) Deploy(ctx context.Context, params DeployParams) (*DeployResu
 			return nil, fmt.Errorf("resolving split alias: %w", err)
 		}
 	}
-	result, err := d.deployBlueGreen(ctx, params, created, functionArn, DefaultRolloutConfig())
+	result, err := d.deployBlueGreen(ctx, params, created, functionArn, RolloutConfigForStage(params.Stage))
 	if err != nil {
 		return result, err
 	}
@@ -520,7 +522,7 @@ func (d *Deployer) listAliasedVersions(ctx context.Context, functionName string)
 }
 
 func (d *Deployer) waitForActive(ctx context.Context, functionName string) error {
-	for {
+	for attempt := 0; ; attempt++ {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -531,6 +533,12 @@ func (d *Deployer) waitForActive(ctx context.Context, functionName string) error
 			FunctionName: aws.String(functionName),
 		})
 		if err != nil {
+			if isLambdaThrottle(err) {
+				if err := sleepWithBackoff(ctx, attempt); err != nil {
+					return err
+				}
+				continue
+			}
 			return fmt.Errorf("getting function status: %w", err)
 		}
 
@@ -541,13 +549,19 @@ func (d *Deployer) waitForActive(ctx context.Context, functionName string) error
 			reason := aws.ToString(output.Configuration.StateReason)
 			return fmt.Errorf("function activation failed: %s", reason)
 		case types.StatePending:
-			time.Sleep(2 * time.Second)
+			if err := sleepWithBackoff(ctx, attempt); err != nil {
+				return err
+			}
+		default:
+			if err := sleepWithBackoff(ctx, attempt); err != nil {
+				return err
+			}
 		}
 	}
 }
 
 func (d *Deployer) waitForReady(ctx context.Context, functionName string) error {
-	for {
+	for attempt := 0; ; attempt++ {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -558,6 +572,12 @@ func (d *Deployer) waitForReady(ctx context.Context, functionName string) error 
 			FunctionName: aws.String(functionName),
 		})
 		if err != nil {
+			if isLambdaThrottle(err) {
+				if err := sleepWithBackoff(ctx, attempt); err != nil {
+					return err
+				}
+				continue
+			}
 			return fmt.Errorf("getting function status: %w", err)
 		}
 
@@ -568,8 +588,39 @@ func (d *Deployer) waitForReady(ctx context.Context, functionName string) error 
 			reason := aws.ToString(output.Configuration.LastUpdateStatusReason)
 			return fmt.Errorf("function update failed: %s", reason)
 		case types.LastUpdateStatusInProgress:
-			time.Sleep(2 * time.Second)
+			if err := sleepWithBackoff(ctx, attempt); err != nil {
+				return err
+			}
+		default:
+			if err := sleepWithBackoff(ctx, attempt); err != nil {
+				return err
+			}
 		}
+	}
+}
+
+func isLambdaThrottle(err error) bool {
+	var throttle *types.TooManyRequestsException
+	return errors.As(err, &throttle)
+}
+
+func sleepWithBackoff(ctx context.Context, attempt int) error {
+	delay := 250 * time.Millisecond
+	for i := 0; i < attempt && delay < 5*time.Second; i++ {
+		delay *= 2
+	}
+	if delay > 5*time.Second {
+		delay = 5 * time.Second
+	}
+	// Full jitter prevents deploy matrices from retrying in lockstep.
+	delay = time.Duration(rand.Int63n(int64(delay) + 1))
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
 }
 

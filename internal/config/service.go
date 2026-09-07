@@ -25,7 +25,18 @@ type ServiceConfig struct {
 	Tags          map[string]string         `json:"tags"`
 	Deploy        *DeployConfig             `json:"deploy"`
 	Alias         string                    `json:"alias"`
+	HTTPAPI       *HTTPAPIConfig            `json:"httpApi"`
 	Functions     map[string]FunctionConfig `json:"functions"`
+}
+
+// HTTPAPIConfig holds service-level API Gateway settings. Routes themselves
+// are declared by function httpApi events.
+type HTTPAPIConfig struct {
+	APIID       string         `json:"apiId,omitempty"`
+	CORS        map[string]any `json:"cors,omitempty"`
+	Metrics     bool           `json:"metrics"`
+	BasePath    string         `json:"basePath,omitempty"`
+	RouteHealth bool           `json:"routeHealth"`
 }
 
 type VPCConfig struct {

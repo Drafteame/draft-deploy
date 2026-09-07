@@ -27,16 +27,28 @@ type RolloutConfig struct {
 	Interval           time.Duration
 	Bake               time.Duration
 	EvaluationWindow   time.Duration
+	MetricsDelay       time.Duration
 	ErrorRateThreshold float64
 	MinInvocations     float64
 }
 
 func DefaultRolloutConfig() RolloutConfig {
+	return RolloutConfigForStage("prod")
+}
+
+func RolloutConfigForStage(stage string) RolloutConfig {
+	if stage != "prod" {
+		return RolloutConfig{}
+	}
 	return RolloutConfig{
-		Steps:              []int{5, 10, 25, 50, 75, 100},
-		Interval:           1 * time.Minute,
+		Steps:    []int{10, 50, 100},
+		Interval: 3 * time.Minute,
+		// The MVP has no service-level OBSERVING state yet, so retain a
+		// per-function bake after 100% promotion. Etapa 1 replaces it with
+		// service-level observation.
 		Bake:               3 * time.Minute,
-		EvaluationWindow:   1 * time.Minute,
+		EvaluationWindow:   2 * time.Minute,
+		MetricsDelay:       1 * time.Minute,
 		ErrorRateThreshold: defaultErrorRateThreshold,
 		MinInvocations:     defaultMinInvocations,
 	}
@@ -51,8 +63,9 @@ type RolloutResult struct {
 }
 
 type versionMetrics struct {
-	Errors      float64
-	Invocations float64
+	Errors               float64
+	Invocations          float64
+	InvocationDatapoints int
 }
 
 type aliasState struct {
@@ -179,21 +192,30 @@ func (d *Deployer) invokeHealth(ctx context.Context, functionName, version strin
 	return nil
 }
 
-func (d *Deployer) metrics(ctx context.Context, functionName, version string, window time.Duration) (versionMetrics, error) {
+func metricDimensions(functionName, alias, version string) []cloudwatchtypes.Dimension {
+	return []cloudwatchtypes.Dimension{
+		{Name: aws.String("FunctionName"), Value: aws.String(functionName)},
+		{Name: aws.String("ExecutedVersion"), Value: aws.String(version)},
+		{Name: aws.String("Resource"), Value: aws.String(functionName + ":" + alias)},
+	}
+}
+
+func metricWindow(now time.Time, window, delay time.Duration) (start, end time.Time) {
+	end = now.UTC().Add(-delay)
+	return end.Add(-window), end
+}
+
+func (d *Deployer) metrics(ctx context.Context, functionName, alias, version string, window, delay time.Duration) (versionMetrics, error) {
 	if d.cloudwatch == nil {
 		return versionMetrics{}, nil
 	}
-	end := time.Now().UTC()
-	start := end.Add(-window)
+	start, end := metricWindow(time.Now(), window, delay)
 	period := int32(window / time.Second)
 	if period < 60 {
 		period = 60
 	}
-	dimensions := []cloudwatchtypes.Dimension{
-		{Name: aws.String("FunctionName"), Value: aws.String(functionName)},
-		{Name: aws.String("ExecutedVersion"), Value: aws.String(version)},
-	}
-	read := func(name string) (float64, error) {
+	dimensions := metricDimensions(functionName, alias, version)
+	read := func(name string) (float64, int, error) {
 		out, err := d.cloudwatch.GetMetricStatistics(ctx, &cloudwatch.GetMetricStatisticsInput{
 			Namespace:  aws.String("AWS/Lambda"),
 			MetricName: aws.String(name),
@@ -204,7 +226,7 @@ func (d *Deployer) metrics(ctx context.Context, functionName, version string, wi
 			Statistics: []cloudwatchtypes.Statistic{cloudwatchtypes.StatisticSum},
 		})
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		var total float64
 		for _, point := range out.Datapoints {
@@ -212,20 +234,23 @@ func (d *Deployer) metrics(ctx context.Context, functionName, version string, wi
 				total += *point.Sum
 			}
 		}
-		return total, nil
+		return total, len(out.Datapoints), nil
 	}
-	errorsTotal, err := read("Errors")
+	errorsTotal, _, err := read("Errors")
 	if err != nil {
 		return versionMetrics{}, fmt.Errorf("reading Lambda Errors: %w", err)
 	}
-	invocations, err := read("Invocations")
+	invocations, invocationDatapoints, err := read("Invocations")
 	if err != nil {
 		return versionMetrics{}, fmt.Errorf("reading Lambda Invocations: %w", err)
 	}
-	return versionMetrics{Errors: errorsTotal, Invocations: invocations}, nil
+	return versionMetrics{Errors: errorsTotal, Invocations: invocations, InvocationDatapoints: invocationDatapoints}, nil
 }
 
 func rolloutFailed(metrics versionMetrics, cfg RolloutConfig) bool {
+	if metrics.InvocationDatapoints == 0 {
+		return true
+	}
 	if metrics.Invocations < cfg.MinInvocations {
 		return metrics.Errors > 0
 	}
@@ -297,11 +322,33 @@ func (d *Deployer) deployBlueGreen(ctx context.Context, params DeployParams, cre
 		}
 		return result, nil
 	}
+	if params.Stage != "prod" {
+		result.Strategy = "direct"
+		if params.HealthEnabled {
+			if err := d.invokeHealth(ctx, params.FunctionName, version, params.HealthPayload); err != nil {
+				return nil, err
+			}
+			logf("[blue-green] function=%s healthcheck=passed green=v%s", params.FunctionName, version)
+		}
+		alias, err := d.setAliasTraffic(ctx, params.FunctionName, params.Alias, version, before.Version, before.Revision, 100)
+		if err != nil {
+			return nil, fmt.Errorf("direct green flip: %w", err)
+		}
+		if err := d.finishAliasResources(ctx, params, functionArn, alias.ARN); err != nil {
+			_ = d.rollbackAlias(params.FunctionName, params.Alias, before.Version, version, alias.Revision)
+			return nil, err
+		}
+		logf("[blue-green] function=%s strategy=direct green=100%%", params.FunctionName)
+		return result, nil
+	}
 
 	if !params.HealthEnabled && !params.ForceBlueGreen {
-		baseline, err := d.metrics(ctx, params.FunctionName, before.Version, cfg.EvaluationWindow)
+		baseline, err := d.metrics(ctx, params.FunctionName, params.Alias, before.Version, cfg.EvaluationWindow, cfg.MetricsDelay)
 		if err != nil {
 			return nil, err
+		}
+		if baseline.InvocationDatapoints == 0 {
+			return nil, fmt.Errorf("no CloudWatch invocation datapoints for blue version %s", before.Version)
 		}
 		if baseline.Invocations < cfg.MinInvocations {
 			result.Strategy = "direct"
@@ -396,9 +443,12 @@ func (d *Deployer) waitAndCheckDelay(ctx context.Context, params DeployParams, v
 		return ctx.Err()
 	case <-timer.C:
 	}
-	m, err := d.metrics(ctx, params.FunctionName, version, cfg.EvaluationWindow)
+	m, err := d.metrics(ctx, params.FunctionName, params.Alias, version, cfg.EvaluationWindow, cfg.MetricsDelay)
 	if err != nil {
 		return err
+	}
+	if m.InvocationDatapoints == 0 {
+		return fmt.Errorf("no CloudWatch invocation datapoints for green version %s", version)
 	}
 	if rolloutFailed(m, cfg) {
 		rate := 0.0
