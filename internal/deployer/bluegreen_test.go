@@ -59,19 +59,16 @@ func TestMetricDimensionsIncludeAliasResource(t *testing.T) {
 	}
 }
 
-func TestRolloutConfigForStage(t *testing.T) {
-	if dev := RolloutConfigForStage("dev"); len(dev.Steps) != 0 {
-		t.Errorf("dev rollout steps = %v, want direct flip", dev.Steps)
+func TestDefaultRolloutConfig(t *testing.T) {
+	cfg := DefaultRolloutConfig()
+	if got, want := cfg.Steps, []int{10, 50, 100}; !equalSteps(got, want) {
+		t.Errorf("rollout steps = %v, want %v", got, want)
 	}
-	prod := RolloutConfigForStage("prod")
-	if got, want := prod.Steps, []int{10, 50, 100}; !equalSteps(got, want) {
-		t.Errorf("prod rollout steps = %v, want %v", got, want)
+	if cfg.Interval != 3*time.Minute || cfg.Bake != 3*time.Minute {
+		t.Errorf("timings = interval %s bake %s, want 3m each", cfg.Interval, cfg.Bake)
 	}
-	if prod.Interval != 3*time.Minute || prod.Bake != 3*time.Minute {
-		t.Errorf("prod timings = interval %s bake %s, want 3m each", prod.Interval, prod.Bake)
-	}
-	if prod.EvaluationWindow != 2*time.Minute || prod.MetricsDelay != time.Minute {
-		t.Errorf("prod metrics window=%s delay=%s, want 2m and 1m", prod.EvaluationWindow, prod.MetricsDelay)
+	if cfg.EvaluationWindow != 2*time.Minute || cfg.MetricsDelay != time.Minute {
+		t.Errorf("metrics window=%s delay=%s, want 2m and 1m", cfg.EvaluationWindow, cfg.MetricsDelay)
 	}
 }
 

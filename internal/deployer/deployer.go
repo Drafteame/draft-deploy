@@ -26,7 +26,6 @@ type LogFunc func(format string, args ...any)
 
 type DeployParams struct {
 	FunctionName           string
-	Stage                  string
 	ZipFile                []byte
 	Alias                  string
 	Timeout                int
@@ -116,7 +115,7 @@ func (d *Deployer) Deploy(ctx context.Context, params DeployParams) (*DeployResu
 			return nil, fmt.Errorf("resolving split alias: %w", err)
 		}
 	}
-	result, err := d.deployBlueGreen(ctx, params, created, functionArn, RolloutConfigForStage(params.Stage))
+	result, err := d.deployBlueGreen(ctx, params, created, functionArn, DefaultRolloutConfig())
 	if err != nil {
 		return result, err
 	}

@@ -33,15 +33,10 @@ type RolloutConfig struct {
 }
 
 func DefaultRolloutConfig() RolloutConfig {
-	return RolloutConfigForStage("prod")
-}
-
-func RolloutConfigForStage(stage string) RolloutConfig {
-	if stage != "prod" {
-		return RolloutConfig{}
-	}
 	return RolloutConfig{
-		Steps:    []int{10, 50, 100},
+		Steps: []int{10, 50, 100},
+		// TODO: introduce explicit per-stage rollout policy when production
+		// deployments are enabled. Until then, dev exercises the full flow.
 		Interval: 3 * time.Minute,
 		// The MVP has no service-level OBSERVING state yet, so retain a
 		// per-function bake after 100% promotion. Etapa 1 replaces it with
@@ -322,26 +317,6 @@ func (d *Deployer) deployBlueGreen(ctx context.Context, params DeployParams, cre
 		}
 		return result, nil
 	}
-	if params.Stage != "prod" {
-		result.Strategy = "direct"
-		if params.HealthEnabled {
-			if err := d.invokeHealth(ctx, params.FunctionName, version, params.HealthPayload); err != nil {
-				return nil, err
-			}
-			logf("[blue-green] function=%s healthcheck=passed green=v%s", params.FunctionName, version)
-		}
-		alias, err := d.setAliasTraffic(ctx, params.FunctionName, params.Alias, version, before.Version, before.Revision, 100)
-		if err != nil {
-			return nil, fmt.Errorf("direct green flip: %w", err)
-		}
-		if err := d.finishAliasResources(ctx, params, functionArn, alias.ARN); err != nil {
-			_ = d.rollbackAlias(params.FunctionName, params.Alias, before.Version, version, alias.Revision)
-			return nil, err
-		}
-		logf("[blue-green] function=%s strategy=direct green=100%%", params.FunctionName)
-		return result, nil
-	}
-
 	if !params.HealthEnabled && !params.ForceBlueGreen {
 		baseline, err := d.metrics(ctx, params.FunctionName, params.Alias, before.Version, cfg.EvaluationWindow, cfg.MetricsDelay)
 		if err != nil {
