@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -330,8 +331,13 @@ func (d *Deployer) syncTags(ctx context.Context, functionArn string, desired map
 
 	var toRemove []string
 	for k := range current.Tags {
-		if _, ok := desired[k]; !ok {
-			toRemove = append(toRemove, k)
+		// AWS adds reserved tags (for example aws:cloudformation:*). They
+		// cannot be removed by callers and are outside this controller's
+		// declared state.
+		if !strings.HasPrefix(k, "aws:") {
+			if _, ok := desired[k]; !ok {
+				toRemove = append(toRemove, k)
+			}
 		}
 	}
 
