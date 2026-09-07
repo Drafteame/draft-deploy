@@ -136,7 +136,7 @@ func healthSupported(sourceDir string, events []map[string]any) bool {
 	}
 	for _, event := range events {
 		for eventType := range event {
-			if eventType != "sqs" {
+			if eventType != "sqs" && eventType != "http" && eventType != "httpApi" {
 				return false
 			}
 		}

@@ -449,7 +449,7 @@ func healthPayload(events []map[string]any) []byte {
 	for _, event := range events {
 		for eventType := range event {
 			switch eventType {
-			case "http":
+			case "http", "httpApi":
 				return []byte(`{"version":"2.0","routeKey":"$default","rawPath":"/.health","requestContext":{"http":{"method":"GET","path":"/.health"}},"body":"","isBase64Encoded":false}`)
 			case "sqs":
 				return []byte(`{"Records":[{"messageId":"draft-deploy-health","body":"{\"healthCheck\":true}","eventSource":"aws:sqs"}]}`)
