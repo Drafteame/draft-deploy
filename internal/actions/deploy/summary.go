@@ -9,9 +9,13 @@ import (
 )
 
 func printSummary(results []*functionResult, total time.Duration) {
-	succeeded, failed, created := 0, 0, 0
+	succeeded, failed, created, skipped := 0, 0, 0, 0
 
 	for _, r := range results {
+		if r.skipped {
+			skipped++
+			continue
+		}
 		if r.err != nil {
 			failed++
 			continue
@@ -23,19 +27,22 @@ func printSummary(results []*functionResult, total time.Duration) {
 		}
 	}
 
+	deployed := len(results) - skipped
 	switch {
 	case failed > 0:
-		log.Warnf("Deploy: %d/%d functions succeeded, %d failed (total: %s)",
-			succeeded, len(results), failed, format.Duration(total))
-	case created == len(results):
-		log.Infof("Deploy complete: %d/%d functions created (total: %s)",
-			len(results), len(results), format.Duration(total))
+		log.Warnf("Deploy: %d/%d functions succeeded, %d failed, %d skipped (total: %s)",
+			succeeded, deployed, failed, skipped, format.Duration(total))
+	case deployed == 0:
+		log.Infof("Deploy complete: no functions deployed (%d skipped)", skipped)
+	case created == deployed:
+		log.Infof("Deploy complete: %d/%d functions created, %d skipped (total: %s)",
+			deployed, deployed, skipped, format.Duration(total))
 	case created > 0:
-		log.Infof("Deploy complete: %d/%d functions (%d created) (total: %s)",
-			succeeded, len(results), created, format.Duration(total))
+		log.Infof("Deploy complete: %d/%d functions (%d created), %d skipped (total: %s)",
+			succeeded, deployed, created, skipped, format.Duration(total))
 	default:
-		log.Infof("Deploy complete: %d/%d functions (total: %s)",
-			succeeded, len(results), format.Duration(total))
+		log.Infof("Deploy complete: %d/%d functions, %d skipped (total: %s)",
+			succeeded, deployed, skipped, format.Duration(total))
 	}
 
 	maxKeyLen := 0
@@ -44,6 +51,10 @@ func printSummary(results []*functionResult, total time.Duration) {
 	}
 
 	for _, r := range results {
+		if r.skipped {
+			log.Infof("⊘ %-*s  skipped: %s", maxKeyLen, r.funcKey, r.skipReason)
+			continue
+		}
 		if r.err != nil {
 			log.Errorf("✘ %-*s  %s", maxKeyLen, r.funcKey, r.err)
 			continue

@@ -248,19 +248,6 @@ func (d *Deployer) deployBlueGreen(ctx context.Context, params DeployParams, cre
 	}
 	logf("[blue-green] function=%s blue=v%s green=v%s health=%t", params.FunctionName, before.Version, version, params.HealthEnabled)
 	result := &DeployResult{Version: version, Created: created, BlueVersion: before.Version, Strategy: "gradual"}
-	if params.DirectDeployment {
-		result.Strategy = "direct"
-		alias, err := d.setAliasTraffic(ctx, params.FunctionName, params.Alias, version, before.Version, before.Revision, 100)
-		if err != nil {
-			return nil, fmt.Errorf("direct HTTP alias update: %w", err)
-		}
-		if err := d.finishAliasResources(ctx, params, functionArn, alias.ARN); err != nil {
-			_ = d.rollbackAlias(params.FunctionName, params.Alias, before.Version, version, alias.Revision)
-			return nil, err
-		}
-		logf("[blue-green] function=%s strategy=direct reason=http-event", params.FunctionName)
-		return result, nil
-	}
 	if before.Version == "" {
 		result.Strategy = "direct"
 		if params.HealthEnabled {

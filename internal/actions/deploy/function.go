@@ -31,6 +31,8 @@ type functionResult struct {
 	reserved    *int
 	provisioned *int
 	prunedCount int
+	skipped     bool
+	skipReason  string
 }
 
 func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.ServiceConfig, serviceDir, funcKey string, opts Options) *functionResult {
@@ -55,6 +57,14 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 	result.events = formatEvents(resolved.Events)
 
 	logf := prefixLogger(funcKey)
+	// HTTP/API Gateway remains opt-out while its blue-green behavior is
+	// designed separately. Do not compile or modify the Lambda in this path.
+	if hasHTTPEvent(resolved.Events) {
+		result.skipped = true
+		result.skipReason = "HTTP deployments are disabled"
+		logf("Skipping: %s", result.skipReason)
+		return result
+	}
 
 	sourceDir, err := config.FindSourceDir(serviceDir, funcKey)
 	if err != nil {
@@ -82,7 +92,6 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 	result.codeSize = len(zipData)
 	logf("Compiled (%s)", format.Size(len(zipData)))
 
-	directDeployment := hasHTTPEvent(resolved.Events)
 	params := deployer.DeployParams{
 		FunctionName:           resolved.AWSName,
 		ZipFile:                zipData,
@@ -102,10 +111,9 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		Tags:                   svcCfg.Tags,
 		KeepVersions:           opts.KeepVersions,
 		Logf:                   logf,
-		HealthEnabled:          !directDeployment && healthSupported(sourceDir, resolved.Events),
+		HealthEnabled:          healthSupported(sourceDir, resolved.Events),
 		HealthPayload:          deployer.BuildHealthPayload(resolved.Events),
-		DirectDeployment:       directDeployment,
-		ForceBlueGreen:         opts.ForceBlueGreen && !directDeployment,
+		ForceBlueGreen:         opts.ForceBlueGreen,
 	}
 
 	deployResult, err := d.Deploy(ctx, params)

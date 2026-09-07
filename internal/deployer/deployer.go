@@ -44,11 +44,8 @@ type DeployParams struct {
 	Logf                   LogFunc
 	HealthPayload          []byte
 	HealthEnabled          bool
-	// DirectDeployment bypasses weighted alias routing. It is used for HTTP
-	// events until API Gateway traffic shifting is explicitly supported.
-	DirectDeployment bool
-	ForceResolveTo   string
-	ForceBlueGreen   bool
+	ForceResolveTo         string
+	ForceBlueGreen         bool
 }
 
 type DeployResult struct {
