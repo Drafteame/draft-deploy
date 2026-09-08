@@ -18,11 +18,12 @@ import (
 )
 
 type Options struct {
-	ServiceDir  string
-	ServiceName string
-	Stage       string
-	Profile     string
-	JSON        bool
+	ServiceDir    string
+	ServiceName   string
+	Stage         string
+	Profile       string
+	JSON          bool
+	OtelConfigDir string
 }
 
 type ExitError struct {
@@ -77,6 +78,9 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 		svc.Functions[key] = fn
 	}
 	result := coreplan.Result{Schema: coreplan.SchemaVersion, Header: coreplan.Header{Service: svc.Name, Stage: svc.Stage, Account: account, Region: cfg.Region}}
+	if opts.OtelConfigDir != "" {
+		result.Warnings = append(result.Warnings, coreplan.Warning{Code: "otel-layer-unverified", Message: "generated OTel layer equivalence is not determined without publishing a layer version"})
+	}
 	reader := coreplan.LambdaReader{Client: lambda.NewFromConfig(cfg), EventBridge: eventbridge.NewFromConfig(cfg)}
 	for key := range svc.Functions {
 		desired, resolveErr := svc.ResolveFunction(key)

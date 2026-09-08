@@ -21,7 +21,7 @@ variable differences contain names and `<redacted>` values only. Warnings and
 unsupported verifications remain visible even when there are no differences.
 
 The current MVP covers Lambda configuration, SQS/Kinesis event source mappings,
-EventBridge resources, and semantic HTTP routes/stage auto-deploy. 
+EventBridge resources, and semantic HTTP routes/stage auto-deploy.
 Async destinations,
 stage metrics, CORS reads, generated OTel layer equivalence, and functional
 equivalence of an active API Gateway deployment are explicitly reported as

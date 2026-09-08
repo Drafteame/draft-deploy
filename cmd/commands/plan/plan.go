@@ -33,6 +33,7 @@ func init() {
 	f.StringVar(&opts.Stage, "stage", "dev", "Deployment stage (feature, dev, prod)")
 	f.StringVar(&opts.Profile, "profile", "", "AWS profile")
 	f.BoolVar(&opts.JSON, "json", false, "Render the plan as JSON")
+	f.StringVar(&opts.OtelConfigDir, "otel-config", "", "Path to OTel collector config directory (read-only equivalence check)")
 	planCmd.MarkFlagsOneRequired("service-dir", "service-name")
 	planCmd.MarkFlagsMutuallyExclusive("service-dir", "service-name")
 }
