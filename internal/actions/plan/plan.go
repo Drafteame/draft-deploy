@@ -122,7 +122,7 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 	if svc.HTTPAPI != nil {
 		observed, observeErr := httpapi.Observe(ctx, httpapi.NewAWSClient(cfg, account), httpDesired)
 		if observeErr != nil {
-			if strings.Contains(observeErr.Error(), "HTTP API not found") {
+			if errors.Is(observeErr, httpapi.ErrAPINotFound) {
 				result.Changes = append(result.Changes, coreplan.Change{Resource: coreplan.ResourceIdentity{Type: "HTTP API", Name: httpDesired.Name}, Action: coreplan.Create})
 			} else {
 				result.Errors = append(result.Errors, coreplan.ReadError{Resource: &coreplan.ResourceIdentity{Type: "HTTP API", Name: httpDesired.Name}, Operation: "API Gateway", Err: observeErr})

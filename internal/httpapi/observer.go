@@ -2,9 +2,12 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 )
+
+var ErrAPINotFound = errors.New("HTTP API not found")
 
 // Observe resolves exactly one API and loads its default stage, routes, and
 // integrations. The client owns SDK conversion and pagination primitives.
@@ -70,7 +73,7 @@ func resolveAPI(ctx context.Context, client APIGatewayV2, desired Desired) (API,
 		token = page.Next
 	}
 	if len(matches) == 0 {
-		return API{}, fmt.Errorf("HTTP API not found (id=%q name=%q)", desired.APIID, desired.Name)
+		return API{}, fmt.Errorf("%w (id=%q name=%q)", ErrAPINotFound, desired.APIID, desired.Name)
 	}
 	if len(matches) > 1 {
 		return API{}, fmt.Errorf("ambiguous HTTP API %q: candidates=%v", desired.Name, matches)
