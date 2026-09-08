@@ -27,7 +27,7 @@ func TestEnsureLambdaPermissionIsIdempotent(t *testing.T) {
 		}
 		// The fake does not persist writes; the second call models a policy read
 		// containing the permission in the next reconciliation.
-		fake.policy = []byte(`{"Statement":[{"Sid":"draft-deploy-httpapi-api-1","Action":"lambda:InvokeFunction","Principal":"apigateway.amazonaws.com","Resource":"arn:aws:lambda:us-east-2:123:function:fn:live","Condition":{"ArnLike":{"AWS:SourceArn":"arn:aws:execute-api:*:*:api-1/*/*"}}}]}`)
+		fake.policy = []byte(`{"Statement":[{"Sid":"draft-deploy-httpapi-api-1","Action":"lambda:InvokeFunction","Principal":{"Service":"apigateway.amazonaws.com"},"Resource":"arn:aws:lambda:us-east-2:123:function:fn:live","Condition":{"ArnLike":{"AWS:SourceArn":"arn:aws:execute-api:*:*:api-1/*/*"}}}]}`)
 	}
 	if fake.adds != 1 {
 		t.Fatalf("adds = %d, want 1", fake.adds)

@@ -130,24 +130,28 @@ func Exec(ctx context.Context, opts Options) error {
 	}
 
 	start := time.Now()
-	results := deployAll(ctx, d, svcCfg, serviceDir, funcs, opts, policy)
+	var results []*functionResult
 	hasHTTPAPI := svcCfg.HTTPAPI != nil || len(httpDesired.Routes) > 0
 	if hasHTTPAPI {
-		if failed := countErrors(results); failed > 0 {
-			printSummary(results, time.Since(start))
-			return fmt.Errorf("%d function(s) failed; HTTP API was not promoted", failed)
-		}
 		revision, err := gitRevision(ctx, serviceDir)
 		if err != nil {
 			return fmt.Errorf("resolving HTTP API revision: %w", err)
 		}
 		client := httpapi.NewAWSClient(cfg)
-		result, err := httpapi.Reconcile(ctx, client, client, httpDesired, revision, func(context.Context, httpapi.Desired) error { return nil })
+		result, err := httpapi.Reconcile(ctx, client, client, httpDesired, revision, func(ctx context.Context, _ httpapi.Desired) error {
+			results = deployAll(ctx, d, svcCfg, serviceDir, funcs, opts, policy)
+			if failed := countErrors(results); failed > 0 {
+				return fmt.Errorf("%d function(s) failed; HTTP API was not promoted", failed)
+			}
+			return nil
+		})
 		if err != nil {
 			printSummary(results, time.Since(start))
 			return fmt.Errorf("reconciling HTTP API (api=%s previous=%s new=%s promoted=%t): %w", result.APIID, result.PreviousDeploymentID, result.NewDeploymentID, result.StagePromoted, err)
 		}
 		log.Infof("HTTP API %s: definition reimported=%t, deployment=%s -> %s, promoted=%t", result.APIID, result.DefinitionReimported, result.PreviousDeploymentID, result.NewDeploymentID, result.StagePromoted)
+	} else {
+		results = deployAll(ctx, d, svcCfg, serviceDir, funcs, opts, policy)
 	}
 
 	printSummary(results, time.Since(start))

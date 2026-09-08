@@ -87,7 +87,7 @@ func (c *AWSClient) ReimportAPI(ctx context.Context, apiID string, body []byte) 
 }
 
 func (c *AWSClient) CreateDeployment(ctx context.Context, apiID, description string) (string, error) {
-	out, err := c.api.CreateDeployment(ctx, &apigatewayv2.CreateDeploymentInput{ApiId: awssdk.String(apiID), StageName: awssdk.String(defaultHTTPAPIStage), Description: awssdk.String(description)})
+	out, err := c.api.CreateDeployment(ctx, &apigatewayv2.CreateDeploymentInput{ApiId: awssdk.String(apiID), Description: awssdk.String(description)})
 	if err != nil {
 		return "", err
 	}

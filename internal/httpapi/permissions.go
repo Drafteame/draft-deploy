@@ -67,7 +67,7 @@ func policyStatements(data []byte) ([]map[string]any, error) {
 }
 
 func permissionMatches(statement map[string]any, functionName, alias, sourceArn string) bool {
-	if statement["Principal"] != apiGatewayPrincipal || statement["Action"] != "lambda:InvokeFunction" {
+	if principalService(statement["Principal"]) != apiGatewayPrincipal || statement["Action"] != "lambda:InvokeFunction" {
 		return false
 	}
 	resource, _ := statement["Resource"].(string)
@@ -77,4 +77,16 @@ func permissionMatches(statement map[string]any, functionName, alias, sourceArn 
 	condition, _ := statement["Condition"].(map[string]any)
 	arnLike, _ := condition["ArnLike"].(map[string]any)
 	return arnLike["AWS:SourceArn"] == sourceArn
+}
+
+func principalService(value any) string {
+	switch principal := value.(type) {
+	case string:
+		return principal
+	case map[string]any:
+		service, _ := principal["Service"].(string)
+		return service
+	default:
+		return ""
+	}
 }

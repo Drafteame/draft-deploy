@@ -148,7 +148,10 @@ func validateHealthPolicy(strategy deployer.RolloutStrategy, healthEnabled, allo
 
 func healthSupported(sourceDir string, events []map[string]any) bool {
 	if hasHTTPEvent(events) {
-		return false
+		// The deployer invokes the published version with an API Gateway v2
+		// request before publishing its alias, so HTTP handlers have a real
+		// preflight even when the source has no framework marker.
+		return true
 	}
 	frameV1 := false
 	_ = filepath.WalkDir(sourceDir, func(path string, entry os.DirEntry, err error) error {
