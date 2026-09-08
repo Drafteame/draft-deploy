@@ -43,6 +43,10 @@ func Compile(service *config.ServiceConfig) (Desired, error) {
 	// API Gateway uses info.title as the API name on ReimportApi. Keep the
 	// existing stage-service convention rather than renaming adopted APIs.
 	d := Desired{APIID: service.HTTPAPI.APIID, Name: service.Stage + "-" + service.Name, Stage: service.Stage, CORS: service.HTTPAPI.CORS}
+	alias := service.Alias
+	if alias == "" {
+		alias = "live"
+	}
 	seen := map[string]string{}
 	for function, cfg := range service.Functions {
 		for _, event := range cfg.Events {
@@ -54,16 +58,17 @@ func Compile(service *config.ServiceConfig) (Desired, error) {
 			method, _ := raw["method"].(string)
 			path = normalizePath(path)
 			method = strings.ToUpper(strings.TrimSpace(method))
-			key := method + " " + path
-			if path == "" || method == "" {
-				return Desired{}, fmt.Errorf("function %q: httpApi requires method and path", function)
+			if err := validateRoute(method, path); err != nil {
+				return Desired{}, fmt.Errorf("function %q: invalid httpApi route: %w", function, err)
 			}
-			if previous, exists := seen[key]; exists {
+			canonical := method + " " + canonicalPath(path)
+			key := method + " " + path
+			if previous, exists := seen[canonical]; exists {
 				return Desired{}, fmt.Errorf("duplicate HTTP API route %q declared by %q and %q", key, previous, function)
 			}
-			seen[key] = function
+			seen[canonical] = function
 			name := service.FunctionAWSName(function)
-			arn := fmt.Sprintf("arn:aws:lambda:%s:%s:function:%s:live", service.Region, account, name)
+			arn := fmt.Sprintf("arn:aws:lambda:%s:%s:function:%s:%s", service.Region, account, name, alias)
 			d.Routes = append(d.Routes, Route{Key: key, Method: method, Path: path, FunctionName: name, FunctionARN: arn})
 		}
 	}
@@ -72,6 +77,41 @@ func Compile(service *config.ServiceConfig) (Desired, error) {
 	sum := sha256.Sum256(d.OpenAPI)
 	d.Hash = hex.EncodeToString(sum[:])
 	return d, nil
+}
+
+var validMethods = map[string]bool{
+	"GET": true, "POST": true, "PUT": true, "PATCH": true,
+	"DELETE": true, "HEAD": true, "OPTIONS": true, "ANY": true,
+}
+
+func validateRoute(method, path string) error {
+	if method == "" || path == "" {
+		return fmt.Errorf("method and path are required")
+	}
+	if !validMethods[method] {
+		return fmt.Errorf("unsupported method %q", method)
+	}
+	if !strings.HasPrefix(path, "/") {
+		return fmt.Errorf("path must start with /")
+	}
+	for _, segment := range strings.Split(strings.TrimPrefix(path, "/"), "/") {
+		if strings.HasPrefix(segment, "{") || strings.HasSuffix(segment, "}") {
+			if len(segment) < 3 || segment[0] != '{' || segment[len(segment)-1] != '}' || strings.ContainsAny(segment[1:len(segment)-1], "{}/") {
+				return fmt.Errorf("invalid path parameter")
+			}
+		}
+	}
+	return nil
+}
+
+func canonicalPath(path string) string {
+	parts := strings.Split(path, "/")
+	for i, part := range parts {
+		if strings.HasPrefix(part, "{") && strings.HasSuffix(part, "}") {
+			parts[i] = "{}"
+		}
+	}
+	return strings.Join(parts, "/")
 }
 func normalizePath(path string) string {
 	if path == "" {
