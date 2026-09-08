@@ -75,6 +75,7 @@ func printSummary(results []*functionResult, total time.Duration) {
 
 		configLine := fmt.Sprintf("memory: %d MB, timeout: %ds, arch: %s",
 			r.memorySize, r.timeout, r.arch)
+		configLine += fmt.Sprintf(", source: %s", r.source)
 
 		if r.reserved != nil {
 			configLine += fmt.Sprintf(", reserved: %d", *r.reserved)

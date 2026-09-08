@@ -65,6 +65,16 @@ func init() {
 
 func run(cmd *cobra.Command, _ []string) {
 	common.ChDir(cmd)
+	for name, set := range map[string]*bool{
+		"rollout-step-seconds":          &opts.StepSecondsSet,
+		"rollout-bake-seconds":          &opts.BakeSecondsSet,
+		"rollout-error-threshold":       &opts.ErrorThresholdSet,
+		"rollout-min-invocations":       &opts.MinInvocationsSet,
+		"rollout-evaluation-seconds":    &opts.EvaluationSecondsSet,
+		"rollout-metrics-delay-seconds": &opts.MetricsDelaySecondsSet,
+	} {
+		*set = cmd.Flags().Changed(name)
+	}
 
 	if err := deployaction.Exec(cmd.Context(), opts); err != nil {
 		log.Exitf(1, "deploy failed: %v", err)

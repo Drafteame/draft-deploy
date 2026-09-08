@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"math"
 	"runtime"
 	"slices"
 	"strconv"
@@ -24,24 +25,30 @@ import (
 // Options holds the deploy command inputs. Exactly one of ServiceDir or
 // ServiceName must be set.
 type Options struct {
-	ServiceDir          string
-	ServiceName         string
-	Function            string
-	Stage               string
-	Profile             string
-	OtelConfigDir       string
-	DryRun              bool
-	Parallel            int
-	KeepVersions        int
-	Rollout             string
-	Source              string
-	RolloutSteps        string
-	StepSeconds         int
-	BakeSeconds         int
-	ErrorThreshold      float64
-	MinInvocations      float64
-	EvaluationSeconds   int
-	MetricsDelaySeconds int
+	ServiceDir             string
+	ServiceName            string
+	Function               string
+	Stage                  string
+	Profile                string
+	OtelConfigDir          string
+	DryRun                 bool
+	Parallel               int
+	KeepVersions           int
+	Rollout                string
+	Source                 string
+	RolloutSteps           string
+	StepSeconds            int
+	BakeSeconds            int
+	ErrorThreshold         float64
+	MinInvocations         float64
+	EvaluationSeconds      int
+	MetricsDelaySeconds    int
+	StepSecondsSet         bool
+	BakeSecondsSet         bool
+	ErrorThresholdSet      bool
+	MinInvocationsSet      bool
+	EvaluationSecondsSet   bool
+	MetricsDelaySecondsSet bool
 }
 
 // Exec evaluates the service PKL config and deploys its functions.
@@ -134,25 +141,59 @@ func buildRolloutPolicy(opts Options) (*deployer.RolloutConfig, error) {
 		}
 		policy.Steps = steps
 	}
-	if opts.StepSeconds > 0 {
+	if opts.StepSecondsSet || opts.StepSeconds != 0 {
+		if opts.StepSeconds < 0 {
+			return nil, fmt.Errorf("rollout step seconds cannot be negative")
+		}
 		policy.Interval = time.Duration(opts.StepSeconds) * time.Second
 	}
-	if opts.BakeSeconds > 0 {
+	if opts.BakeSecondsSet || opts.BakeSeconds != 0 {
+		if opts.BakeSeconds < 0 {
+			return nil, fmt.Errorf("rollout bake seconds cannot be negative")
+		}
 		policy.Bake = time.Duration(opts.BakeSeconds) * time.Second
 	}
-	if opts.ErrorThreshold > 0 {
+	if opts.ErrorThresholdSet || opts.ErrorThreshold != 0 {
 		policy.ErrorRateThreshold = opts.ErrorThreshold
 	}
-	if opts.MinInvocations > 0 {
+	if opts.MinInvocationsSet || opts.MinInvocations != 0 {
 		policy.MinInvocations = opts.MinInvocations
 	}
-	if opts.EvaluationSeconds > 0 {
+	if opts.EvaluationSecondsSet || opts.EvaluationSeconds != 0 {
+		if opts.EvaluationSeconds < 0 {
+			return nil, fmt.Errorf("rollout evaluation seconds cannot be negative")
+		}
 		policy.EvaluationWindow = time.Duration(opts.EvaluationSeconds) * time.Second
 	}
-	if opts.MetricsDelaySeconds > 0 {
+	if opts.MetricsDelaySecondsSet || opts.MetricsDelaySeconds != 0 {
+		if opts.MetricsDelaySeconds < 0 {
+			return nil, fmt.Errorf("rollout metrics delay seconds cannot be negative")
+		}
 		policy.MetricsDelay = time.Duration(opts.MetricsDelaySeconds) * time.Second
 	}
+	if err := validateRolloutPolicy(&policy); err != nil {
+		return nil, err
+	}
 	return &policy, nil
+}
+
+func validateRolloutPolicy(policy *deployer.RolloutConfig) error {
+	if math.IsNaN(policy.ErrorRateThreshold) || math.IsInf(policy.ErrorRateThreshold, 0) || policy.ErrorRateThreshold < 0 || policy.ErrorRateThreshold > 1 {
+		return fmt.Errorf("rollout error threshold must be finite and between 0 and 1")
+	}
+	if math.IsNaN(policy.MinInvocations) || math.IsInf(policy.MinInvocations, 0) || policy.MinInvocations < 0 {
+		return fmt.Errorf("rollout minimum invocations must be finite and non-negative")
+	}
+	if policy.Interval < 0 || policy.Bake < 0 || policy.EvaluationWindow < 0 || policy.MetricsDelay < 0 {
+		return fmt.Errorf("rollout durations cannot be negative")
+	}
+	if policy.Interval > 0 && policy.MetricsDelay >= policy.Interval {
+		return fmt.Errorf("rollout step interval must be greater than metrics delay")
+	}
+	if policy.Bake > 0 && policy.Bake < policy.MetricsDelay+policy.EvaluationWindow {
+		return fmt.Errorf("rollout bake must cover metrics delay and evaluation window")
+	}
+	return nil
 }
 
 func parseRolloutSteps(value string) ([]int, error) {

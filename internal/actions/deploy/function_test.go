@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -36,6 +37,25 @@ func TestBuildRolloutPolicyKeepsDefaultsAndAppliesOverrides(t *testing.T) {
 	}
 	if !equalInts(defaultPolicy.Steps, []int{10, 50, 100}) || defaultPolicy.Interval != 3*time.Minute || defaultPolicy.Bake != 3*time.Minute {
 		t.Fatalf("defaults changed: %+v", defaultPolicy)
+	}
+}
+
+func TestBuildRolloutPolicyRejectsUnsafeValues(t *testing.T) {
+	for _, opts := range []Options{
+		{ErrorThreshold: 5, ErrorThresholdSet: true},
+		{ErrorThreshold: math.NaN(), ErrorThresholdSet: true},
+		{ErrorThreshold: math.Inf(1), ErrorThresholdSet: true},
+		{ErrorThreshold: -0.1, ErrorThresholdSet: true},
+		{StepSeconds: 30, StepSecondsSet: true, MetricsDelaySeconds: 60, MetricsDelaySecondsSet: true},
+		{BakeSeconds: 10, BakeSecondsSet: true, EvaluationSeconds: 20, EvaluationSecondsSet: true, MetricsDelaySeconds: 10, MetricsDelaySecondsSet: true},
+	} {
+		if _, err := buildRolloutPolicy(opts); err == nil {
+			t.Errorf("buildRolloutPolicy(%+v) should fail", opts)
+		}
+	}
+	policy, err := buildRolloutPolicy(Options{ErrorThresholdSet: true, ErrorThreshold: 0})
+	if err != nil || policy.ErrorRateThreshold != 0 {
+		t.Fatalf("explicit zero threshold = %v, err=%v", policy, err)
 	}
 }
 

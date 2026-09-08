@@ -31,6 +31,7 @@ type functionResult struct {
 	reserved    *int
 	provisioned *int
 	prunedCount int
+	source      config.DeploySource
 	skipped     bool
 	skipReason  string
 }
@@ -78,6 +79,7 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		result.err = sourceErr
 		return result
 	}
+	result.source = source
 	if err := validateHealthPolicy(strategy, healthEnabled, resolved.AllowUnsafeDeploy); err != nil {
 		result.err = err
 		return result
