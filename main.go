@@ -12,6 +12,7 @@ import (
 )
 
 func main() {
+	log.Info("draft-deploy starting")
 	// Set up context with signal handling
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
