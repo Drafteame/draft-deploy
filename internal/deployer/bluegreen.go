@@ -172,7 +172,7 @@ func (d *Deployer) rollbackAlias(functionName, alias, blue, green, revision stri
 	return err
 }
 
-func (d *Deployer) invokeHealth(ctx context.Context, functionName, version string, payload []byte) error {
+func (d *Deployer) invokeHealth(ctx context.Context, functionName, version string, payload []byte, requireHTTPStatus bool) error {
 	if len(payload) == 0 {
 		payload = []byte(`{"isHealth":true}`)
 	}
@@ -197,6 +197,25 @@ func (d *Deployer) invokeHealth(ctx context.Context, functionName, version strin
 			return fmt.Errorf("green healthcheck failed for version %s: %s: %s", version, failure.ErrorType, failure.ErrorMessage)
 		}
 		return fmt.Errorf("green healthcheck failed for version %s: %s", version, aws.ToString(out.FunctionError))
+	}
+	if err := validateHealthResponse(out.Payload, requireHTTPStatus, version); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateHealthResponse(payload []byte, requireHTTPStatus bool, version string) error {
+	if !requireHTTPStatus {
+		return nil
+	}
+	var response struct {
+		StatusCode int `json:"statusCode"`
+	}
+	if err := json.Unmarshal(payload, &response); err != nil {
+		return fmt.Errorf("green healthcheck returned invalid HTTP response for version %s: %w", version, err)
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return fmt.Errorf("green healthcheck returned HTTP status %d for version %s", response.StatusCode, version)
 	}
 	return nil
 }
@@ -299,7 +318,7 @@ func (d *Deployer) deployBlueGreen(ctx context.Context, params DeployParams, cre
 	// This direct-version invocation intentionally stays out of the alias
 	// Resource metric used by the canary.
 	if params.HealthEnabled {
-		if err := d.invokeHealth(ctx, params.FunctionName, version, params.HealthPayload); err != nil {
+		if err := d.invokeHealth(ctx, params.FunctionName, version, params.HealthPayload, params.HealthResponseRequired); err != nil {
 			return nil, err
 		}
 		logf("[blue-green] function=%s preflight=passed green=v%s", params.FunctionName, version)
@@ -450,7 +469,7 @@ func (d *Deployer) checkAliasHealth(ctx context.Context, params DeployParams, co
 		return nil
 	}
 	for check := 1; check <= count; check++ {
-		if err := d.invokeHealth(ctx, params.FunctionName, params.Alias, params.HealthPayload); err != nil {
+		if err := d.invokeHealth(ctx, params.FunctionName, params.Alias, params.HealthPayload, params.HealthResponseRequired); err != nil {
 			return err
 		}
 		params.Logf("[blue-green] function=%s alias-health=%d/%d live=%s", params.FunctionName, check, count, params.Alias)
@@ -465,7 +484,7 @@ func (d *Deployer) checkStepHealth(ctx context.Context, params DeployParams, ver
 	if err := d.checkAliasHealth(ctx, params, 1); err != nil {
 		return err
 	}
-	if err := d.invokeHealth(ctx, params.FunctionName, version, params.HealthPayload); err != nil {
+	if err := d.invokeHealth(ctx, params.FunctionName, version, params.HealthPayload, params.HealthResponseRequired); err != nil {
 		return fmt.Errorf("green healthcheck: %w", err)
 	}
 	return nil
@@ -561,7 +580,7 @@ func healthPayload(events []map[string]any) []byte {
 		for eventType := range event {
 			switch eventType {
 			case "http", "httpApi":
-				return []byte(`{"version":"2.0","routeKey":"$default","rawPath":"/.health","requestContext":{"http":{"method":"GET","path":"/.health"}},"body":"","isBase64Encoded":false}`)
+				return []byte(`{"isHealth":true}`)
 			case "sqs":
 				return []byte(`{"Records":[{"messageId":"draft-deploy-health","body":"{\"healthCheck\":true}","eventSource":"aws:sqs"}]}`)
 			}

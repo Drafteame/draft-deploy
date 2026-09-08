@@ -121,6 +121,7 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		Logf:                   logf,
 		HealthEnabled:          healthEnabled,
 		HealthPayload:          deployer.BuildHealthPayload(resolved.Events),
+		HealthResponseRequired: hasHTTPEvent(resolved.Events),
 		RolloutStrategy:        strategy,
 		RolloutPolicy:          policy,
 		Source:                 source,
