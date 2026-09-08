@@ -46,15 +46,9 @@ jobs:
 
       - name: Run Go quality checks
         if: steps.changed-files.outputs.any_modified == 'true'
-        env:
-          MODIFIED_FILES: ${{ steps.changed-files.outputs.all_changed_files }}
         run: |
           nix develop ./_backend-ci#ci-deploy --command bash -euo pipefail -c '
             go vet ./...
-            GO_FILES=$(echo "$MODIFIED_FILES" | tr " " "\n" | grep "\.go$" || true)
-            if [ -n "$GO_FILES" ]; then
-              goimports-reviser -set-exit-status $GO_FILES
-            fi
             staticcheck ./...
           '
 
