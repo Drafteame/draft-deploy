@@ -52,6 +52,13 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 	if svc.Deploy != nil && svc.Deploy.Skip[svc.Stage] {
 		return ExitError{1, fmt.Errorf("plan cannot be skipped for stage %s: configuration requests deploy skip", svc.Stage)}
 	}
+	var httpDesired httpapi.Desired
+	if svc.HTTPAPI != nil {
+		httpDesired, err = httpapi.Compile(svc)
+		if err != nil {
+			return ExitError{1, fmt.Errorf("compiling HTTP API: %w", err)}
+		}
+	}
 	svc.Environment, err = aws.ResolveSSMRefs(ctx, cfg, svc.Environment)
 	if err != nil {
 		return ExitError{1, fmt.Errorf("resolving SSM refs: %w", err)}
@@ -90,28 +97,35 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 		result.Warnings = append(result.Warnings, warnings...)
 		resource := coreplan.ResourceIdentity{Type: "Lambda", Name: desired.AWSName}
 		result.Verifications = append(result.Verifications,
+			coreplan.Verification{Resource: resource, Field: "memorySize", Supported: true},
+			coreplan.Verification{Resource: resource, Field: "timeout", Supported: true},
+			coreplan.Verification{Resource: resource, Field: "runtime", Supported: true},
+			coreplan.Verification{Resource: resource, Field: "architecture", Supported: true},
+			coreplan.Verification{Resource: resource, Field: "role", Supported: true},
+			coreplan.Verification{Resource: resource, Field: "environment", Supported: true},
+			coreplan.Verification{Resource: resource, Field: "layers", Supported: true},
+			coreplan.Verification{Resource: resource, Field: "vpc", Supported: true},
+			coreplan.Verification{Resource: resource, Field: "reservedConcurrency", Supported: true},
+			coreplan.Verification{Resource: resource, Field: "provisionedConcurrency", Supported: true},
+			coreplan.Verification{Resource: resource, Field: "tags", Supported: true},
 			coreplan.Verification{Resource: resource, Field: "events", Reason: "event source readers are not implemented yet"},
 			coreplan.Verification{Resource: resource, Field: "destinations", Reason: "async destination reader is not implemented yet"},
 		)
 	}
 	if svc.HTTPAPI != nil {
-		desired, compileErr := httpapi.Compile(svc)
-		if compileErr != nil {
-			return ExitError{1, fmt.Errorf("compiling HTTP API: %w", compileErr)}
-		}
-		observed, observeErr := httpapi.Observe(ctx, httpapi.NewAWSClient(cfg, account), desired)
+		observed, observeErr := httpapi.Observe(ctx, httpapi.NewAWSClient(cfg, account), httpDesired)
 		if observeErr != nil {
 			if strings.Contains(observeErr.Error(), "HTTP API not found") {
-				result.Changes = append(result.Changes, coreplan.Change{Resource: coreplan.ResourceIdentity{Type: "HTTP API", Name: desired.Name}, Action: coreplan.Create})
+				result.Changes = append(result.Changes, coreplan.Change{Resource: coreplan.ResourceIdentity{Type: "HTTP API", Name: httpDesired.Name}, Action: coreplan.Create})
 			} else {
-				result.Errors = append(result.Errors, coreplan.ReadError{Resource: &coreplan.ResourceIdentity{Type: "HTTP API", Name: desired.Name}, Operation: "API Gateway", Err: observeErr})
+				result.Errors = append(result.Errors, coreplan.ReadError{Resource: &coreplan.ResourceIdentity{Type: "HTTP API", Name: httpDesired.Name}, Operation: "API Gateway", Err: observeErr})
 			}
 		} else {
-			changes, warnings := coreplan.CompareHTTP(desired, observed)
+			changes, warnings := coreplan.CompareHTTP(httpDesired, observed)
 			result.Changes = append(result.Changes, changes...)
 			result.Warnings = append(result.Warnings, warnings...)
 		}
-		result.Verifications = append(result.Verifications, coreplan.Verification{Resource: coreplan.ResourceIdentity{Type: "HTTP stage", Name: desired.Stage}, Field: "metrics", Reason: "stage metrics are not exposed by the current read adapter"})
+		result.Verifications = append(result.Verifications, coreplan.Verification{Resource: coreplan.ResourceIdentity{Type: "HTTP stage", Name: httpDesired.Stage}, Field: "metrics", Reason: "stage metrics are not exposed by the current read adapter"})
 	}
 	result.Sort()
 	if opts.JSON {
