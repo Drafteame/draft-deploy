@@ -1,0 +1,44 @@
+name: Code Quality
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: '${{ github.workflow }} @ ${{ github.event.pull_request.head.label || github.head_ref || github.ref }}'
+  cancel-in-progress: true
+
+jobs:
+  static-analysis:
+    name: Static Analysis
+    if: ${{ !github.event.pull_request.draft || startsWith(github.head_ref, 'mq-bot-') }}
+    runs-on: blacksmith-2vcpu-ubuntu-2204
+    steps:
+      - name: Checkout
+        uses: useblacksmith/checkout@v1
+
+      - name: Checkout backend-ci
+        uses: actions/checkout@v7
+        with:
+          repository: Drafteame/backend-ci
+          ref: v0
+          path: _backend-ci
+          token: ${{ secrets.ACCESS_TOKEN }}
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Go vet
+        run: nix develop ./_backend-ci#ci-deploy --command go vet ./...
+
+      - name: Revive
+        run: nix develop ./_backend-ci#ci-deploy --command revive ./...
+
+      - name: Go imports
+        run: nix develop ./_backend-ci#ci-deploy --command goimports-reviser -set-exit-status $(find . -name '*.go' -not -path './_backend-ci/*')
+
+      - name: Staticcheck
+        run: nix develop ./_backend-ci#ci-deploy --command staticcheck ./...
