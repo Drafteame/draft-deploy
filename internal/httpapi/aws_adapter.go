@@ -16,7 +16,6 @@ import (
 )
 
 const (
-	defaultHTTPAPIStage = "$default"
 	deploymentPollEvery = time.Second
 	deploymentPollLimit = 2 * time.Minute
 )
