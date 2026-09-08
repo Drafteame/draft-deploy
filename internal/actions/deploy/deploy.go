@@ -138,13 +138,13 @@ func Exec(ctx context.Context, opts Options) error {
 			return fmt.Errorf("resolving HTTP API revision: %w", err)
 		}
 		client := httpapi.NewAWSClient(cfg)
-		result, err := httpapi.Reconcile(ctx, client, client, httpDesired, revision, func(ctx context.Context, _ httpapi.Desired) error {
+		result, err := httpapi.ReconcileWithLogger(ctx, client, client, httpDesired, revision, func(ctx context.Context, _ httpapi.Desired) error {
 			results = deployAll(ctx, d, svcCfg, serviceDir, funcs, opts, policy)
 			if failed := countErrors(results); failed > 0 {
 				return fmt.Errorf("%d function(s) failed; HTTP API was not promoted", failed)
 			}
 			return nil
-		})
+		}, log.Infof)
 		if err != nil {
 			printSummary(results, time.Since(start))
 			return fmt.Errorf("reconciling HTTP API (api=%s previous=%s new=%s promoted=%t): %w", result.APIID, result.PreviousDeploymentID, result.NewDeploymentID, result.StagePromoted, err)
