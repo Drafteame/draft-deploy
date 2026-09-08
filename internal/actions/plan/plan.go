@@ -96,6 +96,14 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 		}
 		result.Warnings = append(result.Warnings, warnings...)
 		resource := coreplan.ResourceIdentity{Type: "Lambda", Name: desired.AWSName}
+		mappings, mappingsErr := reader.ReadEventMappings(ctx, desired.AWSName, desired.Alias)
+		if mappingsErr != nil {
+			result.Errors = append(result.Errors, coreplan.ReadError{Resource: &resource, Operation: "Lambda event source mappings", Err: mappingsErr})
+		} else {
+			eventChanges, eventWarnings := coreplan.CompareEventMappings(desired, mappings)
+			result.Changes = append(result.Changes, eventChanges...)
+			result.Warnings = append(result.Warnings, eventWarnings...)
+		}
 		result.Verifications = append(result.Verifications,
 			coreplan.Verification{Resource: resource, Field: "memorySize", Supported: true},
 			coreplan.Verification{Resource: resource, Field: "timeout", Supported: true},
@@ -108,7 +116,6 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 			coreplan.Verification{Resource: resource, Field: "reservedConcurrency", Supported: true},
 			coreplan.Verification{Resource: resource, Field: "provisionedConcurrency", Supported: true},
 			coreplan.Verification{Resource: resource, Field: "tags", Supported: true},
-			coreplan.Verification{Resource: resource, Field: "events", Reason: "event source readers are not implemented yet"},
 			coreplan.Verification{Resource: resource, Field: "destinations", Reason: "async destination reader is not implemented yet"},
 		)
 	}
