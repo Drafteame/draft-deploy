@@ -11,6 +11,7 @@ func (r Result) HasChanges() bool { return len(r.Changes) > 0 }
 
 func WriteJSON(w io.Writer, result Result) error {
 	result.Schema = SchemaVersion
+	redactResult(&result)
 	result.Sort()
 	encoder := json.NewEncoder(w)
 	encoder.SetIndent("", "  ")
@@ -18,6 +19,7 @@ func WriteJSON(w io.Writer, result Result) error {
 }
 
 func WriteHuman(w io.Writer, result Result) error {
+	redactResult(&result)
 	result.Sort()
 	fmt.Fprintf(w, "Service: %s\nStage: %s\nAccount: %s\nRegion: %s\n", result.Header.Service, result.Header.Stage, result.Header.Account, result.Header.Region)
 	for _, change := range result.Changes {
@@ -62,6 +64,35 @@ func WriteHuman(w io.Writer, result Result) error {
 		}
 	}
 	return nil
+}
+
+func redactResult(result *Result) {
+	for i := range result.Changes {
+		for j := range result.Changes[i].Diffs {
+			if result.Changes[i].Diffs[j].Field == "environment" {
+				result.Changes[i].Diffs[j].Observed = redactValue(result.Changes[i].Diffs[j].Observed)
+				result.Changes[i].Diffs[j].Desired = redactValue(result.Changes[i].Diffs[j].Desired)
+			}
+		}
+	}
+}
+
+func redactValue(value any) any {
+	if values, ok := value.(map[string]string); ok {
+		result := map[string]string{}
+		for key := range values {
+			result[key] = "<redacted>"
+		}
+		return result
+	}
+	if values, ok := value.(map[string]any); ok {
+		result := map[string]any{}
+		for key := range values {
+			result[key] = "<redacted>"
+		}
+		return result
+	}
+	return "<redacted>"
 }
 
 func display(value any) string {
