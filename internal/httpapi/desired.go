@@ -13,10 +13,14 @@ import (
 
 type Route struct{ Key, Method, Path, FunctionName, FunctionARN string }
 type Desired struct {
-	Name    string
-	Routes  []Route
-	OpenAPI []byte
-	Hash    string
+	APIID      string
+	Name       string
+	Stage      string
+	AutoDeploy bool
+	Routes     []Route
+	CORS       map[string]any
+	OpenAPI    []byte
+	Hash       string
 }
 
 // Compile validates routes before AWS is touched and generates the normalized
@@ -31,7 +35,7 @@ func Compile(service *config.ServiceConfig) (Desired, error) {
 	}
 	// API Gateway uses info.title as the API name on ReimportApi. Keep the
 	// existing stage-service convention rather than renaming adopted APIs.
-	d := Desired{Name: service.Stage + "-" + service.Name}
+	d := Desired{Name: service.Stage + "-" + service.Name, Stage: service.Stage, CORS: service.HTTPAPI.CORS}
 	seen := map[string]string{}
 	for function, cfg := range service.Functions {
 		for _, event := range cfg.Events {
