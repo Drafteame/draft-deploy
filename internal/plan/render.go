@@ -33,10 +33,25 @@ func WriteHuman(w io.Writer, result Result) error {
 		}
 	}
 	if len(result.Verifications) > 0 {
-		fmt.Fprintln(w, "\nUnsupported checks:")
+		fmt.Fprintln(w, "\nVerified checks:")
+		for _, verification := range result.Verifications {
+			if verification.Supported {
+				fmt.Fprintf(w, "  %s %s\n", verification.Resource.Type, verification.Field)
+			}
+		}
+		unsupported := false
 		for _, verification := range result.Verifications {
 			if !verification.Supported {
-				fmt.Fprintf(w, "  %s %s: %s\n", verification.Resource.Type, verification.Field, verification.Reason)
+				unsupported = true
+				break
+			}
+		}
+		if unsupported {
+			fmt.Fprintln(w, "\nUnsupported checks:")
+			for _, verification := range result.Verifications {
+				if !verification.Supported {
+					fmt.Fprintf(w, "  %s %s: %s\n", verification.Resource.Type, verification.Field, verification.Reason)
+				}
 			}
 		}
 	}
