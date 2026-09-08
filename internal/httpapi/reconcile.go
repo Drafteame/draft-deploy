@@ -26,6 +26,7 @@ func ReconcileWithLogger(ctx context.Context, apiClient APIGatewayV2, permission
 
 func reconcile(ctx context.Context, apiClient APIGatewayV2, permissions LambdaPermissions, desired Desired, revision string, completeLambdas LambdaCompletion, logf LogFunc) (ReconcileResult, error) {
 	result := ReconcileResult{}
+	logfCall(logf, "HTTP API reconciliation starting api=%q name=%q stage=%q routes=%d", desired.APIID, desired.Name, desired.Stage, len(desired.Routes))
 	if desired.APIID == "" && desired.Name == "" {
 		return result, fmt.Errorf("HTTP API identity requires apiId or name")
 	}

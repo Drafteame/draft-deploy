@@ -133,12 +133,14 @@ func Exec(ctx context.Context, opts Options) error {
 	var results []*functionResult
 	hasHTTPAPI := svcCfg.HTTPAPI != nil || len(httpDesired.Routes) > 0
 	if hasHTTPAPI {
+		log.Infof("HTTP API deploy selected api=%q name=%q stage=%q routes=%d", httpDesired.APIID, httpDesired.Name, httpDesired.Stage, len(httpDesired.Routes))
 		revision, err := gitRevision(ctx, serviceDir)
 		if err != nil {
 			return fmt.Errorf("resolving HTTP API revision: %w", err)
 		}
 		client := httpapi.NewAWSClient(cfg)
 		result, err := httpapi.ReconcileWithLogger(ctx, client, client, httpDesired, revision, func(ctx context.Context, _ httpapi.Desired) error {
+			log.Infof("HTTP API Lambda deployment starting functions=%d", len(funcs))
 			results = deployAll(ctx, d, svcCfg, serviceDir, funcs, opts, policy)
 			if failed := countErrors(results); failed > 0 {
 				return fmt.Errorf("%d function(s) failed; HTTP API was not promoted", failed)
