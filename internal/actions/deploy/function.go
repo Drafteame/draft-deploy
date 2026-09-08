@@ -40,7 +40,12 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 	start := time.Now()
 	result := &functionResult{funcKey: funcKey}
 
-	defer func() { result.duration = time.Since(start) }()
+	defer func() {
+		result.duration = time.Since(start)
+		if result.err != nil {
+			log.Errorf("[%s] deploy failed after %s: %v", result.funcKey, format.Duration(result.duration), result.err)
+		}
+	}()
 
 	resolved, err := svcCfg.ResolveFunction(funcKey)
 	if err != nil {
