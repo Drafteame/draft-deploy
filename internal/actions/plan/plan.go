@@ -8,6 +8,7 @@ import (
 	"io"
 	"strings"
 
+	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 
 	deployaction "github.com/Drafteame/draft-deploy/internal/actions/deploy"
@@ -76,7 +77,7 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 		svc.Functions[key] = fn
 	}
 	result := coreplan.Result{Schema: coreplan.SchemaVersion, Header: coreplan.Header{Service: svc.Name, Stage: svc.Stage, Account: account, Region: cfg.Region}}
-	reader := coreplan.LambdaReader{Client: lambda.NewFromConfig(cfg)}
+	reader := coreplan.LambdaReader{Client: lambda.NewFromConfig(cfg), EventBridge: eventbridge.NewFromConfig(cfg)}
 	for key := range svc.Functions {
 		desired, resolveErr := svc.ResolveFunction(key)
 		if resolveErr != nil {
@@ -103,6 +104,14 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 			eventChanges, eventWarnings := coreplan.CompareEventMappings(desired, mappings)
 			result.Changes = append(result.Changes, eventChanges...)
 			result.Warnings = append(result.Warnings, eventWarnings...)
+		}
+		rules, rulesErr := reader.ReadEventRules(ctx, desired)
+		if rulesErr != nil {
+			result.Errors = append(result.Errors, coreplan.ReadError{Resource: &resource, Operation: "EventBridge rules", Err: rulesErr})
+		} else {
+			ruleChanges, ruleWarnings := coreplan.CompareEventRules(desired, rules)
+			result.Changes = append(result.Changes, ruleChanges...)
+			result.Warnings = append(result.Warnings, ruleWarnings...)
 		}
 		result.Verifications = append(result.Verifications,
 			coreplan.Verification{Resource: resource, Field: "memorySize", Supported: true},

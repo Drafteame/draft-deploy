@@ -2,17 +2,22 @@ package plan
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/lambda/types"
 
 	"github.com/Drafteame/draft-deploy/internal/config"
 )
 
-type LambdaReader struct{ Client *lambda.Client }
+type LambdaReader struct {
+	Client      *lambda.Client
+	EventBridge *eventbridge.Client
+}
 
 // ReadLambda performs only Lambda read operations. The unqualified function
 // response is retained as Latest while the alias-qualified response is used as
@@ -109,6 +114,62 @@ func (r LambdaReader) ReadEventMappings(ctx context.Context, name, alias string)
 		}
 		marker = out.NextMarker
 	}
+}
+
+func (r LambdaReader) ReadEventRules(ctx context.Context, function config.ResolvedFunction) ([]ObservedEventRule, error) {
+	if r.EventBridge == nil {
+		return nil, fmt.Errorf("EventBridge reader is not configured")
+	}
+	namePrefix := function.AWSName + "-"
+	buses := map[string]bool{"": true}
+	for _, rule := range DesiredEventRules(function) {
+		buses[rule.EventBus] = true
+	}
+	var result []ObservedEventRule
+	for bus := range buses {
+		var token *string
+		for {
+			out, err := r.EventBridge.ListRules(ctx, &eventbridge.ListRulesInput{NamePrefix: awssdk.String(namePrefix), EventBusName: optionalEventBus(bus), NextToken: token})
+			if err != nil {
+				return nil, fmt.Errorf("listing EventBridge rules on bus %q: %w", bus, err)
+			}
+			for _, rule := range out.Rules {
+				name := awssdk.ToString(rule.Name)
+				targets, targetErr := r.EventBridge.ListTargetsByRule(ctx, &eventbridge.ListTargetsByRuleInput{Rule: awssdk.String(name), EventBusName: optionalEventBus(bus)})
+				if targetErr != nil {
+					return nil, fmt.Errorf("listing targets for rule %s: %w", name, targetErr)
+				}
+				for _, target := range targets.Targets {
+					if sameTarget(awssdk.ToString(target.Arn), functionAliasARN(function)) {
+						result = append(result, ObservedEventRule{Name: name, EventBus: awssdk.ToString(rule.EventBusName), Pattern: parseJSON(rule.EventPattern), Schedule: awssdk.ToString(rule.ScheduleExpression), Input: parseJSON(target.Input), TargetARN: awssdk.ToString(target.Arn)})
+						break
+					}
+				}
+			}
+			if awssdk.ToString(out.NextToken) == "" {
+				break
+			}
+			token = out.NextToken
+		}
+	}
+	return result, nil
+}
+
+func optionalEventBus(bus string) *string {
+	if bus == "" {
+		return nil
+	}
+	return awssdk.String(bus)
+}
+func parseJSON(value *string) any {
+	if value == nil {
+		return nil
+	}
+	var result any
+	if json.Unmarshal([]byte(*value), &result) != nil {
+		return *value
+	}
+	return result
 }
 
 func functionVersion(c *types.FunctionConfiguration) *LambdaVersionState {
