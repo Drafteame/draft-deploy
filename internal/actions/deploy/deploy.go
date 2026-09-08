@@ -16,8 +16,10 @@ import (
 
 	"github.com/Drafteame/draft-deploy/internal/config"
 	"github.com/Drafteame/draft-deploy/internal/deployer"
+	"github.com/Drafteame/draft-deploy/internal/httpapi"
 	"github.com/Drafteame/draft-deploy/internal/pkg/aws"
 	"github.com/Drafteame/draft-deploy/internal/pkg/build"
+	commande "github.com/Drafteame/draft-deploy/internal/pkg/exec"
 	"github.com/Drafteame/draft-deploy/internal/pkg/log"
 	"github.com/Drafteame/draft-deploy/internal/pkg/pkl"
 )
@@ -95,6 +97,13 @@ func Exec(ctx context.Context, opts Options) error {
 	if err != nil {
 		return err
 	}
+	httpDesired, err := httpapi.Compile(svcCfg)
+	if err != nil {
+		return fmt.Errorf("compiling HTTP API: %w", err)
+	}
+	if opts.Function != "" && len(httpDesired.Routes) > 0 {
+		return fmt.Errorf("--function cannot be combined with HTTP API routes; deploy the service to reconcile the complete API")
+	}
 
 	log.Info("Resolving SSM references...")
 
@@ -122,6 +131,24 @@ func Exec(ctx context.Context, opts Options) error {
 
 	start := time.Now()
 	results := deployAll(ctx, d, svcCfg, serviceDir, funcs, opts, policy)
+	hasHTTPAPI := svcCfg.HTTPAPI != nil || len(httpDesired.Routes) > 0
+	if hasHTTPAPI {
+		if failed := countErrors(results); failed > 0 {
+			printSummary(results, time.Since(start))
+			return fmt.Errorf("%d function(s) failed; HTTP API was not promoted", failed)
+		}
+		revision, err := gitRevision(ctx, serviceDir)
+		if err != nil {
+			return fmt.Errorf("resolving HTTP API revision: %w", err)
+		}
+		client := httpapi.NewAWSClient(cfg)
+		result, err := httpapi.Reconcile(ctx, client, client, httpDesired, revision, func(context.Context, httpapi.Desired) error { return nil })
+		if err != nil {
+			printSummary(results, time.Since(start))
+			return fmt.Errorf("reconciling HTTP API (api=%s previous=%s new=%s promoted=%t): %w", result.APIID, result.PreviousDeploymentID, result.NewDeploymentID, result.StagePromoted, err)
+		}
+		log.Infof("HTTP API %s: definition reimported=%t, deployment=%s -> %s, promoted=%t", result.APIID, result.DefinitionReimported, result.PreviousDeploymentID, result.NewDeploymentID, result.StagePromoted)
+	}
 
 	printSummary(results, time.Since(start))
 
@@ -130,6 +157,17 @@ func Exec(ctx context.Context, opts Options) error {
 	}
 
 	return nil
+}
+
+func gitRevision(ctx context.Context, serviceDir string) (string, error) {
+	output, err := commande.CommandContext(ctx, "git -C "+strconv.Quote(serviceDir)+" rev-parse HEAD")
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(output) == "" {
+		return "", fmt.Errorf("git returned an empty revision")
+	}
+	return strings.TrimSpace(output), nil
 }
 
 func buildRolloutPolicy(opts Options) (*deployer.RolloutConfig, error) {

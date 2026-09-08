@@ -58,15 +58,6 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 	result.events = formatEvents(resolved.Events)
 
 	logf := prefixLogger(funcKey)
-	// HTTP/API Gateway remains opt-out while its blue-green behavior is
-	// designed separately. Do not compile or modify the Lambda in this path.
-	if hasHTTPEvent(resolved.Events) {
-		result.skipped = true
-		result.skipReason = "HTTP deployments are disabled"
-		logf("Skipping: %s", result.skipReason)
-		return result
-	}
-
 	sourceDir, err := config.FindSourceDir(serviceDir, funcKey)
 	if err != nil {
 		result.err = err
