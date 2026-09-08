@@ -94,7 +94,6 @@ func TestCompileUsesConfiguredAlias(t *testing.T) {
 		t.Fatalf("route target = %s", desired.Routes[0].FunctionARN)
 	}
 }
-
 func TestCompileRejectsHTTPEventWithoutServiceConfig(t *testing.T) {
 	service := &config.ServiceConfig{
 		Name: "platform-test", Stage: "dev", Region: "us-east-2",
