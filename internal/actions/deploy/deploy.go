@@ -22,16 +22,16 @@ import (
 // Options holds the deploy command inputs. Exactly one of ServiceDir or
 // ServiceName must be set.
 type Options struct {
-	ServiceDir     string
-	ServiceName    string
-	Function       string
-	Stage          string
-	Profile        string
-	OtelConfigDir  string
-	DryRun         bool
-	Parallel       int
-	KeepVersions   int
-	ForceBlueGreen bool
+	ServiceDir    string
+	ServiceName   string
+	Function      string
+	Stage         string
+	Profile       string
+	OtelConfigDir string
+	DryRun        bool
+	Parallel      int
+	KeepVersions  int
+	Rollout       string
 }
 
 // Exec evaluates the service PKL config and deploys its functions.
@@ -109,6 +109,16 @@ func Exec(ctx context.Context, opts Options) error {
 	}
 
 	return nil
+}
+
+func rolloutStrategy(svcCfg *config.ServiceConfig, stage, override string) deployer.RolloutStrategy {
+	if override != "" {
+		return deployer.RolloutStrategy(override)
+	}
+	if svcCfg.Deploy != nil && svcCfg.Deploy.Rollout != nil && svcCfg.Deploy.Rollout[stage] != "" {
+		return deployer.RolloutStrategy(svcCfg.Deploy.Rollout[stage])
+	}
+	return deployer.RolloutStrategyGradual
 }
 
 func loadServiceConfig(ctx context.Context, serviceDir, stage, accountID, region string) (*config.ServiceConfig, error) {

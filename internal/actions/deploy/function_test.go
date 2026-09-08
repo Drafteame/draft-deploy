@@ -1,6 +1,10 @@
 package deploy
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/Drafteame/draft-deploy/internal/deployer"
+)
 
 func TestHasHTTPEvent(t *testing.T) {
 	tests := []struct {
@@ -26,19 +30,19 @@ func TestHasHTTPEvent(t *testing.T) {
 func TestValidateHealthPolicy(t *testing.T) {
 	tests := []struct {
 		name              string
-		stage             string
+		strategy          deployer.RolloutStrategy
 		healthEnabled     bool
 		allowUnsafeDeploy bool
 		wantErr           bool
 	}{
-		{name: "dev without healthcheck warns but proceeds", stage: "dev"},
-		{name: "prod with healthcheck", stage: "prod", healthEnabled: true},
-		{name: "prod unsafe exception", stage: "prod", allowUnsafeDeploy: true},
-		{name: "prod without healthcheck", stage: "prod", wantErr: true},
+		{name: "direct without healthcheck", strategy: deployer.RolloutStrategyDirect},
+		{name: "gradual with healthcheck", strategy: deployer.RolloutStrategyGradual, healthEnabled: true},
+		{name: "gradual unsafe exception", strategy: deployer.RolloutStrategyGradual, allowUnsafeDeploy: true},
+		{name: "gradual without healthcheck", strategy: deployer.RolloutStrategyGradual, wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateHealthPolicy(tt.stage, tt.healthEnabled, tt.allowUnsafeDeploy)
+			err := validateHealthPolicy(tt.strategy, tt.healthEnabled, tt.allowUnsafeDeploy)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("validateHealthPolicy() error = %v, wantErr %t", err, tt.wantErr)
 			}

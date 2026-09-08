@@ -9,16 +9,16 @@ import (
 
 func TestRolloutFailed(t *testing.T) {
 	cfg := DefaultRolloutConfig()
-	if !rolloutFailed(versionMetrics{Errors: 1, Invocations: 10, InvocationDatapoints: 1}, cfg) {
+	if !rolloutFailed(versionMetrics{Errors: 1, Invocations: 10, InvocationDatapoints: 1}, cfg, true) {
 		t.Fatal("expected any error below minimum sample to fail")
 	}
-	if rolloutFailed(versionMetrics{Errors: 0, Invocations: 49, InvocationDatapoints: 1}, cfg) {
+	if rolloutFailed(versionMetrics{Errors: 0, Invocations: 49, InvocationDatapoints: 1}, cfg, true) {
 		t.Fatal("expected zero errors below minimum sample to pass")
 	}
-	if rolloutFailed(versionMetrics{Errors: 3, Invocations: 500, InvocationDatapoints: 1}, cfg) {
+	if rolloutFailed(versionMetrics{Errors: 3, Invocations: 500, InvocationDatapoints: 1}, cfg, false) {
 		t.Fatal("expected 0.6% error rate to pass")
 	}
-	if !rolloutFailed(versionMetrics{Errors: 4, Invocations: 500, InvocationDatapoints: 1}, cfg) {
+	if !rolloutFailed(versionMetrics{Errors: 4, Invocations: 500, InvocationDatapoints: 1}, cfg, false) {
 		t.Fatal("expected 0.8% error rate to fail")
 	}
 }
@@ -32,13 +32,6 @@ func TestBuildHealthPayload(t *testing.T) {
 	}
 	if got := string(BuildHealthPayload([]map[string]any{{"http": map[string]any{}}})); got == `{"isHealth":true}` {
 		t.Fatal("expected HTTP payload")
-	}
-}
-
-func TestForcedBlueGreenDoesNotUseNoTrafficFallback(t *testing.T) {
-	params := DeployParams{ForceBlueGreen: true}
-	if !params.ForceBlueGreen {
-		t.Fatal("force blue-green flag must remain explicit")
 	}
 }
 
@@ -59,11 +52,8 @@ func TestMetricDimensionsIncludeAliasResource(t *testing.T) {
 	}
 }
 
-func TestRolloutConfigForStage(t *testing.T) {
-	if dev := RolloutConfigForStage("dev"); len(dev.Steps) != 0 {
-		t.Errorf("dev rollout steps = %v, want direct flip", dev.Steps)
-	}
-	cfg := RolloutConfigForStage("prod")
+func TestDefaultRolloutConfig(t *testing.T) {
+	cfg := DefaultRolloutConfig()
 	if got, want := cfg.Steps, []int{10, 50, 100}; !equalSteps(got, want) {
 		t.Errorf("rollout steps = %v, want %v", got, want)
 	}
@@ -86,11 +76,14 @@ func TestMetricWindowUsesDelayedData(t *testing.T) {
 	}
 }
 
-func TestRolloutDoesNotClassifyMissingDatapointsAsErrors(t *testing.T) {
+func TestRolloutTrafficClasses(t *testing.T) {
 	cfg := DefaultRolloutConfig()
 	metrics := versionMetrics{Errors: 0, Invocations: 0, InvocationDatapoints: 0}
-	if rolloutFailed(metrics, cfg) {
-		t.Fatal("missing datapoints are classified as low traffic before rollout")
+	if rolloutFailed(metrics, cfg, true) {
+		t.Fatal("empty low traffic should pass")
+	}
+	if !rolloutFailed(metrics, cfg, false) {
+		t.Fatal("empty normal traffic should fail")
 	}
 }
 

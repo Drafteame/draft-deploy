@@ -44,8 +44,9 @@ type VPCConfig struct {
 }
 
 type DeployConfig struct {
-	Groups []string        `json:"groups"`
-	Skip   map[string]bool `json:"skip"`
+	Groups  []string          `json:"groups"`
+	Skip    map[string]bool   `json:"skip"`
+	Rollout map[string]string `json:"rollout"`
 }
 
 type FunctionConfig struct {

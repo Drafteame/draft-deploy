@@ -47,7 +47,7 @@ type DeployParams struct {
 	HealthPayload          []byte
 	HealthEnabled          bool
 	ForceResolveTo         string
-	ForceBlueGreen         bool
+	RolloutStrategy        RolloutStrategy
 }
 
 type DeployResult struct {
@@ -116,7 +116,7 @@ func (d *Deployer) Deploy(ctx context.Context, params DeployParams) (*DeployResu
 			return nil, fmt.Errorf("resolving split alias: %w", err)
 		}
 	}
-	result, err := d.deployBlueGreen(ctx, params, created, functionArn, RolloutConfigForStage(params.Stage))
+	result, err := d.deployBlueGreen(ctx, params, created, functionArn, DefaultRolloutConfig())
 	if err != nil {
 		return result, err
 	}

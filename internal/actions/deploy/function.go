@@ -72,7 +72,8 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		return result
 	}
 	healthEnabled := healthSupported(sourceDir, resolved.Events)
-	if err := validateHealthPolicy(svcCfg.Stage, healthEnabled, resolved.AllowUnsafeDeploy); err != nil {
+	strategy := rolloutStrategy(svcCfg, svcCfg.Stage, opts.Rollout)
+	if err := validateHealthPolicy(strategy, healthEnabled, resolved.AllowUnsafeDeploy); err != nil {
 		result.err = err
 		return result
 	}
@@ -122,7 +123,7 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		Logf:                   logf,
 		HealthEnabled:          healthEnabled,
 		HealthPayload:          deployer.BuildHealthPayload(resolved.Events),
-		ForceBlueGreen:         opts.ForceBlueGreen,
+		RolloutStrategy:        strategy,
 	}
 
 	deployResult, err := d.Deploy(ctx, params)
@@ -138,9 +139,9 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 	return result
 }
 
-func validateHealthPolicy(stage string, healthEnabled, allowUnsafeDeploy bool) error {
-	if stage == "prod" && !healthEnabled && !allowUnsafeDeploy {
-		return fmt.Errorf("production deployment requires a healthcheck; set allowUnsafeDeploy: true to acknowledge an exception")
+func validateHealthPolicy(strategy deployer.RolloutStrategy, healthEnabled, allowUnsafeDeploy bool) error {
+	if strategy != deployer.RolloutStrategyDirect && !healthEnabled && !allowUnsafeDeploy {
+		return fmt.Errorf("gradual deployment requires a healthcheck; set allowUnsafeDeploy: true to acknowledge an exception")
 	}
 	return nil
 }
