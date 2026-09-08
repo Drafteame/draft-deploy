@@ -13,6 +13,7 @@ type Observed struct {
 	Routes           []ObservedRoute
 	Integrations     []ObservedIntegration
 	CORS             map[string]any
+	CORSObserved     bool
 }
 
 type ObservedRoute struct {

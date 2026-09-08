@@ -3,6 +3,7 @@
 package plan
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 )
@@ -49,6 +50,15 @@ func (e ReadError) Error() string {
 		return fmt.Sprintf("reading %s: %v", e.Operation, e.Err)
 	}
 	return fmt.Sprintf("reading %s %s: %v", e.Resource.Type, e.Resource.Name, e.Err)
+}
+
+func (e ReadError) MarshalJSON() ([]byte, error) {
+	type output struct {
+		Resource  *ResourceIdentity `json:"resource,omitempty"`
+		Operation string            `json:"operation"`
+		Message   string            `json:"message"`
+	}
+	return json.Marshal(output{Resource: e.Resource, Operation: e.Operation, Message: e.Error()})
 }
 
 type Change struct {
