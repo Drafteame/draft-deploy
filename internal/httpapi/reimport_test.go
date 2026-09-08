@@ -47,3 +47,10 @@ func TestReimportAllowsOnlyKnownAdoptedWarning(t *testing.T) {
 		})
 	}
 }
+
+func TestReimportRejectsSimilarTagWarning(t *testing.T) {
+	err := ReimportApi(context.Background(), &reimportFake{warnings: []string{"Unable to update tags: Invalid tag key. Tag keys cannot start with 'AWS:' (case insensitive) Ignoring."}}, Desired{APIID: "api-1", OpenAPI: []byte("{}")}, true)
+	if err == nil {
+		t.Fatal("expected warning with different casing to remain rejected")
+	}
+}
