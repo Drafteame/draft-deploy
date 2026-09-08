@@ -14,6 +14,11 @@ type Observed struct {
 	Integrations     []ObservedIntegration
 	CORS             map[string]any
 	CORSObserved     bool
+	Metrics          *bool
+}
+
+type APISettingsReader interface {
+	GetAPISettings(context.Context, string) (map[string]any, error)
 }
 
 type ObservedRoute struct {

@@ -50,7 +50,23 @@ func (c *AWSClient) GetStage(ctx context.Context, apiID, stage string) (Observed
 	if err != nil {
 		return Observed{}, err
 	}
-	return Observed{APIID: apiID, Stage: awssdk.ToString(out.StageName), AutoDeploy: awssdk.ToBool(out.AutoDeploy), ActiveDeployment: awssdk.ToString(out.DeploymentId)}, nil
+	state := Observed{APIID: apiID, Stage: awssdk.ToString(out.StageName), AutoDeploy: awssdk.ToBool(out.AutoDeploy), ActiveDeployment: awssdk.ToString(out.DeploymentId)}
+	if out.DefaultRouteSettings != nil {
+		state.Metrics = out.DefaultRouteSettings.DetailedMetricsEnabled
+	}
+	return state, nil
+}
+
+func (c *AWSClient) GetAPISettings(ctx context.Context, apiID string) (map[string]any, error) {
+	out, err := c.api.GetApi(ctx, &apigatewayv2.GetApiInput{ApiId: awssdk.String(apiID)})
+	if err != nil {
+		return nil, err
+	}
+	if out.CorsConfiguration == nil {
+		return nil, nil
+	}
+	cors := out.CorsConfiguration
+	return map[string]any{"allowCredentials": awssdk.ToBool(cors.AllowCredentials), "allowHeaders": cors.AllowHeaders, "allowMethods": cors.AllowMethods, "allowOrigins": cors.AllowOrigins, "exposeHeaders": cors.ExposeHeaders, "maxAge": int(awssdk.ToInt32(cors.MaxAge))}, nil
 }
 
 func (c *AWSClient) ListRoutes(ctx context.Context, apiID, token string) (RoutePage, error) {

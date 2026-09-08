@@ -21,6 +21,13 @@ func Observe(ctx context.Context, client APIGatewayV2, desired Desired) (Observe
 		return Observed{}, fmt.Errorf("reading $default stage for API %s: %w", api.ID, err)
 	}
 	state.APIID, state.Name = api.ID, api.Name
+	if settings, ok := client.(APISettingsReader); ok {
+		cors, err := settings.GetAPISettings(ctx, api.ID)
+		if err != nil {
+			return Observed{}, fmt.Errorf("reading API %s settings: %w", api.ID, err)
+		}
+		state.CORS, state.CORSObserved = cors, true
+	}
 	if state.Stage == "" {
 		state.Stage = "$default"
 	}

@@ -52,6 +52,10 @@ func CompareHTTP(desired httpapi.Desired, observed httpapi.Observed) (changes []
 		id := ResourceIdentity{Type: "HTTP stage", Name: observed.Stage}
 		warnings = append(warnings, Warning{Resource: &id, Code: "cors-unverified", Message: "CORS configuration is not exposed by the current read adapter"})
 	}
+	if observed.Metrics != nil && *observed.Metrics != desired.Metrics {
+		id := ResourceIdentity{Type: "HTTP stage", Name: observed.Stage}
+		changes = append(changes, Change{Resource: id, Action: Update, Diffs: []Difference{{Field: "metrics", Observed: *observed.Metrics, Desired: desired.Metrics}}})
+	}
 	id := ResourceIdentity{Type: "HTTP stage", Name: observed.Stage}
 	warnings = append(warnings, Warning{Resource: &id, Code: "active-deployment-unverified", Message: "the active deployment ID is observed, but its functional route definition cannot be verified by the current adapter"})
 	sort.Slice(changes, func(i, j int) bool { return resourceKey(changes[i].Resource) < resourceKey(changes[j].Resource) })
