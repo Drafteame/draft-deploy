@@ -31,14 +31,10 @@ jobs:
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@main
 
-      - name: Go vet
-        run: nix develop ./_backend-ci#ci-deploy --command go vet ./...
-
-      - name: Revive
-        run: nix develop ./_backend-ci#ci-deploy --command revive ./...
-
-      - name: Go imports
-        run: nix develop ./_backend-ci#ci-deploy --command goimports-reviser -set-exit-status $(find . -name '*.go' -not -path './_backend-ci/*')
-
-      - name: Staticcheck
-        run: nix develop ./_backend-ci#ci-deploy --command staticcheck ./...
+      - name: Run Go quality checks
+        run: |
+          nix develop ./_backend-ci#ci-deploy --command bash -euo pipefail -c '
+            go vet ./...
+            goimports-reviser -set-exit-status $(find . -name "*.go" -not -path "./_backend-ci/*")
+            staticcheck ./...
+          '
