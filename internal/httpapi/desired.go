@@ -27,6 +27,13 @@ type Desired struct {
 // OpenAPI import document. Integrations always target the live Lambda alias.
 func Compile(service *config.ServiceConfig) (Desired, error) {
 	if service.HTTPAPI == nil {
+		for function, cfg := range service.Functions {
+			for _, event := range cfg.Events {
+				if _, ok := event["httpApi"]; ok {
+					return Desired{}, fmt.Errorf("function %q declares httpApi but service.httpApi is missing", function)
+				}
+			}
+		}
 		return Desired{}, nil
 	}
 	account, err := accountFromRole(service.Role)
@@ -35,7 +42,7 @@ func Compile(service *config.ServiceConfig) (Desired, error) {
 	}
 	// API Gateway uses info.title as the API name on ReimportApi. Keep the
 	// existing stage-service convention rather than renaming adopted APIs.
-	d := Desired{Name: service.Stage + "-" + service.Name, Stage: service.Stage, CORS: service.HTTPAPI.CORS}
+	d := Desired{APIID: service.HTTPAPI.APIID, Name: service.Stage + "-" + service.Name, Stage: service.Stage, CORS: service.HTTPAPI.CORS}
 	seen := map[string]string{}
 	for function, cfg := range service.Functions {
 		for _, event := range cfg.Events {

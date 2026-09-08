@@ -1,0 +1,15 @@
+{
+  "name": "platform-test",
+  "stage": "dev",
+  "region": "us-east-2",
+  "role": "arn:aws:iam::123456789012:role/platform-test",
+  "httpApi": {
+    "apiId": "api-test",
+    "cors": {"allowOrigins": ["*"]}
+  },
+  "functions": {
+    "trace": {
+      "events": [{"httpApi": {"path": "/trace", "method": "GET"}}]
+    }
+  }
+}
