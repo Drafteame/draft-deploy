@@ -2,9 +2,54 @@ package deploy
 
 import (
 	"testing"
+	"time"
 
 	"github.com/Drafteame/draft-deploy/internal/deployer"
 )
+
+func TestParseRolloutSteps(t *testing.T) {
+	got, err := parseRolloutSteps("5, 10, 15, 20")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []int{5, 10, 15, 20}; !equalInts(got, want) {
+		t.Fatalf("steps = %v, want %v", got, want)
+	}
+	for _, value := range []string{"", "5,5", "20,10", "101", "five"} {
+		if _, err := parseRolloutSteps(value); err == nil {
+			t.Errorf("parseRolloutSteps(%q) should fail", value)
+		}
+	}
+}
+
+func TestBuildRolloutPolicyKeepsDefaultsAndAppliesOverrides(t *testing.T) {
+	policy, err := buildRolloutPolicy(Options{RolloutSteps: "5,10,15,20", StepSeconds: 2, BakeSeconds: 400, ErrorThreshold: 0.01, MinInvocations: 3, EvaluationSeconds: 4, MetricsDelaySeconds: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !equalInts(policy.Steps, []int{5, 10, 15, 20}) || policy.Interval != 2*time.Second || policy.Bake != 400*time.Second || policy.ErrorRateThreshold != 0.01 || policy.MinInvocations != 3 || policy.EvaluationWindow != 4*time.Second || policy.MetricsDelay != time.Second {
+		t.Fatalf("unexpected rollout policy: %+v", policy)
+	}
+	defaultPolicy, err := buildRolloutPolicy(Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !equalInts(defaultPolicy.Steps, []int{10, 50, 100}) || defaultPolicy.Interval != 3*time.Minute || defaultPolicy.Bake != 3*time.Minute {
+		t.Fatalf("defaults changed: %+v", defaultPolicy)
+	}
+}
+
+func equalInts(left, right []int) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for i := range left {
+		if left[i] != right[i] {
+			return false
+		}
+	}
+	return true
+}
 
 func TestHasHTTPEvent(t *testing.T) {
 	tests := []struct {

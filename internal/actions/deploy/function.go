@@ -35,7 +35,7 @@ type functionResult struct {
 	skipReason  string
 }
 
-func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.ServiceConfig, serviceDir, funcKey string, opts Options) *functionResult {
+func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.ServiceConfig, serviceDir, funcKey string, opts Options, policy *deployer.RolloutConfig) *functionResult {
 	start := time.Now()
 	result := &functionResult{funcKey: funcKey}
 
@@ -73,6 +73,11 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 	}
 	healthEnabled := healthSupported(sourceDir, resolved.Events)
 	strategy := rolloutStrategy(svcCfg, svcCfg.Stage, opts.Rollout)
+	source, sourceErr := config.ParseDeploySource(opts.Source)
+	if sourceErr != nil {
+		result.err = sourceErr
+		return result
+	}
 	if err := validateHealthPolicy(strategy, healthEnabled, resolved.AllowUnsafeDeploy); err != nil {
 		result.err = err
 		return result
@@ -124,6 +129,8 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		HealthEnabled:          healthEnabled,
 		HealthPayload:          deployer.BuildHealthPayload(resolved.Events),
 		RolloutStrategy:        strategy,
+		RolloutPolicy:          policy,
+		Source:                 source,
 	}
 
 	deployResult, err := d.Deploy(ctx, params)
