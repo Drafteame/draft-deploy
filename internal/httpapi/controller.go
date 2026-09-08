@@ -69,6 +69,10 @@ type APIGatewayV2 interface {
 	PromoteStage(context.Context, string, string, string) error
 }
 
+type DeploymentReadiness interface {
+	WaitDeploymentReady(context.Context, string, string) error
+}
+
 type LambdaPermissions interface {
 	GetAliasPolicy(context.Context, string, string) ([]byte, error)
 	AddAPIGatewayPermission(context.Context, string, string, string, string) error
