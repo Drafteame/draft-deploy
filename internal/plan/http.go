@@ -28,7 +28,11 @@ func CompareHTTP(desired httpapi.Desired, observed httpapi.Observed) (changes []
 		resource := ResourceIdentity{Type: "HTTP route", Name: key}
 		desiredRoute, ok := routes[key]
 		if !ok {
-			changes = append(changes, Change{Resource: resource, Action: Delete})
+			if observed.OwnershipConfirmed {
+				changes = append(changes, Change{Resource: resource, Action: Delete})
+			} else {
+				warnings = append(warnings, Warning{Resource: &resource, Code: "route-delete-unverified", Message: "route is absent from PKL but API ownership was not explicitly confirmed; deletion was not proposed"})
+			}
 			continue
 		}
 		observedTarget := routeTarget(route, integrations)

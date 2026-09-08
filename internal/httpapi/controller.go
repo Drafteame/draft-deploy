@@ -5,16 +5,17 @@ import "context"
 // Observed is the controller's snapshot of one existing HTTP API and its
 // default stage. It is deliberately independent from the AWS SDK.
 type Observed struct {
-	APIID            string
-	Name             string
-	Stage            string
-	AutoDeploy       bool
-	ActiveDeployment string
-	Routes           []ObservedRoute
-	Integrations     []ObservedIntegration
-	CORS             map[string]any
-	CORSObserved     bool
-	Metrics          *bool
+	APIID              string
+	Name               string
+	Stage              string
+	AutoDeploy         bool
+	ActiveDeployment   string
+	Routes             []ObservedRoute
+	Integrations       []ObservedIntegration
+	CORS               map[string]any
+	CORSObserved       bool
+	Metrics            *bool
+	OwnershipConfirmed bool
 }
 
 type APISettingsReader interface {
