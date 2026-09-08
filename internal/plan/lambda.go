@@ -27,6 +27,7 @@ type LambdaState struct {
 	SplitAlias   bool
 	Latest       *LambdaVersionState
 	Live         *LambdaVersionState
+	Destinations *config.Destinations
 }
 
 // CompareLambda compares configuration only. Code hashes and version IDs are
@@ -62,6 +63,7 @@ func CompareLambda(desired config.ResolvedFunction, tags map[string]string, obse
 	add("reservedConcurrency", valueOrNil(observed.Reserved), valueOrNil(desired.Concurrency))
 	add("provisionedConcurrency", valueOrNil(observed.Provisioned), valueOrNil(desired.ProvisionedConcurrency))
 	add("tags", managedTags(observed.Tags), managedTags(tags))
+	add("destinations", observed.Destinations, desired.Destinations)
 	if observed.SplitAlias {
 		return change, []Warning{{Resource: &id, Code: "split-alias", Message: fmt.Sprintf("alias %q routes traffic to multiple versions", desired.Alias)}}
 	}

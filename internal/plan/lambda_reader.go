@@ -63,6 +63,22 @@ func (r LambdaReader) ReadLambda(ctx context.Context, name, alias string) (Lambd
 			return LambdaState{}, fmt.Errorf("getting provisioned concurrency for %s:%s: %w", name, alias, provisionedErr)
 		}
 	}
+	if invoke, invokeErr := r.Client.GetFunctionEventInvokeConfig(ctx, &lambda.GetFunctionEventInvokeConfigInput{FunctionName: awssdk.String(name), Qualifier: awssdk.String(alias)}); invokeErr == nil {
+		state.Destinations = &config.Destinations{}
+		if invoke.DestinationConfig != nil {
+			if invoke.DestinationConfig.OnFailure != nil {
+				state.Destinations.OnFailure = awssdk.ToString(invoke.DestinationConfig.OnFailure.Destination)
+			}
+			if invoke.DestinationConfig.OnSuccess != nil {
+				state.Destinations.OnSuccess = awssdk.ToString(invoke.DestinationConfig.OnSuccess.Destination)
+			}
+		}
+	} else {
+		var missing *types.ResourceNotFoundException
+		if !errors.As(invokeErr, &missing) {
+			return LambdaState{}, fmt.Errorf("getting async destinations for %s:%s: %w", name, alias, invokeErr)
+		}
+	}
 	return state, nil
 }
 

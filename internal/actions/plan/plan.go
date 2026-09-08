@@ -116,7 +116,7 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 			coreplan.Verification{Resource: resource, Field: "reservedConcurrency", Supported: true},
 			coreplan.Verification{Resource: resource, Field: "provisionedConcurrency", Supported: true},
 			coreplan.Verification{Resource: resource, Field: "tags", Supported: true},
-			coreplan.Verification{Resource: resource, Field: "destinations", Reason: "async destination reader is not implemented yet"},
+			coreplan.Verification{Resource: resource, Field: "destinations", Supported: true},
 		)
 	}
 	if svc.HTTPAPI != nil {
