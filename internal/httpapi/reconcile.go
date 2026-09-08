@@ -45,8 +45,15 @@ func Reconcile(ctx context.Context, apiClient APIGatewayV2, permissions LambdaPe
 		result.PartialFailure = result.LambdaAliasesCompleted
 		return result, fmt.Errorf("HTTP API routes require Lambda permissions client")
 	}
+	permissionKeys := map[string]struct{}{}
 	for _, route := range desired.Routes {
-		if err := EnsureLambdaPermission(ctx, permissions, route.FunctionName, routeAlias(route.FunctionARN), desired.APIID); err != nil {
+		alias := routeAlias(route.FunctionARN)
+		key := route.FunctionName + "\x00" + alias
+		if _, exists := permissionKeys[key]; exists {
+			continue
+		}
+		permissionKeys[key] = struct{}{}
+		if err := EnsureLambdaPermission(ctx, permissions, route.FunctionName, alias, desired.APIID); err != nil {
 			result.PartialFailure = result.LambdaAliasesCompleted
 			return result, fmt.Errorf("ensuring permission for HTTP route %s: %w", route.Key, err)
 		}

@@ -57,7 +57,10 @@ func (f *reconcileFake) AddAPIGatewayPermission(context.Context, string, string,
 
 func TestReconcileRunsContractOrder(t *testing.T) {
 	fake := &reconcileFake{stage: Observed{APIID: "api-1", Name: "test", Stage: "$default", AutoDeploy: true, ActiveDeployment: "dep-old"}}
-	desired := Desired{APIID: "api-1", Name: "test", Routes: []Route{{Key: "GET /", FunctionName: "handler", FunctionARN: "arn:aws:lambda:us-east-1:123:function:handler:live"}}, OpenAPI: []byte(`{}`), Hash: "hash"}
+	desired := Desired{APIID: "api-1", Name: "test", Routes: []Route{
+		{Key: "GET /", FunctionName: "handler", FunctionARN: "arn:aws:lambda:us-east-1:123:function:handler:live"},
+		{Key: "POST /", FunctionName: "handler", FunctionARN: "arn:aws:lambda:us-east-1:123:function:handler:live"},
+	}, OpenAPI: []byte(`{}`), Hash: "hash"}
 
 	result, err := Reconcile(context.Background(), fake, fake, desired, "rev-1", func(context.Context, Desired) error {
 		fake.order = append(fake.order, "complete-lambdas")
