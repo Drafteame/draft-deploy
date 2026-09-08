@@ -116,6 +116,18 @@ func (r LambdaReader) ReadEventMappings(ctx context.Context, name, alias string)
 	}
 }
 
+func (r LambdaReader) ReadAliasPolicy(ctx context.Context, name, alias string) ([]byte, error) {
+	out, err := r.Client.GetPolicy(ctx, &lambda.GetPolicyInput{FunctionName: awssdk.String(name), Qualifier: awssdk.String(alias)})
+	if err != nil {
+		var missing *types.ResourceNotFoundException
+		if errors.As(err, &missing) {
+			return []byte(`{"Statement":[]}`), nil
+		}
+		return nil, fmt.Errorf("getting policy for %s:%s: %w", name, alias, err)
+	}
+	return []byte(awssdk.ToString(out.Policy)), nil
+}
+
 func (r LambdaReader) ReadEventRules(ctx context.Context, function config.ResolvedFunction) ([]ObservedEventRule, error) {
 	if r.EventBridge == nil {
 		return nil, fmt.Errorf("EventBridge reader is not configured")

@@ -146,6 +146,25 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 			result.Changes = append(result.Changes, changes...)
 			result.Warnings = append(result.Warnings, warnings...)
 		}
+		policies := map[string][]byte{}
+		policyErrors := false
+		for _, route := range httpDesired.Routes {
+			if _, ok := policies[route.FunctionName]; ok {
+				continue
+			}
+			policy, policyErr := reader.ReadAliasPolicy(ctx, route.FunctionName, strings.TrimPrefix(route.FunctionARN[strings.LastIndex(route.FunctionARN, ":")+1:], ""))
+			if policyErr != nil {
+				result.Errors = append(result.Errors, coreplan.ReadError{Resource: &coreplan.ResourceIdentity{Type: "HTTP permission", Name: route.FunctionName}, Operation: "Lambda alias policy", Err: policyErr})
+				policyErrors = true
+				continue
+			}
+			policies[route.FunctionName] = policy
+		}
+		if !policyErrors {
+			permissionChanges, permissionWarnings := coreplan.CompareHTTPPermissions(httpDesired, policies)
+			result.Changes = append(result.Changes, permissionChanges...)
+			result.Warnings = append(result.Warnings, permissionWarnings...)
+		}
 		result.Verifications = append(result.Verifications, coreplan.Verification{Resource: coreplan.ResourceIdentity{Type: "HTTP stage", Name: httpDesired.Stage}, Field: "metrics", Supported: observed.Metrics != nil, Reason: "stage metrics are not exposed by the current read adapter"})
 	}
 	result.Sort()
