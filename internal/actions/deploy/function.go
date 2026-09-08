@@ -31,11 +31,12 @@ type functionResult struct {
 	reserved    *int
 	provisioned *int
 	prunedCount int
+	source      config.DeploySource
 	skipped     bool
 	skipReason  string
 }
 
-func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.ServiceConfig, serviceDir, funcKey string, opts Options) *functionResult {
+func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.ServiceConfig, serviceDir, funcKey string, opts Options, policy *deployer.RolloutConfig) *functionResult {
 	start := time.Now()
 	result := &functionResult{funcKey: funcKey}
 
@@ -71,6 +72,21 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		result.err = err
 		return result
 	}
+	healthEnabled := healthSupported(sourceDir, resolved.Events)
+	strategy := rolloutStrategy(svcCfg, svcCfg.Stage, opts.Rollout)
+	source, sourceErr := config.ParseDeploySource(opts.Source)
+	if sourceErr != nil {
+		result.err = sourceErr
+		return result
+	}
+	result.source = source
+	if err := validateHealthPolicy(strategy, healthEnabled, resolved.AllowUnsafeDeploy); err != nil {
+		result.err = err
+		return result
+	}
+	if !healthEnabled {
+		logf("WARNING: no healthcheck declared; deployment is unsafe")
+	}
 
 	builder := build.New(sourceDir, resolved.BuildTags, deployer.GoArch(resolved.Architecture))
 
@@ -94,6 +110,7 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 
 	params := deployer.DeployParams{
 		FunctionName:           resolved.AWSName,
+		Stage:                  svcCfg.Stage,
 		ZipFile:                zipData,
 		Alias:                  resolved.Alias,
 		Timeout:                resolved.Timeout,
@@ -111,9 +128,11 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		Tags:                   svcCfg.Tags,
 		KeepVersions:           opts.KeepVersions,
 		Logf:                   logf,
-		HealthEnabled:          healthSupported(sourceDir, resolved.Events),
+		HealthEnabled:          healthEnabled,
 		HealthPayload:          deployer.BuildHealthPayload(resolved.Events),
-		ForceBlueGreen:         opts.ForceBlueGreen,
+		RolloutStrategy:        strategy,
+		RolloutPolicy:          policy,
+		Source:                 source,
 	}
 
 	deployResult, err := d.Deploy(ctx, params)
@@ -127,6 +146,13 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 	result.prunedCount = deployResult.PrunedCount
 
 	return result
+}
+
+func validateHealthPolicy(strategy deployer.RolloutStrategy, healthEnabled, allowUnsafeDeploy bool) error {
+	if strategy != deployer.RolloutStrategyDirect && !healthEnabled && !allowUnsafeDeploy {
+		return fmt.Errorf("gradual deployment requires a healthcheck; set allowUnsafeDeploy: true to acknowledge an exception")
+	}
+	return nil
 }
 
 func healthSupported(sourceDir string, events []map[string]any) bool {

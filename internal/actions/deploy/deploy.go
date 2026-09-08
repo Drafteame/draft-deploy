@@ -6,8 +6,11 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"math"
 	"runtime"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,16 +25,30 @@ import (
 // Options holds the deploy command inputs. Exactly one of ServiceDir or
 // ServiceName must be set.
 type Options struct {
-	ServiceDir     string
-	ServiceName    string
-	Function       string
-	Stage          string
-	Profile        string
-	OtelConfigDir  string
-	DryRun         bool
-	Parallel       int
-	KeepVersions   int
-	ForceBlueGreen bool
+	ServiceDir             string
+	ServiceName            string
+	Function               string
+	Stage                  string
+	Profile                string
+	OtelConfigDir          string
+	DryRun                 bool
+	Parallel               int
+	KeepVersions           int
+	Rollout                string
+	Source                 string
+	RolloutSteps           string
+	StepSeconds            int
+	BakeSeconds            int
+	ErrorThreshold         float64
+	MinInvocations         float64
+	EvaluationSeconds      int
+	MetricsDelaySeconds    int
+	StepSecondsSet         bool
+	BakeSecondsSet         bool
+	ErrorThresholdSet      bool
+	MinInvocationsSet      bool
+	EvaluationSecondsSet   bool
+	MetricsDelaySecondsSet bool
 }
 
 // Exec evaluates the service PKL config and deploys its functions.
@@ -74,6 +91,10 @@ func Exec(ctx context.Context, opts Options) error {
 	if opts.DryRun {
 		return printDryRun(svcCfg, funcs)
 	}
+	policy, err := buildRolloutPolicy(opts)
+	if err != nil {
+		return err
+	}
 
 	log.Info("Resolving SSM references...")
 
@@ -100,7 +121,7 @@ func Exec(ctx context.Context, opts Options) error {
 	}
 
 	start := time.Now()
-	results := deployAll(ctx, d, svcCfg, serviceDir, funcs, opts)
+	results := deployAll(ctx, d, svcCfg, serviceDir, funcs, opts, policy)
 
 	printSummary(results, time.Since(start))
 
@@ -109,6 +130,103 @@ func Exec(ctx context.Context, opts Options) error {
 	}
 
 	return nil
+}
+
+func buildRolloutPolicy(opts Options) (*deployer.RolloutConfig, error) {
+	policy := deployer.DefaultRolloutConfig()
+	if opts.RolloutSteps != "" {
+		steps, err := parseRolloutSteps(opts.RolloutSteps)
+		if err != nil {
+			return nil, err
+		}
+		policy.Steps = steps
+	}
+	if opts.StepSecondsSet || opts.StepSeconds != 0 {
+		if opts.StepSeconds < 0 {
+			return nil, fmt.Errorf("rollout step seconds cannot be negative")
+		}
+		policy.Interval = time.Duration(opts.StepSeconds) * time.Second
+	}
+	if opts.BakeSecondsSet || opts.BakeSeconds != 0 {
+		if opts.BakeSeconds < 0 {
+			return nil, fmt.Errorf("rollout bake seconds cannot be negative")
+		}
+		policy.Bake = time.Duration(opts.BakeSeconds) * time.Second
+	}
+	if opts.ErrorThresholdSet || opts.ErrorThreshold != 0 {
+		policy.ErrorRateThreshold = opts.ErrorThreshold
+	}
+	if opts.MinInvocationsSet || opts.MinInvocations != 0 {
+		policy.MinInvocations = opts.MinInvocations
+	}
+	if opts.EvaluationSecondsSet || opts.EvaluationSeconds != 0 {
+		if opts.EvaluationSeconds < 0 {
+			return nil, fmt.Errorf("rollout evaluation seconds cannot be negative")
+		}
+		policy.EvaluationWindow = time.Duration(opts.EvaluationSeconds) * time.Second
+	}
+	if opts.MetricsDelaySecondsSet || opts.MetricsDelaySeconds != 0 {
+		if opts.MetricsDelaySeconds < 0 {
+			return nil, fmt.Errorf("rollout metrics delay seconds cannot be negative")
+		}
+		policy.MetricsDelay = time.Duration(opts.MetricsDelaySeconds) * time.Second
+	}
+	if err := validateRolloutPolicy(&policy); err != nil {
+		return nil, err
+	}
+	return &policy, nil
+}
+
+func validateRolloutPolicy(policy *deployer.RolloutConfig) error {
+	if math.IsNaN(policy.ErrorRateThreshold) || math.IsInf(policy.ErrorRateThreshold, 0) || policy.ErrorRateThreshold < 0 || policy.ErrorRateThreshold > 1 {
+		return fmt.Errorf("rollout error threshold must be finite and between 0 and 1")
+	}
+	if math.IsNaN(policy.MinInvocations) || math.IsInf(policy.MinInvocations, 0) || policy.MinInvocations < 0 {
+		return fmt.Errorf("rollout minimum invocations must be finite and non-negative")
+	}
+	if policy.Interval <= 0 {
+		return fmt.Errorf("rollout step interval must be greater than zero")
+	}
+	if policy.EvaluationWindow <= 0 {
+		return fmt.Errorf("rollout evaluation window must be greater than zero")
+	}
+	if policy.Bake < 0 || policy.MetricsDelay < 0 {
+		return fmt.Errorf("rollout bake and metrics delay cannot be negative")
+	}
+	if policy.Interval > 0 && policy.MetricsDelay >= policy.Interval {
+		return fmt.Errorf("rollout step interval must be greater than metrics delay")
+	}
+	// A zero bake intentionally disables the final observation window.
+	if policy.Bake > 0 && policy.Bake < policy.MetricsDelay+policy.EvaluationWindow {
+		return fmt.Errorf("rollout bake must cover metrics delay and evaluation window")
+	}
+	return nil
+}
+
+func parseRolloutSteps(value string) ([]int, error) {
+	parts := strings.Split(value, ",")
+	steps := make([]int, 0, len(parts))
+	for _, part := range parts {
+		step, err := strconv.Atoi(strings.TrimSpace(part))
+		if err != nil || step <= 0 || step > 100 {
+			return nil, fmt.Errorf("invalid rollout step %q: use percentages from 1 to 100", part)
+		}
+		if len(steps) > 0 && step <= steps[len(steps)-1] {
+			return nil, fmt.Errorf("rollout steps must be strictly increasing")
+		}
+		steps = append(steps, step)
+	}
+	return steps, nil
+}
+
+func rolloutStrategy(svcCfg *config.ServiceConfig, stage, override string) deployer.RolloutStrategy {
+	if override != "" {
+		return deployer.RolloutStrategy(override)
+	}
+	if svcCfg.Deploy != nil && svcCfg.Deploy.Rollout != nil && svcCfg.Deploy.Rollout[stage] != "" {
+		return deployer.RolloutStrategy(svcCfg.Deploy.Rollout[stage])
+	}
+	return deployer.RolloutStrategyGradual
 }
 
 func loadServiceConfig(ctx context.Context, serviceDir, stage, accountID, region string) (*config.ServiceConfig, error) {
@@ -142,9 +260,9 @@ func selectFunctions(svcCfg *config.ServiceConfig, only string) ([]string, error
 	return []string{only}, nil
 }
 
-func deployAll(ctx context.Context, d *deployer.Deployer, svcCfg *config.ServiceConfig, serviceDir string, funcs []string, opts Options) []*functionResult {
+func deployAll(ctx context.Context, d *deployer.Deployer, svcCfg *config.ServiceConfig, serviceDir string, funcs []string, opts Options, policy *deployer.RolloutConfig) []*functionResult {
 	if len(funcs) == 1 {
-		return []*functionResult{deployFunction(ctx, d, svcCfg, serviceDir, funcs[0], opts)}
+		return []*functionResult{deployFunction(ctx, d, svcCfg, serviceDir, funcs[0], opts, policy)}
 	}
 
 	maxParallel := opts.Parallel
@@ -167,7 +285,7 @@ func deployAll(ctx context.Context, d *deployer.Deployer, svcCfg *config.Service
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			results[i] = deployFunction(ctx, d, svcCfg, serviceDir, key, opts)
+			results[i] = deployFunction(ctx, d, svcCfg, serviceDir, key, opts, policy)
 		}()
 	}
 

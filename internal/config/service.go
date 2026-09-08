@@ -25,7 +25,17 @@ type ServiceConfig struct {
 	Tags          map[string]string         `json:"tags"`
 	Deploy        *DeployConfig             `json:"deploy"`
 	Alias         string                    `json:"alias"`
+	HTTPAPI       *HTTPAPIConfig            `json:"httpApi"`
 	Functions     map[string]FunctionConfig `json:"functions"`
+}
+
+// HTTPAPIConfig holds service-level API Gateway settings. Routes themselves
+// are declared by function httpApi events.
+type HTTPAPIConfig struct {
+	CORS        map[string]any `json:"cors,omitempty"`
+	Metrics     bool           `json:"metrics"`
+	BasePath    string         `json:"basePath,omitempty"`
+	RouteHealth bool           `json:"routeHealth"`
 }
 
 type VPCConfig struct {
@@ -34,8 +44,9 @@ type VPCConfig struct {
 }
 
 type DeployConfig struct {
-	Groups []string        `json:"groups"`
-	Skip   map[string]bool `json:"skip"`
+	Groups  []string          `json:"groups"`
+	Skip    map[string]bool   `json:"skip"`
+	Rollout map[string]string `json:"rollout"`
 }
 
 type FunctionConfig struct {
@@ -46,6 +57,7 @@ type FunctionConfig struct {
 	Role                   string            `json:"role,omitempty"`
 	Environment            map[string]string `json:"environment,omitempty"`
 	Destinations           *Destinations     `json:"destinations,omitempty"`
+	AllowUnsafeDeploy      bool              `json:"allowUnsafeDeploy,omitempty"`
 	Events                 []map[string]any  `json:"events,omitempty"`
 }
 
@@ -67,6 +79,7 @@ type ResolvedFunction struct {
 	Concurrency            *int
 	ProvisionedConcurrency *int
 	Destinations           *Destinations
+	AllowUnsafeDeploy      bool
 	Architecture           string
 	Runtime                string
 	BuildTags              string
@@ -99,15 +112,16 @@ func (s *ServiceConfig) ResolveFunction(funcKey string) (ResolvedFunction, error
 	}
 
 	resolved := ResolvedFunction{
-		AWSName:      s.FunctionAWSName(funcKey),
-		Alias:        s.Alias,
-		Timeout:      s.Timeout,
-		MemorySize:   s.MemorySize,
-		Role:         s.Role,
-		Architecture: s.Architecture,
-		Runtime:      s.Runtime,
-		BuildTags:    s.BuildTags,
-		VPC:          s.VPC,
+		AWSName:           s.FunctionAWSName(funcKey),
+		Alias:             s.Alias,
+		Timeout:           s.Timeout,
+		MemorySize:        s.MemorySize,
+		Role:              s.Role,
+		Architecture:      s.Architecture,
+		Runtime:           s.Runtime,
+		BuildTags:         s.BuildTags,
+		VPC:               s.VPC,
+		AllowUnsafeDeploy: fn.AllowUnsafeDeploy,
 	}
 
 	env := make(map[string]string, len(s.Environment))

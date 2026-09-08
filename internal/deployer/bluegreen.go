@@ -17,6 +17,19 @@ import (
 const (
 	defaultErrorRateThreshold = 0.0075
 	defaultMinInvocations     = 50
+	healthCheckInterval       = time.Minute
+	rolloutStepInterval       = 3 * time.Minute
+	rolloutBakeDuration       = 3 * time.Minute
+	rolloutEvaluationWindow   = 2 * time.Minute
+	rolloutMetricsDelay       = time.Minute
+)
+
+type RolloutStrategy string
+
+const (
+	RolloutStrategyDirect  RolloutStrategy = "direct"
+	RolloutStrategyGradual RolloutStrategy = "gradual"
+	RolloutStrategyCanary  RolloutStrategy = "canary"
 )
 
 // RolloutConfig contains the deliberately conservative first version of the
@@ -27,16 +40,21 @@ type RolloutConfig struct {
 	Interval           time.Duration
 	Bake               time.Duration
 	EvaluationWindow   time.Duration
+	MetricsDelay       time.Duration
 	ErrorRateThreshold float64
 	MinInvocations     float64
 }
 
 func DefaultRolloutConfig() RolloutConfig {
 	return RolloutConfig{
-		Steps:              []int{5, 10, 25, 50, 75, 100},
-		Interval:           1 * time.Minute,
-		Bake:               3 * time.Minute,
-		EvaluationWindow:   1 * time.Minute,
+		Steps:    []int{10, 50, 100},
+		Interval: rolloutStepInterval,
+		// The MVP has no service-level OBSERVING state yet, so retain a
+		// per-function bake after 100% promotion. Etapa 1 replaces it with
+		// service-level observation.
+		Bake:               rolloutBakeDuration,
+		EvaluationWindow:   rolloutEvaluationWindow,
+		MetricsDelay:       rolloutMetricsDelay,
 		ErrorRateThreshold: defaultErrorRateThreshold,
 		MinInvocations:     defaultMinInvocations,
 	}
@@ -51,8 +69,9 @@ type RolloutResult struct {
 }
 
 type versionMetrics struct {
-	Errors      float64
-	Invocations float64
+	Errors               float64
+	Invocations          float64
+	InvocationDatapoints int
 }
 
 type aliasState struct {
@@ -157,6 +176,9 @@ func (d *Deployer) invokeHealth(ctx context.Context, functionName, version strin
 	if len(payload) == 0 {
 		payload = []byte(`{"isHealth":true}`)
 	}
+	// Invoke is synchronous and Lambda uses the function's configured timeout.
+	// Do not introduce a shorter healthcheck-specific deadline: a cold VPC
+	// start must be allowed to use the function timeout.
 	out, err := d.lambda.Invoke(ctx, &lambda.InvokeInput{
 		FunctionName:   aws.String(functionName),
 		Qualifier:      aws.String(version),
@@ -179,21 +201,30 @@ func (d *Deployer) invokeHealth(ctx context.Context, functionName, version strin
 	return nil
 }
 
-func (d *Deployer) metrics(ctx context.Context, functionName, version string, window time.Duration) (versionMetrics, error) {
+func metricDimensions(functionName, alias, version string) []cloudwatchtypes.Dimension {
+	return []cloudwatchtypes.Dimension{
+		{Name: aws.String("FunctionName"), Value: aws.String(functionName)},
+		{Name: aws.String("ExecutedVersion"), Value: aws.String(version)},
+		{Name: aws.String("Resource"), Value: aws.String(functionName + ":" + alias)},
+	}
+}
+
+func metricWindow(now time.Time, window, delay time.Duration) (start, end time.Time) {
+	end = now.UTC().Add(-delay)
+	return end.Add(-window), end
+}
+
+func (d *Deployer) metrics(ctx context.Context, functionName, alias, version string, window, delay time.Duration) (versionMetrics, error) {
 	if d.cloudwatch == nil {
 		return versionMetrics{}, nil
 	}
-	end := time.Now().UTC()
-	start := end.Add(-window)
+	start, end := metricWindow(time.Now(), window, delay)
 	period := int32(window / time.Second)
 	if period < 60 {
 		period = 60
 	}
-	dimensions := []cloudwatchtypes.Dimension{
-		{Name: aws.String("FunctionName"), Value: aws.String(functionName)},
-		{Name: aws.String("ExecutedVersion"), Value: aws.String(version)},
-	}
-	read := func(name string) (float64, error) {
+	dimensions := metricDimensions(functionName, alias, version)
+	read := func(name string) (float64, int, error) {
 		out, err := d.cloudwatch.GetMetricStatistics(ctx, &cloudwatch.GetMetricStatisticsInput{
 			Namespace:  aws.String("AWS/Lambda"),
 			MetricName: aws.String(name),
@@ -204,7 +235,7 @@ func (d *Deployer) metrics(ctx context.Context, functionName, version string, wi
 			Statistics: []cloudwatchtypes.Statistic{cloudwatchtypes.StatisticSum},
 		})
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		var total float64
 		for _, point := range out.Datapoints {
@@ -212,24 +243,27 @@ func (d *Deployer) metrics(ctx context.Context, functionName, version string, wi
 				total += *point.Sum
 			}
 		}
-		return total, nil
+		return total, len(out.Datapoints), nil
 	}
-	errorsTotal, err := read("Errors")
+	errorsTotal, _, err := read("Errors")
 	if err != nil {
 		return versionMetrics{}, fmt.Errorf("reading Lambda Errors: %w", err)
 	}
-	invocations, err := read("Invocations")
+	invocations, invocationDatapoints, err := read("Invocations")
 	if err != nil {
 		return versionMetrics{}, fmt.Errorf("reading Lambda Invocations: %w", err)
 	}
-	return versionMetrics{Errors: errorsTotal, Invocations: invocations}, nil
+	return versionMetrics{Errors: errorsTotal, Invocations: invocations, InvocationDatapoints: invocationDatapoints}, nil
 }
 
-func rolloutFailed(metrics versionMetrics, cfg RolloutConfig) bool {
-	if metrics.Invocations < cfg.MinInvocations {
+func rolloutFailed(metrics versionMetrics, cfg RolloutConfig, lowTraffic bool) bool {
+	if lowTraffic {
 		return metrics.Errors > 0
 	}
-	return metrics.Errors/metrics.Invocations > cfg.ErrorRateThreshold
+	if metrics.InvocationDatapoints == 0 {
+		return true
+	}
+	return safeRate(metrics) > cfg.ErrorRateThreshold
 }
 
 func (d *Deployer) deployBlueGreen(ctx context.Context, params DeployParams, created bool, functionArn string, cfg RolloutConfig) (*DeployResult, error) {
@@ -241,21 +275,38 @@ func (d *Deployer) deployBlueGreen(ctx context.Context, params DeployParams, cre
 	if len(before.Weights) > 0 {
 		return nil, fmt.Errorf("alias %s has split traffic; resolve it before deploying", params.Alias)
 	}
+	if params.RolloutStrategy != "" && params.RolloutStrategy != RolloutStrategyDirect && params.RolloutStrategy != RolloutStrategyGradual && params.RolloutStrategy != RolloutStrategyCanary {
+		return nil, fmt.Errorf("unsupported rollout strategy %q", params.RolloutStrategy)
+	}
+	lowTraffic := false
+	if before.Version != "" && params.RolloutStrategy != RolloutStrategyDirect && params.ProvisionedConcurrency == nil {
+		baseline, err := d.metrics(ctx, params.FunctionName, params.Alias, before.Version, cfg.EvaluationWindow, cfg.MetricsDelay)
+		if err != nil {
+			return nil, fmt.Errorf("reading blue baseline: %w", err)
+		}
+		lowTraffic = baseline.InvocationDatapoints == 0 || baseline.Invocations < cfg.MinInvocations
+		if lowTraffic && !params.HealthEnabled {
+			return nil, fmt.Errorf("low-traffic rollout requires a healthcheck before publishing green")
+		}
+	}
 
 	version, err := d.publishVersion(ctx, params.FunctionName)
 	if err != nil {
 		return nil, fmt.Errorf("publishing green version: %w", err)
 	}
 	logf("[blue-green] function=%s blue=v%s green=v%s health=%t", params.FunctionName, before.Version, version, params.HealthEnabled)
-	result := &DeployResult{Version: version, Created: created, BlueVersion: before.Version, Strategy: "gradual"}
-	if before.Version == "" {
-		result.Strategy = "direct"
-		if params.HealthEnabled {
-			if err := d.invokeHealth(ctx, params.FunctionName, version, params.HealthPayload); err != nil {
-				return nil, err
-			}
-			logf("[blue-green] function=%s healthcheck=passed green=v%s", params.FunctionName, version)
+	// Run the preflight against the immutable version before any alias traffic.
+	// This direct-version invocation intentionally stays out of the alias
+	// Resource metric used by the canary.
+	if params.HealthEnabled {
+		if err := d.invokeHealth(ctx, params.FunctionName, version, params.HealthPayload); err != nil {
+			return nil, err
 		}
+		logf("[blue-green] function=%s preflight=passed green=v%s", params.FunctionName, version)
+	}
+	result := &DeployResult{Version: version, Created: created, BlueVersion: before.Version, Strategy: string(RolloutStrategyGradual)}
+	if before.Version == "" {
+		result.Strategy = string(RolloutStrategyDirect)
 		alias, err := d.createGreenAlias(ctx, params.FunctionName, params.Alias, version)
 		if err != nil {
 			return nil, fmt.Errorf("creating alias: %w", err)
@@ -266,23 +317,22 @@ func (d *Deployer) deployBlueGreen(ctx context.Context, params DeployParams, cre
 				return nil, fmt.Errorf("setting provisioned concurrency: %w", err)
 			}
 		}
+		if err := d.checkAliasHealth(ctx, params, 3); err != nil {
+			return nil, err
+		}
 		if err := d.finishAliasResources(ctx, params, functionArn, alias.ARN); err != nil {
 			_ = d.rollbackAlias(params.FunctionName, params.Alias, before.Version, version, alias.Revision)
 			return nil, err
 		}
 		return result, nil
 	}
-
+	if params.RolloutStrategy == RolloutStrategyDirect {
+		return d.promoteDirect(ctx, params, result, before, version, functionArn)
+	}
 	// Provisioned concurrency cannot be safely split between versions in this
 	// first implementation; validate the green version and flip directly.
 	if params.ProvisionedConcurrency != nil {
-		result.Strategy = "direct"
-		if params.HealthEnabled {
-			if err := d.invokeHealth(ctx, params.FunctionName, version, params.HealthPayload); err != nil {
-				return nil, err
-			}
-			logf("[blue-green] function=%s healthcheck=passed green=v%s", params.FunctionName, version)
-		}
+		result.Strategy = string(RolloutStrategyDirect)
 		alias, err := d.setAliasTraffic(ctx, params.FunctionName, params.Alias, version, before.Version, before.Revision, 100)
 		if err != nil {
 			return nil, fmt.Errorf("promoting provisioned-concurrency green: %w", err)
@@ -291,34 +341,16 @@ func (d *Deployer) deployBlueGreen(ctx context.Context, params DeployParams, cre
 			_ = d.rollbackAlias(params.FunctionName, params.Alias, before.Version, version, alias.Revision)
 			return nil, fmt.Errorf("setting provisioned concurrency: %w", err)
 		}
+		if err := d.checkAliasHealth(ctx, params, 3); err != nil {
+			_ = d.rollbackAlias(params.FunctionName, params.Alias, before.Version, version, alias.Revision)
+			return nil, err
+		}
 		if err := d.finishAliasResources(ctx, params, functionArn, alias.ARN); err != nil {
 			_ = d.rollbackAlias(params.FunctionName, params.Alias, before.Version, version, alias.Revision)
 			return nil, err
 		}
 		return result, nil
 	}
-
-	if !params.HealthEnabled && !params.ForceBlueGreen {
-		baseline, err := d.metrics(ctx, params.FunctionName, before.Version, cfg.EvaluationWindow)
-		if err != nil {
-			return nil, err
-		}
-		if baseline.Invocations < cfg.MinInvocations {
-			result.Strategy = "direct"
-			alias, err := d.setAliasTraffic(ctx, params.FunctionName, params.Alias, version, before.Version, before.Revision, 100)
-			if err != nil {
-				return nil, fmt.Errorf("direct green flip: %w", err)
-			}
-			if err := d.finishAliasResources(ctx, params, functionArn, alias.ARN); err != nil {
-				_ = d.rollbackAlias(params.FunctionName, params.Alias, before.Version, version, alias.Revision)
-				return nil, err
-			}
-			logf("No healthcheck and only %.0f blue invocations; performed direct flip", baseline.Invocations)
-			logf("[blue-green] function=%s strategy=direct green=100%%", params.FunctionName)
-			return result, nil
-		}
-	}
-
 	current := before
 	rolledBack := false
 	fail := func(cause error) (*DeployResult, error) {
@@ -337,12 +369,6 @@ func (d *Deployer) deployBlueGreen(ctx context.Context, params DeployParams, cre
 	}()
 
 	for _, percent := range cfg.Steps {
-		if params.HealthEnabled {
-			if err := d.invokeHealth(ctx, params.FunctionName, version, params.HealthPayload); err != nil {
-				return fail(err)
-			}
-			logf("[blue-green] function=%s healthcheck=passed green=v%s", params.FunctionName, version)
-		}
 		if percent == 100 {
 			break
 		}
@@ -352,7 +378,10 @@ func (d *Deployer) deployBlueGreen(ctx context.Context, params DeployParams, cre
 		}
 		current = updated
 		logf("[blue-green] function=%s green=v%s blue=v%s traffic=%d%%/%d%%", params.FunctionName, version, before.Version, percent, 100-percent)
-		if err := d.waitAndCheck(ctx, params, version, cfg); err != nil {
+		if err := d.checkStepHealth(ctx, params, version); err != nil {
+			return fail(err)
+		}
+		if err := d.waitAndCheck(ctx, params, version, cfg, lowTraffic); err != nil {
 			return fail(err)
 		}
 	}
@@ -363,6 +392,9 @@ func (d *Deployer) deployBlueGreen(ctx context.Context, params DeployParams, cre
 	}
 	current = updated
 	logf("[blue-green] function=%s green=v%s blue=v%s traffic=100%%/0%%", params.FunctionName, version, before.Version)
+	if err := d.checkStepHealth(ctx, params, version); err != nil {
+		return fail(err)
+	}
 	if cfg.Bake > 0 {
 		deadline := time.Now().Add(cfg.Bake)
 		for time.Now().Before(deadline) {
@@ -371,7 +403,7 @@ func (d *Deployer) deployBlueGreen(ctx context.Context, params DeployParams, cre
 				delay = remaining
 			}
 			logf("[blue-green] function=%s bake=checking green=v%s wait=%s remaining=%s", params.FunctionName, version, formatDuration(delay), formatDuration(time.Until(deadline)))
-			if err := d.waitAndCheckDelay(ctx, params, version, cfg, delay); err != nil {
+			if err := d.waitAndCheckDelay(ctx, params, version, cfg, delay, lowTraffic); err != nil {
 				return fail(err)
 			}
 			logf("[blue-green] function=%s bake=passed green=v%s remaining=%s", params.FunctionName, version, formatDuration(time.Until(deadline)))
@@ -383,24 +415,103 @@ func (d *Deployer) deployBlueGreen(ctx context.Context, params DeployParams, cre
 	return result, nil
 }
 
-func (d *Deployer) waitAndCheck(ctx context.Context, params DeployParams, version string, cfg RolloutConfig) error {
-	return d.waitAndCheckDelay(ctx, params, version, cfg, cfg.Interval)
+func (d *Deployer) promoteDirect(ctx context.Context, params DeployParams, result *DeployResult, before aliasState, version, functionArn string) (*DeployResult, error) {
+	result.Strategy = string(RolloutStrategyDirect)
+	alias, err := d.setAliasTraffic(ctx, params.FunctionName, params.Alias, version, before.Version, before.Revision, 100)
+	if err != nil {
+		return nil, fmt.Errorf("direct green flip: %w", err)
+	}
+	if err := d.checkAliasHealth(ctx, params, 3); err != nil {
+		return rollbackResult(result, err, d.rollbackAlias(params.FunctionName, params.Alias, before.Version, version, alias.Revision))
+	}
+	if params.ProvisionedConcurrency != nil {
+		if err := d.putProvisionedConcurrency(ctx, params.FunctionName, params.Alias, *params.ProvisionedConcurrency); err != nil {
+			rollbackErr := d.rollbackAlias(params.FunctionName, params.Alias, before.Version, version, alias.Revision)
+			return rollbackResult(result, fmt.Errorf("setting provisioned concurrency: %w", err), rollbackErr)
+		}
+	}
+	if err := d.finishAliasResources(ctx, params, functionArn, alias.ARN); err != nil {
+		return rollbackResult(result, err, d.rollbackAlias(params.FunctionName, params.Alias, before.Version, version, alias.Revision))
+	}
+	params.Logf("[blue-green] function=%s strategy=direct green=100%%", params.FunctionName)
+	return result, nil
 }
 
-func (d *Deployer) waitAndCheckDelay(ctx context.Context, params DeployParams, version string, cfg RolloutConfig, delay time.Duration) error {
+func rollbackResult(result *DeployResult, cause, rollbackErr error) (*DeployResult, error) {
+	result.RollbackReason = cause.Error()
+	if rollbackErr != nil {
+		return result, errors.Join(cause, fmt.Errorf("rollback: %w", rollbackErr))
+	}
+	return result, cause
+}
+
+func (d *Deployer) checkAliasHealth(ctx context.Context, params DeployParams, count int) error {
+	if !params.HealthEnabled {
+		return nil
+	}
+	for check := 1; check <= count; check++ {
+		if err := d.invokeHealth(ctx, params.FunctionName, params.Alias, params.HealthPayload); err != nil {
+			return err
+		}
+		params.Logf("[blue-green] function=%s alias-health=%d/%d live=%s", params.FunctionName, check, count, params.Alias)
+	}
+	return nil
+}
+
+func (d *Deployer) checkStepHealth(ctx context.Context, params DeployParams, version string) error {
+	if !params.HealthEnabled {
+		return nil
+	}
+	if err := d.checkAliasHealth(ctx, params, 1); err != nil {
+		return err
+	}
+	if err := d.invokeHealth(ctx, params.FunctionName, version, params.HealthPayload); err != nil {
+		return fmt.Errorf("green healthcheck: %w", err)
+	}
+	return nil
+}
+
+func (d *Deployer) waitAndCheck(ctx context.Context, params DeployParams, version string, cfg RolloutConfig, lowTraffic bool) error {
+	return d.waitAndCheckDelay(ctx, params, version, cfg, cfg.Interval, lowTraffic)
+}
+
+func (d *Deployer) waitAndCheckDelay(ctx context.Context, params DeployParams, version string, cfg RolloutConfig, delay time.Duration, lowTraffic bool) error {
 	params.Logf("[blue-green] function=%s check in %s (evaluation window=%s)", params.FunctionName, formatDuration(delay), formatDuration(cfg.EvaluationWindow))
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
+	if params.HealthEnabled {
+		// One alias healthcheck immediately after the traffic change, then one
+		// each minute while real traffic supplies the canary signal.
+		if err := d.checkAliasHealth(ctx, params, 1); err != nil {
+			return err
+		}
+		ticker := time.NewTicker(healthCheckInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-timer.C:
+				goto metrics
+			case <-ticker.C:
+				if err := d.checkAliasHealth(ctx, params, 1); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-timer.C:
 	}
-	m, err := d.metrics(ctx, params.FunctionName, version, cfg.EvaluationWindow)
+
+metrics:
+	m, err := d.metrics(ctx, params.FunctionName, params.Alias, version, cfg.EvaluationWindow, cfg.MetricsDelay)
 	if err != nil {
 		return err
 	}
-	if rolloutFailed(m, cfg) {
+	if rolloutFailed(m, cfg, lowTraffic) {
 		rate := 0.0
 		if m.Invocations > 0 {
 			rate = m.Errors / m.Invocations

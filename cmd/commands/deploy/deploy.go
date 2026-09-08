@@ -49,7 +49,15 @@ func init() {
 	f.BoolVar(&opts.DryRun, "dry-run", false, "Print the resolved function config without deploying")
 	f.IntVar(&opts.Parallel, "parallel", 0, "Max parallel function deploys (default: min(numFunctions, numCPU))")
 	f.IntVar(&opts.KeepVersions, "keep-versions", 5, "Number of recent versions to keep per function (0 to disable pruning)")
-	f.BoolVar(&opts.ForceBlueGreen, "force-blue-green", false, "Use gradual alias rollout even when health checks or baseline traffic are unavailable")
+	f.StringVar(&opts.Rollout, "rollout", "", "Override rollout strategy (gradual, canary, or direct)")
+	f.StringVar(&opts.Source, "source", "local", "Deployment source (local or CI)")
+	f.StringVar(&opts.RolloutSteps, "rollout-steps", "", "Rollout percentages, comma-separated (e.g. 5,10,15,20); 100% is added after the last step")
+	f.IntVar(&opts.StepSeconds, "rollout-step-seconds", 0, "Seconds to wait after each rollout step")
+	f.IntVar(&opts.BakeSeconds, "rollout-bake-seconds", 0, "Seconds to bake after promoting to 100% (0 disables final observation)")
+	f.Float64Var(&opts.ErrorThreshold, "rollout-error-threshold", 0, "Maximum green error rate")
+	f.Float64Var(&opts.MinInvocations, "rollout-min-invocations", 0, "Invocation count below which blue is low traffic")
+	f.IntVar(&opts.EvaluationSeconds, "rollout-evaluation-seconds", 0, "CloudWatch evaluation window in seconds")
+	f.IntVar(&opts.MetricsDelaySeconds, "rollout-metrics-delay-seconds", 0, "CloudWatch metrics delay in seconds")
 
 	deployCmd.MarkFlagsOneRequired("service-dir", "service-name")
 	deployCmd.MarkFlagsMutuallyExclusive("service-dir", "service-name")
@@ -57,6 +65,16 @@ func init() {
 
 func run(cmd *cobra.Command, _ []string) {
 	common.ChDir(cmd)
+	for name, set := range map[string]*bool{
+		"rollout-step-seconds":          &opts.StepSecondsSet,
+		"rollout-bake-seconds":          &opts.BakeSecondsSet,
+		"rollout-error-threshold":       &opts.ErrorThresholdSet,
+		"rollout-min-invocations":       &opts.MinInvocationsSet,
+		"rollout-evaluation-seconds":    &opts.EvaluationSecondsSet,
+		"rollout-metrics-delay-seconds": &opts.MetricsDelaySecondsSet,
+	} {
+		*set = cmd.Flags().Changed(name)
+	}
 
 	if err := deployaction.Exec(cmd.Context(), opts); err != nil {
 		log.Exitf(1, "deploy failed: %v", err)

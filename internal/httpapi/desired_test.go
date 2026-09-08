@@ -1,0 +1,63 @@
+package httpapi
+
+import (
+	"encoding/json"
+	"github.com/Drafteame/draft-deploy/internal/config"
+	"testing"
+)
+
+func TestCompileRejectsDuplicateRoutes(t *testing.T) {
+	service := &config.ServiceConfig{Name: "platform-test", Stage: "dev", Region: "us-east-2", Role: "arn:aws:iam::123:role/test", HTTPAPI: &config.HTTPAPIConfig{}, Functions: map[string]config.FunctionConfig{"one": {Events: []map[string]any{{"httpApi": map[string]any{"path": "/trace", "method": "GET"}}}}, "two": {Events: []map[string]any{{"httpApi": map[string]any{"path": "trace", "method": "get"}}}}}}
+	if _, err := Compile(service); err == nil {
+		t.Fatal("expected duplicate route error")
+	}
+}
+
+func TestCompileGeneratesImportableHTTPAPI(t *testing.T) {
+	service := &config.ServiceConfig{
+		Name: "platform-test", Stage: "dev", Region: "us-east-2", Role: "arn:aws:iam::776658659836:role/test",
+		HTTPAPI: &config.HTTPAPIConfig{},
+		Functions: map[string]config.FunctionConfig{
+			"tracehttp": {Events: []map[string]any{{"httpApi": map[string]any{"path": "/trace", "method": "GET"}}}},
+		},
+	}
+	desired, err := Compile(service)
+	if err != nil {
+		t.Fatalf("Compile() error = %v", err)
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(desired.OpenAPI, &doc); err != nil {
+		t.Fatalf("unmarshal OpenAPI: %v", err)
+	}
+	if _, ok := doc["tags"]; ok {
+		t.Fatal("OpenAPI must not contain API tags; those are reconciled separately")
+	}
+	if title := doc["info"].(map[string]any)["title"]; title != "dev-platform-test" {
+		t.Errorf("OpenAPI title = %#v, want existing API name", title)
+	}
+	operation := doc["paths"].(map[string]any)["/trace"].(map[string]any)["get"].(map[string]any)
+	integration := operation["x-amazon-apigateway-integration"].(map[string]any)
+	for key, want := range map[string]any{
+		"type": "aws_proxy", "payloadFormatVersion": "2.0", "httpMethod": "POST",
+		"connectionType": "INTERNET", "timeoutInMillis": float64(30000),
+	} {
+		if got := integration[key]; got != want {
+			t.Errorf("integration[%q] = %#v, want %#v", key, got, want)
+		}
+	}
+	if got := operation["responses"].(map[string]any)["default"].(map[string]any)["description"]; got != "Default response for GET /trace" {
+		t.Errorf("default response description = %#v", got)
+	}
+}
+
+func TestCompilePreservesRootPath(t *testing.T) {
+	service := &config.ServiceConfig{Name: "root", Stage: "dev", Region: "us-east-2", Role: "arn:aws:iam::123:role/test", HTTPAPI: &config.HTTPAPIConfig{}, Functions: map[string]config.FunctionConfig{"handler": {Events: []map[string]any{{"httpApi": map[string]any{"path": "/", "method": "GET"}}}}}}
+	desired, err := Compile(service)
+	if err != nil {
+		t.Fatalf("Compile() error = %v", err)
+	}
+	if len(desired.Routes) != 1 || desired.Routes[0].Path != "/" {
+		t.Fatalf("root route = %#v, want path /", desired.Routes)
+	}
+}
