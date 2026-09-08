@@ -40,3 +40,13 @@ func TestEnsureLambdaPermissionRejectsIncompatibleStatement(t *testing.T) {
 		t.Fatal("expected incompatible permission error")
 	}
 }
+
+func TestEnsureLambdaPermissionUsesConcreteAWSLocation(t *testing.T) {
+	fake := &permissionFake{policy: []byte(`{"Statement":[{"Sid":"draft-deploy-httpapi-api-1","Action":"lambda:InvokeFunction","Principal":{"Service":"apigateway.amazonaws.com"},"Resource":"arn:aws:lambda:us-east-2:123:function:fn:live","Condition":{"ArnLike":{"AWS:SourceArn":"arn:aws:execute-api:us-east-2:123456789012:api-1/*/*"}}}]}`)}
+	if err := EnsureLambdaPermission(context.Background(), fake, "fn", "live", "api-1", "us-east-2", "123456789012"); err != nil {
+		t.Fatalf("concrete AWS location was not accepted: %v", err)
+	}
+	if fake.adds != 0 {
+		t.Fatalf("adds = %d, want 0", fake.adds)
+	}
+}

@@ -23,12 +23,14 @@ const (
 // AWSClient adapts the AWS SDK clients to the SDK-independent controller
 // contract. The controller remains testable without credentials or AWS calls.
 type AWSClient struct {
-	api    *apigatewayv2.Client
-	lambda *lambda.Client
+	api     *apigatewayv2.Client
+	lambda  *lambda.Client
+	region  string
+	account string
 }
 
-func NewAWSClient(cfg awssdk.Config) *AWSClient {
-	return &AWSClient{api: apigatewayv2.NewFromConfig(cfg), lambda: lambda.NewFromConfig(cfg)}
+func NewAWSClient(cfg awssdk.Config, account string) *AWSClient {
+	return &AWSClient{api: apigatewayv2.NewFromConfig(cfg), lambda: lambda.NewFromConfig(cfg), region: cfg.Region, account: account}
 }
 
 func (c *AWSClient) ListAPIs(ctx context.Context, token string) (APIPage, error) {
@@ -137,7 +139,8 @@ func (c *AWSClient) GetAliasPolicy(ctx context.Context, functionName, alias stri
 }
 
 func (c *AWSClient) AddAPIGatewayPermission(ctx context.Context, functionName, alias, apiID, statementID string) error {
-	_, err := c.lambda.AddPermission(ctx, &lambda.AddPermissionInput{FunctionName: awssdk.String(functionName), Qualifier: awssdk.String(alias), Action: awssdk.String("lambda:InvokeFunction"), Principal: awssdk.String(apiGatewayPrincipal), StatementId: awssdk.String(statementID), SourceArn: awssdk.String("arn:aws:execute-api:*:*:" + apiID + "/*/*")})
+	sourceArn := "arn:aws:execute-api:" + c.region + ":" + c.account + ":" + apiID + "/*/*"
+	_, err := c.lambda.AddPermission(ctx, &lambda.AddPermissionInput{FunctionName: awssdk.String(functionName), Qualifier: awssdk.String(alias), Action: awssdk.String("lambda:InvokeFunction"), Principal: awssdk.String(apiGatewayPrincipal), StatementId: awssdk.String(statementID), SourceArn: awssdk.String(sourceArn)})
 	return err
 }
 

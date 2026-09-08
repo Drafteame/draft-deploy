@@ -20,7 +20,7 @@ func permissionStatementID(apiID string) string {
 
 // EnsureLambdaPermission preserves unrelated statements and only adds the
 // controller's deterministic API Gateway invoke permission when needed.
-func EnsureLambdaPermission(ctx context.Context, client LambdaPermissions, functionName, alias, apiID string) error {
+func EnsureLambdaPermission(ctx context.Context, client LambdaPermissions, functionName, alias, apiID string, location ...string) error {
 	policy, err := client.GetAliasPolicy(ctx, functionName, alias)
 	if err != nil {
 		return fmt.Errorf("reading policy for %s:%s: %w", functionName, alias, err)
@@ -29,7 +29,17 @@ func EnsureLambdaPermission(ctx context.Context, client LambdaPermissions, funct
 	if err != nil {
 		return fmt.Errorf("parsing policy for %s:%s: %w", functionName, alias, err)
 	}
+	region, account := "", ""
+	if len(location) > 0 {
+		region = location[0]
+	}
+	if len(location) > 1 {
+		account = location[1]
+	}
 	wantSource := "arn:aws:execute-api:*:*:" + apiID + "/*/*"
+	if region != "" && account != "" {
+		wantSource = "arn:aws:execute-api:" + region + ":" + account + ":" + apiID + "/*/*"
+	}
 	wantID := permissionStatementID(apiID)
 	for _, statement := range statements {
 		if fmt.Sprint(statement["Sid"]) == wantID {

@@ -138,7 +138,7 @@ func Exec(ctx context.Context, opts Options) error {
 		if err != nil {
 			return fmt.Errorf("resolving HTTP API revision: %w", err)
 		}
-		client := httpapi.NewAWSClient(cfg)
+		client := httpapi.NewAWSClient(cfg, accountID)
 		result, err := httpapi.ReconcileWithLogger(ctx, client, client, httpDesired, revision, func(ctx context.Context, _ httpapi.Desired) error {
 			log.Infof("HTTP API Lambda deployment starting functions=%d", len(funcs))
 			results = deployAll(ctx, d, svcCfg, serviceDir, funcs, opts, policy)

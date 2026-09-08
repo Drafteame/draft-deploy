@@ -14,6 +14,8 @@ import (
 type Route struct{ Key, Method, Path, FunctionName, FunctionARN string }
 type Desired struct {
 	APIID      string
+	AccountID  string
+	Region     string
 	Name       string
 	Stage      string
 	AutoDeploy bool
@@ -42,7 +44,7 @@ func Compile(service *config.ServiceConfig) (Desired, error) {
 	}
 	// API Gateway uses info.title as the API name on ReimportApi. Keep the
 	// existing stage-service convention rather than renaming adopted APIs.
-	d := Desired{APIID: service.HTTPAPI.APIID, Name: service.Stage + "-" + service.Name, Stage: service.Stage, CORS: service.HTTPAPI.CORS}
+	d := Desired{APIID: service.HTTPAPI.APIID, AccountID: account, Region: service.Region, Name: service.Stage + "-" + service.Name, Stage: service.Stage, CORS: service.HTTPAPI.CORS}
 	alias := service.Alias
 	if alias == "" {
 		alias = "live"
