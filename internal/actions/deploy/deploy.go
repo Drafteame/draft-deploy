@@ -279,6 +279,12 @@ func loadServiceConfig(ctx context.Context, serviceDir, stage, accountID, region
 	return config.Parse(raw)
 }
 
+// ResolveService and LoadServiceConfig are shared by read-only commands.
+func ResolveService(dir, name string) (string, error) { return resolveService(dir, name) }
+func LoadServiceConfig(ctx context.Context, serviceDir, stage, accountID, region string) (*config.ServiceConfig, error) {
+	return loadServiceConfig(ctx, serviceDir, stage, accountID, region)
+}
+
 // selectFunctions returns the function keys to deploy, sorted for stable output.
 func selectFunctions(svcCfg *config.ServiceConfig, only string) ([]string, error) {
 	keys := slices.Sorted(maps.Keys(svcCfg.Functions))

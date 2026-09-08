@@ -8,11 +8,11 @@ import (
 
 	"github.com/Drafteame/draft-deploy/cmd/commands"
 	"github.com/Drafteame/draft-deploy/cmd/commands/deploy"
+	plancommand "github.com/Drafteame/draft-deploy/cmd/commands/plan"
 	"github.com/Drafteame/draft-deploy/internal/pkg/log"
 )
 
 func main() {
-	log.Info("draft-deploy starting")
 	// Set up context with signal handling
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -20,6 +20,7 @@ func main() {
 	cmd := commands.GetCmd()
 
 	cmd.AddCommand(deploy.GetCmd())
+	cmd.AddCommand(plancommand.GetCmd())
 
 	if err := cmd.ExecuteContext(ctx); err != nil {
 		log.Exit(1, err.Error())

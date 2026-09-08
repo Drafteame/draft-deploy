@@ -1,0 +1,40 @@
+package plan
+
+import (
+	"os"
+
+	"github.com/spf13/cobra"
+
+	"github.com/Drafteame/draft-deploy/cmd/commands/internal/common"
+	planaction "github.com/Drafteame/draft-deploy/internal/actions/plan"
+	"github.com/Drafteame/draft-deploy/internal/pkg/log"
+)
+
+var opts planaction.Options
+
+var planCmd = &cobra.Command{
+	Use:   "plan",
+	Short: "Compare PKL configuration with AWS without modifying it",
+	Run: func(cmd *cobra.Command, _ []string) {
+		common.ChDir(cmd)
+		if err := planaction.Exec(cmd.Context(), opts, os.Stdout); err != nil {
+			if exitErr, ok := err.(planaction.ExitError); ok {
+				log.Exitf(exitErr.Code, "%v", exitErr)
+			}
+			log.Exitf(1, "plan failed: %v", err)
+		}
+	},
+}
+
+func init() {
+	f := planCmd.Flags()
+	f.StringVar(&opts.ServiceDir, "service-dir", "", "Path to the service directory containing service.pkl")
+	f.StringVar(&opts.ServiceName, "service-name", "", "Service name as declared in service.pkl")
+	f.StringVar(&opts.Stage, "stage", "dev", "Deployment stage (feature, dev, prod)")
+	f.StringVar(&opts.Profile, "profile", "", "AWS profile")
+	f.BoolVar(&opts.JSON, "json", false, "Render the plan as JSON")
+	planCmd.MarkFlagsOneRequired("service-dir", "service-name")
+	planCmd.MarkFlagsMutuallyExclusive("service-dir", "service-name")
+}
+
+func GetCmd() *cobra.Command { return planCmd }
