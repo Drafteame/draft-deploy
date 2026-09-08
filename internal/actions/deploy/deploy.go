@@ -184,12 +184,19 @@ func validateRolloutPolicy(policy *deployer.RolloutConfig) error {
 	if math.IsNaN(policy.MinInvocations) || math.IsInf(policy.MinInvocations, 0) || policy.MinInvocations < 0 {
 		return fmt.Errorf("rollout minimum invocations must be finite and non-negative")
 	}
-	if policy.Interval < 0 || policy.Bake < 0 || policy.EvaluationWindow < 0 || policy.MetricsDelay < 0 {
-		return fmt.Errorf("rollout durations cannot be negative")
+	if policy.Interval <= 0 {
+		return fmt.Errorf("rollout step interval must be greater than zero")
+	}
+	if policy.EvaluationWindow <= 0 {
+		return fmt.Errorf("rollout evaluation window must be greater than zero")
+	}
+	if policy.Bake < 0 || policy.MetricsDelay < 0 {
+		return fmt.Errorf("rollout bake and metrics delay cannot be negative")
 	}
 	if policy.Interval > 0 && policy.MetricsDelay >= policy.Interval {
 		return fmt.Errorf("rollout step interval must be greater than metrics delay")
 	}
+	// A zero bake intentionally disables the final observation window.
 	if policy.Bake > 0 && policy.Bake < policy.MetricsDelay+policy.EvaluationWindow {
 		return fmt.Errorf("rollout bake must cover metrics delay and evaluation window")
 	}

@@ -48,6 +48,8 @@ func TestBuildRolloutPolicyRejectsUnsafeValues(t *testing.T) {
 		{ErrorThreshold: -0.1, ErrorThresholdSet: true},
 		{StepSeconds: 30, StepSecondsSet: true, MetricsDelaySeconds: 60, MetricsDelaySecondsSet: true},
 		{BakeSeconds: 10, BakeSecondsSet: true, EvaluationSeconds: 20, EvaluationSecondsSet: true, MetricsDelaySeconds: 10, MetricsDelaySecondsSet: true},
+		{StepSeconds: 0, StepSecondsSet: true},
+		{EvaluationSeconds: 0, EvaluationSecondsSet: true},
 	} {
 		if _, err := buildRolloutPolicy(opts); err == nil {
 			t.Errorf("buildRolloutPolicy(%+v) should fail", opts)

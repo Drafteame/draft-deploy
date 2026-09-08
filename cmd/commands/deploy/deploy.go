@@ -53,7 +53,7 @@ func init() {
 	f.StringVar(&opts.Source, "source", "local", "Deployment source (local or CI)")
 	f.StringVar(&opts.RolloutSteps, "rollout-steps", "", "Rollout percentages, comma-separated (e.g. 5,10,15,20); 100% is added after the last step")
 	f.IntVar(&opts.StepSeconds, "rollout-step-seconds", 0, "Seconds to wait after each rollout step")
-	f.IntVar(&opts.BakeSeconds, "rollout-bake-seconds", 0, "Seconds to bake after promoting to 100%")
+	f.IntVar(&opts.BakeSeconds, "rollout-bake-seconds", 0, "Seconds to bake after promoting to 100% (0 disables final observation)")
 	f.Float64Var(&opts.ErrorThreshold, "rollout-error-threshold", 0, "Maximum green error rate")
 	f.Float64Var(&opts.MinInvocations, "rollout-min-invocations", 0, "Invocation count below which blue is low traffic")
 	f.IntVar(&opts.EvaluationSeconds, "rollout-evaluation-seconds", 0, "CloudWatch evaluation window in seconds")
