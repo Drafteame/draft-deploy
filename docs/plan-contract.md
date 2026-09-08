@@ -32,7 +32,7 @@ must call it before rendering. A matching field is represented by a supported
 | Lambda concurrency | `concurrency`, `provisionedConcurrency` | Lambda reserved/provisioned concurrency | absent is distinct from zero | put/delete concurrency |
 | Lambda tags | service `tags` | Lambda list tags | exclude AWS-reserved keys | add/update/delete managed tags |
 | Async destinations | function `destinations` | Lambda async event config | compare success/failure independently | put/delete destination config |
-| Event source mapping | function `events` | Lambda event source mappings | stable identity is source ARN + function alias | create/update/delete owned mapping |
+| Event source mapping | function `events` (`sqs`, `kinesis`) | Lambda event source mappings | stable identity is source ARN + function alias | create/update/delete owned mapping |
 | EventBridge rule/target | function `events` | EventBridge rule and targets | normalize JSON/input and schedule fields | create/update/delete owned rule/target |
 | HTTP API | service `httpApi`, HTTP events | API Gateway HTTP API | semantic route key method + path | create/adopt API definition |
 | HTTP route/integration | HTTP event method/path and function alias | API Gateway routes/integrations | ignore generated route/integration IDs | reimport definition |
@@ -42,4 +42,3 @@ must call it before rendering. A matching field is represented by a supported
 Route health and Lambda version/deployment pruning are outside this contract.
 The plan must not delete Lambda functions merely because their names share a
 prefix, nor delete historical versions or deployments.
-

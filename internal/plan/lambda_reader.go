@@ -66,6 +66,35 @@ func (r LambdaReader) ReadLambda(ctx context.Context, name, alias string) (Lambd
 	return state, nil
 }
 
+func (r LambdaReader) ReadEventMappings(ctx context.Context, name, alias string) ([]EventMapping, error) {
+	qualified := name
+	if alias != "" {
+		qualified += ":" + alias
+	}
+	var result []EventMapping
+	var marker *string
+	for {
+		out, err := r.Client.ListEventSourceMappings(ctx, &lambda.ListEventSourceMappingsInput{FunctionName: awssdk.String(qualified), Marker: marker})
+		if err != nil {
+			return nil, fmt.Errorf("listing event source mappings for %s: %w", qualified, err)
+		}
+		for _, mapping := range out.EventSourceMappings {
+			item := EventMapping{SourceARN: awssdk.ToString(mapping.EventSourceArn), BatchSize: intValue(mapping.BatchSize), BatchWindow: intValue(mapping.MaximumBatchingWindowInSeconds)}
+			for _, responseType := range mapping.FunctionResponseTypes {
+				item.ResponseTypes = append(item.ResponseTypes, string(responseType))
+			}
+			if mapping.ScalingConfig != nil {
+				item.MaximumConcurrency = intPointer(mapping.ScalingConfig.MaximumConcurrency)
+			}
+			result = append(result, item)
+		}
+		if awssdk.ToString(out.NextMarker) == "" {
+			return result, nil
+		}
+		marker = out.NextMarker
+	}
+}
+
 func functionVersion(c *types.FunctionConfiguration) *LambdaVersionState {
 	v := &LambdaVersionState{Runtime: string(c.Runtime), MemorySize: intValue(c.MemorySize), Timeout: intValue(c.Timeout), Role: awssdk.ToString(c.Role), Environment: map[string]string{}, VPC: &config.VPCConfig{}}
 	if c.Environment != nil {
