@@ -8,7 +8,7 @@ import (
 
 func TestCompareHTTPUsesSemanticRouteAndWarnsOnActiveDeployment(t *testing.T) {
 	desired := httpapi.Desired{Name: "dev-service", Routes: []httpapi.Route{{Key: "GET /new", FunctionARN: "arn:lambda:new:live"}}}
-	observed := httpapi.Observed{APIID: "api", Stage: "$default", ActiveDeployment: "old", Routes: []httpapi.ObservedRoute{{RouteKey: "GET /old", Target: "integrations/i1"}}, Integrations: []httpapi.ObservedIntegration{{ID: "i1", FunctionARN: "arn:lambda:old:live"}}}
+	observed := httpapi.Observed{APIID: "api", OwnershipConfirmed: true, Stage: "$default", ActiveDeployment: "old", Routes: []httpapi.ObservedRoute{{RouteKey: "GET /old", Target: "integrations/i1"}}, Integrations: []httpapi.ObservedIntegration{{ID: "i1", FunctionARN: "arn:lambda:old:live"}}}
 	changes, warnings := CompareHTTP(desired, observed)
 	if len(changes) != 2 {
 		t.Fatalf("got %d changes, want route delete and create", len(changes))
