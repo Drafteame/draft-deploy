@@ -132,7 +132,7 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 			result.Changes = append(result.Changes, changes...)
 			result.Warnings = append(result.Warnings, warnings...)
 		}
-		result.Verifications = append(result.Verifications, coreplan.Verification{Resource: coreplan.ResourceIdentity{Type: "HTTP stage", Name: httpDesired.Stage}, Field: "metrics", Reason: "stage metrics are not exposed by the current read adapter"})
+		result.Verifications = append(result.Verifications, coreplan.Verification{Resource: coreplan.ResourceIdentity{Type: "HTTP stage", Name: httpDesired.Stage}, Field: "metrics", Supported: observed.Metrics != nil, Reason: "stage metrics are not exposed by the current read adapter"})
 	}
 	result.Sort()
 	if opts.JSON {
