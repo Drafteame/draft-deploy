@@ -130,6 +130,7 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 			coreplan.Verification{Resource: resource, Field: "reservedConcurrency", Supported: true},
 			coreplan.Verification{Resource: resource, Field: "provisionedConcurrency", Supported: true},
 			coreplan.Verification{Resource: resource, Field: "tags", Supported: true},
+			coreplan.Verification{Resource: resource, Field: "events", Supported: true},
 			coreplan.Verification{Resource: resource, Field: "destinations", Supported: true},
 		)
 	}
@@ -165,7 +166,11 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 			result.Changes = append(result.Changes, permissionChanges...)
 			result.Warnings = append(result.Warnings, permissionWarnings...)
 		}
-		result.Verifications = append(result.Verifications, coreplan.Verification{Resource: coreplan.ResourceIdentity{Type: "HTTP stage", Name: httpDesired.Stage}, Field: "metrics", Supported: observed.Metrics != nil, Reason: "stage metrics are not exposed by the current read adapter"})
+		metricsVerification := coreplan.Verification{Resource: coreplan.ResourceIdentity{Type: "HTTP stage", Name: observed.Stage}, Field: "metrics", Supported: observed.Metrics != nil}
+		if !metricsVerification.Supported {
+			metricsVerification.Reason = "stage metrics are not exposed by the current read adapter"
+		}
+		result.Verifications = append(result.Verifications, metricsVerification)
 	}
 	result.Sort()
 	if opts.JSON {
