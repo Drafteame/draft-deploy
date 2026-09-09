@@ -1,6 +1,6 @@
 module github.com/Drafteame/draft-deploy
 
-go 1.27
+go 1.26
 
 require (
 	github.com/aws/aws-sdk-go-v2 v1.43.7

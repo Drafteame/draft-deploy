@@ -1,10 +1,15 @@
 package httpapi
 
 import (
+	_ "embed"
 	"encoding/json"
 	"github.com/Drafteame/draft-deploy/internal/config"
+	"strings"
 	"testing"
 )
+
+//go:embed testdata/platform-test.json
+var platformTestFixture []byte
 
 func TestCompileRejectsDuplicateRoutes(t *testing.T) {
 	service := &config.ServiceConfig{Name: "platform-test", Stage: "dev", Region: "us-east-2", Role: "arn:aws:iam::123:role/test", HTTPAPI: &config.HTTPAPIConfig{}, Functions: map[string]config.FunctionConfig{"one": {Events: []map[string]any{{"httpApi": map[string]any{"path": "/trace", "method": "GET"}}}}, "two": {Events: []map[string]any{{"httpApi": map[string]any{"path": "trace", "method": "get"}}}}}}
@@ -59,5 +64,74 @@ func TestCompilePreservesRootPath(t *testing.T) {
 	}
 	if len(desired.Routes) != 1 || desired.Routes[0].Path != "/" {
 		t.Fatalf("root route = %#v, want path /", desired.Routes)
+	}
+}
+
+func TestCompileRejectsUnsupportedMethod(t *testing.T) {
+	service := &config.ServiceConfig{Name: "test", Stage: "dev", Region: "us-east-2", Role: "arn:aws:iam::123:role/test", HTTPAPI: &config.HTTPAPIConfig{}, Functions: map[string]config.FunctionConfig{"handler": {Events: []map[string]any{{"httpApi": map[string]any{"path": "/trace", "method": "TRACE"}}}}}}
+	if _, err := Compile(service); err == nil {
+		t.Fatal("expected unsupported method error")
+	}
+}
+
+func TestCompileRejectsEquivalentPathParameters(t *testing.T) {
+	service := &config.ServiceConfig{Name: "test", Stage: "dev", Region: "us-east-2", Role: "arn:aws:iam::123:role/test", HTTPAPI: &config.HTTPAPIConfig{}, Functions: map[string]config.FunctionConfig{
+		"one": {Events: []map[string]any{{"httpApi": map[string]any{"path": "/pets/{id}", "method": "GET"}}}},
+		"two": {Events: []map[string]any{{"httpApi": map[string]any{"path": "/pets/{name}", "method": "GET"}}}},
+	}}
+	if _, err := Compile(service); err == nil {
+		t.Fatal("expected ambiguous parameter route error")
+	}
+}
+
+func TestCompileUsesConfiguredAlias(t *testing.T) {
+	service := &config.ServiceConfig{Name: "test", Stage: "dev", Region: "us-east-2", Role: "arn:aws:iam::123:role/test", Alias: "stable", HTTPAPI: &config.HTTPAPIConfig{}, Functions: map[string]config.FunctionConfig{"handler": {Events: []map[string]any{{"httpApi": map[string]any{"path": "/trace", "method": "GET"}}}}}}
+	desired, err := Compile(service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(desired.Routes[0].FunctionARN, ":stable") {
+		t.Fatalf("route target = %s", desired.Routes[0].FunctionARN)
+	}
+}
+
+func TestCompileRejectsHTTPEventWithoutServiceConfig(t *testing.T) {
+	service := &config.ServiceConfig{
+		Name: "platform-test", Stage: "dev", Region: "us-east-2",
+		Functions: map[string]config.FunctionConfig{
+			"trace": {Events: []map[string]any{{"httpApi": map[string]any{"path": "/trace", "method": "GET"}}}},
+		},
+	}
+	if _, err := Compile(service); err == nil {
+		t.Fatal("expected missing service.httpApi error")
+	}
+}
+
+func TestCompileCarriesHTTPAPIConfig(t *testing.T) {
+	service := &config.ServiceConfig{
+		Name: "platform-test", Stage: "dev", Region: "us-east-2", Role: "arn:aws:iam::123:role/test",
+		HTTPAPI:   &config.HTTPAPIConfig{APIID: "api-123", CORS: map[string]any{"allowOrigins": []any{"*"}}},
+		Functions: map[string]config.FunctionConfig{"trace": {Events: []map[string]any{{"httpApi": map[string]any{"path": "/trace", "method": "GET"}}}}},
+	}
+	desired, err := Compile(service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if desired.APIID != "api-123" || desired.CORS["allowOrigins"] == nil {
+		t.Fatalf("config not carried: %+v", desired)
+	}
+}
+
+func TestPlatformTestFixtureMatchesConfigModel(t *testing.T) {
+	service, err := config.Parse(platformTestFixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desired, err := Compile(service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if desired.APIID != "api-test" || len(desired.Routes) != 1 || desired.Routes[0].Key != "GET /trace" {
+		t.Fatalf("unexpected fixture desired state: %+v", desired)
 	}
 }

@@ -30,8 +30,32 @@ func TestBuildHealthPayload(t *testing.T) {
 	if got := string(BuildHealthPayload([]map[string]any{{"sqs": map[string]any{}}})); got == `{"isHealth":true}` {
 		t.Fatal("expected SQS payload")
 	}
-	if got := string(BuildHealthPayload([]map[string]any{{"http": map[string]any{}}})); got == `{"isHealth":true}` {
-		t.Fatal("expected HTTP payload")
+	if got := string(BuildHealthPayload([]map[string]any{{"http": map[string]any{}}})); got != `{"isHealth":true}` {
+		t.Fatalf("unexpected HTTP payload: %s", got)
+	}
+}
+
+func TestValidateHealthResponse(t *testing.T) {
+	tests := []struct {
+		name    string
+		payload string
+		wantErr bool
+	}{
+		{name: "success", payload: `{"statusCode":200}`},
+		{name: "not found", payload: `{"statusCode":404}`, wantErr: true},
+		{name: "server error", payload: `{"statusCode":500}`, wantErr: true},
+		{name: "missing status", payload: `{"body":"ok"}`, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateHealthResponse([]byte(tt.payload), true, "104")
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("validateHealthResponse() error = %v, wantErr=%t", err, tt.wantErr)
+			}
+		})
+	}
+	if err := validateHealthResponse([]byte(`{"body":"ok"}`), false, "104"); err != nil {
+		t.Fatalf("non-HTTP health response failed: %v", err)
 	}
 }
 

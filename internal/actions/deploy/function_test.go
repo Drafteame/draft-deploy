@@ -94,6 +94,12 @@ func TestHasHTTPEvent(t *testing.T) {
 	}
 }
 
+func TestHealthSupportedForHTTPEvents(t *testing.T) {
+	if !healthSupported(t.TempDir(), []map[string]any{{"httpApi": map[string]any{"path": "/health", "method": "GET"}}}) {
+		t.Fatal("expected HTTP API events to use the Lambda preflight")
+	}
+}
+
 func TestValidateHealthPolicy(t *testing.T) {
 	tests := []struct {
 		name              string

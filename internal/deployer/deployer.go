@@ -46,6 +46,7 @@ type DeployParams struct {
 	Logf                   LogFunc
 	HealthPayload          []byte
 	HealthEnabled          bool
+	HealthResponseRequired bool
 	ForceResolveTo         string
 	RolloutStrategy        RolloutStrategy
 	RolloutPolicy          *RolloutConfig

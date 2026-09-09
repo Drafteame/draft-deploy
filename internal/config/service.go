@@ -32,6 +32,7 @@ type ServiceConfig struct {
 // HTTPAPIConfig holds service-level API Gateway settings. Routes themselves
 // are declared by function httpApi events.
 type HTTPAPIConfig struct {
+	APIID       string         `json:"apiId,omitempty"`
 	CORS        map[string]any `json:"cors,omitempty"`
 	Metrics     bool           `json:"metrics"`
 	BasePath    string         `json:"basePath,omitempty"`

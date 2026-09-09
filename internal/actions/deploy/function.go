@@ -40,7 +40,12 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 	start := time.Now()
 	result := &functionResult{funcKey: funcKey}
 
-	defer func() { result.duration = time.Since(start) }()
+	defer func() {
+		result.duration = time.Since(start)
+		if result.err != nil {
+			log.Errorf("[%s] deploy failed after %s: %v", result.funcKey, format.Duration(result.duration), result.err)
+		}
+	}()
 
 	resolved, err := svcCfg.ResolveFunction(funcKey)
 	if err != nil {
@@ -58,15 +63,6 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 	result.events = formatEvents(resolved.Events)
 
 	logf := prefixLogger(funcKey)
-	// HTTP/API Gateway remains opt-out while its blue-green behavior is
-	// designed separately. Do not compile or modify the Lambda in this path.
-	if hasHTTPEvent(resolved.Events) {
-		result.skipped = true
-		result.skipReason = "HTTP deployments are disabled"
-		logf("Skipping: %s", result.skipReason)
-		return result
-	}
-
 	sourceDir, err := config.FindSourceDir(serviceDir, funcKey)
 	if err != nil {
 		result.err = err
@@ -130,6 +126,7 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		Logf:                   logf,
 		HealthEnabled:          healthEnabled,
 		HealthPayload:          deployer.BuildHealthPayload(resolved.Events),
+		HealthResponseRequired: hasHTTPEvent(resolved.Events),
 		RolloutStrategy:        strategy,
 		RolloutPolicy:          policy,
 		Source:                 source,
@@ -157,7 +154,10 @@ func validateHealthPolicy(strategy deployer.RolloutStrategy, healthEnabled, allo
 
 func healthSupported(sourceDir string, events []map[string]any) bool {
 	if hasHTTPEvent(events) {
-		return false
+		// The deployer invokes the published version with an API Gateway v2
+		// request before publishing its alias, so HTTP handlers have a real
+		// preflight even when the source has no framework marker.
+		return true
 	}
 	frameV1 := false
 	_ = filepath.WalkDir(sourceDir, func(path string, entry os.DirEntry, err error) error {
