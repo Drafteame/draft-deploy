@@ -64,7 +64,8 @@ func (r LambdaReader) ReadLambda(ctx context.Context, name, alias string) (Lambd
 		state.Provisioned = intPointer(provisioned.RequestedProvisionedConcurrentExecutions)
 	} else {
 		var missing *types.ResourceNotFoundException
-		if !errors.As(provisionedErr, &missing) {
+		var noConfig *types.ProvisionedConcurrencyConfigNotFoundException
+		if !errors.As(provisionedErr, &missing) && !errors.As(provisionedErr, &noConfig) {
 			return LambdaState{}, fmt.Errorf("getting provisioned concurrency for %s:%s: %w", name, alias, provisionedErr)
 		}
 	}
@@ -206,7 +207,7 @@ func functionVersion(c *types.FunctionConfiguration) *LambdaVersionState {
 }
 
 func copyVersion(state *LambdaState, v *LambdaVersionState) {
-	state.Runtime, state.MemorySize, state.Timeout, state.Role = v.Runtime, v.MemorySize, v.Timeout, v.Role
+	state.Runtime, state.MemorySize, state.Timeout, state.Role, state.Architecture = v.Runtime, v.MemorySize, v.Timeout, v.Role, v.Architecture
 	state.Environment, state.Layers, state.VPC = v.Environment, v.Layers, v.VPC
 }
 

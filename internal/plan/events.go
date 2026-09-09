@@ -23,6 +23,9 @@ func CompareEventMappings(function config.ResolvedFunction, observed []EventMapp
 	desired := []EventMapping{}
 	for _, raw := range function.Events {
 		for kind, value := range raw {
+			if kind == "http" || kind == "httpApi" {
+				continue
+			}
 			if kind != "sqs" && kind != "kinesis" {
 				id := ResourceIdentity{Type: "Lambda", Name: function.AWSName}
 				return nil, []Warning{{Resource: &id, Code: "event-unverified", Message: fmt.Sprintf("event type %q is not supported by the current reader", kind)}}
