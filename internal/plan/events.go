@@ -24,7 +24,7 @@ func CompareEventMappings(function config.ResolvedFunction, observed []EventMapp
 	desired := []EventMapping{}
 	for _, raw := range function.Events {
 		for kind, value := range raw {
-			if kind == "http" || kind == "httpApi" {
+			if kind == "http" || kind == "httpApi" || kind == "eventBridge" || kind == "schedule" {
 				continue
 			}
 			if kind != "sqs" && kind != "kinesis" {

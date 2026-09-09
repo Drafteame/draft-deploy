@@ -120,6 +120,9 @@ func redactedEnvironment(observed, desired map[string]string, observedSide bool)
 		_, inDesired := desired[key]
 		switch {
 		case inObserved && inDesired:
+			if observed[key] == desired[key] {
+				continue
+			}
 			result[key] = "<modified>"
 		case observedSide && inObserved:
 			result[key] = "<removed>"
