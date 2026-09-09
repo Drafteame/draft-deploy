@@ -66,7 +66,26 @@ func (c *AWSClient) GetAPISettings(ctx context.Context, apiID string) (map[strin
 		return nil, nil
 	}
 	cors := out.CorsConfiguration
-	return map[string]any{"allowCredentials": awssdk.ToBool(cors.AllowCredentials), "allowHeaders": cors.AllowHeaders, "allowMethods": cors.AllowMethods, "allowOrigins": cors.AllowOrigins, "exposeHeaders": cors.ExposeHeaders, "maxAge": int(awssdk.ToInt32(cors.MaxAge))}, nil
+	result := map[string]any{}
+	if cors.AllowCredentials != nil && awssdk.ToBool(cors.AllowCredentials) {
+		result["allowCredentials"] = true
+	}
+	if len(cors.AllowHeaders) > 0 {
+		result["allowHeaders"] = cors.AllowHeaders
+	}
+	if len(cors.AllowMethods) > 0 {
+		result["allowMethods"] = cors.AllowMethods
+	}
+	if len(cors.AllowOrigins) > 0 {
+		result["allowOrigins"] = cors.AllowOrigins
+	}
+	if len(cors.ExposeHeaders) > 0 {
+		result["exposeHeaders"] = cors.ExposeHeaders
+	}
+	if cors.MaxAge != nil && awssdk.ToInt32(cors.MaxAge) != 0 {
+		result["maxAge"] = int(awssdk.ToInt32(cors.MaxAge))
+	}
+	return result, nil
 }
 
 func (c *AWSClient) ListRoutes(ctx context.Context, apiID, token string) (RoutePage, error) {
