@@ -80,8 +80,13 @@ func redactResult(result *Result) {
 func redactValue(value any) any {
 	if values, ok := value.(map[string]string); ok {
 		result := map[string]string{}
-		for key := range values {
-			result[key] = "<redacted>"
+		for key, value := range values {
+			switch value {
+			case "<absent>", "<added>", "<removed>", "<modified>":
+				result[key] = value
+			default:
+				result[key] = "<redacted>"
+			}
 		}
 		return result
 	}

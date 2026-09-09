@@ -56,7 +56,7 @@ func CompareLambda(desired config.ResolvedFunction, tags map[string]string, obse
 	add("architecture", observed.Architecture, desired.Architecture)
 	add("role", observed.Role, desired.Role)
 	if !reflect.DeepEqual(observed.Environment, desired.Environment) {
-		change.Diffs = append(change.Diffs, Difference{Field: "environment", Observed: redactedEnvironment(observed.Environment, desired.Environment), Desired: redactedEnvironment(desired.Environment, observed.Environment)})
+		change.Diffs = append(change.Diffs, Difference{Field: "environment", Observed: redactedEnvironment(observed.Environment, desired.Environment, true), Desired: redactedEnvironment(observed.Environment, desired.Environment, false)})
 	}
 	add("layers", sorted(observed.Layers), sorted(desired.Layers))
 	add("vpc", normalizeVPC(observed.VPC), normalizeVPC(desired.VPC))
@@ -76,7 +76,6 @@ func CompareLambdaLatest(desired config.ResolvedFunction, observed LambdaState) 
 	if !observed.Exists || observed.Latest == nil || observed.Live == nil {
 		return Change{}, false
 	}
-	live := observed.Live
 	latest := observed.Latest
 	change := Change{Resource: ResourceIdentity{Type: "Lambda $LATEST", Name: desired.AWSName}, Action: Update}
 	add := func(field string, old, current any) {
@@ -84,25 +83,25 @@ func CompareLambdaLatest(desired config.ResolvedFunction, observed LambdaState) 
 			change.Diffs = append(change.Diffs, Difference{Field: field, Observed: old, Desired: current})
 		}
 	}
-	add("memorySize", latest.MemorySize, live.MemorySize)
-	add("timeout", latest.Timeout, live.Timeout)
-	add("runtime", latest.Runtime, live.Runtime)
-	add("architecture", latest.Architecture, live.Architecture)
-	add("role", latest.Role, live.Role)
-	if !reflect.DeepEqual(latest.Environment, live.Environment) {
-		change.Diffs = append(change.Diffs, Difference{Field: "environment", Observed: redactedEnvironment(latest.Environment, live.Environment), Desired: redactedEnvironment(live.Environment, latest.Environment)})
+	add("memorySize", latest.MemorySize, desired.MemorySize)
+	add("timeout", latest.Timeout, desired.Timeout)
+	add("runtime", latest.Runtime, desired.Runtime)
+	add("architecture", latest.Architecture, desired.Architecture)
+	add("role", latest.Role, desired.Role)
+	if !reflect.DeepEqual(latest.Environment, desired.Environment) {
+		change.Diffs = append(change.Diffs, Difference{Field: "environment", Observed: redactedEnvironment(latest.Environment, desired.Environment, true), Desired: redactedEnvironment(latest.Environment, desired.Environment, false)})
 	}
-	add("layers", sorted(latest.Layers), sorted(live.Layers))
-	add("vpc", normalizeVPC(latest.VPC), normalizeVPC(live.VPC))
+	add("layers", sorted(latest.Layers), sorted(desired.Layers))
+	add("vpc", normalizeVPC(latest.VPC), normalizeVPC(desired.VPC))
 	return change, len(change.Diffs) > 0
 }
 
-func redactedEnvironment(values, other map[string]string) map[string]string {
-	keys := make([]string, 0, len(values))
-	for key := range values {
+func redactedEnvironment(observed, desired map[string]string, observedSide bool) map[string]string {
+	keys := make([]string, 0, len(observed)+len(desired))
+	for key := range observed {
 		keys = append(keys, key)
 	}
-	for key := range other {
+	for key := range desired {
 		found := false
 		for _, existing := range keys {
 			if existing == key {
@@ -117,7 +116,18 @@ func redactedEnvironment(values, other map[string]string) map[string]string {
 	sort.Strings(keys)
 	result := make(map[string]string, len(keys))
 	for _, key := range keys {
-		result[key] = "<redacted>"
+		_, inObserved := observed[key]
+		_, inDesired := desired[key]
+		switch {
+		case inObserved && inDesired:
+			result[key] = "<modified>"
+		case observedSide && inObserved:
+			result[key] = "<removed>"
+		case !observedSide && inDesired:
+			result[key] = "<added>"
+		default:
+			result[key] = "<absent>"
+		}
 	}
 	return result
 }
