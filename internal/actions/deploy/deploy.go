@@ -32,7 +32,6 @@ type Options struct {
 	Function               string
 	Stage                  string
 	Profile                string
-	OtelConfigDir          string
 	DryRun                 bool
 	Parallel               int
 	KeepVersions           int
@@ -119,15 +118,6 @@ func Exec(ctx context.Context, opts Options) error {
 	}
 
 	d := deployer.New(cfg)
-
-	if opts.OtelConfigDir != "" && len(svcCfg.Layers) > 0 {
-		layerArn, err := d.EnsureOtelConfigLayer(ctx, opts.OtelConfigDir, svcCfg.Stage, svcCfg.Architecture, opts.KeepVersions)
-		if err != nil {
-			return fmt.Errorf("ensuring OTel config layer: %w", err)
-		}
-
-		svcCfg.Layers = append(svcCfg.Layers, layerArn)
-	}
 
 	start := time.Now()
 	var results []*functionResult
