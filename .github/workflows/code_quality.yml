@@ -47,9 +47,12 @@ jobs:
       - name: Run Go quality checks
         if: steps.changed-files.outputs.any_modified == 'true'
         run: |
+          # revive is run through `go run` so it is built with the same Go
+          # toolchain that compiles this module, instead of relying on a
+          # prebuilt binary in the ci-deploy shell (which has none).
           nix develop ./_backend-ci#ci-deploy --command bash -euo pipefail -c '
             go vet ./...
-            staticcheck ./...
+            go run github.com/mgechev/revive@v1.15.0 -config revive.toml -formatter friendly ./...
           '
 
       - name: No Go changes
