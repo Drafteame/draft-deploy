@@ -45,7 +45,6 @@ func init() {
 	f.StringVar(&opts.Function, "function", "", "Deploy a single function by key (omit to deploy all)")
 	f.StringVar(&opts.Stage, "stage", "dev", "Deployment stage (feature, dev, prod)")
 	f.StringVar(&opts.Profile, "profile", "", "AWS profile (defaults to AWS_PROFILE / default credentials chain)")
-	f.StringVar(&opts.OtelConfigDir, "otel-config", "", "Path to OTel collector config directory (e.g. config/otel-layer)")
 	f.BoolVar(&opts.DryRun, "dry-run", false, "Print the resolved function config without deploying")
 	f.IntVar(&opts.Parallel, "parallel", 0, "Max parallel function deploys (default: min(numFunctions, numCPU))")
 	f.IntVar(&opts.KeepVersions, "keep-versions", 5, "Number of recent versions to keep per function (0 to disable pruning)")
