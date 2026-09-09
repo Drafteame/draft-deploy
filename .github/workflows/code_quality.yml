@@ -36,7 +36,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: Drafteame/backend-ci
-          ref: v0
+          ref: v0.17.1
           path: _backend-ci
           token: ${{ secrets.ACCESS_TOKEN }}
 
