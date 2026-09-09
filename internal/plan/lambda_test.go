@@ -52,3 +52,22 @@ func TestCompareLambdaEnvironmentIdentifiesKeysWithoutValues(t *testing.T) {
 	}
 	t.Fatal("expected environment diff")
 }
+
+func TestCompareLambdaEnvironmentOmitsEqualKeys(t *testing.T) {
+	desired := config.ResolvedFunction{AWSName: "fn", MemorySize: 1, Environment: map[string]string{"LOG_LEVEL": "info", "TOKEN": "new"}}
+	change, _ := CompareLambda(desired, nil, LambdaState{Exists: true, MemorySize: 1, Environment: map[string]string{"LOG_LEVEL": "info", "TOKEN": "old"}})
+	for _, diff := range change.Diffs {
+		if diff.Field != "environment" {
+			continue
+		}
+		observed := diff.Observed.(map[string]string)
+		if _, ok := observed["LOG_LEVEL"]; ok {
+			t.Fatalf("unchanged environment key included: %v", observed)
+		}
+		if observed["TOKEN"] != "<modified>" {
+			t.Fatalf("changed environment key missing: %v", observed)
+		}
+		return
+	}
+	t.Fatal("expected environment diff")
+}
