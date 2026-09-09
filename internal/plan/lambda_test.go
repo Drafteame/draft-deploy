@@ -14,8 +14,41 @@ func TestCompareLambdaOnlyReportsMeaningfulConfiguration(t *testing.T) {
 		t.Fatalf("warnings=%v diffs=%v, want only memory and environment", warnings, change.Diffs)
 	}
 	for _, diff := range change.Diffs {
-		if diff.Field == "environment" && diff.Observed.(map[string]string)["TOKEN"] != "<redacted>" {
-			t.Fatal("environment value was not redacted")
+		if diff.Field == "environment" && diff.Observed.(map[string]string)["TOKEN"] != "<modified>" {
+			t.Fatal("environment change was not identified safely")
 		}
 	}
+}
+
+func TestCompareLambdaLatestUsesPKLAsDesiredState(t *testing.T) {
+	desired := config.ResolvedFunction{AWSName: "fn", Alias: "live", MemorySize: 1024, Timeout: 30, Runtime: "provided.al2023", Architecture: "arm64", Role: "role"}
+	change, differs := CompareLambdaLatest(desired, LambdaState{
+		Exists: true,
+		Latest: &LambdaVersionState{MemorySize: 1024, Timeout: 30, Runtime: desired.Runtime, Architecture: "arm64", Role: "role"},
+		Live:   &LambdaVersionState{MemorySize: 512},
+	})
+	if differs {
+		for _, diff := range change.Diffs {
+			if diff.Field == "memorySize" {
+				t.Fatalf("$LATEST incorrectly compared with live: %v", change.Diffs)
+			}
+		}
+	}
+}
+
+func TestCompareLambdaEnvironmentIdentifiesKeysWithoutValues(t *testing.T) {
+	desired := config.ResolvedFunction{AWSName: "fn", MemorySize: 1}
+	change, _ := CompareLambda(desired, nil, LambdaState{Exists: true, MemorySize: 1, Environment: map[string]string{"REMOVED": "secret"}})
+	for _, diff := range change.Diffs {
+		if diff.Field != "environment" {
+			continue
+		}
+		observed := diff.Observed.(map[string]string)
+		desiredSide := diff.Desired.(map[string]string)
+		if observed["REMOVED"] != "<removed>" || desiredSide["REMOVED"] != "<absent>" {
+			t.Fatalf("environment keys not identified: observed=%v desired=%v", observed, desiredSide)
+		}
+		return
+	}
+	t.Fatal("expected environment diff")
 }

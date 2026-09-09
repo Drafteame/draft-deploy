@@ -17,3 +17,14 @@ func TestCompareEventMappings(t *testing.T) {
 		t.Fatalf("diff=%v", changes[0].Diffs)
 	}
 }
+
+func TestCompareEventMappingsContinuesAfterUnsupportedEvent(t *testing.T) {
+	desired := config.ResolvedFunction{AWSName: "fn", Events: []map[string]any{
+		{"eventBridge": map[string]any{}},
+		{"sqs": map[string]any{"arn": "queue", "batchSize": 20}},
+	}}
+	changes, warnings := CompareEventMappings(desired, []EventMapping{{SourceARN: "queue", BatchSize: 10}})
+	if len(changes) != 1 || changes[0].Action != Update || len(warnings) != 1 {
+		t.Fatalf("changes=%v warnings=%v, want mapping diff and unsupported warning", changes, warnings)
+	}
+}

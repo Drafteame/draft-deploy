@@ -20,6 +20,7 @@ type EventMapping struct {
 // CompareEventMappings compares only SQS/Kinesis mappings, whose ownership is
 // proven by reading mappings qualified to this function alias.
 func CompareEventMappings(function config.ResolvedFunction, observed []EventMapping) ([]Change, []Warning) {
+	warnings := []Warning{}
 	desired := []EventMapping{}
 	for _, raw := range function.Events {
 		for kind, value := range raw {
@@ -28,7 +29,8 @@ func CompareEventMappings(function config.ResolvedFunction, observed []EventMapp
 			}
 			if kind != "sqs" && kind != "kinesis" {
 				id := ResourceIdentity{Type: "Lambda", Name: function.AWSName}
-				return nil, []Warning{{Resource: &id, Code: "event-unverified", Message: fmt.Sprintf("event type %q is not supported by the current reader", kind)}}
+				warnings = append(warnings, Warning{Resource: &id, Code: "event-unverified", Message: fmt.Sprintf("event type %q is not supported by the current reader", kind)})
+				continue
 			}
 			data, err := json.Marshal(value)
 			if err != nil {
@@ -84,7 +86,7 @@ func CompareEventMappings(function config.ResolvedFunction, observed []EventMapp
 		changes = append(changes, Change{Resource: ResourceIdentity{Type: "Lambda event source mapping", Name: function.AWSName + " <- " + arn}, Action: Delete})
 	}
 	sort.Slice(changes, func(i, j int) bool { return resourceKey(changes[i].Resource) < resourceKey(changes[j].Resource) })
-	return changes, nil
+	return changes, warnings
 }
 
 func eventDiff(got, want EventMapping) []Difference {

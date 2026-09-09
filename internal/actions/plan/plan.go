@@ -54,12 +54,9 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 	if svc.Deploy != nil && svc.Deploy.Skip[svc.Stage] {
 		return ExitError{1, fmt.Errorf("plan cannot be skipped for stage %s: configuration requests deploy skip", svc.Stage)}
 	}
-	var httpDesired httpapi.Desired
-	if svc.HTTPAPI != nil {
-		httpDesired, err = httpapi.Compile(svc)
-		if err != nil {
-			return ExitError{1, fmt.Errorf("compiling HTTP API: %w", err)}
-		}
+	httpDesired, err := httpapi.Compile(svc)
+	if err != nil {
+		return ExitError{1, fmt.Errorf("compiling HTTP API: %w", err)}
 	}
 	svc.Environment, err = aws.ResolveSSMRefs(ctx, cfg, svc.Environment)
 	if err != nil {
@@ -143,6 +140,7 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 				result.Errors = append(result.Errors, coreplan.ReadError{Resource: &coreplan.ResourceIdentity{Type: "HTTP API", Name: httpDesired.Name}, Operation: "API Gateway", Err: observeErr})
 			}
 		} else {
+			httpDesired.APIID = observed.APIID
 			changes, warnings := coreplan.CompareHTTP(httpDesired, observed)
 			result.Changes = append(result.Changes, changes...)
 			result.Warnings = append(result.Warnings, warnings...)
