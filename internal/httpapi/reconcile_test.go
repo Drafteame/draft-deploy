@@ -97,6 +97,14 @@ func TestReconcileRunsContractOrder(t *testing.T) {
 	}
 }
 
+func TestPreflightRejectsUnownedNamedAPI(t *testing.T) {
+	fake := &reconcileFake{stage: Observed{APIID: "api-1", Name: "dev-orders"}}
+	_, err := Preflight(context.Background(), fake, Desired{Name: "dev-orders"})
+	if err == nil || !strings.Contains(err.Error(), "not managed") {
+		t.Fatalf("err=%v, want ownership conflict", err)
+	}
+}
+
 func TestReconcileReportsPartialFailureAfterLambdaCompletion(t *testing.T) {
 	fake := &reconcileFake{stage: Observed{APIID: "api-1", Name: "test", Stage: "$default", ActiveDeployment: "dep-old"}}
 	result, err := Reconcile(context.Background(), fake, fake, Desired{APIID: "api-1", Name: "test"}, "rev-1", func(context.Context, Desired) error {

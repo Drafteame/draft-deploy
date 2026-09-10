@@ -110,6 +110,13 @@ func Exec(ctx context.Context, opts Options) error {
 	if opts.Function != "" && len(httpDesired.Routes) > 0 {
 		return fmt.Errorf("--function cannot be combined with HTTP API routes; deploy the service to reconcile the complete API")
 	}
+	if httpDesired.Name != "" {
+		client := httpapi.NewAWSClient(cfg, accountID)
+		httpDesired, err = httpapi.Preflight(ctx, client, httpDesired)
+		if err != nil {
+			return fmt.Errorf("preflighting HTTP API: %w", err)
+		}
+	}
 	if svcCfg.Resources != nil && svcCfg.Resources.Role != nil {
 		role := svcCfg.Resources.Role
 		result, err := resources.EnsureRole(ctx, resources.NewAWSIAM(cfg), svcCfg.Name, svcCfg.Stage, role.Resource, role.TrustServices, selectedPolicies(svcCfg))

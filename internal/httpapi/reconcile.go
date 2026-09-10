@@ -26,6 +26,63 @@ func ReconcileWithLogger(ctx context.Context, apiClient APIGatewayV2, permission
 	return reconcile(ctx, apiClient, permissions, desired, revision, completeLambdas, logf)
 }
 
+// Preflight performs the read-only API checks that must precede resource
+// writes. Missing owned APIs are allowed; Reconcile creates them later.
+func Preflight(ctx context.Context, client APIGatewayV2, desired Desired) (Desired, error) {
+	if desired.APIID == "" {
+		var matches []API
+		for token := ""; ; {
+			page, err := client.ListAPIs(ctx, token)
+			if err != nil {
+				return desired, err
+			}
+			for _, item := range page.Items {
+				if item.Name == desired.Name {
+					matches = append(matches, item)
+				}
+			}
+			if page.Next == "" {
+				break
+			}
+			token = page.Next
+		}
+		if len(matches) > 1 {
+			return desired, fmt.Errorf("ambiguous HTTP API %q: candidates=%v", desired.Name, matches)
+		}
+		if len(matches) == 1 {
+			if matches[0].ManagedBy != config.ManagedBy {
+				return desired, fmt.Errorf("HTTP API %q exists but is not managed by %s", desired.Name, config.ManagedBy)
+			}
+			desired.APIID = matches[0].ID
+		}
+	}
+	if desired.Mapping != nil && desired.APIID != "" {
+		reader, ok := client.(APIMappingReader)
+		if !ok {
+			return desired, fmt.Errorf("mapping reader is unavailable")
+		}
+		if err := reader.GetDomain(ctx, desired.Mapping.DomainName); err != nil {
+			return desired, err
+		}
+		for token := ""; ; {
+			page, err := reader.ListAPIMappings(ctx, desired.Mapping.DomainName, token)
+			if err != nil {
+				return desired, err
+			}
+			for _, mapping := range page.Items {
+				if mapping.Key == desired.Mapping.Key && CompareMapping(*desired.Mapping, &mapping) == MappingConflict {
+					return desired, fmt.Errorf("mapping key %q already points to api=%q stage=%q", mapping.Key, mapping.APIID, mapping.Stage)
+				}
+			}
+			if page.Next == "" {
+				break
+			}
+			token = page.Next
+		}
+	}
+	return desired, nil
+}
+
 func reconcile(ctx context.Context, apiClient APIGatewayV2, permissions LambdaPermissions, desired Desired, revision string, completeLambdas LambdaCompletion, logf LogFunc) (ReconcileResult, error) {
 	result := ReconcileResult{}
 	logfCall(logf, "HTTP API reconciliation starting api=%q name=%q stage=%q routes=%d", desired.APIID, desired.Name, desired.Stage, len(desired.Routes))
