@@ -51,9 +51,6 @@ func (s *ServiceConfig) Validate() error {
 				return fmt.Errorf("queue %q references missing deadLetterQueue %q", name, queue.DeadLetterQueue)
 			}
 		}
-		if queue.MessageRetention < 0 || queue.MaxReceiveCount < 0 {
-			return fmt.Errorf("queue %q has a negative retention or receive count", name)
-		}
 	}
 	if s.Resources.HTTPAPI != nil {
 		if err := validateResource("httpApi", *s.Resources.HTTPAPI); err != nil {

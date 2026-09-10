@@ -59,13 +59,8 @@ type PolicyConfig struct {
 }
 
 type QueueConfig struct {
-	Resource           ResourceSpec `json:"resource"`
-	DeadLetterQueue    string       `json:"deadLetterQueue,omitempty"`
-	VisibilityTimeout  int          `json:"visibilityTimeout,omitempty"`
-	MessageRetention   int          `json:"messageRetention,omitempty"`
-	MaximumMessageSize int          `json:"maximumMessageSize,omitempty"`
-	ReceiveWaitTime    int          `json:"receiveWaitTime,omitempty"`
-	MaxReceiveCount    int          `json:"maxReceiveCount,omitempty"`
+	Resource        ResourceSpec `json:"resource"`
+	DeadLetterQueue string       `json:"deadLetterQueue,omitempty"`
 }
 
 // HTTPAPIConfig holds service-level API Gateway settings. Routes themselves
