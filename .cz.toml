@@ -1,0 +1,69 @@
+# commitizen config. Conventional commits drive the version; the release
+# workflow runs `cz bump --changelog` on every push to main.
+#
+#   version_provider = "scm" -> the current version is the latest `v*` tag,
+#                               so nothing here needs editing on release.
+#   tag_format = "v$version" -> next tag written as `vX.Y.Z`; the same
+#                               version is mirrored into flake.nix by
+#                               update-nix-hashes.sh.
+#
+# Same rules as pkl-projects, minus the mandatory package scope (single
+# package repo): a scope is allowed but not required.
+[tool.commitizen]
+name = "cz_customize"
+version_provider = "scm"
+version_scheme = "semver"
+tag_format = "v$version"
+major_version_zero = true
+update_changelog_on_bump = true
+changelog_file = "CHANGELOG.md"
+
+[tool.commitizen.customize]
+# Commit-message shape accepted by `cz check`: conventional type, optional scope.
+schema_pattern = "(break|build|ci|docs|feat|fix|perf|refactor|style|test|chore|revert|bump|deps)(\\([^)]+\\))?!?:(\\s.*)"
+
+# Every bumpable type; the MAJOR/MINOR/PATCH mapping lives in bump_map below.
+bump_pattern = "^(break|build|feat|fix|refactor|style|test|revert|deps|chore)(\\([^)]+\\))?!?:"
+
+# Changelog only lists user-facing types. Noise (chore/style/test/refactor/
+# build/ci/docs) still bumps where bump_pattern says so, but never surfaces.
+changelog_pattern = "^(break|feat|fix|deps|revert)(\\([^)]+\\))?!?:"
+
+commit_parser = "^(?P<change_type>break|feat|fix|deps|revert)(?:\\((?P<scope>[^)]*)\\))?!?:\\s*(?P<message>.*)"
+change_type_order = ["Breaking Changes", "Features", "Bug Fixes", "Dependencies", "Reverts"]
+
+#   break                                        -> MAJOR
+#   build / feat / revert                        -> MINOR
+#   fix / refactor / style / test / deps / chore -> PATCH
+[tool.commitizen.customize.bump_map]
+break = "MAJOR"
+build = "MINOR"
+feat = "MINOR"
+revert = "MINOR"
+fix = "PATCH"
+refactor = "PATCH"
+style = "PATCH"
+test = "PATCH"
+deps = "PATCH"
+chore = "PATCH"
+
+# With major_version_zero = true commitizen grades commits with THIS map while
+# the version is 0.x: same as above, with MAJOR capped to MINOR.
+[tool.commitizen.customize.bump_map_major_version_zero]
+break = "MINOR"
+build = "MINOR"
+feat = "MINOR"
+revert = "MINOR"
+fix = "PATCH"
+refactor = "PATCH"
+style = "PATCH"
+test = "PATCH"
+deps = "PATCH"
+chore = "PATCH"
+
+[tool.commitizen.customize.change_type_map]
+break = "Breaking Changes"
+feat = "Features"
+fix = "Bug Fixes"
+deps = "Dependencies"
+revert = "Reverts"

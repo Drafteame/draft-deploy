@@ -1,0 +1,111 @@
+name: Release
+
+# On every push to main: compute the next version from conventional commits,
+# refresh flake.nix (version + vendorHash) so the tagged commit is buildable
+# by Nix consumers (backend-ci, api devenv), bump + changelog + tag with
+# commitizen, then publish binaries with GoReleaser.
+#
+# Pushes with no bumpable commit (docs, ci, ...) end early instead of failing.
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  bump_version:
+    name: Bump version
+    # The bump commit itself is pushed by this workflow; never release on it.
+    if: "!startsWith(github.event.head_commit.message, 'bump:')"
+    runs-on: blacksmith-2vcpu-ubuntu-2204
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: main
+          token: ${{ secrets.ACCESS_TOKEN }}
+
+      - name: Checkout backend-ci
+        uses: actions/checkout@v7
+        with:
+          repository: Drafteame/backend-ci
+          ref: v0
+          path: _backend-ci
+          token: ${{ secrets.ACCESS_TOKEN }}
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Configure git user
+        run: |
+          git config --local user.name "${{ secrets.GIT_NAME || 'draftea-release-bot' }}"
+          git config --local user.email "${{ secrets.GIT_EMAIL || 'infra@draftea.com' }}"
+
+      - name: Compute next version
+        id: version
+        run: |
+          set -euo pipefail
+          # --yes answers cz's "Is this the first tag created?" prompt, which
+          # otherwise blocks on stdin (and crashes) in a non-TTY runner.
+          out="$(nix develop ./_backend-ci#ci-deploy --command cz bump --dry-run --yes --no-verify 2>&1 || true)"
+          version="$(printf '%s\n' "$out" | grep -oE 'tag to create: v[0-9]+\.[0-9]+\.[0-9]+' | sed 's/tag to create: v//' || true)"
+          if [ -z "$version" ]; then
+            echo "No bumpable commits since the last release; nothing to do."
+            printf '%s\n' "$out"
+          else
+            echo "Next version: $version"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Update flake.nix (version + vendorHash)
+        if: steps.version.outputs.version != ''
+        run: bash update-nix-hashes.sh "${{ steps.version.outputs.version }}"
+
+      - name: Commit flake.nix
+        if: steps.version.outputs.version != ''
+        run: |
+          git add flake.nix
+          git commit -m "chore(ci): update flake version and vendor hash for ${{ steps.version.outputs.version }}"
+
+      - name: Bump, changelog and tag
+        if: steps.version.outputs.version != ''
+        run: nix develop ./_backend-ci#ci-deploy --command cz bump --changelog --yes --no-verify
+
+      - name: Push
+        if: steps.version.outputs.version != ''
+        run: git push origin main --follow-tags
+
+  release:
+    name: Publish release
+    needs: bump_version
+    if: needs.bump_version.outputs.version != ''
+    runs-on: blacksmith-2vcpu-ubuntu-2204
+    steps:
+      - name: Checkout tagged main
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: main
+          token: ${{ secrets.ACCESS_TOKEN }}
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: GoReleaser
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
