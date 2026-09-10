@@ -100,12 +100,17 @@ type APIPage struct {
 }
 
 type API struct {
-	ID   string
-	Name string
+	ID        string
+	Name      string
+	ManagedBy string
 }
 
 type APICreator interface {
 	CreateAPI(context.Context, string) (API, error)
+}
+
+type APIStageEnsurer interface {
+	EnsureAPIStage(context.Context, string, string) error
 }
 
 type RoutePage struct {

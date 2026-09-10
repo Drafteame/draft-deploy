@@ -13,6 +13,7 @@ var ErrNotFound = errors.New("resource not found")
 
 type Role struct {
 	Name      string
+	ARN       string
 	ManagedBy string
 	Trust     []string
 	Policies  map[string]map[string]any
@@ -39,7 +40,7 @@ type RoleResult struct {
 // External refs are returned without an AWS read or write.
 func EnsureRole(ctx context.Context, client IAM, service, stage string, spec config.ResourceSpec, trust []string, policies map[string]config.PolicyConfig) (RoleResult, error) {
 	if spec.Ref != "" {
-		return RoleResult{Role: Role{Name: spec.Ref}}, nil
+		return RoleResult{Role: Role{Name: spec.Ref, ARN: spec.Ref}}, nil
 	}
 	name := service + "-" + stage + "-" + spec.Name
 	role, err := client.GetRole(ctx, name)

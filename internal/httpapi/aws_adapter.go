@@ -145,7 +145,7 @@ func (c *AWSClient) ListAPIs(ctx context.Context, token string) (APIPage, error)
 	}
 	page := APIPage{Next: awssdk.ToString(out.NextToken)}
 	for _, item := range out.Items {
-		page.Items = append(page.Items, API{ID: awssdk.ToString(item.ApiId), Name: awssdk.ToString(item.Name)})
+		page.Items = append(page.Items, API{ID: awssdk.ToString(item.ApiId), Name: awssdk.ToString(item.Name), ManagedBy: item.Tags["managedBy"]})
 	}
 	return page, nil
 }
@@ -158,10 +158,20 @@ func (c *AWSClient) CreateAPI(ctx context.Context, name string) (API, error) {
 	if err != nil {
 		return API{}, err
 	}
-	if _, err := c.api.CreateStage(ctx, &apigatewayv2.CreateStageInput{ApiId: out.ApiId, StageName: awssdk.String("$default"), AutoDeploy: awssdk.Bool(false)}); err != nil {
-		return API{}, fmt.Errorf("creating default stage for API %q: %w", name, err)
-	}
 	return API{ID: awssdk.ToString(out.ApiId), Name: awssdk.ToString(out.Name)}, nil
+}
+
+func (c *AWSClient) EnsureAPIStage(ctx context.Context, apiID, stage string) error {
+	_, err := c.GetStage(ctx, apiID, stage)
+	if err == nil {
+		return nil
+	}
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) || apiErr.ErrorCode() != "NotFoundException" {
+		return err
+	}
+	_, err = c.api.CreateStage(ctx, &apigatewayv2.CreateStageInput{ApiId: awssdk.String(apiID), StageName: awssdk.String(stage), AutoDeploy: awssdk.Bool(false)})
+	return err
 }
 
 func (c *AWSClient) GetStage(ctx context.Context, apiID, stage string) (Observed, error) {

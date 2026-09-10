@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"strings"
+
+	"github.com/Drafteame/draft-deploy/internal/config"
 )
 
 // LambdaCompletion finishes the aliases that the compiled HTTP definition
@@ -101,6 +103,9 @@ func reconcile(ctx context.Context, apiClient APIGatewayV2, permissions LambdaPe
 	deployment.LambdaAliasesCompleted = result.LambdaAliasesCompleted
 	deployment.MappingCompleted = result.MappingCompleted
 	deployment.PartialFailure = deployment.PartialFailure || result.PartialFailure
+	if err != nil {
+		return deployment, err
+	}
 	if desired.Mapping != nil && mappingMissing {
 		writer, ok := apiClient.(APIMappingWriter)
 		if !ok {
@@ -141,6 +146,14 @@ func ensureAPI(ctx context.Context, client APIGatewayV2, desired Desired) (strin
 		return "", fmt.Errorf("ambiguous HTTP API %q: candidates=%v", desired.Name, matches)
 	}
 	if len(matches) == 1 {
+		if matches[0].ManagedBy != config.ManagedBy {
+			return "", fmt.Errorf("HTTP API %q exists but is not managed by %s", desired.Name, config.ManagedBy)
+		}
+		if stage, ok := client.(APIStageEnsurer); ok {
+			if err := stage.EnsureAPIStage(ctx, matches[0].ID, desired.Stage); err != nil {
+				return "", err
+			}
+		}
 		return matches[0].ID, nil
 	}
 	creator, ok := client.(APICreator)
@@ -153,6 +166,11 @@ func ensureAPI(ctx context.Context, client APIGatewayV2, desired Desired) (strin
 	}
 	if api.ID == "" {
 		return "", fmt.Errorf("created HTTP API %q without an ID", desired.Name)
+	}
+	if stage, ok := client.(APIStageEnsurer); ok {
+		if err := stage.EnsureAPIStage(ctx, api.ID, desired.Stage); err != nil {
+			return "", err
+		}
 	}
 	return api.ID, nil
 }

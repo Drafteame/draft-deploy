@@ -22,6 +22,7 @@ import (
 	commande "github.com/Drafteame/draft-deploy/internal/pkg/exec"
 	"github.com/Drafteame/draft-deploy/internal/pkg/log"
 	"github.com/Drafteame/draft-deploy/internal/pkg/pkl"
+	"github.com/Drafteame/draft-deploy/internal/resources"
 )
 
 // Options holds the deploy command inputs. Exactly one of ServiceDir or
@@ -92,6 +93,17 @@ func Exec(ctx context.Context, opts Options) error {
 	if opts.DryRun {
 		return printDryRun(svcCfg, funcs)
 	}
+	if svcCfg.Resources != nil && svcCfg.Resources.Role != nil {
+		role := svcCfg.Resources.Role
+		result, err := resources.EnsureRole(ctx, resources.NewAWSIAM(cfg), svcCfg.Name, svcCfg.Stage, role.Resource, role.TrustServices, selectedPolicies(svcCfg))
+		if err != nil {
+			return fmt.Errorf("ensuring IAM role: %w", err)
+		}
+		if result.Role.ARN != "" {
+			svcCfg.Role = result.Role.ARN
+		}
+		log.Infof("IAM role %s: created=%t updated=%t", result.Role.Name, result.Created, result.Updated)
+	}
 	policy, err := buildRolloutPolicy(opts)
 	if err != nil {
 		return err
@@ -153,6 +165,17 @@ func Exec(ctx context.Context, opts Options) error {
 	}
 
 	return nil
+}
+
+func selectedPolicies(service *config.ServiceConfig) map[string]config.PolicyConfig {
+	if service.Resources == nil || service.Resources.Role == nil {
+		return nil
+	}
+	policies := make(map[string]config.PolicyConfig, len(service.Resources.Role.PolicyNames))
+	for _, name := range service.Resources.Role.PolicyNames {
+		policies[name] = service.Resources.Policies[name]
+	}
+	return policies
 }
 
 func gitRevision(ctx context.Context, serviceDir string) (string, error) {

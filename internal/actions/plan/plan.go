@@ -8,13 +8,16 @@ import (
 	"io"
 	"strings"
 
+	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 
 	deployaction "github.com/Drafteame/draft-deploy/internal/actions/deploy"
+	"github.com/Drafteame/draft-deploy/internal/config"
 	"github.com/Drafteame/draft-deploy/internal/httpapi"
 	"github.com/Drafteame/draft-deploy/internal/pkg/aws"
 	coreplan "github.com/Drafteame/draft-deploy/internal/plan"
+	"github.com/Drafteame/draft-deploy/internal/resources"
 )
 
 type Options struct {
@@ -75,7 +78,11 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 		svc.Functions[key] = fn
 	}
 	result := coreplan.Result{Schema: coreplan.SchemaVersion, Header: coreplan.Header{Service: svc.Name, Stage: svc.Stage, Account: account, Region: cfg.Region}}
-	resourceChanges, resourceWarnings, resourceErr := coreplan.ResourceChanges(svc, nil)
+	observedResources, resourceReadErr := observeResources(ctx, svc, cfg, account)
+	if resourceReadErr != nil {
+		return ExitError{1, resourceReadErr}
+	}
+	resourceChanges, resourceWarnings, resourceErr := coreplan.ResourceChanges(svc, observedResources)
 	if resourceErr != nil {
 		return ExitError{1, resourceErr}
 	}
@@ -210,4 +217,48 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 		return ExitError{2, errors.New("differences detected")}
 	}
 	return nil
+}
+
+func observeResources(ctx context.Context, service *config.ServiceConfig, cfg awssdk.Config, account string) (map[string]coreplan.ResourceObservation, error) {
+	observed := map[string]coreplan.ResourceObservation{}
+	if service.Resources == nil {
+		return observed, nil
+	}
+	if role := service.Resources.Role; role != nil && role.Resource.Ref == "" {
+		name := service.ResourceName(role.Resource.Name)
+		value, err := resources.NewAWSIAM(cfg).GetRole(ctx, name)
+		if err != nil && !errors.Is(err, resources.ErrNotFound) {
+			return nil, fmt.Errorf("reading IAM role %q: %w", name, err)
+		}
+		if err == nil {
+			observed[name] = coreplan.ResourceObservation{Exists: true, ManagedBy: value.ManagedBy, Name: value.Name}
+		}
+	}
+	if api := service.Resources.HTTPAPI; api != nil && api.Ref == "" {
+		client := httpapi.NewAWSClient(cfg, account)
+		name := service.ResourceName(api.Name)
+		var matches []httpapi.API
+		for token := ""; ; {
+			page, err := client.ListAPIs(ctx, token)
+			if err != nil {
+				return nil, fmt.Errorf("reading HTTP APIs: %w", err)
+			}
+			for _, item := range page.Items {
+				if item.Name == name {
+					matches = append(matches, item)
+				}
+			}
+			if page.Next == "" {
+				break
+			}
+			token = page.Next
+		}
+		if len(matches) > 1 {
+			return nil, fmt.Errorf("HTTP API %q is ambiguous: found %d candidates", name, len(matches))
+		}
+		if len(matches) == 1 {
+			observed[name] = coreplan.ResourceObservation{Exists: true, ManagedBy: matches[0].ManagedBy, Name: matches[0].Name}
+		}
+	}
+	return observed, nil
 }
