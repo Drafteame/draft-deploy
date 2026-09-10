@@ -1,0 +1,21 @@
+module examples.sqs_consumer
+
+name = "orders-consumer"
+stage = "dev"
+region = "us-east-2"
+
+resources {
+  role {
+    resource { managedBy = "draft-deploy"; name = "execution" }
+    trustServices { "lambda.amazonaws.com" }
+  }
+  queues {
+    ["events-dlq"] { resource { managedBy = "draft-deploy"; name = "events-dlq" } }
+    ["events"] {
+      resource { managedBy = "draft-deploy"; name = "events" }
+      deadLetterQueue = "events-dlq"
+      messageRetention = 345600
+      maxReceiveCount = 5
+    }
+  }
+}

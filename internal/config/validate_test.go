@@ -1,0 +1,44 @@
+package config
+
+import "testing"
+
+func TestValidateResourceOwnershipAndStableNames(t *testing.T) {
+	s := &ServiceConfig{Name: "orders", Stage: "dev", Resources: &ResourcesConfig{
+		Role: &RoleConfig{Resource: ResourceSpec{ManagedBy: ManagedBy, Name: "execution"}},
+		Queues: map[string]QueueConfig{
+			"events-dlq": {Resource: ResourceSpec{ManagedBy: ManagedBy, Name: "events-dlq"}},
+			"events":     {Resource: ResourceSpec{ManagedBy: ManagedBy, Name: "events"}, DeadLetterQueue: "events-dlq"},
+		},
+		HTTPAPI: &ResourceSpec{ManagedBy: ManagedBy, Name: "http"},
+	}}
+	if err := s.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.ResourceName("events"); got != "orders-dev-events" {
+		t.Fatalf("stable resource name = %q", got)
+	}
+}
+
+func TestValidateRejectsAmbiguousOrDangerousDeclarations(t *testing.T) {
+	for name, resource := range map[string]ResourceSpec{
+		"both ownership modes": {ManagedBy: ManagedBy, Name: "x", Ref: "arn:x"},
+		"unknown owner":        {ManagedBy: "terraform", Name: "x"},
+		"replacement":          {ManagedBy: ManagedBy, Name: "x", ReplaceOnChange: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := &ServiceConfig{Name: "orders", Stage: "dev", Resources: &ResourcesConfig{HTTPAPI: &resource}}
+			if err := s.Validate(); err == nil {
+				t.Fatal("expected validation error")
+			}
+		})
+	}
+}
+
+func TestValidateRejectsMissingDLQ(t *testing.T) {
+	s := &ServiceConfig{Name: "orders", Stage: "dev", Resources: &ResourcesConfig{Queues: map[string]QueueConfig{
+		"events": {Resource: ResourceSpec{ManagedBy: ManagedBy, Name: "events"}, DeadLetterQueue: "missing"},
+	}}}
+	if err := s.Validate(); err == nil {
+		t.Fatal("expected missing DLQ error")
+	}
+}

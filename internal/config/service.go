@@ -27,6 +27,45 @@ type ServiceConfig struct {
 	Alias         string                    `json:"alias"`
 	HTTPAPI       *HTTPAPIConfig            `json:"httpApi"`
 	Functions     map[string]FunctionConfig `json:"functions"`
+	Resources     *ResourcesConfig          `json:"resources,omitempty"`
+}
+
+const ManagedBy = "draft-deploy"
+
+// ResourceSpec makes ownership explicit. A matching name is never enough to
+// make draft-deploy adopt an existing resource.
+type ResourceSpec struct {
+	ManagedBy       string `json:"managedBy,omitempty"`
+	Name            string `json:"name,omitempty"`
+	Ref             string `json:"ref,omitempty"`
+	ReplaceOnChange bool   `json:"replaceOnChange,omitempty"`
+}
+
+type ResourcesConfig struct {
+	Role     *RoleConfig             `json:"role,omitempty"`
+	Policies map[string]PolicyConfig `json:"policies,omitempty"`
+	Queues   map[string]QueueConfig  `json:"queues,omitempty"`
+	HTTPAPI  *ResourceSpec           `json:"httpApi,omitempty"`
+}
+
+type RoleConfig struct {
+	Resource      ResourceSpec `json:"resource"`
+	TrustServices []string     `json:"trustServices,omitempty"`
+	PolicyNames   []string     `json:"policyNames,omitempty"`
+}
+
+type PolicyConfig struct {
+	Document map[string]any `json:"document"`
+}
+
+type QueueConfig struct {
+	Resource           ResourceSpec `json:"resource"`
+	DeadLetterQueue    string       `json:"deadLetterQueue,omitempty"`
+	VisibilityTimeout  int          `json:"visibilityTimeout,omitempty"`
+	MessageRetention   int          `json:"messageRetention,omitempty"`
+	MaximumMessageSize int          `json:"maximumMessageSize,omitempty"`
+	ReceiveWaitTime    int          `json:"receiveWaitTime,omitempty"`
+	MaxReceiveCount    int          `json:"maxReceiveCount,omitempty"`
 }
 
 // HTTPAPIConfig holds service-level API Gateway settings. Routes themselves
@@ -92,6 +131,9 @@ func Parse(data []byte) (*ServiceConfig, error) {
 	var cfg ServiceConfig
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parsing service config: %w", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("validating service config: %w", err)
 	}
 
 	return &cfg, nil

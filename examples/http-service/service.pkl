@@ -1,0 +1,28 @@
+module examples.http_service
+
+name = "orders"
+stage = "dev"
+region = "us-east-2"
+
+resources {
+  httpApi {
+    managedBy = "draft-deploy"
+    name = "http"
+  }
+  role {
+    resource {
+      managedBy = "draft-deploy"
+      name = "execution"
+    }
+    trustServices { "lambda.amazonaws.com" }
+    policyNames { "runtime" }
+  }
+  policies {
+    ["runtime"] {
+      document = new {
+        ["Version"] = "2012-10-17"
+        ["Statement"] = new Listing { new { ["Effect"] = "Allow" } }
+      }
+    }
+  }
+}
