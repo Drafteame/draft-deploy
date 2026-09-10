@@ -21,11 +21,12 @@ variable differences contain names and `<redacted>` values only. Warnings and
 unsupported verifications remain visible even when there are no differences.
 
 The current MVP covers Lambda configuration, SQS/Kinesis event source mappings,
-EventBridge resources, semantic HTTP routes/stage auto-deploy, and HTTP
-Lambda permissions by semantic equivalence (not statement ID).
+EventBridge resources, semantic HTTP routes/stage auto-deploy, HTTP Lambda
+permissions by semantic equivalence (not statement ID), and read/plan support
+for mappings on existing API Gateway custom domains.
 Async destinations,
 stage metrics, CORS reads, generated OTel layer equivalence, and functional
 equivalence of an active API Gateway deployment are explicitly reported as
 unsupported or unverified. Route health, code changes, Lambda version pruning,
-historical deployments, domains, and ownership-based deletion are outside
-scope.
+historical deployments, custom-domain/certificate/DNS management, and
+ownership-based deletion are outside scope.
