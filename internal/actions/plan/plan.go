@@ -158,6 +158,9 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 			}
 		} else {
 			httpDesired.APIID = observed.APIID
+			if httpDesired.Mapping != nil {
+				httpDesired.Mapping.APIID = observed.APIID
+			}
 			changes, warnings := coreplan.CompareHTTP(httpDesired, observed)
 			result.Changes = append(result.Changes, changes...)
 			result.Warnings = append(result.Warnings, warnings...)

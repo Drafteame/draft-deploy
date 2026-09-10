@@ -56,7 +56,10 @@ func Preflight(ctx context.Context, client APIGatewayV2, desired Desired) (Desir
 			desired.APIID = matches[0].ID
 		}
 	}
-	if desired.Mapping != nil && desired.APIID != "" {
+	if desired.Mapping != nil {
+		if desired.Mapping.APIID == "" {
+			desired.Mapping.APIID = desired.APIID
+		}
 		reader, ok := client.(APIMappingReader)
 		if !ok {
 			return desired, fmt.Errorf("mapping reader is unavailable")
@@ -70,7 +73,7 @@ func Preflight(ctx context.Context, client APIGatewayV2, desired Desired) (Desir
 				return desired, err
 			}
 			for _, mapping := range page.Items {
-				if mapping.Key == desired.Mapping.Key && CompareMapping(*desired.Mapping, &mapping) == MappingConflict {
+				if mapping.Key == desired.Mapping.Key && (desired.Mapping.APIID == "" || CompareMapping(*desired.Mapping, &mapping) == MappingConflict) {
 					return desired, fmt.Errorf("mapping key %q already points to api=%q stage=%q", mapping.Key, mapping.APIID, mapping.Stage)
 				}
 			}
@@ -98,6 +101,13 @@ func reconcile(ctx context.Context, apiClient APIGatewayV2, permissions LambdaPe
 	}
 	if desired.Mapping != nil && desired.Mapping.APIID == "" {
 		desired.Mapping.APIID = desired.APIID
+	}
+	if desired.Owned {
+		if stage, ok := apiClient.(APIStageEnsurer); ok {
+			if err := stage.EnsureAPIStage(ctx, desired.APIID, desired.Stage); err != nil {
+				return result, fmt.Errorf("ensuring HTTP API stage: %w", err)
+			}
+		}
 	}
 
 	observed, err := Observe(ctx, apiClient, desired)
@@ -209,11 +219,6 @@ func ensureAPI(ctx context.Context, client APIGatewayV2, desired Desired) (strin
 		if matches[0].ManagedBy != config.ManagedBy {
 			return "", fmt.Errorf("HTTP API %q exists but is not managed by %s", desired.Name, config.ManagedBy)
 		}
-		if stage, ok := client.(APIStageEnsurer); ok {
-			if err := stage.EnsureAPIStage(ctx, matches[0].ID, desired.Stage); err != nil {
-				return "", err
-			}
-		}
 		return matches[0].ID, nil
 	}
 	creator, ok := client.(APICreator)
@@ -226,11 +231,6 @@ func ensureAPI(ctx context.Context, client APIGatewayV2, desired Desired) (strin
 	}
 	if api.ID == "" {
 		return "", fmt.Errorf("created HTTP API %q without an ID", desired.Name)
-	}
-	if stage, ok := client.(APIStageEnsurer); ok {
-		if err := stage.EnsureAPIStage(ctx, api.ID, desired.Stage); err != nil {
-			return "", err
-		}
 	}
 	return api.ID, nil
 }

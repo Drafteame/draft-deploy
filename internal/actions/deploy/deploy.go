@@ -54,7 +54,13 @@ type Options struct {
 }
 
 // Exec evaluates the service PKL config and deploys its functions.
-func Exec(ctx context.Context, opts Options) error {
+func Exec(ctx context.Context, opts Options) (err error) {
+	var roleResult *resources.RoleResult
+	defer func() {
+		if roleResult != nil && err != nil {
+			log.Infof("partial deploy: IAM role %s remained created=%t updated=%t after failure", roleResult.Role.Name, roleResult.Created, roleResult.Updated)
+		}
+	}()
 	serviceDir, err := resolveService(opts.ServiceDir, opts.ServiceName)
 	if err != nil {
 		return err
@@ -120,6 +126,7 @@ func Exec(ctx context.Context, opts Options) error {
 	if svcCfg.Resources != nil && svcCfg.Resources.Role != nil {
 		role := svcCfg.Resources.Role
 		result, err := resources.EnsureRole(ctx, resources.NewAWSIAM(cfg), svcCfg.Name, svcCfg.Stage, role.Resource, role.TrustServices, selectedPolicies(svcCfg))
+		roleResult = &result
 		if err != nil {
 			return fmt.Errorf("ensuring IAM role %s (created=%t updated=%t): %w", result.Role.Name, result.Created, result.Updated, err)
 		}

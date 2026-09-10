@@ -18,6 +18,7 @@ type Desired struct {
 	Region     string
 	Name       string
 	Stage      string
+	Owned      bool
 	AutoDeploy bool
 	Metrics    bool
 	Routes     []Route
@@ -55,18 +56,20 @@ func Compile(service *config.ServiceConfig) (Desired, error) {
 	}
 	apiID := service.HTTPAPI.APIID
 	apiName := service.Stage + "-" + service.Name
+	owned := false
 	if resource := service.Resources; resource != nil && resource.HTTPAPI != nil {
 		if resource.HTTPAPI.Ref != "" {
 			apiID = resource.HTTPAPI.Ref
 		} else if resource.HTTPAPI.Name != "" {
 			apiName = service.ResourceName(resource.HTTPAPI.Name)
+			owned = true
 		}
 	}
 	apiStage := service.HTTPAPI.Stage
 	if apiStage == "" {
-		apiStage = service.Stage
+		apiStage = "$default"
 	}
-	d := Desired{APIID: apiID, AccountID: account, Region: service.Region, Name: apiName, Stage: apiStage, Metrics: service.HTTPAPI.Metrics, CORS: service.HTTPAPI.CORS}
+	d := Desired{APIID: apiID, AccountID: account, Region: service.Region, Name: apiName, Stage: apiStage, Owned: owned, Metrics: service.HTTPAPI.Metrics, CORS: service.HTTPAPI.CORS}
 	if service.HTTPAPI.DomainName != "" {
 		key := service.HTTPAPI.EffectiveMappingKey()
 		if service.HTTPAPI.MappingKey != "" && service.HTTPAPI.BasePath != "" && service.HTTPAPI.MappingKey != service.HTTPAPI.BasePath {
