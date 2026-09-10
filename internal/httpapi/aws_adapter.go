@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	awsutil "github.com/Drafteame/draft-deploy/internal/pkg/aws"
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/apigatewayv2"
 	apigatewaytypes "github.com/aws/aws-sdk-go-v2/service/apigatewayv2/types"
@@ -129,9 +130,9 @@ func mappingReadFailure(operation, resource string, err error) error {
 	var apiErr smithy.APIError
 	if errors.As(err, &apiErr) {
 		switch apiErr.ErrorCode() {
-		case "NotFoundException", "ResourceNotFoundException":
+		case string(awsutil.ErrNotFound), string(awsutil.ErrResourceNotFound):
 			kind = MappingNotFound
-		case "AccessDeniedException", "ForbiddenException":
+		case string(awsutil.ErrAccessDenied), string(awsutil.ErrForbidden):
 			kind = MappingDenied
 		}
 	}
@@ -167,7 +168,7 @@ func (c *AWSClient) EnsureAPIStage(ctx context.Context, apiID, stage string) err
 		return nil
 	}
 	var apiErr smithy.APIError
-	if !errors.As(err, &apiErr) || apiErr.ErrorCode() != "NotFoundException" {
+	if !errors.As(err, &apiErr) || apiErr.ErrorCode() != string(awsutil.ErrNotFound) {
 		return err
 	}
 	_, err = c.api.CreateStage(ctx, &apigatewayv2.CreateStageInput{ApiId: awssdk.String(apiID), StageName: awssdk.String(stage), AutoDeploy: awssdk.Bool(false)})

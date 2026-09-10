@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"testing"
+
+	"github.com/aws/smithy-go"
 )
 
 type observerFake struct {
@@ -11,6 +13,7 @@ type observerFake struct {
 	routes       []RoutePage
 	integrations map[string]ObservedIntegration
 	stage        Observed
+	stageErr     error
 	tokens       []string
 }
 
@@ -19,7 +22,7 @@ func (f *observerFake) ListAPIs(_ context.Context, token string) (APIPage, error
 	return f.apis[len(f.tokens)-1], nil
 }
 func (f *observerFake) GetStage(context.Context, string, string) (Observed, error) {
-	return f.stage, nil
+	return f.stage, f.stageErr
 }
 func (f *observerFake) ListRoutes(_ context.Context, _ string, token string) (RoutePage, error) {
 	return f.routes[len(f.tokens)-len(f.apis)], nil
@@ -53,5 +56,13 @@ func TestObserveRejectsAmbiguousAPI(t *testing.T) {
 	fake := &observerFake{apis: []APIPage{{Items: []API{{ID: "a", Name: "same"}, {ID: "b", Name: "same"}}}}}
 	if _, err := Observe(context.Background(), fake, Desired{Name: "same"}); err == nil {
 		t.Fatal("expected ambiguity error")
+	}
+}
+
+func TestObserveClassifiesMissingDefaultStage(t *testing.T) {
+	fake := &observerFake{apis: []APIPage{{Items: []API{{ID: "api-1", Name: "orders-dev-http"}}}}, stageErr: &smithy.GenericAPIError{Code: "NotFoundException", Message: "missing"}}
+	_, err := Observe(context.Background(), fake, Desired{APIID: "api-1", Name: "orders-dev-http"})
+	if err == nil || !errors.Is(err, ErrStageNotFound) {
+		t.Fatalf("err=%v, want missing-stage classification", err)
 	}
 }

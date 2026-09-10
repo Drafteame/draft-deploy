@@ -67,7 +67,10 @@ func Compile(service *config.ServiceConfig) (Desired, error) {
 	}
 	apiStage := service.HTTPAPI.Stage
 	if apiStage == "" {
-		apiStage = "$default"
+		apiStage = string(DefaultStage)
+	}
+	if apiStage != string(DefaultStage) {
+		return Desired{}, fmt.Errorf("httpApi.stage %q is unsupported; only $default is supported", apiStage)
 	}
 	d := Desired{APIID: apiID, AccountID: account, Region: service.Region, Name: apiName, Stage: apiStage, Owned: owned, Metrics: service.HTTPAPI.Metrics, CORS: service.HTTPAPI.CORS}
 	if service.HTTPAPI.DomainName != "" {
@@ -116,6 +119,10 @@ func Compile(service *config.ServiceConfig) (Desired, error) {
 	d.Hash = hex.EncodeToString(sum[:])
 	return d, nil
 }
+
+type StageName string
+
+const DefaultStage StageName = "$default"
 
 var validMethods = map[string]bool{
 	"GET": true, "POST": true, "PUT": true, "PATCH": true,

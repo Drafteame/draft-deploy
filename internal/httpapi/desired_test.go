@@ -138,6 +138,13 @@ func TestCompileUsesOwnedAPIIdentityAndAllowsMappingWithoutID(t *testing.T) {
 	}
 }
 
+func TestCompileRejectsUnsupportedHTTPStage(t *testing.T) {
+	service := &config.ServiceConfig{Name: "orders", Stage: "dev", Region: "us-east-2", Role: "arn:aws:iam::123:role/test", HTTPAPI: &config.HTTPAPIConfig{Stage: "dev"}}
+	if _, err := Compile(service); err == nil || !strings.Contains(err.Error(), "only $default") {
+		t.Fatalf("err=%v, want unsupported stage error", err)
+	}
+}
+
 func TestCompileCarriesAPIMappingAndBasePathFallback(t *testing.T) {
 	service := &config.ServiceConfig{
 		Name: "platform-test", Stage: "dev", Region: "us-east-2", Role: "arn:aws:iam::123:role/test",

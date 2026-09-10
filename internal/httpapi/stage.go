@@ -12,7 +12,7 @@ func AdoptDefaultStage(ctx context.Context, client APIGatewayV2, observed Observ
 		return Observed{}, fmt.Errorf("cannot adopt stage without API ID")
 	}
 	if observed.Stage == "" {
-		observed.Stage = "$default"
+		observed.Stage = string(DefaultStage)
 	}
 	if observed.ActiveDeployment == "" {
 		return Observed{}, fmt.Errorf("API %s stage %s has no active deployment", observed.APIID, observed.Stage)

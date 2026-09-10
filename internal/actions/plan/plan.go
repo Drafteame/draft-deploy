@@ -151,8 +151,9 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 		httpClient := httpapi.NewAWSClient(cfg, account)
 		observed, observeErr := httpapi.Observe(ctx, httpClient, httpDesired)
 		if observeErr != nil {
-			if errors.Is(observeErr, httpapi.ErrAPINotFound) {
-				result.Changes = append(result.Changes, coreplan.Change{Resource: coreplan.ResourceIdentity{Type: "HTTP API", Name: httpDesired.Name}, Action: coreplan.Create})
+			changes, handled := plannedHTTPObservation(httpDesired, observeErr)
+			if handled {
+				result.Changes = append(result.Changes, changes...)
 			} else {
 				result.Errors = append(result.Errors, coreplan.ReadError{Resource: &coreplan.ResourceIdentity{Type: "HTTP API", Name: httpDesired.Name}, Operation: "API Gateway", Err: observeErr})
 			}
@@ -223,6 +224,16 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 		return ExitError{2, errors.New("differences detected")}
 	}
 	return nil
+}
+
+func plannedHTTPObservation(desired httpapi.Desired, err error) ([]coreplan.Change, bool) {
+	if errors.Is(err, httpapi.ErrAPINotFound) {
+		return []coreplan.Change{{Resource: coreplan.ResourceIdentity{Type: "HTTP API", Name: desired.Name}, Action: coreplan.Create}}, true
+	}
+	if desired.Owned && errors.Is(err, httpapi.ErrStageNotFound) {
+		return []coreplan.Change{{Resource: coreplan.ResourceIdentity{Type: "HTTP stage", Name: desired.APIID + "/$default"}, Action: coreplan.Create}}, true
+	}
+	return nil, false
 }
 
 func resolveReadRole(service *config.ServiceConfig, account string) error {

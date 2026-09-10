@@ -5,9 +5,24 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	awsutil "github.com/Drafteame/draft-deploy/internal/pkg/aws"
+	"github.com/aws/smithy-go"
 )
 
 var ErrAPINotFound = errors.New("HTTP API not found")
+var ErrStageNotFound = errors.New("HTTP API stage not found")
+
+type StageNotFoundError struct {
+	APIID string
+	Stage string
+	Err   error
+}
+
+func (e *StageNotFoundError) Error() string {
+	return fmt.Sprintf("stage %q not found for API %s: %v", e.Stage, e.APIID, e.Err)
+}
+func (e *StageNotFoundError) Unwrap() error { return ErrStageNotFound }
 
 // Observe resolves exactly one API and loads its default stage, routes, and
 // integrations. The client owns SDK conversion and pagination primitives.
@@ -16,9 +31,13 @@ func Observe(ctx context.Context, client APIGatewayV2, desired Desired) (Observe
 	if err != nil {
 		return Observed{}, err
 	}
-	state, err := client.GetStage(ctx, api.ID, "$default")
+	state, err := client.GetStage(ctx, api.ID, string(DefaultStage))
 	if err != nil {
-		return Observed{}, fmt.Errorf("reading $default stage for API %s: %w", api.ID, err)
+		var apiErr smithy.APIError
+		if errors.As(err, &apiErr) && (apiErr.ErrorCode() == string(awsutil.ErrNotFound) || apiErr.ErrorCode() == string(awsutil.ErrResourceNotFound)) {
+			return Observed{}, &StageNotFoundError{APIID: api.ID, Stage: string(DefaultStage), Err: err}
+		}
+		return Observed{}, fmt.Errorf("reading %s stage for API %s: %w", DefaultStage, api.ID, err)
 	}
 	state.APIID, state.Name = api.ID, api.Name
 	state.OwnershipConfirmed = desired.APIID != ""
@@ -30,7 +49,7 @@ func Observe(ctx context.Context, client APIGatewayV2, desired Desired) (Observe
 		state.CORS, state.CORSObserved = cors, true
 	}
 	if state.Stage == "" {
-		state.Stage = "$default"
+		state.Stage = string(DefaultStage)
 	}
 
 	var token string
