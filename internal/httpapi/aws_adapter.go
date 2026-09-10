@@ -72,6 +72,17 @@ func (c *AWSClient) ReadDomainMappings(ctx context.Context, domain string) ([]Ob
 	return readDomainMappings(ctx, c.api, domain)
 }
 
+func (c *AWSClient) CreateAPIMapping(ctx context.Context, mapping MappingSpec) (string, error) {
+	out, err := c.api.CreateApiMapping(ctx, &apigatewayv2.CreateApiMappingInput{
+		DomainName: awssdk.String(mapping.DomainName), ApiMappingKey: awssdk.String(mapping.Key),
+		ApiId: awssdk.String(mapping.APIID), Stage: awssdk.String(mapping.Stage),
+	})
+	if err != nil {
+		return "", err
+	}
+	return awssdk.ToString(out.ApiMappingId), nil
+}
+
 func readDomainMappings(ctx context.Context, client mappingAPI, domain string) ([]ObservedMapping, error) {
 	if err := getDomain(ctx, client, domain); err != nil {
 		return nil, err

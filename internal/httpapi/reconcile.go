@@ -39,6 +39,13 @@ func reconcile(ctx context.Context, apiClient APIGatewayV2, permissions LambdaPe
 	desired.APIID = observed.APIID
 	result.APIID = observed.APIID
 	result.PreviousDeploymentID = observed.ActiveDeployment
+	mappingMissing, err := validateMapping(ctx, apiClient, desired)
+	if err != nil {
+		return result, fmt.Errorf("validating HTTP API mapping: %w", err)
+	}
+	if desired.Mapping != nil && !mappingMissing {
+		result.MappingCompleted = true
+	}
 
 	if completeLambdas != nil {
 		if err := completeLambdas(ctx, desired); err != nil {
@@ -85,9 +92,60 @@ func reconcile(ctx context.Context, apiClient APIGatewayV2, permissions LambdaPe
 	deployment, err := CreateAndPromote(ctx, apiClient, desired, observed, revision)
 	deployment.DefinitionReimported = result.DefinitionReimported
 	deployment.LambdaAliasesCompleted = result.LambdaAliasesCompleted
+	deployment.MappingCompleted = result.MappingCompleted
 	deployment.PartialFailure = deployment.PartialFailure || result.PartialFailure
+	if desired.Mapping != nil && mappingMissing {
+		writer, ok := apiClient.(APIMappingWriter)
+		if !ok {
+			deployment.PartialFailure = true
+			return deployment, fmt.Errorf("HTTP API promoted but mapping %q was not created: mapping writer is unavailable", desired.Mapping.Key)
+		}
+		mappingID, createErr := writer.CreateAPIMapping(ctx, *desired.Mapping)
+		if createErr != nil {
+			deployment.PartialFailure = true
+			return deployment, fmt.Errorf("HTTP API promoted but mapping %q was not created: %w", desired.Mapping.Key, createErr)
+		}
+		deployment.MappingCreated = true
+		deployment.MappingCompleted = true
+		logfCall(logf, "HTTP API mapping created domain=%s key=%s id=%s", desired.Mapping.DomainName, desired.Mapping.Key, mappingID)
+	}
 	logfCall(logf, "HTTP API reconciliation complete api=%s previous=%s new=%s promoted=%t partial=%t", deployment.APIID, deployment.PreviousDeploymentID, deployment.NewDeploymentID, deployment.StagePromoted, deployment.PartialFailure)
 	return deployment, err
+}
+
+func validateMapping(ctx context.Context, apiClient APIGatewayV2, desired Desired) (bool, error) {
+	if desired.Mapping == nil {
+		return false, nil
+	}
+	reader, ok := apiClient.(APIMappingReader)
+	if !ok {
+		return false, fmt.Errorf("mapping reader is unavailable")
+	}
+	if _, err := apiClient.GetStage(ctx, desired.APIID, desired.Mapping.Stage); err != nil {
+		return false, fmt.Errorf("stage %q: %w", desired.Mapping.Stage, err)
+	}
+	if err := reader.GetDomain(ctx, desired.Mapping.DomainName); err != nil {
+		return false, fmt.Errorf("domain %q: %w", desired.Mapping.DomainName, err)
+	}
+	for token := ""; ; {
+		page, err := reader.ListAPIMappings(ctx, desired.Mapping.DomainName, token)
+		if err != nil {
+			return false, fmt.Errorf("domain %q mappings: %w", desired.Mapping.DomainName, err)
+		}
+		for _, mapping := range page.Items {
+			if mapping.Key != desired.Mapping.Key {
+				continue
+			}
+			if CompareMapping(*desired.Mapping, &mapping) == MappingConflict {
+				return false, fmt.Errorf("mapping key %q already points to api=%q stage=%q", mapping.Key, mapping.APIID, mapping.Stage)
+			}
+			return false, nil
+		}
+		if page.Next == "" {
+			return true, nil
+		}
+		token = page.Next
+	}
 }
 
 func logfCall(logf LogFunc, format string, args ...any) {
