@@ -12,6 +12,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/aws/smithy-go"
+
+	awsutil "github.com/Drafteame/draft-deploy/internal/pkg/aws"
 )
 
 // AWSIAM is the production adapter for the small IAM contract used by the
@@ -115,7 +117,7 @@ func (c *AWSIAM) WaitRole(ctx context.Context, name string) error {
 
 func isIAMNotFound(err error) bool {
 	var apiErr smithy.APIError
-	return errors.As(err, &apiErr) && apiErr.ErrorCode() == "NoSuchEntity"
+	return errors.As(err, &apiErr) && apiErr.ErrorCode() == string(awsutil.ErrNoSuchEntity)
 }
 func tag(tags []iamtypes.Tag, key string) string {
 	for _, item := range tags {
