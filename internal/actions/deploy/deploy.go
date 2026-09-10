@@ -105,6 +105,19 @@ func Exec(ctx context.Context, opts Options) (err error) {
 			return err
 		}
 	}
+	for _, key := range funcs {
+		desired, resolveErr := svcCfg.ResolveFunction(key)
+		if resolveErr != nil {
+			return resolveErr
+		}
+		observed, observeErr := deployer.New(cfg).ObserveRole(ctx, desired.AWSName, desired.Alias)
+		if observeErr != nil {
+			return fmt.Errorf("checking execution role compatibility: %w", observeErr)
+		}
+		if compatibilityErr := deployer.CheckRoleCompatibility(desired, observed); compatibilityErr != nil {
+			return compatibilityErr
+		}
+	}
 	policy, err := buildRolloutPolicy(opts)
 	if err != nil {
 		return err

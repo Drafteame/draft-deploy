@@ -14,6 +14,7 @@ import (
 
 	deployaction "github.com/Drafteame/draft-deploy/internal/actions/deploy"
 	"github.com/Drafteame/draft-deploy/internal/config"
+	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/httpapi"
 	"github.com/Drafteame/draft-deploy/internal/pkg/aws"
 	coreplan "github.com/Drafteame/draft-deploy/internal/plan"
@@ -105,6 +106,23 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 		if readErr != nil {
 			result.Errors = append(result.Errors, coreplan.ReadError{Resource: &coreplan.ResourceIdentity{Type: "Lambda", Name: desired.AWSName}, Operation: "Lambda", Err: readErr})
 			continue
+		}
+		if observed.Exists {
+			roleObservation := deployer.RoleObservation{
+				FunctionName: desired.AWSName,
+				Alias:        desired.Alias,
+				LiveVersion:  observed.LiveVersion,
+				SplitAlias:   observed.SplitAlias,
+				Exists:       observed.Exists,
+				AliasExists:  observed.LiveVersion != "",
+			}
+			if observed.Live != nil {
+				roleObservation.CurrentRole = observed.Live.Role
+			}
+			if compatibilityErr := deployer.CheckRoleCompatibility(desired, roleObservation); compatibilityErr != nil {
+				result.Errors = append(result.Errors, coreplan.ReadError{Resource: &coreplan.ResourceIdentity{Type: "Lambda", Name: desired.AWSName}, Operation: "execution role compatibility", Err: compatibilityErr})
+				continue
+			}
 		}
 		change, warnings := coreplan.CompareLambda(desired, svc.Tags, observed)
 		if len(change.Diffs) > 0 || change.Action == coreplan.Create {
