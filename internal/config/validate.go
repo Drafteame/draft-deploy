@@ -40,6 +40,9 @@ func (s *ServiceConfig) Validate() error {
 		}
 	}
 	for name, queue := range s.Resources.Queues {
+		if queue.Resource.Ref == "" {
+			return fmt.Errorf("queue %q must be an external Terraform reference", name)
+		}
 		if err := validateResource("queue "+name, queue.Resource); err != nil {
 			return err
 		}
@@ -87,4 +90,17 @@ func validateResource(kind string, r ResourceSpec) error {
 
 func (s *ServiceConfig) ResourceName(name string) string {
 	return fmt.Sprintf("%s-%s-%s", s.Name, s.Stage, name)
+}
+
+// QueueARN resolves only queues provisioned outside draft-deploy. Queue
+// creation remains an infrastructure concern; consumers need its ARN here.
+func (s *ServiceConfig) QueueARN(name string) (string, error) {
+	if s == nil || s.Resources == nil {
+		return "", fmt.Errorf("queue %q is not declared", name)
+	}
+	queue, ok := s.Resources.Queues[name]
+	if !ok || queue.Resource.Ref == "" {
+		return "", fmt.Errorf("queue %q must reference an external ARN", name)
+	}
+	return queue.Resource.Ref, nil
 }

@@ -22,7 +22,7 @@ func TestSortIsDeterministic(t *testing.T) {
 }
 
 func TestActions(t *testing.T) {
-	for _, action := range []Action{Create, Update, Delete} {
+	for _, action := range []Action{Create, Update, Delete, Conflict} {
 		if !action.Valid() {
 			t.Fatalf("%q should be valid", action)
 		}

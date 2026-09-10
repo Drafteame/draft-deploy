@@ -1,0 +1,99 @@
+package resources
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+
+	"github.com/Drafteame/draft-deploy/internal/config"
+)
+
+type Role struct {
+	Name      string
+	ManagedBy string
+	Trust     []string
+	Policies  map[string]map[string]any
+}
+
+type IAM interface {
+	GetRole(context.Context, string) (Role, error)
+	CreateRole(context.Context, string, []string, string, map[string]string) (Role, error)
+	UpdateTrust(context.Context, string, []string) error
+	PutPolicy(context.Context, string, string, map[string]any) error
+}
+
+type RoleReadiness interface {
+	WaitRole(context.Context, string) error
+}
+
+type RoleResult struct {
+	Role    Role
+	Created bool
+	Updated bool
+}
+
+// EnsureRole changes only a role explicitly marked as draft-deploy-managed.
+// External refs are returned without an AWS read or write.
+func EnsureRole(ctx context.Context, client IAM, service, stage string, spec config.ResourceSpec, trust []string, policies map[string]config.PolicyConfig) (RoleResult, error) {
+	if spec.Ref != "" {
+		return RoleResult{Role: Role{Name: spec.Ref}}, nil
+	}
+	name := service + "-" + stage + "-" + spec.Name
+	role, err := client.GetRole(ctx, name)
+	if err != nil {
+		created, createErr := client.CreateRole(ctx, name, trust, config.ManagedBy, map[string]string{"service": service, "stage": stage})
+		if createErr != nil {
+			return RoleResult{}, fmt.Errorf("creating role %q: %w", name, createErr)
+		}
+		role = created
+		if ready, ok := client.(RoleReadiness); ok {
+			if err := ready.WaitRole(ctx, name); err != nil {
+				return RoleResult{Role: role, Created: true}, fmt.Errorf("waiting for role %q propagation: %w", name, err)
+			}
+		}
+		for policyName, policy := range policies {
+			if err := client.PutPolicy(ctx, name, policyName, policy.Document); err != nil {
+				return RoleResult{Role: role, Created: true}, fmt.Errorf("applying role policy %q: %w", policyName, err)
+			}
+		}
+		return RoleResult{Role: role, Created: true}, nil
+	}
+	if role.ManagedBy != config.ManagedBy {
+		return RoleResult{}, fmt.Errorf("role %q exists but is not managed by %s", name, config.ManagedBy)
+	}
+	result := RoleResult{Role: role}
+	if !sameStrings(role.Trust, trust) {
+		if err := client.UpdateTrust(ctx, name, trust); err != nil {
+			return result, fmt.Errorf("updating trust for role %q: %w", name, err)
+		}
+		result.Updated = true
+	}
+	for policyName, policy := range policies {
+		if existing, ok := role.Policies[policyName]; ok && equalJSON(existing, policy.Document) {
+			continue
+		}
+		if err := client.PutPolicy(ctx, name, policyName, policy.Document); err != nil {
+			return result, fmt.Errorf("updating role policy %q: %w", policyName, err)
+		}
+		result.Updated = true
+	}
+	return result, nil
+}
+
+func equalJSON(a, b map[string]any) bool {
+	left, _ := json.Marshal(a)
+	right, _ := json.Marshal(b)
+	return string(left) == string(right)
+}
+
+func sameStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}

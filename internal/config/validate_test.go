@@ -6,8 +6,8 @@ func TestValidateResourceOwnershipAndStableNames(t *testing.T) {
 	s := &ServiceConfig{Name: "orders", Stage: "dev", Resources: &ResourcesConfig{
 		Role: &RoleConfig{Resource: ResourceSpec{ManagedBy: ManagedBy, Name: "execution"}},
 		Queues: map[string]QueueConfig{
-			"events-dlq": {Resource: ResourceSpec{ManagedBy: ManagedBy, Name: "events-dlq"}},
-			"events":     {Resource: ResourceSpec{ManagedBy: ManagedBy, Name: "events"}, DeadLetterQueue: "events-dlq"},
+			"events-dlq": {Resource: ResourceSpec{Ref: "arn:aws:sqs:queue/dlq"}},
+			"events":     {Resource: ResourceSpec{Ref: "arn:aws:sqs:queue/events"}, DeadLetterQueue: "events-dlq"},
 		},
 		HTTPAPI: &ResourceSpec{ManagedBy: ManagedBy, Name: "http"},
 	}}
@@ -40,5 +40,23 @@ func TestValidateRejectsMissingDLQ(t *testing.T) {
 	}}}
 	if err := s.Validate(); err == nil {
 		t.Fatal("expected missing DLQ error")
+	}
+}
+
+func TestQueueARNUsesInfrastructureReference(t *testing.T) {
+	s := &ServiceConfig{Name: "orders", Stage: "dev", Resources: &ResourcesConfig{Queues: map[string]QueueConfig{
+		"events": {Resource: ResourceSpec{Ref: "arn:aws:sqs:us-east-2:123:events"}},
+	}}}
+	if got, err := s.QueueARN("events"); err != nil || got == "" {
+		t.Fatalf("queue ARN = %q, err=%v", got, err)
+	}
+}
+
+func TestValidateRejectsDraftDeployQueueOwnership(t *testing.T) {
+	s := &ServiceConfig{Name: "orders", Stage: "dev", Resources: &ResourcesConfig{Queues: map[string]QueueConfig{
+		"events": {Resource: ResourceSpec{ManagedBy: ManagedBy, Name: "events"}},
+	}}}
+	if err := s.Validate(); err == nil {
+		t.Fatal("expected Terraform ownership error")
 	}
 }

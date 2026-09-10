@@ -4,12 +4,31 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 )
 
 type reconcileFake struct {
-	stage Observed
-	order []string
+	stage      Observed
+	order      []string
+	mappings   []ObservedMapping
+	mappingErr error
+	createErr  error
+	created    []MappingSpec
+}
+
+func (f *reconcileFake) GetDomain(context.Context, string) error {
+	f.order = append(f.order, "get-domain")
+	return f.mappingErr
+}
+func (f *reconcileFake) ListAPIMappings(context.Context, string, string) (MappingPage, error) {
+	f.order = append(f.order, "list-mappings")
+	return MappingPage{Items: f.mappings}, f.mappingErr
+}
+func (f *reconcileFake) CreateAPIMapping(_ context.Context, mapping MappingSpec) (string, error) {
+	f.order = append(f.order, "create-mapping")
+	f.created = append(f.created, mapping)
+	return "mapping-1", f.createErr
 }
 
 func (f *reconcileFake) ListAPIs(context.Context, string) (APIPage, error) {
@@ -85,5 +104,45 @@ func TestReconcileReportsPartialFailureAfterLambdaCompletion(t *testing.T) {
 	})
 	if err == nil || result.LambdaAliasesCompleted || result.PartialFailure {
 		t.Fatalf("unexpected result/error: %+v, %v", result, err)
+	}
+}
+
+func mappingDesired() Desired {
+	return Desired{APIID: "api-1", Name: "test", Stage: "$default", Mapping: &MappingSpec{DomainName: "api.dev.example", Key: "platform-test", APIID: "api-1", Stage: "$default"}}
+}
+
+func TestReconcileCreatesMissingMappingAfterPromotion(t *testing.T) {
+	fake := &reconcileFake{stage: Observed{APIID: "api-1", Name: "test", Stage: "$default", ActiveDeployment: "dep-old"}}
+	result, err := Reconcile(context.Background(), fake, fake, mappingDesired(), "rev-1", nil)
+	if err != nil || !result.StagePromoted || !result.MappingCreated || !result.MappingCompleted {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	if got := fake.order[len(fake.order)-1]; got != "create-mapping" {
+		t.Fatalf("last operation = %q, order=%v", got, fake.order)
+	}
+}
+
+func TestReconcileDoesNotWriteMatchingMapping(t *testing.T) {
+	fake := &reconcileFake{stage: Observed{APIID: "api-1", Name: "test", Stage: "$default", ActiveDeployment: "dep-old"}, mappings: []ObservedMapping{{Key: "platform-test", APIID: "api-1", Stage: "$default"}}}
+	result, err := Reconcile(context.Background(), fake, fake, mappingDesired(), "rev-1", nil)
+	if err != nil || !result.MappingCompleted || result.MappingCreated || len(fake.created) != 0 {
+		t.Fatalf("result=%+v created=%#v err=%v", result, fake.created, err)
+	}
+}
+
+func TestReconcileRejectsMappingConflictBeforeLambdas(t *testing.T) {
+	fake := &reconcileFake{stage: Observed{APIID: "api-1", Name: "test", Stage: "$default"}, mappings: []ObservedMapping{{Key: "platform-test", APIID: "api-2", Stage: "$default"}}}
+	completed := false
+	_, err := Reconcile(context.Background(), fake, fake, mappingDesired(), "rev-1", func(context.Context, Desired) error { completed = true; return nil })
+	if err == nil || completed || len(fake.created) != 0 || !strings.Contains(err.Error(), "already points") {
+		t.Fatalf("err=%v completed=%t created=%#v", err, completed, fake.created)
+	}
+}
+
+func TestReconcileReportsMappingCreationFailureAfterPromotion(t *testing.T) {
+	fake := &reconcileFake{stage: Observed{APIID: "api-1", Name: "test", Stage: "$default", ActiveDeployment: "dep-old"}, createErr: context.DeadlineExceeded}
+	result, err := Reconcile(context.Background(), fake, fake, mappingDesired(), "rev-1", nil)
+	if err == nil || !result.StagePromoted || !result.PartialFailure || result.MappingCompleted || !strings.Contains(err.Error(), "promoted but mapping") {
+		t.Fatalf("result=%+v err=%v", result, err)
 	}
 }

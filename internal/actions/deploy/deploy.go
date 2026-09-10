@@ -32,6 +32,7 @@ type Options struct {
 	Function               string
 	Stage                  string
 	Profile                string
+	OtelConfigDir          string
 	DryRun                 bool
 	Parallel               int
 	KeepVersions           int
@@ -118,6 +119,15 @@ func Exec(ctx context.Context, opts Options) error {
 	}
 
 	d := deployer.New(cfg)
+
+	if opts.OtelConfigDir != "" && len(svcCfg.Layers) > 0 {
+		layerArn, err := d.EnsureOtelConfigLayer(ctx, opts.OtelConfigDir, svcCfg.Stage, svcCfg.Architecture, opts.KeepVersions)
+		if err != nil {
+			return fmt.Errorf("ensuring OTel config layer: %w", err)
+		}
+
+		svcCfg.Layers = append(svcCfg.Layers, layerArn)
+	}
 
 	start := time.Now()
 	var results []*functionResult
@@ -279,8 +289,7 @@ func loadServiceConfig(ctx context.Context, serviceDir, stage, accountID, region
 	return config.Parse(raw)
 }
 
-// ResolveService and LoadServiceConfig are shared by read-only commands.
-func ResolveService(dir, name string) (string, error) { return resolveService(dir, name) }
+// LoadServiceConfig is shared by deploy and the read-only plan command.
 func LoadServiceConfig(ctx context.Context, serviceDir, stage, accountID, region string) (*config.ServiceConfig, error) {
 	return loadServiceConfig(ctx, serviceDir, stage, accountID, region)
 }

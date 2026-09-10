@@ -72,10 +72,20 @@ type QueueConfig struct {
 // are declared by function httpApi events.
 type HTTPAPIConfig struct {
 	APIID       string         `json:"apiId,omitempty"`
+	DomainName  string         `json:"domainName,omitempty"`
+	MappingKey  string         `json:"mappingKey,omitempty"`
+	Stage       string         `json:"stage,omitempty"`
 	CORS        map[string]any `json:"cors,omitempty"`
 	Metrics     bool           `json:"metrics"`
 	BasePath    string         `json:"basePath,omitempty"`
 	RouteHealth bool           `json:"routeHealth"`
+}
+
+func (h *HTTPAPIConfig) EffectiveMappingKey() string {
+	if h.MappingKey != "" {
+		return h.MappingKey
+	}
+	return h.BasePath
 }
 
 type VPCConfig struct {

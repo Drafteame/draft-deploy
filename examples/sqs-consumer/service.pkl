@@ -10,12 +10,23 @@ resources {
     trustServices { "lambda.amazonaws.com" }
   }
   queues {
-    ["events-dlq"] { resource { managedBy = "draft-deploy"; name = "events-dlq" } }
+    ["events-dlq"] { resource { ref = "arn:aws:sqs:us-east-2:123456789012:orders-dev-events-dlq" } }
     ["events"] {
-      resource { managedBy = "draft-deploy"; name = "events" }
+      resource { ref = "arn:aws:sqs:us-east-2:123456789012:orders-dev-events" }
       deadLetterQueue = "events-dlq"
-      messageRetention = 345600
-      maxReceiveCount = 5
+    }
+  }
+}
+
+functions {
+  ["consume"] {
+    events {
+      new {
+        ["sqs"] = new {
+          ["arn"] = "arn:aws:sqs:us-east-2:123456789012:orders-dev-events"
+          ["batchSize"] = 10
+        }
+      }
     }
   }
 }
