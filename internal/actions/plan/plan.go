@@ -75,6 +75,12 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 		svc.Functions[key] = fn
 	}
 	result := coreplan.Result{Schema: coreplan.SchemaVersion, Header: coreplan.Header{Service: svc.Name, Stage: svc.Stage, Account: account, Region: cfg.Region}}
+	resourceChanges, resourceWarnings, resourceErr := coreplan.ResourceChanges(svc, nil)
+	if resourceErr != nil {
+		return ExitError{1, resourceErr}
+	}
+	result.Changes = append(result.Changes, resourceChanges...)
+	result.Warnings = append(result.Warnings, resourceWarnings...)
 	result.Warnings = append(result.Warnings, coreplan.Warning{Code: "lambda-delete-unverified", Message: "Lambda deletion is not proposed because no ownership inventory is available"})
 	if opts.OtelConfigDir != "" {
 		result.Warnings = append(result.Warnings, coreplan.Warning{Code: "otel-layer-unverified", Message: "generated OTel layer equivalence is not determined without publishing a layer version"})

@@ -207,8 +207,38 @@ func (s *ServiceConfig) ResolveFunction(funcKey string) (ResolvedFunction, error
 	}
 
 	resolved.Layers = s.Layers
-	resolved.Events = fn.Events
+	events, err := s.resolveEvents(fn.Events)
+	if err != nil {
+		return ResolvedFunction{}, fmt.Errorf("function %q events: %w", funcKey, err)
+	}
+	resolved.Events = events
 
+	return resolved, nil
+}
+
+func (s *ServiceConfig) resolveEvents(events []map[string]any) ([]map[string]any, error) {
+	resolved := make([]map[string]any, len(events))
+	for i, event := range events {
+		copyEvent := make(map[string]any, len(event))
+		for key, value := range event {
+			copyEvent[key] = value
+		}
+		if raw, ok := event["sqs"].(map[string]any); ok {
+			if queue, ok := raw["queue"].(string); ok && raw["arn"] == nil {
+				arn, err := s.QueueARN(queue)
+				if err != nil {
+					return nil, err
+				}
+				copySQS := make(map[string]any, len(raw)+1)
+				for key, value := range raw {
+					copySQS[key] = value
+				}
+				copySQS["arn"] = arn
+				copyEvent["sqs"] = copySQS
+			}
+		}
+		resolved[i] = copyEvent
+	}
 	return resolved, nil
 }
 

@@ -60,3 +60,16 @@ func TestValidateRejectsDraftDeployQueueOwnership(t *testing.T) {
 		t.Fatal("expected Terraform ownership error")
 	}
 }
+
+func TestResolveFunctionResolvesExternalQueueARN(t *testing.T) {
+	s := &ServiceConfig{Name: "orders", Stage: "dev", Alias: "live", Resources: &ResourcesConfig{Queues: map[string]QueueConfig{
+		"events": {Resource: ResourceSpec{Ref: "arn:aws:sqs:us-east-2:123:events"}},
+	}}, Functions: map[string]FunctionConfig{"consume": {Events: []map[string]any{{"sqs": map[string]any{"queue": "events"}}}}}}
+	got, err := s.ResolveFunction("consume")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Events[0]["sqs"].(map[string]any)["arn"] != "arn:aws:sqs:us-east-2:123:events" {
+		t.Fatalf("events=%v", got.Events)
+	}
+}
