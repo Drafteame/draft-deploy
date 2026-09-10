@@ -39,6 +39,9 @@ func reconcile(ctx context.Context, apiClient APIGatewayV2, permissions LambdaPe
 		}
 		desired.APIID = resolved
 	}
+	if desired.Mapping != nil && desired.Mapping.APIID == "" {
+		desired.Mapping.APIID = desired.APIID
+	}
 
 	observed, err := Observe(ctx, apiClient, desired)
 	if err != nil {

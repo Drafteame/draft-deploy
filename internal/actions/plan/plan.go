@@ -57,6 +57,9 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 	if svc.Deploy != nil && svc.Deploy.Skip[svc.Stage] {
 		return ExitError{1, fmt.Errorf("plan cannot be skipped for stage %s: configuration requests deploy skip", svc.Stage)}
 	}
+	if err := resolveReadRole(svc, account); err != nil {
+		return ExitError{1, err}
+	}
 	httpDesired, err := httpapi.Compile(svc)
 	if err != nil {
 		return ExitError{1, fmt.Errorf("compiling HTTP API: %w", err)}
@@ -219,6 +222,15 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 	return nil
 }
 
+func resolveReadRole(service *config.ServiceConfig, account string) error {
+	role, err := service.EffectiveRole(account)
+	if err != nil {
+		return fmt.Errorf("resolving service role for plan: %w", err)
+	}
+	service.Role = role
+	return nil
+}
+
 func observeResources(ctx context.Context, service *config.ServiceConfig, cfg awssdk.Config, account string) (map[string]coreplan.ResourceObservation, error) {
 	observed := map[string]coreplan.ResourceObservation{}
 	if service.Resources == nil {
@@ -231,7 +243,7 @@ func observeResources(ctx context.Context, service *config.ServiceConfig, cfg aw
 			return nil, fmt.Errorf("reading IAM role %q: %w", name, err)
 		}
 		if err == nil {
-			observed[name] = coreplan.ResourceObservation{Exists: true, ManagedBy: value.ManagedBy, Name: value.Name}
+			observed[name] = coreplan.ResourceObservation{Exists: true, ManagedBy: value.ManagedBy, Name: value.Name, Trust: value.Trust, Policies: value.Policies}
 		}
 	}
 	if api := service.Resources.HTTPAPI; api != nil && api.Ref == "" {

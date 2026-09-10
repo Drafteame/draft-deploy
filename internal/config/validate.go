@@ -89,6 +89,22 @@ func (s *ServiceConfig) ResourceName(name string) string {
 	return fmt.Sprintf("%s-%s-%s", s.Name, s.Stage, name)
 }
 
+// EffectiveRole returns the configured ARN or the stable ARN draft-deploy
+// will reconcile. It performs no AWS reads or writes and is safe for plan.
+func (s *ServiceConfig) EffectiveRole(account string) (string, error) {
+	if s.Role != "" {
+		return s.Role, nil
+	}
+	if s.Resources == nil || s.Resources.Role == nil {
+		return "", fmt.Errorf("service role is required")
+	}
+	spec := s.Resources.Role.Resource
+	if spec.Ref != "" {
+		return spec.Ref, nil
+	}
+	return fmt.Sprintf("arn:aws:iam::%s:role/%s", account, s.ResourceName(spec.Name)), nil
+}
+
 // QueueARN resolves only queues provisioned outside draft-deploy. Queue
 // creation remains an infrastructure concern; consumers need its ARN here.
 func (s *ServiceConfig) QueueARN(name string) (string, error) {

@@ -53,18 +53,30 @@ func Compile(service *config.ServiceConfig) (Desired, error) {
 	if err != nil {
 		return Desired{}, err
 	}
-	// API Gateway uses info.title as the API name on ReimportApi. Keep the
-	// existing stage-service convention rather than renaming adopted APIs.
-	d := Desired{APIID: service.HTTPAPI.APIID, AccountID: account, Region: service.Region, Name: service.Stage + "-" + service.Name, Stage: service.Stage, Metrics: service.HTTPAPI.Metrics, CORS: service.HTTPAPI.CORS}
+	apiID := service.HTTPAPI.APIID
+	apiName := service.Stage + "-" + service.Name
+	if resource := service.Resources; resource != nil && resource.HTTPAPI != nil {
+		if resource.HTTPAPI.Ref != "" {
+			apiID = resource.HTTPAPI.Ref
+		} else if resource.HTTPAPI.Name != "" {
+			apiName = service.ResourceName(resource.HTTPAPI.Name)
+		}
+	}
+	apiStage := service.HTTPAPI.Stage
+	if apiStage == "" {
+		apiStage = service.Stage
+	}
+	d := Desired{APIID: apiID, AccountID: account, Region: service.Region, Name: apiName, Stage: apiStage, Metrics: service.HTTPAPI.Metrics, CORS: service.HTTPAPI.CORS}
 	if service.HTTPAPI.DomainName != "" {
 		key := service.HTTPAPI.EffectiveMappingKey()
 		if service.HTTPAPI.MappingKey != "" && service.HTTPAPI.BasePath != "" && service.HTTPAPI.MappingKey != service.HTTPAPI.BasePath {
 			return Desired{}, fmt.Errorf("httpApi.mappingKey and httpApi.basePath must match when both are set")
 		}
-		if service.HTTPAPI.APIID == "" || key == "" || service.HTTPAPI.Stage == "" {
-			return Desired{}, fmt.Errorf("httpApi domain mapping requires apiId, domainName, mappingKey (or basePath), and stage")
+		canCreateAPI := service.Resources != nil && service.Resources.HTTPAPI != nil && service.Resources.HTTPAPI.Ref == ""
+		if (!canCreateAPI && apiID == "") || key == "" || apiStage == "" {
+			return Desired{}, fmt.Errorf("httpApi domain mapping requires domainName, mappingKey (or basePath), and stage")
 		}
-		d.Mapping = &MappingSpec{DomainName: service.HTTPAPI.DomainName, Key: key, APIID: service.HTTPAPI.APIID, Stage: service.HTTPAPI.Stage}
+		d.Mapping = &MappingSpec{DomainName: service.HTTPAPI.DomainName, Key: key, APIID: apiID, Stage: apiStage}
 	}
 	alias := service.Alias
 	if alias == "" {

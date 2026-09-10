@@ -73,3 +73,11 @@ func TestResolveFunctionResolvesExternalQueueARN(t *testing.T) {
 		t.Fatalf("events=%v", got.Events)
 	}
 }
+
+func TestEffectiveRoleUsesStableOwnedARNWithoutAWS(t *testing.T) {
+	s := &ServiceConfig{Name: "orders", Stage: "dev", Resources: &ResourcesConfig{Role: &RoleConfig{Resource: ResourceSpec{ManagedBy: ManagedBy, Name: "execution"}}}}
+	got, err := s.EffectiveRole("123456789012")
+	if err != nil || got != "arn:aws:iam::123456789012:role/orders-dev-execution" {
+		t.Fatalf("role=%q err=%v", got, err)
+	}
+}

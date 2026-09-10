@@ -93,16 +93,11 @@ func Exec(ctx context.Context, opts Options) error {
 	if opts.DryRun {
 		return printDryRun(svcCfg, funcs)
 	}
-	if svcCfg.Resources != nil && svcCfg.Resources.Role != nil {
-		role := svcCfg.Resources.Role
-		result, err := resources.EnsureRole(ctx, resources.NewAWSIAM(cfg), svcCfg.Name, svcCfg.Stage, role.Resource, role.TrustServices, selectedPolicies(svcCfg))
+	if svcCfg.Role == "" {
+		svcCfg.Role, err = svcCfg.EffectiveRole(accountID)
 		if err != nil {
-			return fmt.Errorf("ensuring IAM role: %w", err)
+			return err
 		}
-		if result.Role.ARN != "" {
-			svcCfg.Role = result.Role.ARN
-		}
-		log.Infof("IAM role %s: created=%t updated=%t", result.Role.Name, result.Created, result.Updated)
 	}
 	policy, err := buildRolloutPolicy(opts)
 	if err != nil {
@@ -114,6 +109,17 @@ func Exec(ctx context.Context, opts Options) error {
 	}
 	if opts.Function != "" && len(httpDesired.Routes) > 0 {
 		return fmt.Errorf("--function cannot be combined with HTTP API routes; deploy the service to reconcile the complete API")
+	}
+	if svcCfg.Resources != nil && svcCfg.Resources.Role != nil {
+		role := svcCfg.Resources.Role
+		result, err := resources.EnsureRole(ctx, resources.NewAWSIAM(cfg), svcCfg.Name, svcCfg.Stage, role.Resource, role.TrustServices, selectedPolicies(svcCfg))
+		if err != nil {
+			return fmt.Errorf("ensuring IAM role %s (created=%t updated=%t): %w", result.Role.Name, result.Created, result.Updated, err)
+		}
+		if result.Role.ARN != "" {
+			svcCfg.Role = result.Role.ARN
+		}
+		log.Infof("IAM role %s: created=%t updated=%t", result.Role.Name, result.Created, result.Updated)
 	}
 
 	log.Info("Resolving SSM references...")
