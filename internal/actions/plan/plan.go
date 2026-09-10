@@ -123,13 +123,15 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 			result.Changes = append(result.Changes, eventChanges...)
 			result.Warnings = append(result.Warnings, eventWarnings...)
 		}
-		rules, rulesErr := reader.ReadEventRules(ctx, desired)
-		if rulesErr != nil {
-			result.Errors = append(result.Errors, coreplan.ReadError{Resource: &resource, Operation: "EventBridge rules", Err: rulesErr})
-		} else {
-			ruleChanges, ruleWarnings := coreplan.CompareEventRules(desired, rules)
-			result.Changes = append(result.Changes, ruleChanges...)
-			result.Warnings = append(result.Warnings, ruleWarnings...)
+		if len(coreplan.DesiredEventRules(desired)) > 0 {
+			rules, rulesErr := reader.ReadEventRules(ctx, desired)
+			if rulesErr != nil {
+				result.Errors = append(result.Errors, coreplan.ReadError{Resource: &resource, Operation: "EventBridge rules", Err: rulesErr})
+			} else {
+				ruleChanges, ruleWarnings := coreplan.CompareEventRules(desired, rules)
+				result.Changes = append(result.Changes, ruleChanges...)
+				result.Warnings = append(result.Warnings, ruleWarnings...)
+			}
 		}
 		result.Verifications = append(result.Verifications,
 			coreplan.Verification{Resource: resource, Field: "memorySize", Supported: true},
