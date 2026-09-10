@@ -132,7 +132,8 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 		)
 	}
 	if svc.HTTPAPI != nil {
-		observed, observeErr := httpapi.Observe(ctx, httpapi.NewAWSClient(cfg, account), httpDesired)
+		httpClient := httpapi.NewAWSClient(cfg, account)
+		observed, observeErr := httpapi.Observe(ctx, httpClient, httpDesired)
 		if observeErr != nil {
 			if errors.Is(observeErr, httpapi.ErrAPINotFound) {
 				result.Changes = append(result.Changes, coreplan.Change{Resource: coreplan.ResourceIdentity{Type: "HTTP API", Name: httpDesired.Name}, Action: coreplan.Create})
@@ -144,6 +145,23 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 			changes, warnings := coreplan.CompareHTTP(httpDesired, observed)
 			result.Changes = append(result.Changes, changes...)
 			result.Warnings = append(result.Warnings, warnings...)
+		}
+		if httpDesired.Mapping != nil {
+			mappings, mappingErr := httpClient.ReadDomainMappings(ctx, httpDesired.Mapping.DomainName)
+			mappingResource := coreplan.ResourceIdentity{Type: "HTTP mapping", Name: httpDesired.Mapping.DomainName + "/" + httpDesired.Mapping.Key}
+			if mappingErr != nil {
+				result.Errors = append(result.Errors, coreplan.ReadError{Resource: &mappingResource, Operation: "API Gateway domain mappings", Err: mappingErr})
+			} else {
+				mappingChanges, mappingWarnings := coreplan.CompareAPIMapping(*httpDesired.Mapping, mappings)
+				result.Changes = append(result.Changes, mappingChanges...)
+				result.Warnings = append(result.Warnings, mappingWarnings...)
+			}
+			result.Verifications = append(result.Verifications,
+				coreplan.Verification{Resource: mappingResource, Field: "domain", Supported: true},
+				coreplan.Verification{Resource: mappingResource, Field: "mappingKey", Supported: true},
+				coreplan.Verification{Resource: mappingResource, Field: "apiId", Supported: true},
+				coreplan.Verification{Resource: mappingResource, Field: "stage", Supported: true},
+			)
 		}
 		policies := map[string][]byte{}
 		policyErrors := false

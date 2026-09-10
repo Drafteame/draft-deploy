@@ -13,9 +13,10 @@ const SchemaVersion = "v1"
 type Action string
 
 const (
-	Create Action = "CREATE"
-	Update Action = "UPDATE"
-	Delete Action = "DELETE"
+	Create   Action = "CREATE"
+	Update   Action = "UPDATE"
+	Delete   Action = "DELETE"
+	Conflict Action = "CONFLICT"
 )
 
 type ResourceIdentity struct {
@@ -127,4 +128,4 @@ func verificationKey(v Verification) string {
 	return resourceKey(v.Resource) + "\x00" + v.Field
 }
 
-func (a Action) Valid() bool { return a == Create || a == Update || a == Delete }
+func (a Action) Valid() bool { return a == Create || a == Update || a == Delete || a == Conflict }
