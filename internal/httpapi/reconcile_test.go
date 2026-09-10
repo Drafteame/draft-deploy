@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/Drafteame/draft-deploy/internal/config"
 )
 
 type reconcileFake struct {
@@ -94,6 +96,54 @@ func TestReconcileRunsContractOrder(t *testing.T) {
 	}
 	if !result.StagePromoted || !result.DefinitionReimported || result.PreviousDeploymentID != "dep-old" || result.NewDeploymentID != "dep-new" {
 		t.Fatalf("unexpected result: %+v", result)
+	}
+}
+
+type firstDeployFake struct {
+	reconcileFake
+	createdAPI bool
+}
+
+func (f *firstDeployFake) ListAPIs(context.Context, string) (APIPage, error) {
+	if !f.createdAPI {
+		return APIPage{}, nil
+	}
+	return APIPage{Items: []API{{ID: "api-new", Name: "orders-dev-http", ManagedBy: config.ManagedBy}}}, nil
+}
+
+func (f *firstDeployFake) CreateAPI(_ context.Context, name string) (API, error) {
+	f.createdAPI = true
+	f.stage = Observed{APIID: "api-new", Name: name, Stage: string(DefaultStage)}
+	return API{ID: "api-new", Name: name, ManagedBy: config.ManagedBy}, nil
+}
+
+func (f *firstDeployFake) EnsureAPIStage(_ context.Context, apiID, stage string) error {
+	f.stage.APIID, f.stage.Stage = apiID, stage
+	return nil
+}
+
+func (f *firstDeployFake) CreateAPIMapping(ctx context.Context, mapping MappingSpec) (string, error) {
+	f.mappings = append(f.mappings, ObservedMapping{Key: mapping.Key, APIID: mapping.APIID, Stage: mapping.Stage})
+	return f.reconcileFake.CreateAPIMapping(ctx, mapping)
+}
+
+func TestNewOwnedAPICompletesFirstDeployAndRepeatsWithoutDuplicateMapping(t *testing.T) {
+	fake := &firstDeployFake{}
+	factory := func() Desired {
+		return Desired{Owned: true, Name: "orders-dev-http", Stage: string(DefaultStage), Mapping: &MappingSpec{DomainName: "api.dev.example", Key: "orders", Stage: string(DefaultStage)}, OpenAPI: []byte(`{}`), Hash: "hash"}
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		desired, err := Preflight(context.Background(), fake, factory())
+		if err != nil {
+			t.Fatalf("preflight attempt %d: %v", attempt+1, err)
+		}
+		result, err := Reconcile(context.Background(), fake, fake, desired, "rev-1", nil)
+		if err != nil || !result.StagePromoted || result.APIID != "api-new" {
+			t.Fatalf("attempt %d result=%+v err=%v", attempt+1, result, err)
+		}
+	}
+	if len(fake.created) != 1 || fake.created[0].APIID != "api-new" {
+		t.Fatalf("mappings=%+v", fake.created)
 	}
 }
 

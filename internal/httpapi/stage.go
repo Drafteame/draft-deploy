@@ -7,14 +7,14 @@ import (
 
 // AdoptDefaultStage makes the existing default stage manual without changing
 // the deployment it currently serves.
-func AdoptDefaultStage(ctx context.Context, client APIGatewayV2, observed Observed) (Observed, error) {
+func AdoptDefaultStage(ctx context.Context, client APIGatewayV2, observed Observed, allowEmptyDeployment bool) (Observed, error) {
 	if observed.APIID == "" {
 		return Observed{}, fmt.Errorf("cannot adopt stage without API ID")
 	}
 	if observed.Stage == "" {
 		observed.Stage = string(DefaultStage)
 	}
-	if observed.ActiveDeployment == "" {
+	if observed.ActiveDeployment == "" && !allowEmptyDeployment {
 		return Observed{}, fmt.Errorf("API %s stage %s has no active deployment", observed.APIID, observed.Stage)
 	}
 	if observed.AutoDeploy {
@@ -28,7 +28,7 @@ func AdoptDefaultStage(ctx context.Context, client APIGatewayV2, observed Observ
 		if updated.AutoDeploy {
 			return Observed{}, fmt.Errorf("API %s stage %s remains auto deploy", observed.APIID, observed.Stage)
 		}
-		if updated.ActiveDeployment == "" {
+		if updated.ActiveDeployment == "" && !allowEmptyDeployment {
 			return Observed{}, fmt.Errorf("API %s stage %s lost its active deployment", observed.APIID, observed.Stage)
 		}
 		return updated, nil

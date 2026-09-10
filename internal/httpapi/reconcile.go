@@ -134,7 +134,7 @@ func reconcile(ctx context.Context, apiClient APIGatewayV2, permissions LambdaPe
 		logfCall(logf, "HTTP Lambda aliases completed routes=%d", len(desired.Routes))
 	}
 
-	adopted, err := AdoptDefaultStage(ctx, apiClient, observed)
+	adopted, err := AdoptDefaultStage(ctx, apiClient, observed, desired.Owned)
 	if err != nil {
 		result.PartialFailure = result.LambdaAliasesCompleted
 		return result, fmt.Errorf("adopting HTTP API stage: %w", err)

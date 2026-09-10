@@ -151,7 +151,7 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 		httpClient := httpapi.NewAWSClient(cfg, account)
 		observed, observeErr := httpapi.Observe(ctx, httpClient, httpDesired)
 		if observeErr != nil {
-			changes, handled := plannedHTTPObservation(httpDesired, observeErr)
+			changes, handled := plannedHTTPObservation(&httpDesired, observeErr)
 			if handled {
 				result.Changes = append(result.Changes, changes...)
 			} else {
@@ -226,12 +226,19 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 	return nil
 }
 
-func plannedHTTPObservation(desired httpapi.Desired, err error) ([]coreplan.Change, bool) {
+func plannedHTTPObservation(desired *httpapi.Desired, err error) ([]coreplan.Change, bool) {
+	var missingStage *httpapi.StageNotFoundError
+	if errors.As(err, &missingStage) {
+		desired.APIID = missingStage.APIID
+		if desired.Mapping != nil {
+			desired.Mapping.APIID = missingStage.APIID
+		}
+	}
 	if errors.Is(err, httpapi.ErrAPINotFound) {
 		return []coreplan.Change{{Resource: coreplan.ResourceIdentity{Type: "HTTP API", Name: desired.Name}, Action: coreplan.Create}}, true
 	}
 	if desired.Owned && errors.Is(err, httpapi.ErrStageNotFound) {
-		return []coreplan.Change{{Resource: coreplan.ResourceIdentity{Type: "HTTP stage", Name: desired.APIID + "/$default"}, Action: coreplan.Create}}, true
+		return []coreplan.Change{{Resource: coreplan.ResourceIdentity{Type: "HTTP stage", Name: desired.APIID + "/" + string(httpapi.DefaultStage)}, Action: coreplan.Create}}, true
 	}
 	return nil, false
 }
