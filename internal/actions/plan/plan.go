@@ -1,0 +1,189 @@
+// Package plan implements the read-only plan command.
+package plan
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+
+	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
+
+	deployaction "github.com/Drafteame/draft-deploy/internal/actions/deploy"
+	"github.com/Drafteame/draft-deploy/internal/httpapi"
+	"github.com/Drafteame/draft-deploy/internal/pkg/aws"
+	coreplan "github.com/Drafteame/draft-deploy/internal/plan"
+)
+
+type Options struct {
+	ServiceDir    string
+	ServiceName   string
+	Stage         string
+	Profile       string
+	JSON          bool
+	OtelConfigDir string
+}
+
+type ExitError struct {
+	Code int
+	Err  error
+}
+
+func (e ExitError) Error() string { return e.Err.Error() }
+func (e ExitError) Unwrap() error { return e.Err }
+
+func Exec(ctx context.Context, opts Options, out io.Writer) error {
+	serviceDir, err := deployaction.ResolveService(opts.ServiceDir, opts.ServiceName)
+	if err != nil {
+		return ExitError{1, err}
+	}
+	cfg, err := aws.LoadConfig(ctx, opts.Profile)
+	if err != nil {
+		return ExitError{1, err}
+	}
+	account, err := aws.GetAccountID(ctx, cfg)
+	if err != nil {
+		return ExitError{1, err}
+	}
+	svc, err := deployaction.LoadServiceConfig(ctx, serviceDir, opts.Stage, account, cfg.Region)
+	if err != nil {
+		return ExitError{1, err}
+	}
+	if svc.Deploy != nil && svc.Deploy.Skip[svc.Stage] {
+		return ExitError{1, fmt.Errorf("plan cannot be skipped for stage %s: configuration requests deploy skip", svc.Stage)}
+	}
+	httpDesired, err := httpapi.Compile(svc)
+	if err != nil {
+		return ExitError{1, fmt.Errorf("compiling HTTP API: %w", err)}
+	}
+	svc.Environment, err = aws.ResolveSSMRefs(ctx, cfg, svc.Environment)
+	if err != nil {
+		return ExitError{1, fmt.Errorf("resolving SSM refs: %w", err)}
+	}
+	for key, fn := range svc.Functions {
+		for envKey, value := range fn.Environment {
+			if strings.HasPrefix(value, "ssm:") {
+				resolved, resolveErr := aws.ResolveSSMRefs(ctx, cfg, map[string]string{envKey: value})
+				if resolveErr != nil {
+					return ExitError{1, fmt.Errorf("function %s: resolving SSM refs: %w", key, resolveErr)}
+				}
+				fn.Environment[envKey] = resolved[envKey]
+			}
+		}
+		svc.Functions[key] = fn
+	}
+	result := coreplan.Result{Schema: coreplan.SchemaVersion, Header: coreplan.Header{Service: svc.Name, Stage: svc.Stage, Account: account, Region: cfg.Region}}
+	result.Warnings = append(result.Warnings, coreplan.Warning{Code: "lambda-delete-unverified", Message: "Lambda deletion is not proposed because no ownership inventory is available"})
+	if opts.OtelConfigDir != "" {
+		result.Warnings = append(result.Warnings, coreplan.Warning{Code: "otel-layer-unverified", Message: "generated OTel layer equivalence is not determined without publishing a layer version"})
+	}
+	reader := coreplan.LambdaReader{Client: lambda.NewFromConfig(cfg), EventBridge: eventbridge.NewFromConfig(cfg)}
+	for key := range svc.Functions {
+		desired, resolveErr := svc.ResolveFunction(key)
+		if resolveErr != nil {
+			return ExitError{1, resolveErr}
+		}
+		observed, readErr := reader.ReadLambda(ctx, desired.AWSName, desired.Alias)
+		if readErr != nil {
+			result.Errors = append(result.Errors, coreplan.ReadError{Resource: &coreplan.ResourceIdentity{Type: "Lambda", Name: desired.AWSName}, Operation: "Lambda", Err: readErr})
+			continue
+		}
+		change, warnings := coreplan.CompareLambda(desired, svc.Tags, observed)
+		if len(change.Diffs) > 0 || change.Action == coreplan.Create {
+			result.Changes = append(result.Changes, change)
+		}
+		if latestChange, differs := coreplan.CompareLambdaLatest(desired, observed); differs {
+			result.Changes = append(result.Changes, latestChange)
+		}
+		result.Warnings = append(result.Warnings, warnings...)
+		resource := coreplan.ResourceIdentity{Type: "Lambda", Name: desired.AWSName}
+		mappings, mappingsErr := reader.ReadEventMappings(ctx, desired.AWSName, desired.Alias)
+		if mappingsErr != nil {
+			result.Errors = append(result.Errors, coreplan.ReadError{Resource: &resource, Operation: "Lambda event source mappings", Err: mappingsErr})
+		} else {
+			eventChanges, eventWarnings := coreplan.CompareEventMappings(desired, mappings)
+			result.Changes = append(result.Changes, eventChanges...)
+			result.Warnings = append(result.Warnings, eventWarnings...)
+		}
+		rules, rulesErr := reader.ReadEventRules(ctx, desired)
+		if rulesErr != nil {
+			result.Errors = append(result.Errors, coreplan.ReadError{Resource: &resource, Operation: "EventBridge rules", Err: rulesErr})
+		} else {
+			ruleChanges, ruleWarnings := coreplan.CompareEventRules(desired, rules)
+			result.Changes = append(result.Changes, ruleChanges...)
+			result.Warnings = append(result.Warnings, ruleWarnings...)
+		}
+		result.Verifications = append(result.Verifications,
+			coreplan.Verification{Resource: resource, Field: "memorySize", Supported: true},
+			coreplan.Verification{Resource: resource, Field: "timeout", Supported: true},
+			coreplan.Verification{Resource: resource, Field: "runtime", Supported: true},
+			coreplan.Verification{Resource: resource, Field: "architecture", Supported: true},
+			coreplan.Verification{Resource: resource, Field: "role", Supported: true},
+			coreplan.Verification{Resource: resource, Field: "environment", Supported: true},
+			coreplan.Verification{Resource: resource, Field: "layers", Supported: true},
+			coreplan.Verification{Resource: resource, Field: "vpc", Supported: true},
+			coreplan.Verification{Resource: resource, Field: "reservedConcurrency", Supported: true},
+			coreplan.Verification{Resource: resource, Field: "provisionedConcurrency", Supported: true},
+			coreplan.Verification{Resource: resource, Field: "tags", Supported: true},
+			coreplan.Verification{Resource: resource, Field: "events", Supported: true},
+			coreplan.Verification{Resource: resource, Field: "destinations", Supported: true},
+		)
+	}
+	if svc.HTTPAPI != nil {
+		observed, observeErr := httpapi.Observe(ctx, httpapi.NewAWSClient(cfg, account), httpDesired)
+		if observeErr != nil {
+			if errors.Is(observeErr, httpapi.ErrAPINotFound) {
+				result.Changes = append(result.Changes, coreplan.Change{Resource: coreplan.ResourceIdentity{Type: "HTTP API", Name: httpDesired.Name}, Action: coreplan.Create})
+			} else {
+				result.Errors = append(result.Errors, coreplan.ReadError{Resource: &coreplan.ResourceIdentity{Type: "HTTP API", Name: httpDesired.Name}, Operation: "API Gateway", Err: observeErr})
+			}
+		} else {
+			httpDesired.APIID = observed.APIID
+			changes, warnings := coreplan.CompareHTTP(httpDesired, observed)
+			result.Changes = append(result.Changes, changes...)
+			result.Warnings = append(result.Warnings, warnings...)
+		}
+		policies := map[string][]byte{}
+		policyErrors := false
+		for _, route := range httpDesired.Routes {
+			if _, ok := policies[route.FunctionName]; ok {
+				continue
+			}
+			policy, policyErr := reader.ReadAliasPolicy(ctx, route.FunctionName, strings.TrimPrefix(route.FunctionARN[strings.LastIndex(route.FunctionARN, ":")+1:], ""))
+			if policyErr != nil {
+				result.Errors = append(result.Errors, coreplan.ReadError{Resource: &coreplan.ResourceIdentity{Type: "HTTP permission", Name: route.FunctionName}, Operation: "Lambda alias policy", Err: policyErr})
+				policyErrors = true
+				continue
+			}
+			policies[route.FunctionName] = policy
+		}
+		if !policyErrors {
+			permissionChanges, permissionWarnings := coreplan.CompareHTTPPermissions(httpDesired, policies)
+			result.Changes = append(result.Changes, permissionChanges...)
+			result.Warnings = append(result.Warnings, permissionWarnings...)
+		}
+		metricsVerification := coreplan.Verification{Resource: coreplan.ResourceIdentity{Type: "HTTP stage", Name: observed.Stage}, Field: "metrics", Supported: observed.Metrics != nil}
+		if !metricsVerification.Supported {
+			metricsVerification.Reason = "stage metrics are not exposed by the current read adapter"
+		}
+		result.Verifications = append(result.Verifications, metricsVerification)
+	}
+	result.Sort()
+	if opts.JSON {
+		err = coreplan.WriteJSON(out, result)
+	} else {
+		err = coreplan.WriteHuman(out, result)
+	}
+	if err != nil {
+		return ExitError{1, err}
+	}
+	if len(result.Errors) > 0 {
+		return ExitError{1, errors.New("plan failed with read errors")}
+	}
+	if result.HasChanges() {
+		return ExitError{2, errors.New("differences detected")}
+	}
+	return nil
+}

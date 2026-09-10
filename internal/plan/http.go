@@ -1,0 +1,93 @@
+package plan
+
+import (
+	"encoding/json"
+	"reflect"
+	"sort"
+	"strings"
+
+	"github.com/Drafteame/draft-deploy/internal/httpapi"
+)
+
+func CompareHTTP(desired httpapi.Desired, observed httpapi.Observed) (changes []Change, warnings []Warning) {
+	if observed.APIID == "" {
+		return []Change{{Resource: ResourceIdentity{Type: "HTTP API", Name: desired.Name}, Action: Create}}, nil
+	}
+	routes := map[string]httpapi.Route{}
+	for _, route := range desired.Routes {
+		routes[route.Key] = route
+	}
+	integrations := map[string]httpapi.ObservedIntegration{}
+	for _, integration := range observed.Integrations {
+		integrations[integration.ID] = integration
+	}
+	seen := map[string]bool{}
+	for _, route := range observed.Routes {
+		key := route.RouteKey
+		seen[key] = true
+		resource := ResourceIdentity{Type: "HTTP route", Name: key}
+		desiredRoute, ok := routes[key]
+		if !ok {
+			if observed.OwnershipConfirmed {
+				changes = append(changes, Change{Resource: resource, Action: Delete})
+			} else {
+				warnings = append(warnings, Warning{Resource: &resource, Code: "route-delete-unverified", Message: "route is absent from PKL but API ownership was not explicitly confirmed; deletion was not proposed"})
+			}
+			continue
+		}
+		observedTarget := routeTarget(route, integrations)
+		if observedTarget != desiredRoute.FunctionARN {
+			changes = append(changes, Change{Resource: resource, Action: Update, Diffs: []Difference{{Field: "target", Observed: observedTarget, Desired: desiredRoute.FunctionARN}}})
+		}
+	}
+	for key, route := range routes {
+		if !seen[key] {
+			changes = append(changes, Change{Resource: ResourceIdentity{Type: "HTTP route", Name: key}, Action: Create, Diffs: []Difference{{Field: "target", Desired: route.FunctionARN}}})
+		}
+	}
+	if observed.AutoDeploy {
+		id := ResourceIdentity{Type: "HTTP stage", Name: observed.Stage}
+		changes = append(changes, Change{Resource: id, Action: Update, Diffs: []Difference{{Field: "autoDeploy", Observed: true, Desired: false}}})
+	}
+	if observed.CORSObserved && !reflect.DeepEqual(normalJSON(desired.CORS), normalJSON(observed.CORS)) {
+		id := ResourceIdentity{Type: "HTTP stage", Name: observed.Stage}
+		changes = append(changes, Change{Resource: id, Action: Update, Diffs: []Difference{{Field: "cors", Observed: normalJSON(observed.CORS), Desired: normalJSON(desired.CORS)}}})
+	} else if !observed.CORSObserved {
+		id := ResourceIdentity{Type: "HTTP stage", Name: observed.Stage}
+		warnings = append(warnings, Warning{Resource: &id, Code: "cors-unverified", Message: "CORS configuration is not exposed by the current read adapter"})
+	}
+	if observed.Metrics != nil && *observed.Metrics != desired.Metrics {
+		id := ResourceIdentity{Type: "HTTP stage", Name: observed.Stage}
+		changes = append(changes, Change{Resource: id, Action: Update, Diffs: []Difference{{Field: "metrics", Observed: *observed.Metrics, Desired: desired.Metrics}}})
+	}
+	id := ResourceIdentity{Type: "HTTP stage", Name: observed.Stage}
+	warnings = append(warnings, Warning{Resource: &id, Code: "active-deployment-unverified", Message: "the active deployment ID is observed, but its functional route definition cannot be verified by the current adapter"})
+	sort.Slice(changes, func(i, j int) bool { return resourceKey(changes[i].Resource) < resourceKey(changes[j].Resource) })
+	return changes, warnings
+}
+
+func routeTarget(route httpapi.ObservedRoute, integrations map[string]httpapi.ObservedIntegration) string {
+	id := route.Integration
+	if id == "" {
+		id = strings.TrimPrefix(route.Target, "integrations/")
+	}
+	if integration, ok := integrations[id]; ok {
+		return integration.FunctionARN
+	}
+	return id
+}
+
+func normalJSON(value any) any {
+	if value == nil {
+		return nil
+	}
+	b, err := json.Marshal(value)
+	if err != nil {
+		return value
+	}
+	var normalized any
+	if json.Unmarshal(b, &normalized) != nil {
+		return value
+	}
+	return normalized
+}
