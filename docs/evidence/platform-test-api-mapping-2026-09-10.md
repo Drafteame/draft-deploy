@@ -150,3 +150,71 @@ usar esa key con `esjwqzhx47` y `$default`, validar plan `CREATE`, crearla,
 repetir plan/deploy para comprobar no-op y luego eliminar sólo ese mapping por
 su ID. Cada escritura y la limpieza requieren autorización explícita. No se
 debe tocar `platform-test` ni el mapping `8nxhva`.
+
+## Prueba aislada ejecutada
+
+Con autorización para afectar únicamente `platform-test` en `draftea-dev`, se
+usó el binario compilado `/private/tmp/draft-deploy` con `--rollout direct`,
+`--parallel 3` y `--keep-versions 0`.
+
+```bash
+rtk /private/tmp/draft-deploy deploy \
+  --service-dir /Users/nicolasgarcia/go/src/github.com/Drafteame/api/services/platform-test \
+  --stage dev --profile draftea-dev --parallel 3 \
+  --rollout direct --keep-versions 0 --source local
+```
+
+Resultado:
+
+- Cuenta/región: `776658659836` / `us-east-2`.
+- Lambdas desplegadas: `eventtracktest` v329, `traceconsumer` v120,
+  `tracehttp` v122.
+- Stage `$default`: `autoDeploy=true → false`.
+- Deployment API: `7sebtp → 6vviw6`, promovido correctamente.
+- Mapping creado: `api-origin.dev.draftea.com` / key
+  `platform-test-mapping-check-20260910` / ID `d6vdoj`.
+- Tiempo total: `42.7s`.
+- Fallos parciales: ninguno.
+
+La creación fue realizada por `draft-deploy`, no por `aws create-api-mapping`.
+
+## Repetición y limpieza
+
+La repetición usó el mismo binario y parámetros. Resultado: `3/3` Lambdas
+correctas en `32.9s`, aliases `eventtracktest` v330, `traceconsumer` v121 y
+`tracehttp` v123; API promovida `6vviw6 → ze9jpm`; `partial=false`. No apareció
+el log `HTTP API mapping created`, por lo que el mapping fue no-op.
+
+El endpoint temporal respondió nuevamente:
+
+```json
+{"ok":true,"type":"http"}
+```
+
+Se limpió exclusivamente el mapping temporal:
+
+```bash
+rtk proxy aws apigatewayv2 delete-api-mapping \
+  --profile draftea-dev --region us-east-2 \
+  --domain-name api-origin.dev.draftea.com --api-mapping-id d6vdoj
+```
+
+Verificación posterior de `d6vdoj`: `NotFoundException`. El mapping permanente
+se verificó sin cambios:
+
+```json
+{"id":"8nxhva","api":"esjwqzhx47","stage":"$default","key":"platform-test"}
+```
+
+La configuración externa quedó restaurada a `basePath = "platform-test"` y
+`mappingKey = "platform-test"`. El plan final devolvió:
+
+```json
+{"changes":[],"errors":[],"warnings":["lambda-delete-unverified","active-deployment-unverified"]}
+```
+
+La prueba completa confirma creación por `draft-deploy`, repetición idempotente,
+respuesta HTTP y limpieza aislada. Los deploys también actualizaron recursos
+de `platform-test` previamente autorizados: aliases, environment/tags y stage
+manual; no se tocaron otros servicios, dominio, certificado, DNS ni el mapping
+permanente.
