@@ -3,10 +3,13 @@ package resources
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/Drafteame/draft-deploy/internal/config"
 )
+
+var ErrNotFound = errors.New("resource not found")
 
 type Role struct {
 	Name      string
@@ -41,6 +44,9 @@ func EnsureRole(ctx context.Context, client IAM, service, stage string, spec con
 	name := service + "-" + stage + "-" + spec.Name
 	role, err := client.GetRole(ctx, name)
 	if err != nil {
+		if !errors.Is(err, ErrNotFound) {
+			return RoleResult{}, fmt.Errorf("reading role %q: %w", name, err)
+		}
 		created, createErr := client.CreateRole(ctx, name, trust, config.ManagedBy, map[string]string{"service": service, "stage": stage})
 		if createErr != nil {
 			return RoleResult{}, fmt.Errorf("creating role %q: %w", name, createErr)

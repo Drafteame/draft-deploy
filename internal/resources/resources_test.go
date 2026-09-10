@@ -2,7 +2,6 @@ package resources
 
 import (
 	"context"
-	"errors"
 	"testing"
 
 	"github.com/Drafteame/draft-deploy/internal/config"
@@ -15,7 +14,7 @@ type fakeIAM struct {
 
 func (f *fakeIAM) GetRole(context.Context, string) (Role, error) {
 	if f.role.Name == "" {
-		return Role{}, errors.New("not found")
+		return Role{}, ErrNotFound
 	}
 	return f.role, nil
 }
