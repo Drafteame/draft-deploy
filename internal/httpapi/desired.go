@@ -24,6 +24,16 @@ type Desired struct {
 	CORS       map[string]any
 	OpenAPI    []byte
 	Hash       string
+	Mapping    *MappingSpec
+}
+
+// MappingSpec identifies an API Gateway API mapping. DomainName is an
+// existing custom domain; draft-deploy never manages its certificate or DNS.
+type MappingSpec struct {
+	DomainName string
+	Key        string
+	APIID      string
+	Stage      string
 }
 
 // Compile validates routes before AWS is touched and generates the normalized
@@ -46,6 +56,16 @@ func Compile(service *config.ServiceConfig) (Desired, error) {
 	// API Gateway uses info.title as the API name on ReimportApi. Keep the
 	// existing stage-service convention rather than renaming adopted APIs.
 	d := Desired{APIID: service.HTTPAPI.APIID, AccountID: account, Region: service.Region, Name: service.Stage + "-" + service.Name, Stage: service.Stage, Metrics: service.HTTPAPI.Metrics, CORS: service.HTTPAPI.CORS}
+	if service.HTTPAPI.DomainName != "" {
+		key := service.HTTPAPI.EffectiveMappingKey()
+		if service.HTTPAPI.MappingKey != "" && service.HTTPAPI.BasePath != "" && service.HTTPAPI.MappingKey != service.HTTPAPI.BasePath {
+			return Desired{}, fmt.Errorf("httpApi.mappingKey and httpApi.basePath must match when both are set")
+		}
+		if service.HTTPAPI.APIID == "" || key == "" || service.HTTPAPI.Stage == "" {
+			return Desired{}, fmt.Errorf("httpApi domain mapping requires apiId, domainName, mappingKey (or basePath), and stage")
+		}
+		d.Mapping = &MappingSpec{DomainName: service.HTTPAPI.DomainName, Key: key, APIID: service.HTTPAPI.APIID, Stage: service.HTTPAPI.Stage}
+	}
 	alias := service.Alias
 	if alias == "" {
 		alias = "live"

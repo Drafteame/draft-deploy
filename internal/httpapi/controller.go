@@ -46,6 +46,52 @@ type ReconcileResult struct {
 	StagePromoted          bool
 	LambdaAliasesCompleted bool
 	PartialFailure         bool
+	MappingCreated         bool
+	MappingCompleted       bool
+}
+
+// ObservedMapping is the read-only state needed to classify a mapping.
+type ObservedMapping struct {
+	ID         string
+	DomainName string
+	Key        string
+	APIID      string
+	Stage      string
+}
+
+type MappingPage struct {
+	Items []ObservedMapping
+	Next  string
+}
+
+// APIMappingReader is read-only by design. Domain resources are expected to
+// exist before a mapping is considered.
+type APIMappingReader interface {
+	GetDomain(context.Context, string) error
+	ListAPIMappings(context.Context, string, string) (MappingPage, error)
+}
+
+type APIMappingWriter interface {
+	CreateAPIMapping(context.Context, MappingSpec) (string, error)
+}
+
+type MappingDecision string
+
+const (
+	MappingCreate   MappingDecision = "CREATE"
+	MappingNoop     MappingDecision = "NOOP"
+	MappingConflict MappingDecision = "CONFLICT"
+)
+
+// CompareMapping deliberately has no update or delete outcome in this PR.
+func CompareMapping(desired MappingSpec, observed *ObservedMapping) MappingDecision {
+	if observed == nil {
+		return MappingCreate
+	}
+	if observed.Key == desired.Key && observed.APIID == desired.APIID && observed.Stage == desired.Stage {
+		return MappingNoop
+	}
+	return MappingConflict
 }
 
 type APIPage struct {

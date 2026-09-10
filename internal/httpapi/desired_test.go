@@ -122,6 +122,40 @@ func TestCompileCarriesHTTPAPIConfig(t *testing.T) {
 	}
 }
 
+func TestCompileCarriesAPIMappingAndBasePathFallback(t *testing.T) {
+	service := &config.ServiceConfig{
+		Name: "platform-test", Stage: "dev", Region: "us-east-2", Role: "arn:aws:iam::123:role/test",
+		HTTPAPI: &config.HTTPAPIConfig{APIID: "api-123", DomainName: "api.dev.example", BasePath: "platform-test", Stage: "$default"},
+	}
+	desired, err := Compile(service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if desired.Mapping == nil || desired.Mapping.Key != "platform-test" || desired.Mapping.Stage != "$default" {
+		t.Fatalf("mapping = %#v", desired.Mapping)
+	}
+}
+
+func TestCompileRejectsAmbiguousMappingKeys(t *testing.T) {
+	service := &config.ServiceConfig{
+		Name: "test", Stage: "dev", Region: "us-east-2", Role: "arn:aws:iam::123:role/test",
+		HTTPAPI: &config.HTTPAPIConfig{APIID: "api-123", DomainName: "api.dev.example", BasePath: "old", MappingKey: "new", Stage: "$default"},
+	}
+	if _, err := Compile(service); err == nil {
+		t.Fatal("expected conflicting basePath/mappingKey error")
+	}
+}
+
+func TestCompileRejectsIncompleteAPIMapping(t *testing.T) {
+	service := &config.ServiceConfig{
+		Name: "test", Stage: "dev", Region: "us-east-2", Role: "arn:aws:iam::123:role/test",
+		HTTPAPI: &config.HTTPAPIConfig{DomainName: "api.dev.example", MappingKey: "test"},
+	}
+	if _, err := Compile(service); err == nil {
+		t.Fatal("expected incomplete mapping error")
+	}
+}
+
 func TestPlatformTestFixtureMatchesConfigModel(t *testing.T) {
 	service, err := config.Parse(platformTestFixture)
 	if err != nil {
