@@ -23,7 +23,10 @@ jobs:
   bump_version:
     name: Bump version
     # The bump commit itself is pushed by this workflow; never release on it.
-    if: "!startsWith(github.event.head_commit.message, 'bump:')"
+    # `ci:` changes touch no CLI code, so there is nothing to release: `ci` is
+    # already out of the bump_pattern in .cz.toml, this just skips the job up
+    # front instead of spending a nix build to reach the same conclusion.
+    if: "!startsWith(github.event.head_commit.message, 'bump:') && !startsWith(github.event.head_commit.message, 'ci:')"
     runs-on: blacksmith-2vcpu-ubuntu-2204
     outputs:
       version: ${{ steps.version.outputs.version }}
