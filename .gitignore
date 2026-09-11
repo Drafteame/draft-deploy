@@ -7,5 +7,12 @@
 # compiled binary
 /draft-deploy
 
+# nix build output
+/result
+/result-*
+
+# goreleaser output
+/dist/
+
 # Local AWS viability-spike artifacts
 .spike/
