@@ -15,6 +15,9 @@ version_provider = "scm"
 version_scheme = "semver"
 tag_format = "v$version"
 major_version_zero = true
+# Annotated: `git push --follow-tags` in the release workflow only pushes
+# annotated tags, and GoReleaser needs the tag present to build the release.
+annotated_tag = true
 update_changelog_on_bump = true
 changelog_file = "CHANGELOG.md"
 
