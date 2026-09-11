@@ -1,11 +1,75 @@
 package deployer
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	"github.com/aws/aws-sdk-go-v2/service/lambda/types"
 )
+
+type aliasRetryFake struct {
+	updates int
+	reads   int
+	update  func(int) (*lambda.UpdateAliasOutput, error)
+	read    func(int) (*lambda.GetAliasOutput, error)
+}
+
+func (f *aliasRetryFake) UpdateAlias(_ context.Context, _ *lambda.UpdateAliasInput, _ ...func(*lambda.Options)) (*lambda.UpdateAliasOutput, error) {
+	f.updates++
+	return f.update(f.updates)
+}
+
+func (f *aliasRetryFake) GetAlias(_ context.Context, _ *lambda.GetAliasInput, _ ...func(*lambda.Options)) (*lambda.GetAliasOutput, error) {
+	f.reads++
+	return f.read(f.reads)
+}
+
+func TestUpdateAliasWithRetryAcceptsSuccessfulRetryAfterThrottle(t *testing.T) {
+	fake := &aliasRetryFake{
+		update: func(attempt int) (*lambda.UpdateAliasOutput, error) {
+			if attempt == 1 {
+				return nil, &types.TooManyRequestsException{}
+			}
+			return &lambda.UpdateAliasOutput{AliasArn: aws.String("alias"), RevisionId: aws.String("new")}, nil
+		},
+		read: func(int) (*lambda.GetAliasOutput, error) {
+			return &lambda.GetAliasOutput{FunctionVersion: aws.String("1"), RevisionId: aws.String("old")}, nil
+		},
+	}
+
+	state, err := updateAliasWithRetry(context.Background(), fake, aliasInput("2", "old"), "2", "1", 100, func(context.Context, int) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Version != "2" || fake.updates != 2 || fake.reads != 1 {
+		t.Fatalf("state=%+v updates=%d reads=%d", state, fake.updates, fake.reads)
+	}
+}
+
+func TestUpdateAliasWithRetryStopsAfterThrottledRecovery(t *testing.T) {
+	fake := &aliasRetryFake{
+		update: func(int) (*lambda.UpdateAliasOutput, error) { return nil, &types.TooManyRequestsException{} },
+		read: func(int) (*lambda.GetAliasOutput, error) {
+			return &lambda.GetAliasOutput{FunctionVersion: aws.String("1"), RevisionId: aws.String("old"), RoutingConfig: &types.AliasRoutingConfiguration{AdditionalVersionWeights: map[string]float64{"1": 0.5}}}, nil
+		},
+	}
+
+	_, err := updateAliasWithRetry(context.Background(), fake, aliasInput("2", "old"), "2", "1", 100, func(context.Context, int) error { return nil })
+	if err == nil || fake.updates != aliasUpdateMaxAttempts {
+		t.Fatalf("err=%v updates=%d, want throttling after %d attempts", err, fake.updates, aliasUpdateMaxAttempts)
+	}
+	if errors.Is(err, context.Canceled) {
+		t.Fatal("unexpected cancellation")
+	}
+}
+
+func aliasInput(version, revision string) *lambda.UpdateAliasInput {
+	return &lambda.UpdateAliasInput{FunctionName: aws.String("fn"), Name: aws.String("live"), FunctionVersion: aws.String(version), RevisionId: aws.String(revision), RoutingConfig: &types.AliasRoutingConfiguration{AdditionalVersionWeights: map[string]float64{}}}
+}
 
 func TestRolloutFailed(t *testing.T) {
 	cfg := DefaultRolloutConfig()
