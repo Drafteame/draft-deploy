@@ -18,7 +18,19 @@ NEW_VERSION="$1"
 FLAKE="flake.nix"
 
 cp "$FLAKE" "$FLAKE.bak"
-trap 'rm -f "$FLAKE.bak"' EXIT
+
+# Any failure after this point (hash extraction, verification build) must leave
+# flake.nix exactly as it was found, instead of half updated.
+restore_on_failure() {
+  status=$?
+  if [ "$status" -ne 0 ] && [ -f "$FLAKE.bak" ]; then
+    mv -f "$FLAKE.bak" "$FLAKE"
+    git add "$FLAKE" || true
+    log "failed with status $status; restored the original $FLAKE"
+  fi
+  rm -f "$FLAKE.bak"
+}
+trap restore_on_failure EXIT
 
 log "setting draftDeployVersion = $NEW_VERSION"
 perl -pi -e "s/draftDeployVersion = \".*\"/draftDeployVersion = \"$NEW_VERSION\"/" "$FLAKE"
@@ -36,7 +48,6 @@ NEW_HASH="$(printf '%s\n' "$BUILD_OUTPUT" | grep -oE 'got:[[:space:]]+sha256-[A-
 if [ -z "$NEW_HASH" ]; then
   echo "could not extract the vendor hash from nix build output:" >&2
   printf '%s\n' "$BUILD_OUTPUT" | tail -20 >&2
-  mv "$FLAKE.bak" "$FLAKE"
   exit 1
 fi
 
