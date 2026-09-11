@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Drafteame/draft-deploy/internal/config"
 	awsutil "github.com/Drafteame/draft-deploy/internal/pkg/aws"
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/apigatewayv2"
@@ -38,6 +39,18 @@ func NewAWSClient(cfg awssdk.Config, account string) *AWSClient {
 type mappingAPI interface {
 	GetDomainName(context.Context, *apigatewayv2.GetDomainNameInput, ...func(*apigatewayv2.Options)) (*apigatewayv2.GetDomainNameOutput, error)
 	GetApiMappings(context.Context, *apigatewayv2.GetApiMappingsInput, ...func(*apigatewayv2.Options)) (*apigatewayv2.GetApiMappingsOutput, error)
+}
+
+type apiTagger interface {
+	TagResource(context.Context, *apigatewayv2.TagResourceInput, ...func(*apigatewayv2.Options)) (*apigatewayv2.TagResourceOutput, error)
+}
+
+func tagAPI(ctx context.Context, client apiTagger, region, apiID string) error {
+	_, err := client.TagResource(ctx, &apigatewayv2.TagResourceInput{
+		ResourceArn: awssdk.String(fmt.Sprintf("arn:aws:apigateway:%s::/apis/%s", region, apiID)),
+		Tags:        map[string]string{"managedBy": config.ManagedBy},
+	})
+	return err
 }
 
 type MappingReadKind string
@@ -159,7 +172,10 @@ func (c *AWSClient) CreateAPI(ctx context.Context, name string) (API, error) {
 	if err != nil {
 		return API{}, err
 	}
-	return API{ID: awssdk.ToString(out.ApiId), Name: awssdk.ToString(out.Name)}, nil
+	if err := tagAPI(ctx, c.api, c.region, awssdk.ToString(out.ApiId)); err != nil {
+		return API{}, fmt.Errorf("tagging API %q: %w", awssdk.ToString(out.ApiId), err)
+	}
+	return API{ID: awssdk.ToString(out.ApiId), Name: awssdk.ToString(out.Name), ManagedBy: config.ManagedBy}, nil
 }
 
 func (c *AWSClient) EnsureAPIStage(ctx context.Context, apiID, stage string) error {
