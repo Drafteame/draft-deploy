@@ -67,20 +67,23 @@ jobs:
           printf '%s\n' "$out"
 
           # cz prints "tag to create: <tag>" before deciding, so that line alone
-          # does not mean there is a release: on NO_COMMITS_TO_BUMP (exit 21) /
-          # NO_COMMITS_FOUND (exit 3) it still prints it and then aborts. Trust
-          # the exit code, and let any other failure fail the job.
+          # does not mean there is a release: with nothing to bump it still
+          # prints it and then aborts. Only the exit code says what happened.
+          #   21 NO_INCREMENT (printed as NO_COMMITS_TO_BUMP), 3 NO_COMMITS_FOUND
+          # -> nothing to release. Anything else is a real failure.
+          if [ "$status" -eq 21 ] || [ "$status" -eq 3 ]; then
+            echo "No bumpable commits since the last release; nothing to do."
+            echo "version=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ "$status" -ne 0 ]; then
-            if printf '%s\n' "$out" | grep -qE 'NO_COMMITS_TO_BUMP|NO_COMMITS_FOUND'; then
-              echo "No bumpable commits since the last release; nothing to do."
-              echo "version=" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
             echo "cz bump --dry-run failed with status $status" >&2
             exit "$status"
           fi
 
-          version="$(printf '%s\n' "$out" | grep -oE 'tag to create: v[0-9]+\.[0-9]+\.[0-9]+' | sed 's/tag to create: v//')"
+          # `|| true`: grep exits 1 with no match and pipefail would abort the
+          # script before the diagnostic below.
+          version="$(printf '%s\n' "$out" | grep -oE 'tag to create: v[0-9]+\.[0-9]+\.[0-9]+' | sed 's/tag to create: v//' || true)"
           if [ -z "$version" ]; then
             echo "cz bump --dry-run succeeded but no tag could be parsed from its output" >&2
             exit 1
