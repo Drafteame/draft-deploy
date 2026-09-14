@@ -44,9 +44,11 @@ type VPCConfig struct {
 	SubnetIDs        []string `json:"subnetIds"`
 }
 
+// DeployConfig holds deployment behaviour declared by the service itself.
+// Deploy groups and per-stage skip used to live here too; they are CI
+// metadata and are read from the service's deploy.yml instead, so which
+// stages a service deploys to is decided before the CLI is invoked.
 type DeployConfig struct {
-	Groups  []string          `json:"groups"`
-	Skip    map[string]bool   `json:"skip"`
 	Rollout map[string]string `json:"rollout"`
 }
 

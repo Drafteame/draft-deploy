@@ -79,11 +79,6 @@ func Exec(ctx context.Context, opts Options) error {
 
 	log.Infof("Service: %s (%d functions)", svcCfg.Name, len(svcCfg.Functions))
 
-	if svcCfg.Deploy != nil && svcCfg.Deploy.Skip[svcCfg.Stage] {
-		log.Warnf("Deploy skipped for stage %s", svcCfg.Stage)
-		return nil
-	}
-
 	funcs, err := selectFunctions(svcCfg, opts.Function)
 	if err != nil {
 		return err

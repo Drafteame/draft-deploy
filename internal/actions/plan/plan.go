@@ -51,9 +51,6 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 	if err != nil {
 		return ExitError{1, err}
 	}
-	if svc.Deploy != nil && svc.Deploy.Skip[svc.Stage] {
-		return ExitError{1, fmt.Errorf("plan cannot be skipped for stage %s: configuration requests deploy skip", svc.Stage)}
-	}
 	httpDesired, err := httpapi.Compile(svc)
 	if err != nil {
 		return ExitError{1, fmt.Errorf("compiling HTTP API: %w", err)}
