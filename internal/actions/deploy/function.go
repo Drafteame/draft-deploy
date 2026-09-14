@@ -69,7 +69,7 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		return result
 	}
 	healthEnabled := healthSupported(sourceDir, resolved.Events)
-	strategy := rolloutStrategy(svcCfg, svcCfg.Stage, opts.Rollout)
+	strategy := rolloutStrategy(opts.Rollout)
 	source, sourceErr := config.ParseDeploySource(opts.Source)
 	if sourceErr != nil {
 		result.err = sourceErr

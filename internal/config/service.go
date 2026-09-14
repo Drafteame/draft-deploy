@@ -23,7 +23,6 @@ type ServiceConfig struct {
 	Layers        []string                  `json:"layers"`
 	VPC           *VPCConfig                `json:"vpc"`
 	Tags          map[string]string         `json:"tags"`
-	Deploy        *DeployConfig             `json:"deploy"`
 	Alias         string                    `json:"alias"`
 	HTTPAPI       *HTTPAPIConfig            `json:"httpApi"`
 	Functions     map[string]FunctionConfig `json:"functions"`
@@ -42,12 +41,6 @@ type HTTPAPIConfig struct {
 type VPCConfig struct {
 	SecurityGroupIDs []string `json:"securityGroupIds"`
 	SubnetIDs        []string `json:"subnetIds"`
-}
-
-type DeployConfig struct {
-	Groups  []string          `json:"groups"`
-	Skip    map[string]bool   `json:"skip"`
-	Rollout map[string]string `json:"rollout"`
 }
 
 type FunctionConfig struct {
