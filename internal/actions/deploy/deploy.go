@@ -248,12 +248,12 @@ func parseRolloutSteps(value string) ([]int, error) {
 	return steps, nil
 }
 
-func rolloutStrategy(svcCfg *config.ServiceConfig, stage, override string) deployer.RolloutStrategy {
+// rolloutStrategy picks the rollout for this deploy. The service does not
+// declare one: which strategy a service uses on a given stage is a deployment
+// decision CI makes, and it arrives here as --rollout.
+func rolloutStrategy(override string) deployer.RolloutStrategy {
 	if override != "" {
 		return deployer.RolloutStrategy(override)
-	}
-	if svcCfg.Deploy != nil && svcCfg.Deploy.Rollout != nil && svcCfg.Deploy.Rollout[stage] != "" {
-		return deployer.RolloutStrategy(svcCfg.Deploy.Rollout[stage])
 	}
 	return deployer.RolloutStrategyGradual
 }

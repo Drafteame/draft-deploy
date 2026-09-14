@@ -23,7 +23,6 @@ type ServiceConfig struct {
 	Layers        []string                  `json:"layers"`
 	VPC           *VPCConfig                `json:"vpc"`
 	Tags          map[string]string         `json:"tags"`
-	Deploy        *DeployConfig             `json:"deploy"`
 	Alias         string                    `json:"alias"`
 	HTTPAPI       *HTTPAPIConfig            `json:"httpApi"`
 	Functions     map[string]FunctionConfig `json:"functions"`
@@ -42,14 +41,6 @@ type HTTPAPIConfig struct {
 type VPCConfig struct {
 	SecurityGroupIDs []string `json:"securityGroupIds"`
 	SubnetIDs        []string `json:"subnetIds"`
-}
-
-// DeployConfig holds deployment behaviour declared by the service itself.
-// Deploy groups and per-stage skip used to live here too; they are CI
-// metadata and are read from the service's deploy.yml instead, so which
-// stages a service deploys to is decided before the CLI is invoked.
-type DeployConfig struct {
-	Rollout map[string]string `json:"rollout"`
 }
 
 type FunctionConfig struct {
