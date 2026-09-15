@@ -1,0 +1,45 @@
+## v0.1.1 (2026-09-14)
+
+## v0.1.0 (2026-09-11)
+
+### Features
+
+- add read-only plan command to draft-deploy [DEV-659] (#5)
+- log HTTP controller reconciliation phases
+- connect HTTP controller to service deploy
+- add AWS adapter for HTTP controller
+- orchestrate HTTP API reconciliation
+- create and promote HTTP API deployments
+- classify HTTP API reimport warnings
+- adopt manual HTTP API stage
+- ensure HTTP API Lambda permissions
+- observe existing HTTP API state
+- complete HTTP API PKL contract
+- define HTTP controller contract
+- parameterize rollout policy and source
+- allow forced blue-green rollouts
+- add blue-green Lambda deployments
+
+### Bug Fixes
+
+- allow actual API Gateway tag warning
+- use valid API Gateway permission source ARN
+- log function rollout failures immediately
+- log HTTP deploy entry points
+- validate HTTP Lambda preflight responses
+- deduplicate HTTP API permissions
+- validate HTTP rollout before promotion
+- validate HTTP API routes deterministically
+- require positive rollout timing windows
+- validate rollout overrides
+- harden rollout strategy and health gates
+- preflight blue-green deployments
+- handle low-traffic blue-green rollouts
+- harden canary metrics and Lambda waiters
+- generate importable HTTP API OpenAPI
+- sync events once after blue-green rollout
+- skip HTTP functions during deploy
+- keep HTTP deployments direct
+- run health checks for HTTP API events
+- preserve AWS-managed Lambda tags
+- detect stale EventBridge rules on custom event buses
