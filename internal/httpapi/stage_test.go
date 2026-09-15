@@ -31,7 +31,7 @@ func (*stageFake) PromoteStage(context.Context, string, string, string) error   
 
 func TestAdoptDefaultStageDisablesAutoDeployWithoutChangingDeployment(t *testing.T) {
 	fake := &stageFake{updated: true, observed: Observed{APIID: "api-1", Stage: "$default", ActiveDeployment: "d-1", AutoDeploy: true}}
-	got, err := AdoptDefaultStage(context.Background(), fake, fake.observed)
+	got, err := AdoptDefaultStage(context.Background(), fake, fake.observed, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,8 +41,15 @@ func TestAdoptDefaultStageDisablesAutoDeployWithoutChangingDeployment(t *testing
 }
 
 func TestAdoptDefaultStageRejectsMissingDeployment(t *testing.T) {
-	_, err := AdoptDefaultStage(context.Background(), &stageFake{}, Observed{APIID: "api-1", Stage: "$default"})
+	_, err := AdoptDefaultStage(context.Background(), &stageFake{}, Observed{APIID: "api-1", Stage: "$default"}, false)
 	if err == nil {
 		t.Fatal("expected missing deployment error")
+	}
+}
+
+func TestAdoptDefaultStageAllowsFirstDeploymentForOwnedAPI(t *testing.T) {
+	got, err := AdoptDefaultStage(context.Background(), &stageFake{}, Observed{APIID: "api-1", Stage: "$default"}, true)
+	if err != nil || got.APIID != "api-1" || got.ActiveDeployment != "" {
+		t.Fatalf("stage=%+v err=%v", got, err)
 	}
 }

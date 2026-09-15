@@ -122,6 +122,63 @@ func TestCompileCarriesHTTPAPIConfig(t *testing.T) {
 	}
 }
 
+func TestCompileDefaultsHTTPAPIStageToDefault(t *testing.T) {
+	service := &config.ServiceConfig{Name: "orders", Stage: "dev", Region: "us-east-2", Role: "arn:aws:iam::123:role/test", HTTPAPI: &config.HTTPAPIConfig{}, Functions: map[string]config.FunctionConfig{"trace": {Events: []map[string]any{{"httpApi": map[string]any{"path": "/trace", "method": "GET"}}}}}}
+	desired, err := Compile(service)
+	if err != nil || desired.Stage != "$default" {
+		t.Fatalf("desired=%+v err=%v", desired, err)
+	}
+}
+
+func TestCompileUsesOwnedAPIIdentityAndAllowsMappingWithoutID(t *testing.T) {
+	service := &config.ServiceConfig{Name: "orders", Stage: "dev", Region: "us-east-2", Role: "arn:aws:iam::123:role/test", HTTPAPI: &config.HTTPAPIConfig{DomainName: "api.dev.example", MappingKey: "orders"}, Resources: &config.ResourcesConfig{HTTPAPI: &config.ResourceSpec{ManagedBy: config.ManagedBy, Name: "http"}}}
+	desired, err := Compile(service)
+	if err != nil || desired.Name != "orders-dev-http" || desired.Mapping == nil || desired.Mapping.APIID != "" || desired.Stage != "$default" {
+		t.Fatalf("desired=%+v err=%v", desired, err)
+	}
+}
+
+func TestCompileRejectsUnsupportedHTTPStage(t *testing.T) {
+	service := &config.ServiceConfig{Name: "orders", Stage: "dev", Region: "us-east-2", Role: "arn:aws:iam::123:role/test", HTTPAPI: &config.HTTPAPIConfig{Stage: "dev"}}
+	if _, err := Compile(service); err == nil || !strings.Contains(err.Error(), "only $default") {
+		t.Fatalf("err=%v, want unsupported stage error", err)
+	}
+}
+
+func TestCompileCarriesAPIMappingAndBasePathFallback(t *testing.T) {
+	service := &config.ServiceConfig{
+		Name: "platform-test", Stage: "dev", Region: "us-east-2", Role: "arn:aws:iam::123:role/test",
+		HTTPAPI: &config.HTTPAPIConfig{APIID: "api-123", DomainName: "api.dev.example", BasePath: "platform-test", Stage: "$default"},
+	}
+	desired, err := Compile(service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if desired.Mapping == nil || desired.Mapping.Key != "platform-test" || desired.Mapping.Stage != "$default" {
+		t.Fatalf("mapping = %#v", desired.Mapping)
+	}
+}
+
+func TestCompileRejectsAmbiguousMappingKeys(t *testing.T) {
+	service := &config.ServiceConfig{
+		Name: "test", Stage: "dev", Region: "us-east-2", Role: "arn:aws:iam::123:role/test",
+		HTTPAPI: &config.HTTPAPIConfig{APIID: "api-123", DomainName: "api.dev.example", BasePath: "old", MappingKey: "new", Stage: "$default"},
+	}
+	if _, err := Compile(service); err == nil {
+		t.Fatal("expected conflicting basePath/mappingKey error")
+	}
+}
+
+func TestCompileRejectsIncompleteAPIMapping(t *testing.T) {
+	service := &config.ServiceConfig{
+		Name: "test", Stage: "dev", Region: "us-east-2", Role: "arn:aws:iam::123:role/test",
+		HTTPAPI: &config.HTTPAPIConfig{DomainName: "api.dev.example", MappingKey: "test"},
+	}
+	if _, err := Compile(service); err == nil {
+		t.Fatal("expected incomplete mapping error")
+	}
+}
+
 func TestPlatformTestFixtureMatchesConfigModel(t *testing.T) {
 	service, err := config.Parse(platformTestFixture)
 	if err != nil {

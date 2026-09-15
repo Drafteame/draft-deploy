@@ -26,16 +26,60 @@ type ServiceConfig struct {
 	Alias         string                    `json:"alias"`
 	HTTPAPI       *HTTPAPIConfig            `json:"httpApi"`
 	Functions     map[string]FunctionConfig `json:"functions"`
+	Resources     *ResourcesConfig          `json:"resources,omitempty"`
+}
+
+const ManagedBy = "draft-deploy"
+
+// ResourceSpec makes ownership explicit. A matching name is never enough to
+// make draft-deploy adopt an existing resource.
+type ResourceSpec struct {
+	ManagedBy       string `json:"managedBy,omitempty"`
+	Name            string `json:"name,omitempty"`
+	Ref             string `json:"ref,omitempty"`
+	ReplaceOnChange bool   `json:"replaceOnChange,omitempty"`
+}
+
+type ResourcesConfig struct {
+	Role     *RoleConfig             `json:"role,omitempty"`
+	Policies map[string]PolicyConfig `json:"policies,omitempty"`
+	Queues   map[string]QueueConfig  `json:"queues,omitempty"`
+	HTTPAPI  *ResourceSpec           `json:"httpApi,omitempty"`
+}
+
+type RoleConfig struct {
+	Resource      ResourceSpec `json:"resource"`
+	TrustServices []string     `json:"trustServices,omitempty"`
+	PolicyNames   []string     `json:"policyNames,omitempty"`
+}
+
+type PolicyConfig struct {
+	Document map[string]any `json:"document"`
+}
+
+type QueueConfig struct {
+	Resource        ResourceSpec `json:"resource"`
+	DeadLetterQueue string       `json:"deadLetterQueue,omitempty"`
 }
 
 // HTTPAPIConfig holds service-level API Gateway settings. Routes themselves
 // are declared by function httpApi events.
 type HTTPAPIConfig struct {
 	APIID       string         `json:"apiId,omitempty"`
+	DomainName  string         `json:"domainName,omitempty"`
+	MappingKey  string         `json:"mappingKey,omitempty"`
+	Stage       string         `json:"stage,omitempty"`
 	CORS        map[string]any `json:"cors,omitempty"`
 	Metrics     bool           `json:"metrics"`
 	BasePath    string         `json:"basePath,omitempty"`
 	RouteHealth bool           `json:"routeHealth"`
+}
+
+func (h *HTTPAPIConfig) EffectiveMappingKey() string {
+	if h.MappingKey != "" {
+		return h.MappingKey
+	}
+	return h.BasePath
 }
 
 type VPCConfig struct {
@@ -85,6 +129,9 @@ func Parse(data []byte) (*ServiceConfig, error) {
 	var cfg ServiceConfig
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parsing service config: %w", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("validating service config: %w", err)
 	}
 
 	return &cfg, nil
@@ -148,8 +195,38 @@ func (s *ServiceConfig) ResolveFunction(funcKey string) (ResolvedFunction, error
 	}
 
 	resolved.Layers = s.Layers
-	resolved.Events = fn.Events
+	events, err := s.resolveEvents(fn.Events)
+	if err != nil {
+		return ResolvedFunction{}, fmt.Errorf("function %q events: %w", funcKey, err)
+	}
+	resolved.Events = events
 
+	return resolved, nil
+}
+
+func (s *ServiceConfig) resolveEvents(events []map[string]any) ([]map[string]any, error) {
+	resolved := make([]map[string]any, len(events))
+	for i, event := range events {
+		copyEvent := make(map[string]any, len(event))
+		for key, value := range event {
+			copyEvent[key] = value
+		}
+		if raw, ok := event["sqs"].(map[string]any); ok {
+			if queue, ok := raw["queue"].(string); ok && raw["arn"] == nil {
+				arn, err := s.QueueARN(queue)
+				if err != nil {
+					return nil, err
+				}
+				copySQS := make(map[string]any, len(raw)+1)
+				for key, value := range raw {
+					copySQS[key] = value
+				}
+				copySQS["arn"] = arn
+				copyEvent["sqs"] = copySQS
+			}
+		}
+		resolved[i] = copyEvent
+	}
 	return resolved, nil
 }
 

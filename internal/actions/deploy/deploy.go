@@ -22,6 +22,7 @@ import (
 	commande "github.com/Drafteame/draft-deploy/internal/pkg/exec"
 	"github.com/Drafteame/draft-deploy/internal/pkg/log"
 	"github.com/Drafteame/draft-deploy/internal/pkg/pkl"
+	"github.com/Drafteame/draft-deploy/internal/resources"
 )
 
 // Options holds the deploy command inputs. Exactly one of ServiceDir or
@@ -53,7 +54,13 @@ type Options struct {
 }
 
 // Exec evaluates the service PKL config and deploys its functions.
-func Exec(ctx context.Context, opts Options) error {
+func Exec(ctx context.Context, opts Options) (err error) {
+	var roleResult *resources.RoleResult
+	defer func() {
+		if roleResult != nil && err != nil {
+			log.Infof("partial deploy: IAM role %s remained created=%t updated=%t after failure", roleResult.Role.Name, roleResult.Created, roleResult.Updated)
+		}
+	}()
 	serviceDir, err := resolveService(opts.ServiceDir, opts.ServiceName)
 	if err != nil {
 		return err
@@ -87,6 +94,25 @@ func Exec(ctx context.Context, opts Options) error {
 	if opts.DryRun {
 		return printDryRun(svcCfg, funcs)
 	}
+	if svcCfg.Role == "" {
+		svcCfg.Role, err = svcCfg.EffectiveRole(accountID)
+		if err != nil {
+			return err
+		}
+	}
+	for _, key := range funcs {
+		desired, resolveErr := svcCfg.ResolveFunction(key)
+		if resolveErr != nil {
+			return resolveErr
+		}
+		observed, observeErr := deployer.New(cfg).ObserveRole(ctx, desired.AWSName, desired.Alias)
+		if observeErr != nil {
+			return fmt.Errorf("checking execution role compatibility: %w", observeErr)
+		}
+		if compatibilityErr := deployer.CheckRoleCompatibility(desired, observed); compatibilityErr != nil {
+			return compatibilityErr
+		}
+	}
 	policy, err := buildRolloutPolicy(opts)
 	if err != nil {
 		return err
@@ -97,6 +123,25 @@ func Exec(ctx context.Context, opts Options) error {
 	}
 	if opts.Function != "" && len(httpDesired.Routes) > 0 {
 		return fmt.Errorf("--function cannot be combined with HTTP API routes; deploy the service to reconcile the complete API")
+	}
+	if httpDesired.Name != "" {
+		client := httpapi.NewAWSClient(cfg, accountID)
+		httpDesired, err = httpapi.Preflight(ctx, client, httpDesired)
+		if err != nil {
+			return fmt.Errorf("preflighting HTTP API: %w", err)
+		}
+	}
+	if svcCfg.Resources != nil && svcCfg.Resources.Role != nil {
+		role := svcCfg.Resources.Role
+		result, err := resources.EnsureRole(ctx, resources.NewAWSIAM(cfg), svcCfg.Name, svcCfg.Stage, role.Resource, role.TrustServices, selectedPolicies(svcCfg))
+		roleResult = &result
+		if err != nil {
+			return fmt.Errorf("ensuring IAM role %s (created=%t updated=%t): %w", result.Role.Name, result.Created, result.Updated, err)
+		}
+		if result.Role.ARN != "" {
+			svcCfg.Role = result.Role.ARN
+		}
+		log.Infof("IAM role %s: created=%t updated=%t", result.Role.Name, result.Created, result.Updated)
 	}
 
 	log.Info("Resolving SSM references...")
@@ -148,6 +193,17 @@ func Exec(ctx context.Context, opts Options) error {
 	}
 
 	return nil
+}
+
+func selectedPolicies(service *config.ServiceConfig) map[string]config.PolicyConfig {
+	if service.Resources == nil || service.Resources.Role == nil {
+		return nil
+	}
+	policies := make(map[string]config.PolicyConfig, len(service.Resources.Role.PolicyNames))
+	for _, name := range service.Resources.Role.PolicyNames {
+		policies[name] = service.Resources.Policies[name]
+	}
+	return policies
 }
 
 func gitRevision(ctx context.Context, serviceDir string) (string, error) {
@@ -274,8 +330,7 @@ func loadServiceConfig(ctx context.Context, serviceDir, stage, accountID, region
 	return config.Parse(raw)
 }
 
-// ResolveService and LoadServiceConfig are shared by read-only commands.
-func ResolveService(dir, name string) (string, error) { return resolveService(dir, name) }
+// LoadServiceConfig is shared by deploy and the read-only plan command.
 func LoadServiceConfig(ctx context.Context, serviceDir, stage, accountID, region string) (*config.ServiceConfig, error) {
 	return loadServiceConfig(ctx, serviceDir, stage, accountID, region)
 }

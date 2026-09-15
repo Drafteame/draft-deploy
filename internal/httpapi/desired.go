@@ -18,12 +18,23 @@ type Desired struct {
 	Region     string
 	Name       string
 	Stage      string
+	Owned      bool
 	AutoDeploy bool
 	Metrics    bool
 	Routes     []Route
 	CORS       map[string]any
 	OpenAPI    []byte
 	Hash       string
+	Mapping    *MappingSpec
+}
+
+// MappingSpec identifies an API Gateway API mapping. DomainName is an
+// existing custom domain; draft-deploy never manages its certificate or DNS.
+type MappingSpec struct {
+	DomainName string
+	Key        string
+	APIID      string
+	Stage      string
 }
 
 // Compile validates routes before AWS is touched and generates the normalized
@@ -43,9 +54,36 @@ func Compile(service *config.ServiceConfig) (Desired, error) {
 	if err != nil {
 		return Desired{}, err
 	}
-	// API Gateway uses info.title as the API name on ReimportApi. Keep the
-	// existing stage-service convention rather than renaming adopted APIs.
-	d := Desired{APIID: service.HTTPAPI.APIID, AccountID: account, Region: service.Region, Name: service.Stage + "-" + service.Name, Stage: service.Stage, Metrics: service.HTTPAPI.Metrics, CORS: service.HTTPAPI.CORS}
+	apiID := service.HTTPAPI.APIID
+	apiName := service.Stage + "-" + service.Name
+	owned := false
+	if resource := service.Resources; resource != nil && resource.HTTPAPI != nil {
+		if resource.HTTPAPI.Ref != "" {
+			apiID = resource.HTTPAPI.Ref
+		} else if resource.HTTPAPI.Name != "" {
+			apiName = service.ResourceName(resource.HTTPAPI.Name)
+			owned = true
+		}
+	}
+	apiStage := service.HTTPAPI.Stage
+	if apiStage == "" {
+		apiStage = string(DefaultStage)
+	}
+	if apiStage != string(DefaultStage) {
+		return Desired{}, fmt.Errorf("httpApi.stage %q is unsupported; only $default is supported", apiStage)
+	}
+	d := Desired{APIID: apiID, AccountID: account, Region: service.Region, Name: apiName, Stage: apiStage, Owned: owned, Metrics: service.HTTPAPI.Metrics, CORS: service.HTTPAPI.CORS}
+	if service.HTTPAPI.DomainName != "" {
+		key := service.HTTPAPI.EffectiveMappingKey()
+		if service.HTTPAPI.MappingKey != "" && service.HTTPAPI.BasePath != "" && service.HTTPAPI.MappingKey != service.HTTPAPI.BasePath {
+			return Desired{}, fmt.Errorf("httpApi.mappingKey and httpApi.basePath must match when both are set")
+		}
+		canCreateAPI := service.Resources != nil && service.Resources.HTTPAPI != nil && service.Resources.HTTPAPI.Ref == ""
+		if (!canCreateAPI && apiID == "") || key == "" || apiStage == "" {
+			return Desired{}, fmt.Errorf("httpApi domain mapping requires domainName, mappingKey (or basePath), and stage")
+		}
+		d.Mapping = &MappingSpec{DomainName: service.HTTPAPI.DomainName, Key: key, APIID: apiID, Stage: apiStage}
+	}
 	alias := service.Alias
 	if alias == "" {
 		alias = "live"
@@ -81,6 +119,10 @@ func Compile(service *config.ServiceConfig) (Desired, error) {
 	d.Hash = hex.EncodeToString(sum[:])
 	return d, nil
 }
+
+type StageName string
+
+const DefaultStage StageName = "$default"
 
 var validMethods = map[string]bool{
 	"GET": true, "POST": true, "PUT": true, "PATCH": true,

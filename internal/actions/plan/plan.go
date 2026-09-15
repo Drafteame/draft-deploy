@@ -8,13 +8,17 @@ import (
 	"io"
 	"strings"
 
+	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 
 	deployaction "github.com/Drafteame/draft-deploy/internal/actions/deploy"
+	"github.com/Drafteame/draft-deploy/internal/config"
+	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/httpapi"
 	"github.com/Drafteame/draft-deploy/internal/pkg/aws"
 	coreplan "github.com/Drafteame/draft-deploy/internal/plan"
+	"github.com/Drafteame/draft-deploy/internal/resources"
 )
 
 type Options struct {
@@ -51,6 +55,9 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 	if err != nil {
 		return ExitError{1, err}
 	}
+	if err := resolveReadRole(svc, account); err != nil {
+		return ExitError{1, err}
+	}
 	httpDesired, err := httpapi.Compile(svc)
 	if err != nil {
 		return ExitError{1, fmt.Errorf("compiling HTTP API: %w", err)}
@@ -72,6 +79,16 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 		svc.Functions[key] = fn
 	}
 	result := coreplan.Result{Schema: coreplan.SchemaVersion, Header: coreplan.Header{Service: svc.Name, Stage: svc.Stage, Account: account, Region: cfg.Region}}
+	observedResources, resourceReadErr := observeResources(ctx, svc, cfg, account)
+	if resourceReadErr != nil {
+		return ExitError{1, resourceReadErr}
+	}
+	resourceChanges, resourceWarnings, resourceErr := coreplan.ResourceChanges(svc, observedResources)
+	if resourceErr != nil {
+		return ExitError{1, resourceErr}
+	}
+	result.Changes = append(result.Changes, resourceChanges...)
+	result.Warnings = append(result.Warnings, resourceWarnings...)
 	result.Warnings = append(result.Warnings, coreplan.Warning{Code: "lambda-delete-unverified", Message: "Lambda deletion is not proposed because no ownership inventory is available"})
 	if opts.OtelConfigDir != "" {
 		result.Warnings = append(result.Warnings, coreplan.Warning{Code: "otel-layer-unverified", Message: "generated OTel layer equivalence is not determined without publishing a layer version"})
@@ -86,6 +103,23 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 		if readErr != nil {
 			result.Errors = append(result.Errors, coreplan.ReadError{Resource: &coreplan.ResourceIdentity{Type: "Lambda", Name: desired.AWSName}, Operation: "Lambda", Err: readErr})
 			continue
+		}
+		if observed.Exists {
+			roleObservation := deployer.RoleObservation{
+				FunctionName: desired.AWSName,
+				Alias:        desired.Alias,
+				LiveVersion:  observed.LiveVersion,
+				SplitAlias:   observed.SplitAlias,
+				Exists:       observed.Exists,
+				AliasExists:  observed.LiveVersion != "",
+			}
+			if observed.Live != nil {
+				roleObservation.CurrentRole = observed.Live.Role
+			}
+			if compatibilityErr := deployer.CheckRoleCompatibility(desired, roleObservation); compatibilityErr != nil {
+				result.Errors = append(result.Errors, coreplan.ReadError{Resource: &coreplan.ResourceIdentity{Type: "Lambda", Name: desired.AWSName}, Operation: "execution role compatibility", Err: compatibilityErr})
+				continue
+			}
 		}
 		change, warnings := coreplan.CompareLambda(desired, svc.Tags, observed)
 		if len(change.Diffs) > 0 || change.Action == coreplan.Create {
@@ -104,13 +138,15 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 			result.Changes = append(result.Changes, eventChanges...)
 			result.Warnings = append(result.Warnings, eventWarnings...)
 		}
-		rules, rulesErr := reader.ReadEventRules(ctx, desired)
-		if rulesErr != nil {
-			result.Errors = append(result.Errors, coreplan.ReadError{Resource: &resource, Operation: "EventBridge rules", Err: rulesErr})
-		} else {
-			ruleChanges, ruleWarnings := coreplan.CompareEventRules(desired, rules)
-			result.Changes = append(result.Changes, ruleChanges...)
-			result.Warnings = append(result.Warnings, ruleWarnings...)
+		if len(coreplan.DesiredEventRules(desired)) > 0 {
+			rules, rulesErr := reader.ReadEventRules(ctx, desired)
+			if rulesErr != nil {
+				result.Errors = append(result.Errors, coreplan.ReadError{Resource: &resource, Operation: "EventBridge rules", Err: rulesErr})
+			} else {
+				ruleChanges, ruleWarnings := coreplan.CompareEventRules(desired, rules)
+				result.Changes = append(result.Changes, ruleChanges...)
+				result.Warnings = append(result.Warnings, ruleWarnings...)
+			}
 		}
 		result.Verifications = append(result.Verifications,
 			coreplan.Verification{Resource: resource, Field: "memorySize", Supported: true},
@@ -129,18 +165,40 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 		)
 	}
 	if svc.HTTPAPI != nil {
-		observed, observeErr := httpapi.Observe(ctx, httpapi.NewAWSClient(cfg, account), httpDesired)
+		httpClient := httpapi.NewAWSClient(cfg, account)
+		observed, observeErr := httpapi.Observe(ctx, httpClient, httpDesired)
 		if observeErr != nil {
-			if errors.Is(observeErr, httpapi.ErrAPINotFound) {
-				result.Changes = append(result.Changes, coreplan.Change{Resource: coreplan.ResourceIdentity{Type: "HTTP API", Name: httpDesired.Name}, Action: coreplan.Create})
+			changes, handled := plannedHTTPObservation(&httpDesired, observeErr)
+			if handled {
+				result.Changes = append(result.Changes, changes...)
 			} else {
 				result.Errors = append(result.Errors, coreplan.ReadError{Resource: &coreplan.ResourceIdentity{Type: "HTTP API", Name: httpDesired.Name}, Operation: "API Gateway", Err: observeErr})
 			}
 		} else {
 			httpDesired.APIID = observed.APIID
+			if httpDesired.Mapping != nil {
+				httpDesired.Mapping.APIID = observed.APIID
+			}
 			changes, warnings := coreplan.CompareHTTP(httpDesired, observed)
 			result.Changes = append(result.Changes, changes...)
 			result.Warnings = append(result.Warnings, warnings...)
+		}
+		if httpDesired.Mapping != nil {
+			mappings, mappingErr := httpClient.ReadDomainMappings(ctx, httpDesired.Mapping.DomainName)
+			mappingResource := coreplan.ResourceIdentity{Type: "HTTP mapping", Name: httpDesired.Mapping.DomainName + "/" + httpDesired.Mapping.Key}
+			if mappingErr != nil {
+				result.Errors = append(result.Errors, coreplan.ReadError{Resource: &mappingResource, Operation: "API Gateway domain mappings", Err: mappingErr})
+			} else {
+				mappingChanges, mappingWarnings := coreplan.CompareAPIMapping(*httpDesired.Mapping, mappings)
+				result.Changes = append(result.Changes, mappingChanges...)
+				result.Warnings = append(result.Warnings, mappingWarnings...)
+			}
+			result.Verifications = append(result.Verifications,
+				coreplan.Verification{Resource: mappingResource, Field: "domain", Supported: true},
+				coreplan.Verification{Resource: mappingResource, Field: "mappingKey", Supported: true},
+				coreplan.Verification{Resource: mappingResource, Field: "apiId", Supported: true},
+				coreplan.Verification{Resource: mappingResource, Field: "stage", Supported: true},
+			)
 		}
 		policies := map[string][]byte{}
 		policyErrors := false
@@ -183,4 +241,74 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 		return ExitError{2, errors.New("differences detected")}
 	}
 	return nil
+}
+
+func plannedHTTPObservation(desired *httpapi.Desired, err error) ([]coreplan.Change, bool) {
+	var missingStage *httpapi.StageNotFoundError
+	if errors.As(err, &missingStage) {
+		desired.APIID = missingStage.APIID
+		if desired.Mapping != nil {
+			desired.Mapping.APIID = missingStage.APIID
+		}
+	}
+	if errors.Is(err, httpapi.ErrAPINotFound) {
+		return []coreplan.Change{{Resource: coreplan.ResourceIdentity{Type: "HTTP API", Name: desired.Name}, Action: coreplan.Create}}, true
+	}
+	if desired.Owned && errors.Is(err, httpapi.ErrStageNotFound) {
+		return []coreplan.Change{{Resource: coreplan.ResourceIdentity{Type: "HTTP stage", Name: desired.APIID + "/" + string(httpapi.DefaultStage)}, Action: coreplan.Create}}, true
+	}
+	return nil, false
+}
+
+func resolveReadRole(service *config.ServiceConfig, account string) error {
+	role, err := service.EffectiveRole(account)
+	if err != nil {
+		return fmt.Errorf("resolving service role for plan: %w", err)
+	}
+	service.Role = role
+	return nil
+}
+
+func observeResources(ctx context.Context, service *config.ServiceConfig, cfg awssdk.Config, account string) (map[string]coreplan.ResourceObservation, error) {
+	observed := map[string]coreplan.ResourceObservation{}
+	if service.Resources == nil {
+		return observed, nil
+	}
+	if role := service.Resources.Role; role != nil && role.Resource.Ref == "" {
+		name := service.ResourceName(role.Resource.Name)
+		value, err := resources.NewAWSIAM(cfg).GetRole(ctx, name)
+		if err != nil && !errors.Is(err, resources.ErrNotFound) {
+			return nil, fmt.Errorf("reading IAM role %q: %w", name, err)
+		}
+		if err == nil {
+			observed[name] = coreplan.ResourceObservation{Exists: true, ManagedBy: value.ManagedBy, Name: value.Name, Trust: value.Trust, Policies: value.Policies}
+		}
+	}
+	if api := service.Resources.HTTPAPI; api != nil && api.Ref == "" {
+		client := httpapi.NewAWSClient(cfg, account)
+		name := service.ResourceName(api.Name)
+		var matches []httpapi.API
+		for token := ""; ; {
+			page, err := client.ListAPIs(ctx, token)
+			if err != nil {
+				return nil, fmt.Errorf("reading HTTP APIs: %w", err)
+			}
+			for _, item := range page.Items {
+				if item.Name == name {
+					matches = append(matches, item)
+				}
+			}
+			if page.Next == "" {
+				break
+			}
+			token = page.Next
+		}
+		if len(matches) > 1 {
+			return nil, fmt.Errorf("HTTP API %q is ambiguous: found %d candidates", name, len(matches))
+		}
+		if len(matches) == 1 {
+			observed[name] = coreplan.ResourceObservation{Exists: true, ManagedBy: matches[0].ManagedBy, Name: matches[0].Name}
+		}
+	}
+	return observed, nil
 }

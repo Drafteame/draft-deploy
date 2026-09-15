@@ -66,6 +66,29 @@ func CompareHTTP(desired httpapi.Desired, observed httpapi.Observed) (changes []
 	return changes, warnings
 }
 
+func CompareAPIMapping(desired httpapi.MappingSpec, observed []httpapi.ObservedMapping) (changes []Change, warnings []Warning) {
+	resource := ResourceIdentity{Type: "HTTP mapping", Name: desired.DomainName + "/" + desired.Key}
+	for _, mapping := range observed {
+		if mapping.Key != desired.Key {
+			continue
+		}
+		if mapping.APIID == desired.APIID && mapping.Stage == desired.Stage {
+			return nil, nil
+		}
+		changes = append(changes, Change{Resource: resource, Action: Conflict, Diffs: []Difference{
+			{Field: "apiId", Observed: mapping.APIID, Desired: desired.APIID},
+			{Field: "stage", Observed: mapping.Stage, Desired: desired.Stage},
+		}})
+		warnings = append(warnings, Warning{Resource: &resource, Code: "mapping-conflict", Message: "mapping key exists for another API or stage; it will not be overwritten"})
+		return changes, warnings
+	}
+	return []Change{{Resource: resource, Action: Create, Diffs: []Difference{
+		{Field: "apiId", Desired: desired.APIID},
+		{Field: "stage", Desired: desired.Stage},
+		{Field: "mappingKey", Desired: desired.Key},
+	}}}, nil
+}
+
 func routeTarget(route httpapi.ObservedRoute, integrations map[string]httpapi.ObservedIntegration) string {
 	id := route.Integration
 	if id == "" {

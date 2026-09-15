@@ -8,11 +8,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Drafteame/draft-deploy/internal/config"
+	awsutil "github.com/Drafteame/draft-deploy/internal/pkg/aws"
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/apigatewayv2"
 	apigatewaytypes "github.com/aws/aws-sdk-go-v2/service/apigatewayv2/types"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
+	"github.com/aws/smithy-go"
 )
 
 const (
@@ -33,6 +36,122 @@ func NewAWSClient(cfg awssdk.Config, account string) *AWSClient {
 	return &AWSClient{api: apigatewayv2.NewFromConfig(cfg), lambda: lambda.NewFromConfig(cfg), region: cfg.Region, account: account}
 }
 
+type mappingAPI interface {
+	GetDomainName(context.Context, *apigatewayv2.GetDomainNameInput, ...func(*apigatewayv2.Options)) (*apigatewayv2.GetDomainNameOutput, error)
+	GetApiMappings(context.Context, *apigatewayv2.GetApiMappingsInput, ...func(*apigatewayv2.Options)) (*apigatewayv2.GetApiMappingsOutput, error)
+}
+
+type apiTagger interface {
+	TagResource(context.Context, *apigatewayv2.TagResourceInput, ...func(*apigatewayv2.Options)) (*apigatewayv2.TagResourceOutput, error)
+}
+
+func tagAPI(ctx context.Context, client apiTagger, region, apiID string) error {
+	_, err := client.TagResource(ctx, &apigatewayv2.TagResourceInput{
+		ResourceArn: awssdk.String(fmt.Sprintf("arn:aws:apigateway:%s::/apis/%s", region, apiID)),
+		Tags:        map[string]string{"managedBy": config.ManagedBy},
+	})
+	return err
+}
+
+type MappingReadKind string
+
+const (
+	MappingNotFound  MappingReadKind = "not_found"
+	MappingDenied    MappingReadKind = "access_denied"
+	MappingReadError MappingReadKind = "read_error"
+)
+
+type MappingReadFailure struct {
+	Kind      MappingReadKind
+	Operation string
+	Resource  string
+	Err       error
+}
+
+func (e *MappingReadFailure) Error() string {
+	return fmt.Sprintf("%s %s %q: %v", e.Kind, e.Operation, e.Resource, e.Err)
+}
+
+func (e *MappingReadFailure) Unwrap() error { return e.Err }
+
+func (c *AWSClient) GetDomain(ctx context.Context, domain string) error {
+	return getDomain(ctx, c.api, domain)
+}
+
+func (c *AWSClient) ListAPIMappings(ctx context.Context, domain, token string) (MappingPage, error) {
+	return listAPIMappings(ctx, c.api, domain, token)
+}
+
+func (c *AWSClient) ReadDomainMappings(ctx context.Context, domain string) ([]ObservedMapping, error) {
+	return readDomainMappings(ctx, c.api, domain)
+}
+
+func (c *AWSClient) CreateAPIMapping(ctx context.Context, mapping MappingSpec) (string, error) {
+	out, err := c.api.CreateApiMapping(ctx, &apigatewayv2.CreateApiMappingInput{
+		DomainName: awssdk.String(mapping.DomainName), ApiMappingKey: awssdk.String(mapping.Key),
+		ApiId: awssdk.String(mapping.APIID), Stage: awssdk.String(mapping.Stage),
+	})
+	if err != nil {
+		return "", err
+	}
+	return awssdk.ToString(out.ApiMappingId), nil
+}
+
+func readDomainMappings(ctx context.Context, client mappingAPI, domain string) ([]ObservedMapping, error) {
+	if err := getDomain(ctx, client, domain); err != nil {
+		return nil, err
+	}
+	var mappings []ObservedMapping
+	for token := ""; ; {
+		page, err := listAPIMappings(ctx, client, domain, token)
+		if err != nil {
+			return nil, err
+		}
+		mappings = append(mappings, page.Items...)
+		if page.Next == "" {
+			return mappings, nil
+		}
+		token = page.Next
+	}
+}
+
+func getDomain(ctx context.Context, client mappingAPI, domain string) error {
+	_, err := client.GetDomainName(ctx, &apigatewayv2.GetDomainNameInput{DomainName: awssdk.String(domain)})
+	if err != nil {
+		return mappingReadFailure("GetDomainName", domain, err)
+	}
+	return nil
+}
+
+func listAPIMappings(ctx context.Context, client mappingAPI, domain, token string) (MappingPage, error) {
+	out, err := client.GetApiMappings(ctx, &apigatewayv2.GetApiMappingsInput{DomainName: awssdk.String(domain), NextToken: optionalString(token)})
+	if err != nil {
+		return MappingPage{}, mappingReadFailure("GetApiMappings", domain, err)
+	}
+	page := MappingPage{Next: awssdk.ToString(out.NextToken)}
+	for _, item := range out.Items {
+		page.Items = append(page.Items, ObservedMapping{
+			ID: awssdk.ToString(item.ApiMappingId), DomainName: domain,
+			Key: awssdk.ToString(item.ApiMappingKey), APIID: awssdk.ToString(item.ApiId), Stage: awssdk.ToString(item.Stage),
+		})
+	}
+	return page, nil
+}
+
+func mappingReadFailure(operation, resource string, err error) error {
+	kind := MappingReadError
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.ErrorCode() {
+		case string(awsutil.ErrNotFound), string(awsutil.ErrResourceNotFound):
+			kind = MappingNotFound
+		case string(awsutil.ErrAccessDenied), string(awsutil.ErrForbidden):
+			kind = MappingDenied
+		}
+	}
+	return &MappingReadFailure{Kind: kind, Operation: operation, Resource: resource, Err: err}
+}
+
 func (c *AWSClient) ListAPIs(ctx context.Context, token string) (APIPage, error) {
 	out, err := c.api.GetApis(ctx, &apigatewayv2.GetApisInput{NextToken: optionalString(token)})
 	if err != nil {
@@ -40,9 +159,36 @@ func (c *AWSClient) ListAPIs(ctx context.Context, token string) (APIPage, error)
 	}
 	page := APIPage{Next: awssdk.ToString(out.NextToken)}
 	for _, item := range out.Items {
-		page.Items = append(page.Items, API{ID: awssdk.ToString(item.ApiId), Name: awssdk.ToString(item.Name)})
+		page.Items = append(page.Items, API{ID: awssdk.ToString(item.ApiId), Name: awssdk.ToString(item.Name), ManagedBy: item.Tags["managedBy"]})
 	}
 	return page, nil
+}
+
+func (c *AWSClient) CreateAPI(ctx context.Context, name string) (API, error) {
+	out, err := c.api.CreateApi(ctx, &apigatewayv2.CreateApiInput{
+		Name: awssdk.String(name), ProtocolType: apigatewaytypes.ProtocolTypeHttp,
+		Tags: map[string]string{"managedBy": "draft-deploy"},
+	})
+	if err != nil {
+		return API{}, err
+	}
+	if err := tagAPI(ctx, c.api, c.region, awssdk.ToString(out.ApiId)); err != nil {
+		return API{}, fmt.Errorf("tagging API %q: %w", awssdk.ToString(out.ApiId), err)
+	}
+	return API{ID: awssdk.ToString(out.ApiId), Name: awssdk.ToString(out.Name), ManagedBy: config.ManagedBy}, nil
+}
+
+func (c *AWSClient) EnsureAPIStage(ctx context.Context, apiID, stage string) error {
+	_, err := c.GetStage(ctx, apiID, stage)
+	if err == nil {
+		return nil
+	}
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) || apiErr.ErrorCode() != string(awsutil.ErrNotFound) {
+		return err
+	}
+	_, err = c.api.CreateStage(ctx, &apigatewayv2.CreateStageInput{ApiId: awssdk.String(apiID), StageName: awssdk.String(stage), AutoDeploy: awssdk.Bool(false)})
+	return err
 }
 
 func (c *AWSClient) GetStage(ctx context.Context, apiID, stage string) (Observed, error) {

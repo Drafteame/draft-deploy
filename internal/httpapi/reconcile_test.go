@@ -4,12 +4,33 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
+
+	"github.com/Drafteame/draft-deploy/internal/config"
 )
 
 type reconcileFake struct {
-	stage Observed
-	order []string
+	stage      Observed
+	order      []string
+	mappings   []ObservedMapping
+	mappingErr error
+	createErr  error
+	created    []MappingSpec
+}
+
+func (f *reconcileFake) GetDomain(context.Context, string) error {
+	f.order = append(f.order, "get-domain")
+	return f.mappingErr
+}
+func (f *reconcileFake) ListAPIMappings(context.Context, string, string) (MappingPage, error) {
+	f.order = append(f.order, "list-mappings")
+	return MappingPage{Items: f.mappings}, f.mappingErr
+}
+func (f *reconcileFake) CreateAPIMapping(_ context.Context, mapping MappingSpec) (string, error) {
+	f.order = append(f.order, "create-mapping")
+	f.created = append(f.created, mapping)
+	return "mapping-1", f.createErr
 }
 
 func (f *reconcileFake) ListAPIs(context.Context, string) (APIPage, error) {
@@ -78,6 +99,62 @@ func TestReconcileRunsContractOrder(t *testing.T) {
 	}
 }
 
+type firstDeployFake struct {
+	reconcileFake
+	createdAPI bool
+}
+
+func (f *firstDeployFake) ListAPIs(context.Context, string) (APIPage, error) {
+	if !f.createdAPI {
+		return APIPage{}, nil
+	}
+	return APIPage{Items: []API{{ID: "api-new", Name: "orders-dev-http", ManagedBy: config.ManagedBy}}}, nil
+}
+
+func (f *firstDeployFake) CreateAPI(_ context.Context, name string) (API, error) {
+	f.createdAPI = true
+	f.stage = Observed{APIID: "api-new", Name: name, Stage: string(DefaultStage)}
+	return API{ID: "api-new", Name: name, ManagedBy: config.ManagedBy}, nil
+}
+
+func (f *firstDeployFake) EnsureAPIStage(_ context.Context, apiID, stage string) error {
+	f.stage.APIID, f.stage.Stage = apiID, stage
+	return nil
+}
+
+func (f *firstDeployFake) CreateAPIMapping(ctx context.Context, mapping MappingSpec) (string, error) {
+	f.mappings = append(f.mappings, ObservedMapping{Key: mapping.Key, APIID: mapping.APIID, Stage: mapping.Stage})
+	return f.reconcileFake.CreateAPIMapping(ctx, mapping)
+}
+
+func TestNewOwnedAPICompletesFirstDeployAndRepeatsWithoutDuplicateMapping(t *testing.T) {
+	fake := &firstDeployFake{}
+	factory := func() Desired {
+		return Desired{Owned: true, Name: "orders-dev-http", Stage: string(DefaultStage), Mapping: &MappingSpec{DomainName: "api.dev.example", Key: "orders", Stage: string(DefaultStage)}, OpenAPI: []byte(`{}`), Hash: "hash"}
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		desired, err := Preflight(context.Background(), fake, factory())
+		if err != nil {
+			t.Fatalf("preflight attempt %d: %v", attempt+1, err)
+		}
+		result, err := Reconcile(context.Background(), fake, fake, desired, "rev-1", nil)
+		if err != nil || !result.StagePromoted || result.APIID != "api-new" {
+			t.Fatalf("attempt %d result=%+v err=%v", attempt+1, result, err)
+		}
+	}
+	if len(fake.created) != 1 || fake.created[0].APIID != "api-new" {
+		t.Fatalf("mappings=%+v", fake.created)
+	}
+}
+
+func TestPreflightRejectsUnownedNamedAPI(t *testing.T) {
+	fake := &reconcileFake{stage: Observed{APIID: "api-1", Name: "dev-orders"}}
+	_, err := Preflight(context.Background(), fake, Desired{Name: "dev-orders"})
+	if err == nil || !strings.Contains(err.Error(), "not managed") {
+		t.Fatalf("err=%v, want ownership conflict", err)
+	}
+}
+
 func TestReconcileReportsPartialFailureAfterLambdaCompletion(t *testing.T) {
 	fake := &reconcileFake{stage: Observed{APIID: "api-1", Name: "test", Stage: "$default", ActiveDeployment: "dep-old"}}
 	result, err := Reconcile(context.Background(), fake, fake, Desired{APIID: "api-1", Name: "test"}, "rev-1", func(context.Context, Desired) error {
@@ -85,5 +162,45 @@ func TestReconcileReportsPartialFailureAfterLambdaCompletion(t *testing.T) {
 	})
 	if err == nil || result.LambdaAliasesCompleted || result.PartialFailure {
 		t.Fatalf("unexpected result/error: %+v, %v", result, err)
+	}
+}
+
+func mappingDesired() Desired {
+	return Desired{APIID: "api-1", Name: "test", Stage: "$default", Mapping: &MappingSpec{DomainName: "api.dev.example", Key: "platform-test", APIID: "api-1", Stage: "$default"}}
+}
+
+func TestReconcileCreatesMissingMappingAfterPromotion(t *testing.T) {
+	fake := &reconcileFake{stage: Observed{APIID: "api-1", Name: "test", Stage: "$default", ActiveDeployment: "dep-old"}}
+	result, err := Reconcile(context.Background(), fake, fake, mappingDesired(), "rev-1", nil)
+	if err != nil || !result.StagePromoted || !result.MappingCreated || !result.MappingCompleted {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	if got := fake.order[len(fake.order)-1]; got != "create-mapping" {
+		t.Fatalf("last operation = %q, order=%v", got, fake.order)
+	}
+}
+
+func TestReconcileDoesNotWriteMatchingMapping(t *testing.T) {
+	fake := &reconcileFake{stage: Observed{APIID: "api-1", Name: "test", Stage: "$default", ActiveDeployment: "dep-old"}, mappings: []ObservedMapping{{Key: "platform-test", APIID: "api-1", Stage: "$default"}}}
+	result, err := Reconcile(context.Background(), fake, fake, mappingDesired(), "rev-1", nil)
+	if err != nil || !result.MappingCompleted || result.MappingCreated || len(fake.created) != 0 {
+		t.Fatalf("result=%+v created=%#v err=%v", result, fake.created, err)
+	}
+}
+
+func TestReconcileRejectsMappingConflictBeforeLambdas(t *testing.T) {
+	fake := &reconcileFake{stage: Observed{APIID: "api-1", Name: "test", Stage: "$default"}, mappings: []ObservedMapping{{Key: "platform-test", APIID: "api-2", Stage: "$default"}}}
+	completed := false
+	_, err := Reconcile(context.Background(), fake, fake, mappingDesired(), "rev-1", func(context.Context, Desired) error { completed = true; return nil })
+	if err == nil || completed || len(fake.created) != 0 || !strings.Contains(err.Error(), "already points") {
+		t.Fatalf("err=%v completed=%t created=%#v", err, completed, fake.created)
+	}
+}
+
+func TestReconcileReportsMappingCreationFailureAfterPromotion(t *testing.T) {
+	fake := &reconcileFake{stage: Observed{APIID: "api-1", Name: "test", Stage: "$default", ActiveDeployment: "dep-old"}, createErr: context.DeadlineExceeded}
+	result, err := Reconcile(context.Background(), fake, fake, mappingDesired(), "rev-1", nil)
+	if err == nil || !result.StagePromoted || !result.PartialFailure || result.MappingCompleted || !strings.Contains(err.Error(), "promoted but mapping") {
+		t.Fatalf("result=%+v err=%v", result, err)
 	}
 }

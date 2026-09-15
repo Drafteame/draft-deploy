@@ -136,16 +136,7 @@ func (d *Deployer) setAliasTraffic(ctx context.Context, functionName, alias, gre
 		input.RevisionId = nil
 	}
 
-	out, err := d.lambda.UpdateAlias(ctx, input)
-	if err != nil {
-		return aliasState{}, err
-	}
-	return aliasState{
-		ARN:      aws.ToString(out.AliasArn),
-		Version:  green,
-		Revision: aws.ToString(out.RevisionId),
-		Weights:  input.RoutingConfig.AdditionalVersionWeights,
-	}, nil
+	return updateAliasWithRetry(ctx, d.lambda, input, green, blue, greenPercent, aliasRetrySleep)
 }
 
 func (d *Deployer) createGreenAlias(ctx context.Context, functionName, alias, version string) (aliasState, error) {
@@ -393,7 +384,7 @@ func (d *Deployer) deployBlueGreen(ctx context.Context, params DeployParams, cre
 		}
 		updated, err := d.setAliasTraffic(ctx, params.FunctionName, params.Alias, version, before.Version, current.Revision, percent)
 		if err != nil {
-			return nil, fmt.Errorf("shifting alias to %d%% green: %w", percent, err)
+			return fail(fmt.Errorf("shifting alias to %d%% green: %w", percent, err))
 		}
 		current = updated
 		logf("[blue-green] function=%s green=v%s blue=v%s traffic=%d%%/%d%%", params.FunctionName, version, before.Version, percent, 100-percent)
@@ -407,7 +398,7 @@ func (d *Deployer) deployBlueGreen(ctx context.Context, params DeployParams, cre
 
 	updated, err := d.setAliasTraffic(ctx, params.FunctionName, params.Alias, version, before.Version, current.Revision, 100)
 	if err != nil {
-		return nil, fmt.Errorf("promoting green: %w", err)
+		return fail(fmt.Errorf("promoting green: %w", err))
 	}
 	current = updated
 	logf("[blue-green] function=%s green=v%s blue=v%s traffic=100%%/0%%", params.FunctionName, version, before.Version)

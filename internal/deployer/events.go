@@ -121,8 +121,10 @@ func (d *Deployer) syncEvents(ctx context.Context, logf LogFunc, functionName, a
 		return fmt.Errorf("removing stale event source mappings: %w", err)
 	}
 
-	if err := d.removeStaleEventBridgeRules(ctx, logf, functionName, alias, desiredRuleNames); err != nil {
-		return fmt.Errorf("removing stale event bridge rules: %w", err)
+	if len(desiredRuleNames) > 0 {
+		if err := d.removeStaleEventBridgeRules(ctx, logf, functionName, alias, desiredRuleNames); err != nil {
+			return fmt.Errorf("removing stale event bridge rules: %w", err)
+		}
 	}
 
 	return nil

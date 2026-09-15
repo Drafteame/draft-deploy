@@ -43,6 +43,9 @@ func resolveService(dir, name string) (string, error) {
 	}
 }
 
+// ResolveService is shared by deploy and the read-only plan command.
+func ResolveService(dir, name string) (string, error) { return resolveService(dir, name) }
+
 func resolveServiceDir(dir string) (string, error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {

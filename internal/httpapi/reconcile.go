@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"strings"
+
+	"github.com/Drafteame/draft-deploy/internal/config"
 )
 
 // LambdaCompletion finishes the aliases that the compiled HTTP definition
@@ -24,11 +26,70 @@ func ReconcileWithLogger(ctx context.Context, apiClient APIGatewayV2, permission
 	return reconcile(ctx, apiClient, permissions, desired, revision, completeLambdas, logf)
 }
 
+// Preflight performs the read-only API checks that must precede resource
+// writes. Missing owned APIs are allowed; Reconcile creates them later.
+func Preflight(ctx context.Context, client APIGatewayV2, desired Desired) (Desired, error) {
+	if desired.APIID == "" {
+		api, found, err := findAPIByName(ctx, client, desired.Name)
+		if err != nil {
+			return desired, err
+		}
+		if found {
+			desired.APIID = api.ID
+		}
+	}
+	if desired.Mapping != nil {
+		if desired.Mapping.APIID == "" {
+			desired.Mapping.APIID = desired.APIID
+		}
+		reader, ok := client.(APIMappingReader)
+		if !ok {
+			return desired, fmt.Errorf("mapping reader is unavailable")
+		}
+		if err := reader.GetDomain(ctx, desired.Mapping.DomainName); err != nil {
+			return desired, err
+		}
+		for token := ""; ; {
+			page, err := reader.ListAPIMappings(ctx, desired.Mapping.DomainName, token)
+			if err != nil {
+				return desired, err
+			}
+			for _, mapping := range page.Items {
+				if mapping.Key == desired.Mapping.Key && (desired.Mapping.APIID == "" || CompareMapping(*desired.Mapping, &mapping) == MappingConflict) {
+					return desired, fmt.Errorf("mapping key %q already points to api=%q stage=%q", mapping.Key, mapping.APIID, mapping.Stage)
+				}
+			}
+			if page.Next == "" {
+				break
+			}
+			token = page.Next
+		}
+	}
+	return desired, nil
+}
+
 func reconcile(ctx context.Context, apiClient APIGatewayV2, permissions LambdaPermissions, desired Desired, revision string, completeLambdas LambdaCompletion, logf LogFunc) (ReconcileResult, error) {
 	result := ReconcileResult{}
 	logfCall(logf, "HTTP API reconciliation starting api=%q name=%q stage=%q routes=%d", desired.APIID, desired.Name, desired.Stage, len(desired.Routes))
 	if desired.APIID == "" && desired.Name == "" {
 		return result, fmt.Errorf("HTTP API identity requires apiId or name")
+	}
+	if desired.APIID == "" {
+		resolved, err := ensureAPI(ctx, apiClient, desired)
+		if err != nil {
+			return result, fmt.Errorf("ensuring HTTP API: %w", err)
+		}
+		desired.APIID = resolved
+	}
+	if desired.Mapping != nil && desired.Mapping.APIID == "" {
+		desired.Mapping.APIID = desired.APIID
+	}
+	if desired.Owned {
+		if stage, ok := apiClient.(APIStageEnsurer); ok {
+			if err := stage.EnsureAPIStage(ctx, desired.APIID, desired.Stage); err != nil {
+				return result, fmt.Errorf("ensuring HTTP API stage: %w", err)
+			}
+		}
 	}
 
 	observed, err := Observe(ctx, apiClient, desired)
@@ -39,6 +100,13 @@ func reconcile(ctx context.Context, apiClient APIGatewayV2, permissions LambdaPe
 	desired.APIID = observed.APIID
 	result.APIID = observed.APIID
 	result.PreviousDeploymentID = observed.ActiveDeployment
+	mappingMissing, err := validateMapping(ctx, apiClient, desired)
+	if err != nil {
+		return result, fmt.Errorf("validating HTTP API mapping: %w", err)
+	}
+	if desired.Mapping != nil && !mappingMissing {
+		result.MappingCompleted = true
+	}
 
 	if completeLambdas != nil {
 		if err := completeLambdas(ctx, desired); err != nil {
@@ -48,7 +116,7 @@ func reconcile(ctx context.Context, apiClient APIGatewayV2, permissions LambdaPe
 		logfCall(logf, "HTTP Lambda aliases completed routes=%d", len(desired.Routes))
 	}
 
-	adopted, err := AdoptDefaultStage(ctx, apiClient, observed)
+	adopted, err := AdoptDefaultStage(ctx, apiClient, observed, desired.Owned)
 	if err != nil {
 		result.PartialFailure = result.LambdaAliasesCompleted
 		return result, fmt.Errorf("adopting HTTP API stage: %w", err)
@@ -85,9 +153,114 @@ func reconcile(ctx context.Context, apiClient APIGatewayV2, permissions LambdaPe
 	deployment, err := CreateAndPromote(ctx, apiClient, desired, observed, revision)
 	deployment.DefinitionReimported = result.DefinitionReimported
 	deployment.LambdaAliasesCompleted = result.LambdaAliasesCompleted
+	deployment.MappingCompleted = result.MappingCompleted
 	deployment.PartialFailure = deployment.PartialFailure || result.PartialFailure
+	if err != nil {
+		return deployment, err
+	}
+	if desired.Mapping != nil && mappingMissing {
+		writer, ok := apiClient.(APIMappingWriter)
+		if !ok {
+			deployment.PartialFailure = true
+			return deployment, fmt.Errorf("HTTP API promoted but mapping %q was not created: mapping writer is unavailable", desired.Mapping.Key)
+		}
+		mappingID, createErr := writer.CreateAPIMapping(ctx, *desired.Mapping)
+		if createErr != nil {
+			deployment.PartialFailure = true
+			return deployment, fmt.Errorf("HTTP API promoted but mapping %q was not created: %w", desired.Mapping.Key, createErr)
+		}
+		deployment.MappingCreated = true
+		deployment.MappingCompleted = true
+		logfCall(logf, "HTTP API mapping created domain=%s key=%s id=%s", desired.Mapping.DomainName, desired.Mapping.Key, mappingID)
+	}
 	logfCall(logf, "HTTP API reconciliation complete api=%s previous=%s new=%s promoted=%t partial=%t", deployment.APIID, deployment.PreviousDeploymentID, deployment.NewDeploymentID, deployment.StagePromoted, deployment.PartialFailure)
 	return deployment, err
+}
+
+func ensureAPI(ctx context.Context, client APIGatewayV2, desired Desired) (string, error) {
+	api, found, err := findAPIByName(ctx, client, desired.Name)
+	if err != nil {
+		return "", err
+	}
+	if found {
+		return api.ID, nil
+	}
+	creator, ok := client.(APICreator)
+	if !ok {
+		return "", fmt.Errorf("HTTP API %q not found and client cannot create APIs", desired.Name)
+	}
+	api, err = creator.CreateAPI(ctx, desired.Name)
+	if err != nil {
+		return "", err
+	}
+	if api.ID == "" {
+		return "", fmt.Errorf("created HTTP API %q without an ID", desired.Name)
+	}
+	return api.ID, nil
+}
+
+func findAPIByName(ctx context.Context, client APIGatewayV2, name string) (API, bool, error) {
+	var matches []API
+	for token := ""; ; {
+		page, err := client.ListAPIs(ctx, token)
+		if err != nil {
+			return API{}, false, err
+		}
+		for _, api := range page.Items {
+			if api.Name == name {
+				matches = append(matches, api)
+			}
+		}
+		if page.Next == "" {
+			break
+		}
+		token = page.Next
+	}
+	if len(matches) > 1 {
+		return API{}, false, fmt.Errorf("ambiguous HTTP API %q: candidates=%v", name, matches)
+	}
+	if len(matches) == 0 {
+		return API{}, false, nil
+	}
+	if matches[0].ManagedBy != config.ManagedBy {
+		return API{}, false, fmt.Errorf("HTTP API %q exists but is not managed by %s", name, config.ManagedBy)
+	}
+	return matches[0], true, nil
+}
+
+func validateMapping(ctx context.Context, apiClient APIGatewayV2, desired Desired) (bool, error) {
+	if desired.Mapping == nil {
+		return false, nil
+	}
+	reader, ok := apiClient.(APIMappingReader)
+	if !ok {
+		return false, fmt.Errorf("mapping reader is unavailable")
+	}
+	if _, err := apiClient.GetStage(ctx, desired.APIID, desired.Mapping.Stage); err != nil {
+		return false, fmt.Errorf("stage %q: %w", desired.Mapping.Stage, err)
+	}
+	if err := reader.GetDomain(ctx, desired.Mapping.DomainName); err != nil {
+		return false, fmt.Errorf("domain %q: %w", desired.Mapping.DomainName, err)
+	}
+	for token := ""; ; {
+		page, err := reader.ListAPIMappings(ctx, desired.Mapping.DomainName, token)
+		if err != nil {
+			return false, fmt.Errorf("domain %q mappings: %w", desired.Mapping.DomainName, err)
+		}
+		for _, mapping := range page.Items {
+			if mapping.Key != desired.Mapping.Key {
+				continue
+			}
+			if CompareMapping(*desired.Mapping, &mapping) == MappingConflict {
+				return false, fmt.Errorf("mapping key %q already points to api=%q stage=%q", mapping.Key, mapping.APIID, mapping.Stage)
+			}
+			return false, nil
+		}
+		if page.Next == "" {
+			return true, nil
+		}
+		token = page.Next
+	}
 }
 
 func logfCall(logf LogFunc, format string, args ...any) {
