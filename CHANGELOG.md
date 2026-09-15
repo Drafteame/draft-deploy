@@ -1,3 +1,9 @@
+## v0.2.0 (2026-09-15)
+
+### Features
+
+- consolidate draft-deploy service deployment flow (#13)
+
 ## v0.1.1 (2026-09-14)
 
 ## v0.1.0 (2026-09-11)
