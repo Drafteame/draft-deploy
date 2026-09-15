@@ -94,11 +94,19 @@ func equalJSON(a, b map[string]any) bool {
 }
 
 func sameStrings(a, b []string) bool {
-	if len(a) != len(b) {
+	left := make(map[string]struct{}, len(a))
+	for _, value := range a {
+		left[value] = struct{}{}
+	}
+	right := make(map[string]struct{}, len(b))
+	for _, value := range b {
+		right[value] = struct{}{}
+	}
+	if len(left) != len(right) {
 		return false
 	}
-	for i := range a {
-		if a[i] != b[i] {
+	for value := range left {
+		if _, ok := right[value]; !ok {
 			return false
 		}
 	}

@@ -2,7 +2,8 @@ package plan
 
 import (
 	"encoding/json"
-	"reflect"
+	"fmt"
+	"sort"
 
 	"github.com/Drafteame/draft-deploy/internal/config"
 )
@@ -26,7 +27,7 @@ func ResourceChanges(service *config.ServiceConfig, observed map[string]Resource
 	var changes []Change
 	var warnings []Warning
 	add := func(kind, key string, spec config.ResourceSpec) {
-		identity := ResourceIdentity{Type: kind, Name: service.ResourceName(key)}
+		identity := resourceIdentity(service, kind, key, spec)
 		if spec.Ref != "" {
 			warnings = append(warnings, Warning{Resource: &identity, Code: "external-reference", Message: "resource is managed by infrastructure"})
 			return
@@ -45,7 +46,7 @@ func ResourceChanges(service *config.ServiceConfig, observed map[string]Resource
 	}
 	if service.Resources.Role != nil {
 		spec := service.Resources.Role.Resource
-		identity := ResourceIdentity{Type: "IAM role", Name: service.ResourceName(spec.Name)}
+		identity := resourceIdentity(service, "IAM role", spec.Name, spec)
 		if spec.Ref == "" {
 			state, ok := observed[identity.Name]
 			if !ok || !state.Exists {
@@ -57,13 +58,22 @@ func ResourceChanges(service *config.ServiceConfig, observed map[string]Resource
 				if len(diffs) > 0 {
 					changes = append(changes, Change{Resource: identity, Action: Update, Diffs: diffs})
 				}
+				for _, name := range undeclaredPolicies(*service.Resources.Role, state) {
+					warnings = append(warnings, Warning{Resource: &identity, Code: "undeclared-inline-policy", Message: fmt.Sprintf("inline policy %q is present but not declared by the role", name)})
+				}
 			}
 		} else {
 			warnings = append(warnings, Warning{Resource: &identity, Code: "external-reference", Message: "resource is managed outside draft-deploy"})
 		}
 	}
+	queueKeys := make([]string, 0, len(service.Resources.Queues))
 	for key := range service.Resources.Queues {
-		identity := ResourceIdentity{Type: "SQS queue", Name: service.ResourceName(key)}
+		queueKeys = append(queueKeys, key)
+	}
+	sort.Strings(queueKeys)
+	for _, key := range queueKeys {
+		spec := service.Resources.Queues[key].Resource
+		identity := resourceIdentity(service, "SQS queue", key, spec)
 		warnings = append(warnings, Warning{Resource: &identity, Code: "terraform-owned", Message: "SQS queue and DLQ are managed by Terraform; draft-deploy only consumes their ARN"})
 	}
 	if service.Resources.HTTPAPI != nil {
@@ -74,7 +84,7 @@ func ResourceChanges(service *config.ServiceConfig, observed map[string]Resource
 
 func roleDifferences(role config.RoleConfig, policies map[string]config.PolicyConfig, observed ResourceObservation) []Difference {
 	var diffs []Difference
-	if !reflect.DeepEqual(observed.Trust, role.TrustServices) {
+	if !sameStringSet(observed.Trust, role.TrustServices) {
 		diffs = append(diffs, Difference{Field: "trustServices", Observed: observed.Trust, Desired: role.TrustServices})
 	}
 	for _, name := range role.PolicyNames {
@@ -84,6 +94,49 @@ func roleDifferences(role config.RoleConfig, policies map[string]config.PolicyCo
 		}
 	}
 	return diffs
+}
+
+func resourceIdentity(service *config.ServiceConfig, kind, key string, spec config.ResourceSpec) ResourceIdentity {
+	name := service.ResourceName(key)
+	if spec.Ref != "" {
+		name = spec.Ref
+	}
+	return ResourceIdentity{Type: kind, Name: name}
+}
+
+func undeclaredPolicies(role config.RoleConfig, observed ResourceObservation) []string {
+	declared := make(map[string]struct{}, len(role.PolicyNames))
+	for _, name := range role.PolicyNames {
+		declared[name] = struct{}{}
+	}
+	var extra []string
+	for name := range observed.Policies {
+		if _, ok := declared[name]; !ok {
+			extra = append(extra, name)
+		}
+	}
+	sort.Strings(extra)
+	return extra
+}
+
+func sameStringSet(a, b []string) bool {
+	left := make(map[string]struct{}, len(a))
+	for _, value := range a {
+		left[value] = struct{}{}
+	}
+	right := make(map[string]struct{}, len(b))
+	for _, value := range b {
+		right[value] = struct{}{}
+	}
+	if len(left) != len(right) {
+		return false
+	}
+	for value := range left {
+		if _, ok := right[value]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func equalJSON(a, b any) bool {

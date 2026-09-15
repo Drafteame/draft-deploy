@@ -30,30 +30,12 @@ func ReconcileWithLogger(ctx context.Context, apiClient APIGatewayV2, permission
 // writes. Missing owned APIs are allowed; Reconcile creates them later.
 func Preflight(ctx context.Context, client APIGatewayV2, desired Desired) (Desired, error) {
 	if desired.APIID == "" {
-		var matches []API
-		for token := ""; ; {
-			page, err := client.ListAPIs(ctx, token)
-			if err != nil {
-				return desired, err
-			}
-			for _, item := range page.Items {
-				if item.Name == desired.Name {
-					matches = append(matches, item)
-				}
-			}
-			if page.Next == "" {
-				break
-			}
-			token = page.Next
+		api, found, err := findAPIByName(ctx, client, desired.Name)
+		if err != nil {
+			return desired, err
 		}
-		if len(matches) > 1 {
-			return desired, fmt.Errorf("ambiguous HTTP API %q: candidates=%v", desired.Name, matches)
-		}
-		if len(matches) == 1 {
-			if matches[0].ManagedBy != config.ManagedBy {
-				return desired, fmt.Errorf("HTTP API %q exists but is not managed by %s", desired.Name, config.ManagedBy)
-			}
-			desired.APIID = matches[0].ID
+		if found {
+			desired.APIID = api.ID
 		}
 	}
 	if desired.Mapping != nil {
@@ -196,14 +178,36 @@ func reconcile(ctx context.Context, apiClient APIGatewayV2, permissions LambdaPe
 }
 
 func ensureAPI(ctx context.Context, client APIGatewayV2, desired Desired) (string, error) {
+	api, found, err := findAPIByName(ctx, client, desired.Name)
+	if err != nil {
+		return "", err
+	}
+	if found {
+		return api.ID, nil
+	}
+	creator, ok := client.(APICreator)
+	if !ok {
+		return "", fmt.Errorf("HTTP API %q not found and client cannot create APIs", desired.Name)
+	}
+	api, err = creator.CreateAPI(ctx, desired.Name)
+	if err != nil {
+		return "", err
+	}
+	if api.ID == "" {
+		return "", fmt.Errorf("created HTTP API %q without an ID", desired.Name)
+	}
+	return api.ID, nil
+}
+
+func findAPIByName(ctx context.Context, client APIGatewayV2, name string) (API, bool, error) {
 	var matches []API
 	for token := ""; ; {
 		page, err := client.ListAPIs(ctx, token)
 		if err != nil {
-			return "", err
+			return API{}, false, err
 		}
 		for _, api := range page.Items {
-			if api.Name == desired.Name {
+			if api.Name == name {
 				matches = append(matches, api)
 			}
 		}
@@ -213,26 +217,15 @@ func ensureAPI(ctx context.Context, client APIGatewayV2, desired Desired) (strin
 		token = page.Next
 	}
 	if len(matches) > 1 {
-		return "", fmt.Errorf("ambiguous HTTP API %q: candidates=%v", desired.Name, matches)
+		return API{}, false, fmt.Errorf("ambiguous HTTP API %q: candidates=%v", name, matches)
 	}
-	if len(matches) == 1 {
-		if matches[0].ManagedBy != config.ManagedBy {
-			return "", fmt.Errorf("HTTP API %q exists but is not managed by %s", desired.Name, config.ManagedBy)
-		}
-		return matches[0].ID, nil
+	if len(matches) == 0 {
+		return API{}, false, nil
 	}
-	creator, ok := client.(APICreator)
-	if !ok {
-		return "", fmt.Errorf("HTTP API %q not found and client cannot create APIs", desired.Name)
+	if matches[0].ManagedBy != config.ManagedBy {
+		return API{}, false, fmt.Errorf("HTTP API %q exists but is not managed by %s", name, config.ManagedBy)
 	}
-	api, err := creator.CreateAPI(ctx, desired.Name)
-	if err != nil {
-		return "", err
-	}
-	if api.ID == "" {
-		return "", fmt.Errorf("created HTTP API %q without an ID", desired.Name)
-	}
-	return api.ID, nil
+	return matches[0], true, nil
 }
 
 func validateMapping(ctx context.Context, apiClient APIGatewayV2, desired Desired) (bool, error) {

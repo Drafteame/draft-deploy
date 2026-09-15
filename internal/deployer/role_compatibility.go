@@ -35,7 +35,7 @@ func (e RoleCompatibilityError) Error() string {
 	if e.SplitAlias {
 		return fmt.Sprintf("%s: alias %s already splits traffic; gradual rollout is blocked", e.FunctionName, e.Alias)
 	}
-	return fmt.Sprintf("%s: cambio de execution role no soportado para el rollout gradual\nAlias: %s → versión %s\nActual: %s\nDeseado: %s", e.FunctionName, e.Alias, e.LiveVersion, e.CurrentRole, e.DesiredRole)
+	return fmt.Sprintf("%s: execution role change is not supported during gradual rollout\nAlias: %s → version %s\nCurrent: %s\nDesired: %s", e.FunctionName, e.Alias, e.LiveVersion, e.CurrentRole, e.DesiredRole)
 }
 
 func CheckRoleCompatibility(desired config.ResolvedFunction, observed RoleObservation) error {

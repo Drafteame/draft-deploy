@@ -40,3 +40,15 @@ func TestEnsureRoleCreatesAndUpdatesOnlyOwned(t *testing.T) {
 		t.Fatal("expected ownership conflict")
 	}
 }
+
+func TestEnsureRoleTreatsTrustAsUnorderedSet(t *testing.T) {
+	f := &fakeIAM{role: Role{Name: "orders-dev-execution", ManagedBy: config.ManagedBy, Trust: []string{"events.amazonaws.com", "lambda.amazonaws.com"}, Policies: map[string]map[string]any{}}}
+	trust := []string{"lambda.amazonaws.com", "events.amazonaws.com"}
+	_, err := EnsureRole(context.Background(), f, "orders", "dev", config.ResourceSpec{Name: "execution", ManagedBy: config.ManagedBy}, trust, nil)
+	if err != nil || f.trust != 0 {
+		t.Fatalf("trust updates=%d err=%v", f.trust, err)
+	}
+	if trust[0] != "lambda.amazonaws.com" || trust[1] != "events.amazonaws.com" {
+		t.Fatalf("trust input mutated: %v", trust)
+	}
+}

@@ -32,7 +32,7 @@ func TestCheckRoleCompatibility(t *testing.T) {
 
 func TestRoleCompatibilityErrorIncludesVersionsAndRoles(t *testing.T) {
 	err := CheckRoleCompatibility(config.ResolvedFunction{AWSName: "svc-dev-worker", Alias: "live", Role: "role-new"}, RoleObservation{Exists: true, AliasExists: true, LiveVersion: "4", CurrentRole: "role-old"})
-	if err == nil || err.Error() != "svc-dev-worker: cambio de execution role no soportado para el rollout gradual\nAlias: live → versión 4\nActual: role-old\nDeseado: role-new" {
+	if err == nil || err.Error() != "svc-dev-worker: execution role change is not supported during gradual rollout\nAlias: live → version 4\nCurrent: role-old\nDesired: role-new" {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
