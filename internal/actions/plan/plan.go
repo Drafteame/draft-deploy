@@ -11,6 +11,7 @@ import (
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
 
 	deployaction "github.com/Drafteame/draft-deploy/internal/actions/deploy"
 	"github.com/Drafteame/draft-deploy/internal/config"
@@ -62,21 +63,8 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 	if err != nil {
 		return ExitError{1, fmt.Errorf("compiling HTTP API: %w", err)}
 	}
-	svc.Environment, err = aws.ResolveSSMRefs(ctx, cfg, svc.Environment)
-	if err != nil {
+	if err := aws.ResolveSSMRefs(ctx, ssm.NewFromConfig(cfg), svc.Environments()...); err != nil {
 		return ExitError{1, fmt.Errorf("resolving SSM refs: %w", err)}
-	}
-	for key, fn := range svc.Functions {
-		for envKey, value := range fn.Environment {
-			if strings.HasPrefix(value, "ssm:") {
-				resolved, resolveErr := aws.ResolveSSMRefs(ctx, cfg, map[string]string{envKey: value})
-				if resolveErr != nil {
-					return ExitError{1, fmt.Errorf("function %s: resolving SSM refs: %w", key, resolveErr)}
-				}
-				fn.Environment[envKey] = resolved[envKey]
-			}
-		}
-		svc.Functions[key] = fn
 	}
 	result := coreplan.Result{Schema: coreplan.SchemaVersion, Header: coreplan.Header{Service: svc.Name, Stage: svc.Stage, Account: account, Region: cfg.Region}}
 	observedResources, resourceReadErr := observeResources(ctx, svc, cfg, account)

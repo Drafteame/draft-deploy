@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
+
 	"github.com/Drafteame/draft-deploy/internal/config"
 	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/httpapi"
@@ -146,8 +148,7 @@ func Exec(ctx context.Context, opts Options) (err error) {
 
 	log.Info("Resolving SSM references...")
 
-	svcCfg.Environment, err = aws.ResolveSSMRefs(ctx, cfg, svcCfg.Environment)
-	if err != nil {
+	if err := aws.ResolveSSMRefs(ctx, ssm.NewFromConfig(cfg), svcCfg.Environments()...); err != nil {
 		return fmt.Errorf("resolving SSM refs: %w", err)
 	}
 

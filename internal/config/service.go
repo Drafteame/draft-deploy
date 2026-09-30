@@ -141,6 +141,17 @@ func (s *ServiceConfig) FunctionAWSName(funcKey string) string {
 	return fmt.Sprintf("%s-%s-%s", s.Name, s.Stage, funcKey)
 }
 
+// Environments returns the service environment followed by every function
+// environment. The maps are shared, so in-place edits reach the config.
+func (s *ServiceConfig) Environments() []map[string]string {
+	envs := make([]map[string]string, 0, len(s.Functions)+1)
+	envs = append(envs, s.Environment)
+	for _, fn := range s.Functions {
+		envs = append(envs, fn.Environment)
+	}
+	return envs
+}
+
 func (s *ServiceConfig) ResolveFunction(funcKey string) (ResolvedFunction, error) {
 	fn, ok := s.Functions[funcKey]
 	if !ok {

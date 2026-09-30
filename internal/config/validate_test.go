@@ -74,6 +74,25 @@ func TestResolveFunctionResolvesExternalQueueARN(t *testing.T) {
 	}
 }
 
+func TestEnvironmentsShareMapsWithResolveFunction(t *testing.T) {
+	s := &ServiceConfig{Name: "orders", Stage: "dev", Alias: "live",
+		Environment: map[string]string{"DD_API_KEY": "ssm:/dd"},
+		Functions:   map[string]FunctionConfig{"consume": {Environment: map[string]string{"DB_PASS": "ssm:/db"}}},
+	}
+	for _, env := range s.Environments() {
+		for k := range env {
+			env[k] = "resolved"
+		}
+	}
+	got, err := s.ResolveFunction("consume")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Environment["DD_API_KEY"] != "resolved" || got.Environment["DB_PASS"] != "resolved" {
+		t.Fatalf("environment=%v", got.Environment)
+	}
+}
+
 func TestEffectiveRoleUsesStableOwnedARNWithoutAWS(t *testing.T) {
 	s := &ServiceConfig{Name: "orders", Stage: "dev", Resources: &ResourcesConfig{Role: &RoleConfig{Resource: ResourceSpec{ManagedBy: ManagedBy, Name: "execution"}}}}
 	got, err := s.EffectiveRole("123456789012")
