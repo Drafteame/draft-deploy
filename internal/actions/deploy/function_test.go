@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -106,18 +107,25 @@ func TestValidateHealthPolicy(t *testing.T) {
 		strategy          deployer.RolloutStrategy
 		healthEnabled     bool
 		allowUnsafeDeploy bool
-		wantErr           bool
+		skipped           bool
+		wantErr           string
 	}{
 		{name: "direct without healthcheck", strategy: deployer.RolloutStrategyDirect},
 		{name: "gradual with healthcheck", strategy: deployer.RolloutStrategyGradual, healthEnabled: true},
 		{name: "gradual unsafe exception", strategy: deployer.RolloutStrategyGradual, allowUnsafeDeploy: true},
-		{name: "gradual without healthcheck", strategy: deployer.RolloutStrategyGradual, wantErr: true},
+		{name: "gradual without healthcheck", strategy: deployer.RolloutStrategyGradual, wantErr: "allowUnsafeDeploy"},
+		{name: "direct with skipped healthcheck", strategy: deployer.RolloutStrategyDirect, skipped: true},
+		{name: "gradual unsafe exception with skipped healthcheck", strategy: deployer.RolloutStrategyGradual, allowUnsafeDeploy: true, skipped: true},
+		{name: "gradual with skipped healthcheck", strategy: deployer.RolloutStrategyGradual, skipped: true, wantErr: "--skip-healthcheck"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateHealthPolicy(tt.strategy, tt.healthEnabled, tt.allowUnsafeDeploy)
-			if (err != nil) != tt.wantErr {
-				t.Fatalf("validateHealthPolicy() error = %v, wantErr %t", err, tt.wantErr)
+			err := validateHealthPolicy(tt.strategy, tt.healthEnabled, tt.allowUnsafeDeploy, tt.skipped)
+			if tt.wantErr == "" && err != nil {
+				t.Fatalf("validateHealthPolicy() error = %v, want nil", err)
+			}
+			if tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)) {
+				t.Fatalf("validateHealthPolicy() error = %v, want error containing %q", err, tt.wantErr)
 			}
 		})
 	}

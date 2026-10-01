@@ -36,6 +36,7 @@ type Options struct {
 	Stage                  string
 	Profile                string
 	DryRun                 bool
+	SkipHealthcheck        bool
 	Parallel               int
 	KeepVersions           int
 	Rollout                string

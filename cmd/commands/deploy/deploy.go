@@ -46,6 +46,7 @@ func init() {
 	f.StringVar(&opts.Stage, "stage", "dev", "Deployment stage (feature, dev, prod)")
 	f.StringVar(&opts.Profile, "profile", "", "AWS profile (defaults to AWS_PROFILE / default credentials chain)")
 	f.BoolVar(&opts.DryRun, "dry-run", false, "Print the resolved function config without deploying")
+	f.BoolVar(&opts.SkipHealthcheck, "skip-healthcheck", false, "Skip the healthcheck invocations before and after the alias update (unsafe; requires --rollout direct unless allowUnsafeDeploy is set)")
 	f.IntVar(&opts.Parallel, "parallel", 0, "Max parallel function deploys (default: min(numFunctions, numCPU))")
 	f.IntVar(&opts.KeepVersions, "keep-versions", 5, "Number of recent versions to keep per function (0 to disable pruning)")
 	f.StringVar(&opts.Rollout, "rollout", "", "Override rollout strategy (gradual, canary, or direct)")

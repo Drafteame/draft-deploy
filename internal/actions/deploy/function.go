@@ -68,7 +68,7 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		result.err = err
 		return result
 	}
-	healthEnabled := healthSupported(sourceDir, resolved.Events)
+	healthEnabled := !opts.SkipHealthcheck && healthSupported(sourceDir, resolved.Events)
 	strategy := rolloutStrategy(opts.Rollout)
 	source, sourceErr := config.ParseDeploySource(opts.Source)
 	if sourceErr != nil {
@@ -76,11 +76,14 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		return result
 	}
 	result.source = source
-	if err := validateHealthPolicy(strategy, healthEnabled, resolved.AllowUnsafeDeploy); err != nil {
+	if err := validateHealthPolicy(strategy, healthEnabled, resolved.AllowUnsafeDeploy, opts.SkipHealthcheck); err != nil {
 		result.err = err
 		return result
 	}
-	if !healthEnabled {
+	switch {
+	case opts.SkipHealthcheck:
+		logf("WARNING: healthcheck skipped by --skip-healthcheck; deployment is unsafe")
+	case !healthEnabled:
 		logf("WARNING: no healthcheck declared; deployment is unsafe")
 	}
 
@@ -145,8 +148,11 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 	return result
 }
 
-func validateHealthPolicy(strategy deployer.RolloutStrategy, healthEnabled, allowUnsafeDeploy bool) error {
+func validateHealthPolicy(strategy deployer.RolloutStrategy, healthEnabled, allowUnsafeDeploy, skipped bool) error {
 	if strategy != deployer.RolloutStrategyDirect && !healthEnabled && !allowUnsafeDeploy {
+		if skipped {
+			return fmt.Errorf("--skip-healthcheck requires --rollout direct, or allowUnsafeDeploy: true for a gradual rollout")
+		}
 		return fmt.Errorf("gradual deployment requires a healthcheck; set allowUnsafeDeploy: true to acknowledge an exception")
 	}
 	return nil
