@@ -385,16 +385,6 @@ func (d *Deployer) deleteReservedConcurrency(ctx context.Context, functionName s
 	return err
 }
 
-func (d *Deployer) putProvisionedConcurrency(ctx context.Context, functionName, alias string, value int) error {
-	_, err := d.lambda.PutProvisionedConcurrencyConfig(ctx, &lambda.PutProvisionedConcurrencyConfigInput{
-		FunctionName:                    aws.String(functionName),
-		Qualifier:                       aws.String(alias),
-		ProvisionedConcurrentExecutions: aws.Int32(int32(value)),
-	})
-
-	return err
-}
-
 func (d *Deployer) pruneVersions(ctx context.Context, logf LogFunc, functionName string, keep int) (int, error) {
 	aliasedVersions, err := d.listAliasedVersions(ctx, functionName)
 	if err != nil {
