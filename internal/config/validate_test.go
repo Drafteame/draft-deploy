@@ -93,6 +93,24 @@ func TestEnvironmentsShareMapsWithResolveFunction(t *testing.T) {
 	}
 }
 
+func TestEnvironmentsLimitsToSelectedFunctions(t *testing.T) {
+	s := &ServiceConfig{
+		Environment: map[string]string{"DD_API_KEY": "ssm:/dd"},
+		Functions: map[string]FunctionConfig{
+			"consume": {Environment: map[string]string{"DB_PASS": "ssm:/db"}},
+			"refresh": {Environment: map[string]string{"TOKEN": "ssm:/token"}},
+		},
+	}
+
+	selected := s.Environments("consume")
+	if len(selected) != 2 || selected[0]["DD_API_KEY"] != "ssm:/dd" || selected[1]["DB_PASS"] != "ssm:/db" {
+		t.Fatalf("Environments(consume) = %v, want service and consume environments", selected)
+	}
+	if all := s.Environments(); len(all) != 3 {
+		t.Fatalf("Environments() = %v, want service and every function environment", all)
+	}
+}
+
 func TestEffectiveRoleUsesStableOwnedARNWithoutAWS(t *testing.T) {
 	s := &ServiceConfig{Name: "orders", Stage: "dev", Resources: &ResourcesConfig{Role: &RoleConfig{Resource: ResourceSpec{ManagedBy: ManagedBy, Name: "execution"}}}}
 	got, err := s.EffectiveRole("123456789012")

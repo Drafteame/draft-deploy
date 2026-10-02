@@ -148,7 +148,7 @@ func Exec(ctx context.Context, opts Options) (err error) {
 
 	log.Info("Resolving SSM references...")
 
-	if err := aws.ResolveSSMRefs(ctx, ssm.NewFromConfig(cfg), svcCfg.Environments()...); err != nil {
+	if err := aws.ResolveSSMRefs(ctx, ssm.NewFromConfig(cfg), svcCfg.Environments(funcs...)...); err != nil {
 		return fmt.Errorf("resolving SSM refs: %w", err)
 	}
 
