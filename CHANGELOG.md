@@ -1,3 +1,9 @@
+## v0.2.1 (2026-10-05)
+
+### Bug Fixes
+
+- resolve function-level SSM refs on deploy (#15)
+
 ## v0.2.0 (2026-09-15)
 
 ### Features
