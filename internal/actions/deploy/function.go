@@ -68,7 +68,8 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		result.err = err
 		return result
 	}
-	healthEnabled := healthSupported(sourceDir, resolved.Events)
+	engineHandler := usesFramev2Engine(sourceDir)
+	healthEnabled := healthSupported(resolved.Events, engineHandler)
 	strategy := rolloutStrategy(opts.Rollout)
 	source, sourceErr := config.ParseDeploySource(opts.Source)
 	if sourceErr != nil {
@@ -125,7 +126,7 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		KeepVersions:           opts.KeepVersions,
 		Logf:                   logf,
 		HealthEnabled:          healthEnabled,
-		HealthPayload:          deployer.BuildHealthPayload(resolved.Events),
+		HealthPayload:          deployer.BuildHealthPayload(resolved.Events, engineHandler),
 		HealthResponseRequired: hasHTTPEvent(resolved.Events),
 		RolloutStrategy:        strategy,
 		RolloutPolicy:          policy,
@@ -152,25 +153,14 @@ func validateHealthPolicy(strategy deployer.RolloutStrategy, healthEnabled, allo
 	return nil
 }
 
-func healthSupported(sourceDir string, events []map[string]any) bool {
+func healthSupported(events []map[string]any, engineHandler bool) bool {
 	if hasHTTPEvent(events) {
 		// The deployer invokes the published version with an API Gateway v2
 		// request before publishing its alias, so HTTP handlers have a real
 		// preflight even when the source has no framework marker.
 		return true
 	}
-	frameV1 := false
-	_ = filepath.WalkDir(sourceDir, func(path string, entry os.DirEntry, err error) error {
-		if err != nil || entry.IsDir() || !strings.HasSuffix(path, ".go") {
-			return nil
-		}
-		data, readErr := os.ReadFile(path)
-		if readErr == nil && strings.Contains(string(data), "projects/framev2/engine") {
-			frameV1 = true
-		}
-		return nil
-	})
-	if frameV1 {
+	if engineHandler {
 		return true
 	}
 	for _, event := range events {
@@ -181,6 +171,24 @@ func healthSupported(sourceDir string, events []map[string]any) bool {
 		}
 	}
 	return true
+}
+
+// usesFramev2Engine reports whether the handler source imports the framev2
+// engine, the same marker the backend-ci healthcheck uses to pick a payload.
+func usesFramev2Engine(sourceDir string) bool {
+	found := false
+	_ = filepath.WalkDir(sourceDir, func(path string, entry os.DirEntry, err error) error {
+		if err != nil || entry.IsDir() || !strings.HasSuffix(path, ".go") {
+			return nil
+		}
+		data, readErr := os.ReadFile(path)
+		if readErr == nil && strings.Contains(string(data), "projects/framev2/engine") {
+			found = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found
 }
 
 func hasHTTPEvent(events []map[string]any) bool {

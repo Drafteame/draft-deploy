@@ -88,14 +88,30 @@ func TestRolloutFailed(t *testing.T) {
 }
 
 func TestBuildHealthPayload(t *testing.T) {
-	if got := string(BuildHealthPayload(nil)); got != `{"isHealth":true}` {
-		t.Fatalf("unexpected plain payload: %s", got)
+	sqs := []map[string]any{{"sqs": map[string]any{}}}
+	http := []map[string]any{{"http": map[string]any{}}}
+	schedule := []map[string]any{{"schedule": map[string]any{}}}
+	engineSQS := `{"Records":[{"messageId":"draft-deploy-health","body":"{\"healthCheck\":true}","eventSource":"aws:sqs"}]}`
+
+	tests := []struct {
+		name          string
+		events        []map[string]any
+		engineHandler bool
+		want          string
+	}{
+		{name: "decorators SQS handler", events: sqs, want: `{"isHealth":true}`},
+		{name: "decorators HTTP handler", events: http, want: `{"isHealth":true}`},
+		{name: "decorators without events", want: `{"isHealth":true}`},
+		{name: "engine SQS handler", events: sqs, engineHandler: true, want: engineSQS},
+		{name: "engine HTTP handler", events: http, engineHandler: true, want: `{"isHealth":true}`},
+		{name: "engine plain handler", events: schedule, engineHandler: true, want: `{"healthCheck":true}`},
 	}
-	if got := string(BuildHealthPayload([]map[string]any{{"sqs": map[string]any{}}})); got == `{"isHealth":true}` {
-		t.Fatal("expected SQS payload")
-	}
-	if got := string(BuildHealthPayload([]map[string]any{{"http": map[string]any{}}})); got != `{"isHealth":true}` {
-		t.Fatalf("unexpected HTTP payload: %s", got)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := string(BuildHealthPayload(tt.events, tt.engineHandler)); got != tt.want {
+				t.Fatalf("BuildHealthPayload() = %s, want %s", got, tt.want)
+			}
+		})
 	}
 }
 
