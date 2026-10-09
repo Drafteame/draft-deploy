@@ -1,3 +1,9 @@
+## v0.2.2 (2026-10-09)
+
+### Bug Fixes
+
+- redeploy functions with a missing alias or provisioned concurrency (#16)
+
 ## v0.2.1 (2026-10-05)
 
 ### Bug Fixes
