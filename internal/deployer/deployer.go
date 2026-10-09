@@ -106,12 +106,8 @@ func (d *Deployer) Deploy(ctx context.Context, params DeployParams) (*DeployResu
 	}
 
 	if !created {
-		if params.ProvisionedConcurrency == nil {
-			if err := d.deleteProvisionedConcurrency(ctx, params.FunctionName, params.Alias); err != nil {
-				return nil, fmt.Errorf("removing provisioned concurrency: %w", err)
-			}
-		} else {
-			logf("Provisioned concurrency configured; rollout will use a direct flip")
+		if err := prepareAliasResources(ctx, d.lambda, logf, params.FunctionName, params.Alias, params.ProvisionedConcurrency); err != nil {
+			return nil, fmt.Errorf("preparing alias %s: %w", params.Alias, err)
 		}
 	}
 	if params.ForceResolveTo != "" {
@@ -387,34 +383,6 @@ func (d *Deployer) deleteReservedConcurrency(ctx context.Context, functionName s
 	})
 
 	return err
-}
-
-func (d *Deployer) putProvisionedConcurrency(ctx context.Context, functionName, alias string, value int) error {
-	_, err := d.lambda.PutProvisionedConcurrencyConfig(ctx, &lambda.PutProvisionedConcurrencyConfigInput{
-		FunctionName:                    aws.String(functionName),
-		Qualifier:                       aws.String(alias),
-		ProvisionedConcurrentExecutions: aws.Int32(int32(value)),
-	})
-
-	return err
-}
-
-func (d *Deployer) deleteProvisionedConcurrency(ctx context.Context, functionName, alias string) error {
-	_, err := d.lambda.DeleteProvisionedConcurrencyConfig(ctx, &lambda.DeleteProvisionedConcurrencyConfigInput{
-		FunctionName: aws.String(functionName),
-		Qualifier:    aws.String(alias),
-	})
-
-	if err != nil {
-		var notFound *types.ProvisionedConcurrencyConfigNotFoundException
-		if errors.As(err, &notFound) {
-			return nil
-		}
-
-		return fmt.Errorf("deleting provisioned concurrency: %w", err)
-	}
-
-	return nil
 }
 
 func (d *Deployer) pruneVersions(ctx context.Context, logf LogFunc, functionName string, keep int) (int, error) {

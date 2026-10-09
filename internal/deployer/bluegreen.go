@@ -288,6 +288,15 @@ func (d *Deployer) deployBlueGreen(ctx context.Context, params DeployParams, cre
 	if params.RolloutStrategy != "" && params.RolloutStrategy != RolloutStrategyDirect && params.RolloutStrategy != RolloutStrategyGradual && params.RolloutStrategy != RolloutStrategyCanary {
 		return nil, fmt.Errorf("unsupported rollout strategy %q", params.RolloutStrategy)
 	}
+	// Read before any change: an alias keeps its provisioned concurrency when it
+	// moves to green, so the config is rewritten only when the value differs.
+	var currentProvisioned provisionedConcurrency
+	if before.Version != "" && params.ProvisionedConcurrency != nil {
+		currentProvisioned, err = readProvisionedConcurrency(ctx, d.lambda, params.FunctionName, params.Alias)
+		if err != nil {
+			return nil, err
+		}
+	}
 	lowTraffic := false
 	if before.Version != "" && params.RolloutStrategy != RolloutStrategyDirect && params.ProvisionedConcurrency == nil {
 		baseline, err := d.metrics(ctx, params.FunctionName, params.Alias, before.Version, cfg.EvaluationWindow, cfg.MetricsDelay)
@@ -322,9 +331,9 @@ func (d *Deployer) deployBlueGreen(ctx context.Context, params DeployParams, cre
 			return nil, fmt.Errorf("creating alias: %w", err)
 		}
 		if params.ProvisionedConcurrency != nil {
-			if err := d.putProvisionedConcurrency(ctx, params.FunctionName, params.Alias, *params.ProvisionedConcurrency); err != nil {
+			if err := applyProvisionedConcurrency(ctx, d.lambda, logf, params.FunctionName, params.Alias, provisionedConcurrency{}, *params.ProvisionedConcurrency, provisionedPollSleep); err != nil {
 				_ = d.rollbackAlias(params.FunctionName, params.Alias, before.Version, version, alias.Revision)
-				return nil, fmt.Errorf("setting provisioned concurrency: %w", err)
+				return nil, err
 			}
 		}
 		if err := d.checkAliasHealth(ctx, params, 3); err != nil {
@@ -337,7 +346,7 @@ func (d *Deployer) deployBlueGreen(ctx context.Context, params DeployParams, cre
 		return result, nil
 	}
 	if params.RolloutStrategy == RolloutStrategyDirect {
-		return d.promoteDirect(ctx, params, result, before, version, functionArn)
+		return d.promoteDirect(ctx, params, result, before, currentProvisioned, version, functionArn)
 	}
 	// Provisioned concurrency cannot be safely split between versions in this
 	// first implementation; validate the green version and flip directly.
@@ -347,9 +356,9 @@ func (d *Deployer) deployBlueGreen(ctx context.Context, params DeployParams, cre
 		if err != nil {
 			return nil, fmt.Errorf("promoting provisioned-concurrency green: %w", err)
 		}
-		if err := d.putProvisionedConcurrency(ctx, params.FunctionName, params.Alias, *params.ProvisionedConcurrency); err != nil {
+		if err := applyProvisionedConcurrency(ctx, d.lambda, logf, params.FunctionName, params.Alias, currentProvisioned, *params.ProvisionedConcurrency, provisionedPollSleep); err != nil {
 			_ = d.rollbackAlias(params.FunctionName, params.Alias, before.Version, version, alias.Revision)
-			return nil, fmt.Errorf("setting provisioned concurrency: %w", err)
+			return nil, err
 		}
 		if err := d.checkAliasHealth(ctx, params, 3); err != nil {
 			_ = d.rollbackAlias(params.FunctionName, params.Alias, before.Version, version, alias.Revision)
@@ -425,7 +434,7 @@ func (d *Deployer) deployBlueGreen(ctx context.Context, params DeployParams, cre
 	return result, nil
 }
 
-func (d *Deployer) promoteDirect(ctx context.Context, params DeployParams, result *DeployResult, before aliasState, version, functionArn string) (*DeployResult, error) {
+func (d *Deployer) promoteDirect(ctx context.Context, params DeployParams, result *DeployResult, before aliasState, currentProvisioned provisionedConcurrency, version, functionArn string) (*DeployResult, error) {
 	result.Strategy = string(RolloutStrategyDirect)
 	alias, err := d.setAliasTraffic(ctx, params.FunctionName, params.Alias, version, before.Version, before.Revision, 100)
 	if err != nil {
@@ -435,9 +444,9 @@ func (d *Deployer) promoteDirect(ctx context.Context, params DeployParams, resul
 		return rollbackResult(result, err, d.rollbackAlias(params.FunctionName, params.Alias, before.Version, version, alias.Revision))
 	}
 	if params.ProvisionedConcurrency != nil {
-		if err := d.putProvisionedConcurrency(ctx, params.FunctionName, params.Alias, *params.ProvisionedConcurrency); err != nil {
+		if err := applyProvisionedConcurrency(ctx, d.lambda, params.Logf, params.FunctionName, params.Alias, currentProvisioned, *params.ProvisionedConcurrency, provisionedPollSleep); err != nil {
 			rollbackErr := d.rollbackAlias(params.FunctionName, params.Alias, before.Version, version, alias.Revision)
-			return rollbackResult(result, fmt.Errorf("setting provisioned concurrency: %w", err), rollbackErr)
+			return rollbackResult(result, err, rollbackErr)
 		}
 	}
 	if err := d.finishAliasResources(ctx, params, functionArn, alias.ARN); err != nil {
