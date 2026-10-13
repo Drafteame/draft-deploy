@@ -1,3 +1,9 @@
+## v0.2.3 (2026-10-13)
+
+### Bug Fixes
+
+- pick the healthcheck payload by handler framework (#18)
+
 ## v0.2.2 (2026-10-09)
 
 ### Bug Fixes
