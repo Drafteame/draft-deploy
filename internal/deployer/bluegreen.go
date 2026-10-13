@@ -575,7 +575,15 @@ func (d *Deployer) finishAliasResources(ctx context.Context, params DeployParams
 	return nil
 }
 
-func healthPayload(events []map[string]any) []byte {
+// healthPayload mirrors the payloads the backend-ci healthcheck sends.
+// Handlers built on the framev2 engine read the payload per execution mode;
+// every other handler (decorators.Handle) only recognizes a top-level
+// isHealth key. Outside the feature stage those handlers ignore it, and an SQS
+// handler reads it as an event without records, so no message is processed.
+func healthPayload(events []map[string]any, engineHandler bool) []byte {
+	if !engineHandler {
+		return []byte(`{"isHealth":true}`)
+	}
 	for _, event := range events {
 		for eventType := range event {
 			switch eventType {
@@ -586,9 +594,11 @@ func healthPayload(events []map[string]any) []byte {
 			}
 		}
 	}
-	return []byte(`{"isHealth":true}`)
+	return []byte(`{"healthCheck":true}`)
 }
 
-// BuildHealthPayload returns the compatibility payload used by the existing
-// Lambda healthcheck contract for the configured event type.
-func BuildHealthPayload(events []map[string]any) []byte { return healthPayload(events) }
+// BuildHealthPayload returns the healthcheck payload for the configured event
+// types and handler framework; engineHandler reports a framev2 engine handler.
+func BuildHealthPayload(events []map[string]any, engineHandler bool) []byte {
+	return healthPayload(events, engineHandler)
+}

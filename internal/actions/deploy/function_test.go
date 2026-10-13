@@ -2,6 +2,8 @@ package deploy
 
 import (
 	"math"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -95,8 +97,26 @@ func TestHasHTTPEvent(t *testing.T) {
 }
 
 func TestHealthSupportedForHTTPEvents(t *testing.T) {
-	if !healthSupported(t.TempDir(), []map[string]any{{"httpApi": map[string]any{"path": "/health", "method": "GET"}}}) {
+	if !healthSupported([]map[string]any{{"httpApi": map[string]any{"path": "/health", "method": "GET"}}}, false) {
 		t.Fatal("expected HTTP API events to use the Lambda preflight")
+	}
+}
+
+func TestUsesFramev2Engine(t *testing.T) {
+	engine := t.TempDir()
+	if err := os.WriteFile(filepath.Join(engine, "bootstrap.go"), []byte(`import "github.com/Drafteame/api/projects/framev2/engine/lambda"`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !usesFramev2Engine(engine) {
+		t.Fatal("expected framev2 engine import to be detected")
+	}
+
+	decorators := t.TempDir()
+	if err := os.WriteFile(filepath.Join(decorators, "bootstrap.go"), []byte(`import "github.com/Drafteame/api/pkg/lambda/decorators"`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if usesFramev2Engine(decorators) {
+		t.Fatal("expected decorators handler not to be detected as framev2 engine")
 	}
 }
 
