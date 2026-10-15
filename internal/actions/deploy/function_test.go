@@ -96,27 +96,67 @@ func TestHasHTTPEvent(t *testing.T) {
 	}
 }
 
-func TestHealthSupportedForHTTPEvents(t *testing.T) {
-	if !healthSupported([]map[string]any{{"httpApi": map[string]any{"path": "/health", "method": "GET"}}}, false) {
-		t.Fatal("expected HTTP API events to use the Lambda preflight")
+func TestHealthSupported(t *testing.T) {
+	httpAPI := []map[string]any{{"httpApi": map[string]any{"path": "/health", "method": "GET"}}}
+	sqs := []map[string]any{{"sqs": map[string]any{}}}
+	schedule := []map[string]any{{"schedule": map[string]any{}}}
+
+	tests := []struct {
+		name             string
+		events           []map[string]any
+		engineHandler    bool
+		decoratorHandler bool
+		want             bool
+	}{
+		{name: "HTTP API without framework marker", events: httpAPI, want: true},
+		{name: "engine schedule handler", events: schedule, engineHandler: true, want: true},
+		{name: "decorators schedule handler", events: schedule, decoratorHandler: true, want: true},
+		{name: "plain SQS handler", events: sqs, want: true},
+		{name: "plain handler without events", want: true},
+		{name: "plain schedule handler", events: schedule, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := healthSupported(tt.events, tt.engineHandler, tt.decoratorHandler); got != tt.want {
+				t.Fatalf("healthSupported() = %t, want %t", got, tt.want)
+			}
+		})
 	}
 }
 
-func TestUsesFramev2Engine(t *testing.T) {
-	engine := t.TempDir()
-	if err := os.WriteFile(filepath.Join(engine, "bootstrap.go"), []byte(`import "github.com/Drafteame/api/projects/framev2/engine/lambda"`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if !usesFramev2Engine(engine) {
-		t.Fatal("expected framev2 engine import to be detected")
+func TestHandlerFrameworkDetection(t *testing.T) {
+	sourceDir := func(imports string) string {
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, "handler"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "handler", "bootstrap.go"), []byte(imports), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return dir
 	}
 
-	decorators := t.TempDir()
-	if err := os.WriteFile(filepath.Join(decorators, "bootstrap.go"), []byte(`import "github.com/Drafteame/api/pkg/lambda/decorators"`), 0o644); err != nil {
-		t.Fatal(err)
+	tests := []struct {
+		name          string
+		imports       string
+		wantEngine    bool
+		wantDecorator bool
+	}{
+		{name: "framev2 engine", imports: `import "github.com/Drafteame/api/projects/framev2/engine/lambda"`, wantEngine: true},
+		{name: "decorators", imports: `import "github.com/Drafteame/api/pkg/lambda/decorators"`, wantDecorator: true},
+		{name: "health decorator", imports: `import "github.com/Drafteame/api/pkg/lambda/decorators/health"`, wantDecorator: true},
+		{name: "no framework", imports: `import "github.com/aws/aws-lambda-go/lambda"`},
 	}
-	if usesFramev2Engine(decorators) {
-		t.Fatal("expected decorators handler not to be detected as framev2 engine")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := sourceDir(tt.imports)
+			if got := usesFramev2Engine(dir); got != tt.wantEngine {
+				t.Fatalf("usesFramev2Engine() = %t, want %t", got, tt.wantEngine)
+			}
+			if got := usesHealthDecorator(dir); got != tt.wantDecorator {
+				t.Fatalf("usesHealthDecorator() = %t, want %t", got, tt.wantDecorator)
+			}
+		})
 	}
 }
 

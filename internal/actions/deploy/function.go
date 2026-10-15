@@ -69,7 +69,7 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		return result
 	}
 	engineHandler := usesFramev2Engine(sourceDir)
-	healthEnabled := healthSupported(resolved.Events, engineHandler)
+	healthEnabled := healthSupported(resolved.Events, engineHandler, usesHealthDecorator(sourceDir))
 	strategy := rolloutStrategy(opts.Rollout)
 	source, sourceErr := config.ParseDeploySource(opts.Source)
 	if sourceErr != nil {
@@ -153,14 +153,19 @@ func validateHealthPolicy(strategy deployer.RolloutStrategy, healthEnabled, allo
 	return nil
 }
 
-func healthSupported(events []map[string]any, engineHandler bool) bool {
+// healthSupported reports whether a health invocation can skip the handler's
+// real work. framev2 engine handlers and handlers using the health decorator
+// detect the ping through ClientContext on any trigger. Any other handler
+// runs for real, which is only harmless for SQS, where the empty event has no
+// records to process.
+func healthSupported(events []map[string]any, engineHandler, decoratorHandler bool) bool {
 	if hasHTTPEvent(events) {
 		// The deployer invokes the published version with an API Gateway v2
 		// request before publishing its alias, so HTTP handlers have a real
 		// preflight even when the source has no framework marker.
 		return true
 	}
-	if engineHandler {
+	if engineHandler || decoratorHandler {
 		return true
 	}
 	for _, event := range events {
@@ -176,13 +181,23 @@ func healthSupported(events []map[string]any, engineHandler bool) bool {
 // usesFramev2Engine reports whether the handler source imports the framev2
 // engine, the same marker the backend-ci healthcheck uses to pick a payload.
 func usesFramev2Engine(sourceDir string) bool {
+	return sourceImports(sourceDir, "projects/framev2/engine")
+}
+
+// usesHealthDecorator reports whether the handler source imports the lambda
+// decorators, which wrap the handler with the health decorator.
+func usesHealthDecorator(sourceDir string) bool {
+	return sourceImports(sourceDir, "pkg/lambda/decorators")
+}
+
+func sourceImports(sourceDir, importPath string) bool {
 	found := false
 	_ = filepath.WalkDir(sourceDir, func(path string, entry os.DirEntry, err error) error {
 		if err != nil || entry.IsDir() || !strings.HasSuffix(path, ".go") {
 			return nil
 		}
 		data, readErr := os.ReadFile(path)
-		if readErr == nil && strings.Contains(string(data), "projects/framev2/engine") {
+		if readErr == nil && strings.Contains(string(data), importPath) {
 			found = true
 			return filepath.SkipAll
 		}

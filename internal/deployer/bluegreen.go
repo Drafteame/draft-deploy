@@ -2,6 +2,7 @@ package deployer
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -165,17 +166,12 @@ func (d *Deployer) rollbackAlias(functionName, alias, blue, green, revision stri
 
 func (d *Deployer) invokeHealth(ctx context.Context, functionName, version string, payload []byte, requireHTTPStatus bool) error {
 	if len(payload) == 0 {
-		payload = []byte(`{"isHealth":true}`)
+		payload = []byte(emptyHealthPayload)
 	}
 	// Invoke is synchronous and Lambda uses the function's configured timeout.
 	// Do not introduce a shorter healthcheck-specific deadline: a cold VPC
 	// start must be allowed to use the function timeout.
-	out, err := d.lambda.Invoke(ctx, &lambda.InvokeInput{
-		FunctionName:   aws.String(functionName),
-		Qualifier:      aws.String(version),
-		InvocationType: types.InvocationTypeRequestResponse,
-		Payload:        payload,
-	})
+	out, err := d.lambda.Invoke(ctx, healthInvokeInput(functionName, version, payload))
 	if err != nil {
 		return fmt.Errorf("invoking green healthcheck: %w", err)
 	}
@@ -193,6 +189,21 @@ func (d *Deployer) invokeHealth(ctx context.Context, functionName, version strin
 		return err
 	}
 	return nil
+}
+
+// healthClientContext flags the invocation as a health check through
+// ClientContext.Custom, base64-encoded as the Invoke API requires. Lambda only
+// forwards ClientContext on synchronous invocations.
+var healthClientContext = base64.StdEncoding.EncodeToString([]byte(`{"custom":{"isHealth":"true"}}`))
+
+func healthInvokeInput(functionName, qualifier string, payload []byte) *lambda.InvokeInput {
+	return &lambda.InvokeInput{
+		FunctionName:   aws.String(functionName),
+		Qualifier:      aws.String(qualifier),
+		InvocationType: types.InvocationTypeRequestResponse,
+		ClientContext:  aws.String(healthClientContext),
+		Payload:        payload,
+	}
 }
 
 func validateHealthResponse(payload []byte, requireHTTPStatus bool, version string) error {
@@ -575,26 +586,36 @@ func (d *Deployer) finishAliasResources(ctx context.Context, params DeployParams
 	return nil
 }
 
-// healthPayload mirrors the payloads the backend-ci healthcheck sends.
-// Handlers built on the framev2 engine read the payload per execution mode;
-// every other handler (decorators.Handle) only recognizes a top-level
-// isHealth key. Outside the feature stage those handlers ignore it, and an SQS
-// handler reads it as an event without records, so no message is processed.
+// framev2 HTTP handlers route the API Gateway request through their own
+// router, which serves GET /.health. REST API (http) events use the v1 payload
+// format and HTTP API (httpApi) events use v2.
+const (
+	engineHTTPHealthV1 = `{"resource":"/.health","path":"/.health","httpMethod":"GET","headers":{},"requestContext":{"resourcePath":"/.health","httpMethod":"GET","path":"/.health","requestId":"draft-deploy-health"},"body":"","isBase64Encoded":false}`
+	engineHTTPHealthV2 = `{"version":"2.0","routeKey":"$default","rawPath":"/.health","rawQueryString":"","headers":{},"requestContext":{"http":{"method":"GET","path":"/.health","protocol":"HTTP/1.1","sourceIp":"127.0.0.1","userAgent":"draft-deploy"},"requestId":"draft-deploy-health","routeKey":"$default"},"body":"","isBase64Encoded":false}`
+)
+
+// emptyHealthPayload is sent when the handler detects the ping through
+// ClientContext. It only has to decode into the handler's input type.
+const emptyHealthPayload = `{}`
+
+// healthPayload returns the event for a health invocation. Handlers detect the
+// ping through ClientContext, except framev2 HTTP handlers, which answer a
+// GET /.health request routed by their own router.
 func healthPayload(events []map[string]any, engineHandler bool) []byte {
 	if !engineHandler {
-		return []byte(`{"isHealth":true}`)
+		return []byte(emptyHealthPayload)
 	}
 	for _, event := range events {
 		for eventType := range event {
 			switch eventType {
-			case "http", "httpApi":
-				return []byte(`{"isHealth":true}`)
-			case "sqs":
-				return []byte(`{"Records":[{"messageId":"draft-deploy-health","body":"{\"healthCheck\":true}","eventSource":"aws:sqs"}]}`)
+			case "http":
+				return []byte(engineHTTPHealthV1)
+			case "httpApi":
+				return []byte(engineHTTPHealthV2)
 			}
 		}
 	}
-	return []byte(`{"healthCheck":true}`)
+	return []byte(emptyHealthPayload)
 }
 
 // BuildHealthPayload returns the healthcheck payload for the configured event
