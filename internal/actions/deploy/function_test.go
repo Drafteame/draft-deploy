@@ -125,36 +125,64 @@ func TestHealthSupported(t *testing.T) {
 }
 
 func TestHandlerFrameworkDetection(t *testing.T) {
-	sourceDir := func(imports string) string {
-		dir := t.TempDir()
-		if err := os.MkdirAll(filepath.Join(dir, "handler"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "handler", "bootstrap.go"), []byte(imports), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		return dir
+	const (
+		engine     = `"github.com/Drafteame/api/projects/framev2/engine/lambda"`
+		decorators = `"github.com/Drafteame/api/pkg/lambda/decorators"`
+		health     = `"github.com/Drafteame/api/pkg/lambda/decorators/health"`
+		plain      = `"github.com/aws/aws-lambda-go/lambda"`
+	)
+	main := "package main\n\nimport " + plain + "\n"
+	handler := func(header, imp string) string {
+		return header + "package handler\n\nimport _ " + imp + "\n"
 	}
 
 	tests := []struct {
 		name          string
-		imports       string
+		files         map[string]string
+		buildTags     string
 		wantEngine    bool
 		wantDecorator bool
 	}{
-		{name: "framev2 engine", imports: `import "github.com/Drafteame/api/projects/framev2/engine/lambda"`, wantEngine: true},
-		{name: "decorators", imports: `import "github.com/Drafteame/api/pkg/lambda/decorators"`, wantDecorator: true},
-		{name: "health decorator", imports: `import "github.com/Drafteame/api/pkg/lambda/decorators/health"`, wantDecorator: true},
-		{name: "no framework", imports: `import "github.com/aws/aws-lambda-go/lambda"`},
+		{name: "framev2 engine", files: map[string]string{"handler/bootstrap.go": handler("", engine)}, wantEngine: true},
+		{name: "decorators", files: map[string]string{"handler/bootstrap.go": handler("", decorators)}, wantDecorator: true},
+		{name: "health decorator", files: map[string]string{"handler/bootstrap.go": handler("", health)}, wantDecorator: true},
+		{name: "no framework", files: map[string]string{"handler/bootstrap.go": handler("", plain)}},
+		{name: "import only in a comment", files: map[string]string{"handler/bootstrap.go": "package handler\n\n// uses " + decorators + "\nimport _ " + plain + "\n"}},
+		{name: "import only in a test file", files: map[string]string{
+			"handler/bootstrap.go":      handler("", plain),
+			"handler/bootstrap_test.go": handler("", health),
+		}},
+		{name: "import in a file excluded by build tags", buildTags: "lambda.norpc", files: map[string]string{
+			"handler/bootstrap.go":      handler("", plain),
+			"handler/bootstrap_otel.go": handler("//go:build otel\n\n", decorators),
+		}},
+		{name: "import in a file included by build tags", buildTags: "lambda.norpc,otel", files: map[string]string{
+			"handler/bootstrap.go":      handler("//go:build !otel\n\n", plain),
+			"handler/bootstrap_otel.go": handler("//go:build otel\n\n", decorators),
+		}, wantDecorator: true},
+		{name: "import only in testdata", files: map[string]string{"handler/testdata/fixture.go": handler("", decorators)}},
+		{name: "similarly named package", files: map[string]string{"handler/bootstrap.go": handler("", `"github.com/acme/pkg/lambda/decoratorsx"`)}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			dir := sourceDir(tt.imports)
-			if got := usesFramev2Engine(dir); got != tt.wantEngine {
-				t.Fatalf("usesFramev2Engine() = %t, want %t", got, tt.wantEngine)
+			dir := t.TempDir()
+			tt.files["main.go"] = main
+			for name, content := range tt.files {
+				path := filepath.Join(dir, name)
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
 			}
-			if got := usesHealthDecorator(dir); got != tt.wantDecorator {
-				t.Fatalf("usesHealthDecorator() = %t, want %t", got, tt.wantDecorator)
+
+			imports := handlerImports(dir, "arm64", tt.buildTags)
+			if got := usesFramev2Engine(imports); got != tt.wantEngine {
+				t.Fatalf("usesFramev2Engine() = %t, want %t (imports %v)", got, tt.wantEngine, imports)
+			}
+			if got := usesHealthDecorator(imports); got != tt.wantDecorator {
+				t.Fatalf("usesHealthDecorator() = %t, want %t (imports %v)", got, tt.wantDecorator, imports)
 			}
 		})
 	}
