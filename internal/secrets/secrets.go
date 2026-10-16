@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"slices"
@@ -16,7 +17,10 @@ import (
 	"github.com/Shopify/ejson"
 )
 
-var ErrNotFound = errors.New("secret not found")
+var (
+	ErrNotFound = errors.New("secret not found")
+	ErrExists   = errors.New("secret already exists")
+)
 
 // excludedPrefix marks keys that are managed outside the EJSON file, such as
 // its _public_key. They are never synced, and the ones already in the secret
@@ -24,7 +28,8 @@ var ErrNotFound = errors.New("secret not found")
 const excludedPrefix = "_"
 
 // Store is the subset of Secrets Manager used to sync a secret. Get returns
-// ErrNotFound when the secret does not exist.
+// ErrNotFound when the secret does not exist, and Create returns ErrExists
+// when it already does.
 type Store interface {
 	Get(ctx context.Context, name string) (map[string]any, error)
 	Create(ctx context.Context, name string, values map[string]any) error
@@ -55,8 +60,8 @@ func Decrypt(path, privateKey string) (map[string]string, error) {
 	if err := ejson.Decrypt(bytes.NewReader(encrypted), &decrypted, "", privateKey); err != nil {
 		return nil, fmt.Errorf("decrypting %s: %w", path, err)
 	}
-	var raw map[string]any
-	if err := json.Unmarshal(decrypted.Bytes(), &raw); err != nil {
+	raw, err := DecodeObject(decrypted.Bytes())
+	if err != nil {
 		return nil, fmt.Errorf("parsing %s: %w", path, err)
 	}
 	values := make(map[string]string, len(raw))
@@ -79,11 +84,23 @@ func Decrypt(path, privateKey string) (map[string]string, error) {
 func Sync(ctx context.Context, store Store, name string, desired map[string]string) (Changes, error) {
 	current, err := store.Get(ctx, name)
 	if errors.Is(err, ErrNotFound) {
-		changes := Changes{Created: true, Added: slices.Sorted(maps.Keys(desired))}
-		if err := store.Create(ctx, name, toAny(desired)); err != nil {
+		created := Changes{Created: true, Added: slices.Sorted(maps.Keys(desired))}
+		err = store.Create(ctx, name, toAny(desired))
+		if err == nil {
+			return created, nil
+		}
+		if !errors.Is(err, ErrExists) {
 			return Changes{}, fmt.Errorf("creating secret %s: %w", name, err)
 		}
-		return changes, nil
+		// The secret was created after it was read, or it exists without a
+		// value. Read it again so the excluded keys it has are kept.
+		current, err = store.Get(ctx, name)
+		if errors.Is(err, ErrNotFound) {
+			if err := store.Put(ctx, name, toAny(desired)); err != nil {
+				return Changes{}, fmt.Errorf("updating secret %s: %w", name, err)
+			}
+			return created, nil
+		}
 	}
 	if err != nil {
 		return Changes{}, fmt.Errorf("reading secret %s: %w", name, err)
@@ -135,6 +152,24 @@ func diff(current map[string]any, desired map[string]string) (Changes, map[strin
 	slices.Sort(changes.Modified)
 	slices.Sort(changes.Deleted)
 	return changes, merged, nil
+}
+
+// DecodeObject parses a JSON object, keeping numbers as json.Number so they
+// are written back exactly as they were read.
+func DecodeObject(data []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var values map[string]any
+	if err := dec.Decode(&values); err != nil {
+		return nil, err
+	}
+	if values == nil {
+		return nil, errors.New("not a JSON object")
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return nil, errors.New("unexpected content after the JSON object")
+	}
+	return values, nil
 }
 
 func excluded(key string) bool {

@@ -3,6 +3,7 @@ package secrets
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -12,7 +13,13 @@ import (
 )
 
 type fakeStore struct {
-	values  map[string]any
+	values map[string]any
+	// raced is a secret created by someone else between Get and Create:
+	// Create fails with ErrExists and the next Get returns it.
+	raced map[string]any
+	// noValue makes Create fail with ErrExists while Get keeps returning
+	// ErrNotFound, as for a secret that exists without a value.
+	noValue bool
 	creates int
 	puts    int
 }
@@ -26,6 +33,13 @@ func (f *fakeStore) Get(context.Context, string) (map[string]any, error) {
 
 func (f *fakeStore) Create(_ context.Context, _ string, values map[string]any) error {
 	f.creates++
+	if f.raced != nil {
+		f.values, f.raced = f.raced, nil
+		return ErrExists
+	}
+	if f.noValue {
+		return ErrExists
+	}
 	f.values = values
 	return nil
 }
@@ -101,7 +115,7 @@ func TestSyncAppliesChangesAndKeepsExcludedKeys(t *testing.T) {
 		"CHANGE":        "old",
 		"STALE":         "gone",
 		"_MANUAL_TOKEN": "xyz",
-		"PORT":          float64(5432),
+		"PORT":          json.Number("5432"),
 	}}
 
 	changes, err := Sync(context.Background(), store, "bets", map[string]string{"KEEP": "same", "CHANGE": "new", "NEW": "added", "PORT": "5432"})
@@ -113,7 +127,7 @@ func TestSyncAppliesChangesAndKeepsExcludedKeys(t *testing.T) {
 		t.Fatalf("changes = %+v, want %+v", changes, want)
 	}
 	// PORT keeps its stored number: it did not change.
-	wantValues := map[string]any{"KEEP": "same", "CHANGE": "new", "NEW": "added", "_MANUAL_TOKEN": "xyz", "PORT": float64(5432)}
+	wantValues := map[string]any{"KEEP": "same", "CHANGE": "new", "NEW": "added", "_MANUAL_TOKEN": "xyz", "PORT": json.Number("5432")}
 	if store.puts != 1 || !reflect.DeepEqual(store.values, wantValues) {
 		t.Fatalf("puts=%d secret=%v, want %v", store.puts, store.values, wantValues)
 	}
@@ -128,5 +142,76 @@ func TestSyncSkipsWriteWhenUpToDate(t *testing.T) {
 	}
 	if !changes.Empty() || changes.Created || store.puts != 0 || store.creates != 0 {
 		t.Fatalf("changes=%+v puts=%d creates=%d, want no write", changes, store.puts, store.creates)
+	}
+}
+
+func TestDecryptKeepsNumbersExact(t *testing.T) {
+	path, key := writeEJSON(t, `{"BIG":9007199254740993,"RATE":1.0,"NESTED":{"id":9007199254740993}}`)
+
+	got, err := Decrypt(path, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"BIG": "9007199254740993", "RATE": "1.0", "NESTED": `{"id":9007199254740993}`}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Decrypt() = %v, want %v", got, want)
+	}
+}
+
+func TestSyncKeepsExistingNumbersExact(t *testing.T) {
+	current, err := DecodeObject([]byte(`{"_ID":9007199254740993,"A":"old"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &fakeStore{values: current}
+
+	if _, err := Sync(context.Background(), store, "bets", map[string]string{"A": "new"}); err != nil {
+		t.Fatal(err)
+	}
+	written, err := json.Marshal(store.values)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"A":"new","_ID":9007199254740993}`; string(written) != want {
+		t.Fatalf("secret = %s, want %s", written, want)
+	}
+}
+
+func TestDecodeObjectRejectsNonObjects(t *testing.T) {
+	for _, data := range []string{``, `null`, `[]`, `"text"`, `{"A":"1"} {"B":"2"}`, `{"A":"1"`} {
+		if _, err := DecodeObject([]byte(data)); err == nil {
+			t.Errorf("DecodeObject(%q) should fail", data)
+		}
+	}
+}
+
+func TestSyncMergesSecretCreatedAfterRead(t *testing.T) {
+	store := &fakeStore{raced: map[string]any{"A": "1", "_MANUAL_TOKEN": "xyz"}}
+
+	changes, err := Sync(context.Background(), store, "bets", map[string]string{"A": "1", "B": "2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changes.Created || !reflect.DeepEqual(changes.Added, []string{"B"}) {
+		t.Fatalf("changes = %+v, want B added to the existing secret", changes)
+	}
+	want := map[string]any{"A": "1", "B": "2", "_MANUAL_TOKEN": "xyz"}
+	if store.puts != 1 || !reflect.DeepEqual(store.values, want) {
+		t.Fatalf("puts=%d secret=%v, want %v", store.puts, store.values, want)
+	}
+}
+
+func TestSyncFillsSecretWithoutValue(t *testing.T) {
+	store := &fakeStore{noValue: true}
+
+	changes, err := Sync(context.Background(), store, "bets", map[string]string{"A": "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changes.Created || store.creates != 1 || store.puts != 1 {
+		t.Fatalf("changes=%+v creates=%d puts=%d, want a create attempt then a put", changes, store.creates, store.puts)
+	}
+	if !reflect.DeepEqual(store.values, map[string]any{"A": "1"}) {
+		t.Fatalf("secret = %v", store.values)
 	}
 }
