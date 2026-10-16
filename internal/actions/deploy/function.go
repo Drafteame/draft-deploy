@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"fmt"
+	gobuild "go/build"
 	"os"
 	"path/filepath"
 	"strings"
@@ -68,8 +69,10 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		result.err = err
 		return result
 	}
-	engineHandler := usesFramev2Engine(sourceDir)
-	healthEnabled := healthSupported(resolved.Events, engineHandler)
+	goarch := deployer.GoArch(resolved.Architecture)
+	imports := handlerImports(sourceDir, goarch, resolved.BuildTags)
+	engineHandler := usesFramev2Engine(imports)
+	healthEnabled := healthSupported(resolved.Events, engineHandler, usesHealthDecorator(imports))
 	strategy := rolloutStrategy(opts.Rollout)
 	source, sourceErr := config.ParseDeploySource(opts.Source)
 	if sourceErr != nil {
@@ -85,7 +88,7 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		logf("WARNING: no healthcheck declared; deployment is unsafe")
 	}
 
-	builder := build.New(sourceDir, resolved.BuildTags, deployer.GoArch(resolved.Architecture))
+	builder := build.New(sourceDir, resolved.BuildTags, goarch)
 
 	logf("Compiling (%s)...", resolved.Architecture)
 
@@ -153,14 +156,19 @@ func validateHealthPolicy(strategy deployer.RolloutStrategy, healthEnabled, allo
 	return nil
 }
 
-func healthSupported(events []map[string]any, engineHandler bool) bool {
+// healthSupported reports whether a health invocation can skip the handler's
+// real work. framev2 engine handlers and handlers using the health decorator
+// detect the ping through ClientContext on any trigger. Any other handler
+// runs for real, which is only harmless for SQS, where the empty event has no
+// records to process.
+func healthSupported(events []map[string]any, engineHandler, decoratorHandler bool) bool {
 	if hasHTTPEvent(events) {
 		// The deployer invokes the published version with an API Gateway v2
 		// request before publishing its alias, so HTTP handlers have a real
 		// preflight even when the source has no framework marker.
 		return true
 	}
-	if engineHandler {
+	if engineHandler || decoratorHandler {
 		return true
 	}
 	for _, event := range events {
@@ -173,22 +181,58 @@ func healthSupported(events []map[string]any, engineHandler bool) bool {
 	return true
 }
 
-// usesFramev2Engine reports whether the handler source imports the framev2
-// engine, the same marker the backend-ci healthcheck uses to pick a payload.
-func usesFramev2Engine(sourceDir string) bool {
-	found := false
+// usesFramev2Engine reports whether the handler imports the framev2 engine,
+// the same marker the backend-ci healthcheck uses to pick a payload.
+func usesFramev2Engine(imports map[string]bool) bool {
+	return importsPackage(imports, "projects/framev2/engine")
+}
+
+// usesHealthDecorator reports whether the handler imports the lambda
+// decorators, which wrap the handler with the health decorator.
+func usesHealthDecorator(imports map[string]bool) bool {
+	return importsPackage(imports, "pkg/lambda/decorators")
+}
+
+// handlerImports returns the imports of the packages under sourceDir as the
+// Lambda build sees them: only files that match the build target and tags
+// count, so test files, excluded files and comments are ignored.
+func handlerImports(sourceDir, goarch, buildTags string) map[string]bool {
+	bctx := gobuild.Default
+	bctx.GOOS = "linux"
+	bctx.GOARCH = goarch
+	bctx.CgoEnabled = false
+	bctx.BuildTags = strings.FieldsFunc(buildTags, func(r rune) bool { return r == ',' || r == ' ' })
+
+	imports := map[string]bool{}
 	_ = filepath.WalkDir(sourceDir, func(path string, entry os.DirEntry, err error) error {
-		if err != nil || entry.IsDir() || !strings.HasSuffix(path, ".go") {
+		if err != nil || !entry.IsDir() {
 			return nil
 		}
-		data, readErr := os.ReadFile(path)
-		if readErr == nil && strings.Contains(string(data), "projects/framev2/engine") {
-			found = true
-			return filepath.SkipAll
+		// The go tool ignores these directories.
+		if name := entry.Name(); path != sourceDir && (name == "testdata" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")) {
+			return filepath.SkipDir
+		}
+		pkg, importErr := bctx.ImportDir(path, 0)
+		if importErr != nil {
+			return nil
+		}
+		for _, imp := range pkg.Imports {
+			imports[imp] = true
 		}
 		return nil
 	})
-	return found
+	return imports
+}
+
+// importsPackage reports whether imports holds pkgPath or one of its
+// subpackages, under any module path.
+func importsPackage(imports map[string]bool, pkgPath string) bool {
+	for imp := range imports {
+		if strings.HasSuffix(imp, "/"+pkgPath) || strings.Contains(imp, "/"+pkgPath+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func hasHTTPEvent(events []map[string]any) bool {

@@ -2,6 +2,8 @@ package deployer
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -90,8 +92,8 @@ func TestRolloutFailed(t *testing.T) {
 func TestBuildHealthPayload(t *testing.T) {
 	sqs := []map[string]any{{"sqs": map[string]any{}}}
 	http := []map[string]any{{"http": map[string]any{}}}
+	httpAPI := []map[string]any{{"httpApi": map[string]any{}}}
 	schedule := []map[string]any{{"schedule": map[string]any{}}}
-	engineSQS := `{"Records":[{"messageId":"draft-deploy-health","body":"{\"healthCheck\":true}","eventSource":"aws:sqs"}]}`
 
 	tests := []struct {
 		name          string
@@ -99,12 +101,14 @@ func TestBuildHealthPayload(t *testing.T) {
 		engineHandler bool
 		want          string
 	}{
-		{name: "decorators SQS handler", events: sqs, want: `{"isHealth":true}`},
-		{name: "decorators HTTP handler", events: http, want: `{"isHealth":true}`},
-		{name: "decorators without events", want: `{"isHealth":true}`},
-		{name: "engine SQS handler", events: sqs, engineHandler: true, want: engineSQS},
-		{name: "engine HTTP handler", events: http, engineHandler: true, want: `{"isHealth":true}`},
-		{name: "engine plain handler", events: schedule, engineHandler: true, want: `{"healthCheck":true}`},
+		{name: "decorators SQS handler", events: sqs, want: `{}`},
+		{name: "decorators REST API handler", events: http, want: `{}`},
+		{name: "decorators HTTP API handler", events: httpAPI, want: `{}`},
+		{name: "decorators without events", want: `{}`},
+		{name: "engine SQS handler", events: sqs, engineHandler: true, want: `{}`},
+		{name: "engine plain handler", events: schedule, engineHandler: true, want: `{}`},
+		{name: "engine REST API handler", events: http, engineHandler: true, want: engineHTTPHealthV1},
+		{name: "engine HTTP API handler", events: httpAPI, engineHandler: true, want: engineHTTPHealthV2},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -112,6 +116,53 @@ func TestBuildHealthPayload(t *testing.T) {
 				t.Fatalf("BuildHealthPayload() = %s, want %s", got, tt.want)
 			}
 		})
+	}
+}
+
+// The framev2 HTTP adapter builds the request from path and httpMethod (v1)
+// or rawPath and requestContext.http.method (v2).
+func TestEngineHTTPHealthPayloadsTargetHealthRoute(t *testing.T) {
+	var v1 struct {
+		Path       string `json:"path"`
+		HTTPMethod string `json:"httpMethod"`
+	}
+	if err := json.Unmarshal([]byte(engineHTTPHealthV1), &v1); err != nil || v1.Path != "/.health" || v1.HTTPMethod != "GET" {
+		t.Fatalf("v1 payload = %+v, err=%v, want GET /.health", v1, err)
+	}
+
+	var v2 struct {
+		RawPath        string `json:"rawPath"`
+		RequestContext struct {
+			HTTP struct {
+				Method string `json:"method"`
+			} `json:"http"`
+		} `json:"requestContext"`
+	}
+	if err := json.Unmarshal([]byte(engineHTTPHealthV2), &v2); err != nil || v2.RawPath != "/.health" || v2.RequestContext.HTTP.Method != "GET" {
+		t.Fatalf("v2 payload = %+v, err=%v, want GET /.health", v2, err)
+	}
+}
+
+func TestHealthInvokeInputFlagsClientContext(t *testing.T) {
+	payload := []byte(emptyHealthPayload)
+
+	in := healthInvokeInput("orders-dev-consume", "7", payload)
+
+	if aws.ToString(in.FunctionName) != "orders-dev-consume" || aws.ToString(in.Qualifier) != "7" || string(in.Payload) != string(payload) {
+		t.Fatalf("invoke input = %+v, want function, qualifier and payload unchanged", in)
+	}
+	if in.InvocationType != types.InvocationTypeRequestResponse {
+		t.Fatalf("invocation type = %s, want RequestResponse so Lambda forwards ClientContext", in.InvocationType)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(aws.ToString(in.ClientContext))
+	if err != nil {
+		t.Fatalf("decoding client context: %v", err)
+	}
+	var clientContext struct {
+		Custom map[string]string `json:"custom"`
+	}
+	if err := json.Unmarshal(decoded, &clientContext); err != nil || clientContext.Custom["isHealth"] != "true" {
+		t.Fatalf("client context = %s, err=%v, want custom.isHealth=true", decoded, err)
 	}
 }
 
