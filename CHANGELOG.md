@@ -1,3 +1,9 @@
+## v0.3.0 (2026-10-16)
+
+### Features
+
+- flag healthcheck invocations through the lambda ClientContext (#19)
+
 ## v0.2.3 (2026-10-13)
 
 ### Bug Fixes
