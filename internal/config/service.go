@@ -25,6 +25,7 @@ type ServiceConfig struct {
 	Tags          map[string]string         `json:"tags"`
 	Alias         string                    `json:"alias"`
 	HTTPAPI       *HTTPAPIConfig            `json:"httpApi"`
+	Secrets       *SecretsConfig            `json:"secrets"`
 	Functions     map[string]FunctionConfig `json:"functions"`
 	Resources     *ResourcesConfig          `json:"resources,omitempty"`
 }
@@ -80,6 +81,32 @@ func (h *HTTPAPIConfig) EffectiveMappingKey() string {
 		return h.MappingKey
 	}
 	return h.BasePath
+}
+
+// SecretsConfig points to the EJSON file synced to Secrets Manager before the
+// functions deploy.
+type SecretsConfig struct {
+	File       string `json:"file,omitempty"`
+	Name       string `json:"name,omitempty"`
+	PrivateKey string `json:"privateKey,omitempty"`
+}
+
+// SecretsFile returns the EJSON file relative to the service directory,
+// secrets/<stage>.ejson unless the service sets one.
+func (s *ServiceConfig) SecretsFile() string {
+	if s.Secrets.File != "" {
+		return s.Secrets.File
+	}
+	return filepath.Join("secrets", s.Stage+".ejson")
+}
+
+// SecretsName returns the Secrets Manager secret, the service name unless the
+// service sets one.
+func (s *ServiceConfig) SecretsName() string {
+	if s.Secrets.Name != "" {
+		return s.Secrets.Name
+	}
+	return s.Name
 }
 
 type VPCConfig struct {

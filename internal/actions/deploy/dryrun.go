@@ -8,6 +8,10 @@ import (
 // printDryRun shows the resolved configuration of each function without
 // touching AWS. SSM references are left unresolved.
 func printDryRun(svcCfg *config.ServiceConfig, funcs []string) error {
+	if svcCfg.Secrets != nil {
+		log.Infof("secrets:       %s -> %s", svcCfg.SecretsFile(), svcCfg.SecretsName())
+	}
+
 	for _, key := range funcs {
 		fn, err := svcCfg.ResolveFunction(key)
 		if err != nil {

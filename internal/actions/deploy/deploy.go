@@ -25,6 +25,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/pkg/log"
 	"github.com/Drafteame/draft-deploy/internal/pkg/pkl"
 	"github.com/Drafteame/draft-deploy/internal/resources"
+	"github.com/Drafteame/draft-deploy/internal/secrets"
 )
 
 // Options holds the deploy command inputs. Exactly one of ServiceDir or
@@ -150,6 +151,10 @@ func Exec(ctx context.Context, opts Options) (err error) {
 
 	if err := aws.ResolveSSMRefs(ctx, ssm.NewFromConfig(cfg), svcCfg.Environments(funcs...)...); err != nil {
 		return fmt.Errorf("resolving SSM refs: %w", err)
+	}
+
+	if err := syncSecrets(ctx, secrets.NewAWSSecretsManager(cfg), ssm.NewFromConfig(cfg), svcCfg, serviceDir); err != nil {
+		return fmt.Errorf("syncing secrets: %w", err)
 	}
 
 	log.Info("Building app config...")
