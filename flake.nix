@@ -21,7 +21,7 @@
       let
         pkgs = nixpkgs.legacyPackages.${system};
         # Kept in sync with .cz.toml by update-nix-hashes.sh during release.
-        draftDeployVersion = "0.2.3";
+        draftDeployVersion = "0.3.0";
       in
       {
         packages.default = pkgs.buildGoModule {
