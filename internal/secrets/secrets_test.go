@@ -16,6 +16,13 @@ import (
 
 type fakeStore struct {
 	values map[string]any
+	// getErr, createErr and putErr fail the matching call; getErr only
+	// after failGetAfter successful reads.
+	getErr       error
+	failGetAfter int
+	gets         int
+	createErr    error
+	putErr       error
 	// raced is a secret created by someone else between Get and Create:
 	// Create fails with ErrExists and the next Get returns it.
 	raced map[string]any
@@ -27,6 +34,10 @@ type fakeStore struct {
 }
 
 func (f *fakeStore) Get(context.Context, string) (Secret, error) {
+	f.gets++
+	if f.getErr != nil && f.gets > f.failGetAfter {
+		return Secret{}, f.getErr
+	}
 	if f.values == nil {
 		return Secret{}, ErrNotFound
 	}
@@ -40,6 +51,9 @@ func (f *fakeStore) version() string {
 
 func (f *fakeStore) Create(_ context.Context, _ string, values map[string]any) error {
 	f.creates++
+	if f.createErr != nil {
+		return f.createErr
+	}
 	if f.raced != nil {
 		f.values, f.raced = f.raced, nil
 		return ErrExists
@@ -52,6 +66,9 @@ func (f *fakeStore) Create(_ context.Context, _ string, values map[string]any) e
 }
 
 func (f *fakeStore) Put(_ context.Context, _ string, values map[string]any) (string, error) {
+	if f.putErr != nil {
+		return "", f.putErr
+	}
 	f.puts++
 	f.values = values
 	return f.version(), nil
@@ -297,5 +314,67 @@ func TestCheckReportsMissingSecret(t *testing.T) {
 	changes, err := Check(context.Background(), store, "bets", map[string]string{"A": "1"})
 	if err != nil || !changes.Created || !reflect.DeepEqual(changes.Added, []string{"A"}) || store.creates != 0 {
 		t.Fatalf("changes=%+v err=%v creates=%d, want a missing secret reported and not created", changes, err, store.creates)
+	}
+}
+
+func TestDecryptFailsOnMissingOrMalformedFile(t *testing.T) {
+	_, key, err := ejson.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decrypt(filepath.Join(t.TempDir(), "missing.ejson"), key); err == nil {
+		t.Error("Decrypt() of a missing file should fail")
+	}
+	path := filepath.Join(t.TempDir(), "dev.ejson")
+	if err := os.WriteFile(path, []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decrypt(path, key); err == nil {
+		t.Error("Decrypt() of a malformed file should fail")
+	}
+}
+
+func TestDecryptKeepsHTMLCharacters(t *testing.T) {
+	path, key := writeEJSON(t, `{"QUERY":{"url":"a?b=1&c=<2>"}}`)
+
+	got, err := Decrypt(path, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"url":"a?b=1&c=<2>"}`; got["QUERY"] != want {
+		t.Fatalf("QUERY = %s, want %s", got["QUERY"], want)
+	}
+}
+
+func TestSyncReturnsStoreErrors(t *testing.T) {
+	denied := errors.New("AccessDeniedException")
+	tests := []struct {
+		name  string
+		store *fakeStore
+	}{
+		{"get fails", &fakeStore{values: map[string]any{"A": "1"}, getErr: denied}},
+		{"create fails", &fakeStore{createErr: denied}},
+		{"put fails", &fakeStore{values: map[string]any{"A": "old"}, putErr: denied}},
+		{"put fails after a create conflict", &fakeStore{noValue: true, putErr: denied}},
+		{"second get fails after a create conflict", &fakeStore{raced: map[string]any{"A": "1"}, getErr: denied, failGetAfter: 1}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := Sync(context.Background(), tt.store, "bets", map[string]string{"A": "1"}); !errors.Is(err, denied) {
+				t.Fatalf("Sync() = %v, want %v", err, denied)
+			}
+		})
+	}
+}
+
+func TestPruneReturnsStoreErrors(t *testing.T) {
+	denied := errors.New("AccessDeniedException")
+	for _, store := range []*fakeStore{
+		{values: map[string]any{"STALE": "gone"}, getErr: denied},
+		{values: map[string]any{"STALE": "gone"}, putErr: denied},
+	} {
+		if _, err := Prune(context.Background(), store, "bets", map[string]string{}); !errors.Is(err, denied) {
+			t.Errorf("Prune() = %v, want %v", err, denied)
+		}
 	}
 }

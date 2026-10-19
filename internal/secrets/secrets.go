@@ -18,8 +18,10 @@ import (
 )
 
 var (
+	// ErrNotFound is returned by Store.Get when the secret does not exist.
 	ErrNotFound = errors.New("secret not found")
-	ErrExists   = errors.New("secret already exists")
+	// ErrExists is returned by Store.Create when the secret already exists.
+	ErrExists = errors.New("secret already exists")
 )
 
 // excludedPrefix marks keys that are managed outside the EJSON file, such as
@@ -56,6 +58,7 @@ type Changes struct {
 	Version         string
 }
 
+// Empty reports whether the secret already matches the file.
 func (c Changes) Empty() bool {
 	return !c.Created && len(c.Added) == 0 && len(c.Modified) == 0 && len(c.Deleted) == 0
 }
@@ -252,11 +255,19 @@ func normalize(value any) (string, error) {
 	if s, ok := value.(string); ok {
 		return s, nil
 	}
-	encoded, err := json.Marshal(value)
-	if err != nil {
+	return encode(value)
+}
+
+// encode returns value's JSON text without escaping HTML characters, so a
+// nested value keeps an & or a < as written.
+func encode(value any) (string, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(value); err != nil {
 		return "", err
 	}
-	return string(encoded), nil
+	return strings.TrimSuffix(buf.String(), "\n"), nil
 }
 
 func toAny(values map[string]string) map[string]any {

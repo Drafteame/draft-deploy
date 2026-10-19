@@ -156,7 +156,7 @@ func logKeys(kind string, keys []string) {
 // ejsonKey returns the EJSON private key from EJSON_KEY or, when it is not
 // set, from the service's privateKey SSM reference.
 func ejsonKey(ctx context.Context, client aws.SSMParameterGetter, privateKey string) (string, error) {
-	if key := os.Getenv(ejsonKeyEnv); key != "" {
+	if key := strings.TrimSpace(os.Getenv(ejsonKeyEnv)); key != "" {
 		return key, nil
 	}
 	if privateKey == "" {
@@ -169,5 +169,5 @@ func ejsonKey(ctx context.Context, client aws.SSMParameterGetter, privateKey str
 	if err := aws.ResolveSSMRefs(ctx, client, ref); err != nil {
 		return "", fmt.Errorf("reading the EJSON private key: %w", err)
 	}
-	return ref["privateKey"], nil
+	return strings.TrimSpace(ref["privateKey"]), nil
 }
