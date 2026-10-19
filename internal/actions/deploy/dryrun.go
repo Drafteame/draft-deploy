@@ -7,9 +7,13 @@ import (
 
 // printDryRun shows the resolved configuration of each function without
 // touching AWS. SSM references are left unresolved.
-func printDryRun(svcCfg *config.ServiceConfig, funcs []string) error {
+func printDryRun(svcCfg *config.ServiceConfig, funcs []string, function string) error {
 	if svcCfg.Secrets != nil {
-		log.Infof("secrets:       %s -> %s", svcCfg.SecretsFile(), svcCfg.SecretsName())
+		mode := "synced"
+		if function != "" {
+			mode = "checked only, --function does not sync secrets"
+		}
+		log.Infof("secrets:       %s -> %s (%s)", svcCfg.SecretsFile(), svcCfg.SecretsName(), mode)
 	}
 
 	for _, key := range funcs {

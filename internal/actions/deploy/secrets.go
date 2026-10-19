@@ -71,6 +71,38 @@ func syncSecrets(ctx context.Context, store secrets.Store, ssmClient aws.SSMPara
 	return s, nil
 }
 
+// checkSecrets compares the service's secret with its EJSON file without
+// writing it, for a single function deploy: the other functions of the
+// service may still read keys the file no longer has, and deploys of
+// different functions of one service can run at the same time. It warns when
+// the secret is out of date, so the whole service gets deployed to sync it.
+func checkSecrets(ctx context.Context, store secrets.Store, ssmClient aws.SSMParameterGetter, svcCfg *config.ServiceConfig, serviceDir string) error {
+	if svcCfg.Secrets == nil {
+		return nil
+	}
+	file, name := svcCfg.SecretsFile(), svcCfg.SecretsName()
+	log.Infof("Checking secrets %s against %s (--function does not sync secrets)...", file, name)
+
+	desired, err := decryptSecrets(ctx, ssmClient, svcCfg, serviceDir)
+	if err != nil {
+		return err
+	}
+	changes, err := secrets.Check(ctx, store, name, desired)
+	if err != nil {
+		return err
+	}
+	switch {
+	case changes.Empty():
+		log.Infof("Secret %s is up to date with %s", name, file)
+	case changes.Created:
+		log.Warnf("Secret %s does not exist; --function does not sync secrets, deploy the whole service to create it", name)
+	default:
+		log.Warnf("Secret %s is out of date with %s (%d added, %d modified, %d deleted); --function does not sync secrets, deploy the whole service to apply them",
+			name, file, len(changes.Added), len(changes.Modified), len(changes.Deleted))
+	}
+	return nil
+}
+
 // prune deletes the keys removed from the file. It runs once every function
 // deployed, so no deployed version reads them anymore.
 func (s *secretSync) prune(ctx context.Context) error {

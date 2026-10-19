@@ -277,3 +277,25 @@ func TestPruneSkipsWriteWithoutRemovedKeys(t *testing.T) {
 		t.Fatalf("deleted=%v err=%v puts=%d, want no write", deleted, err, store.puts)
 	}
 }
+
+func TestCheckReportsChangesWithoutWriting(t *testing.T) {
+	store := &fakeStore{values: map[string]any{"A": "old", "STALE": "gone", "_MANUAL_TOKEN": "xyz"}}
+
+	changes, err := Check(context.Background(), store, "bets", map[string]string{"A": "new", "B": "2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Changes{Added: []string{"B"}, Modified: []string{"A"}, Deleted: []string{"STALE"}}
+	if !reflect.DeepEqual(changes, want) || store.puts != 0 || store.creates != 0 {
+		t.Fatalf("changes=%+v puts=%d creates=%d, want %+v and no write", changes, store.puts, store.creates, want)
+	}
+}
+
+func TestCheckReportsMissingSecret(t *testing.T) {
+	store := &fakeStore{}
+
+	changes, err := Check(context.Background(), store, "bets", map[string]string{"A": "1"})
+	if err != nil || !changes.Created || !reflect.DeepEqual(changes.Added, []string{"A"}) || store.creates != 0 {
+		t.Fatalf("changes=%+v err=%v creates=%d, want a missing secret reported and not created", changes, err, store.creates)
+	}
+}

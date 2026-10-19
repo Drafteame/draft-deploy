@@ -99,7 +99,7 @@ func Exec(ctx context.Context, opts Options) (err error) {
 	}
 
 	if opts.DryRun {
-		return printDryRun(svcCfg, funcs)
+		return printDryRun(svcCfg, funcs, opts.Function)
 	}
 	if svcCfg.Role == "" {
 		svcCfg.Role, err = svcCfg.EffectiveRole(accountID)
@@ -163,9 +163,15 @@ func Exec(ctx context.Context, opts Options) (err error) {
 		return fmt.Errorf("building app config: %w", err)
 	}
 
-	synced, err = syncSecrets(ctx, secrets.NewAWSSecretsManager(cfg), ssm.NewFromConfig(cfg), svcCfg, serviceDir)
-	if err != nil {
-		return fmt.Errorf("syncing secrets: %w", err)
+	if opts.Function != "" {
+		if err := checkSecrets(ctx, secrets.NewAWSSecretsManager(cfg), ssm.NewFromConfig(cfg), svcCfg, serviceDir); err != nil {
+			return fmt.Errorf("checking secrets: %w", err)
+		}
+	} else {
+		synced, err = syncSecrets(ctx, secrets.NewAWSSecretsManager(cfg), ssm.NewFromConfig(cfg), svcCfg, serviceDir)
+		if err != nil {
+			return fmt.Errorf("syncing secrets: %w", err)
+		}
 	}
 
 	d := deployer.New(cfg)

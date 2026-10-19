@@ -148,6 +148,23 @@ func Sync(ctx context.Context, store Store, name string, desired map[string]stri
 	return changes, nil
 }
 
+// Check compares the secret with desired without writing anything. A secret
+// that does not exist reports Created with every desired key added.
+func Check(ctx context.Context, store Store, name string, desired map[string]string) (Changes, error) {
+	current, err := store.Get(ctx, name)
+	if errors.Is(err, ErrNotFound) {
+		return Changes{Created: true, Added: slices.Sorted(maps.Keys(desired))}, nil
+	}
+	if err != nil {
+		return Changes{}, fmt.Errorf("reading secret %s: %w", name, err)
+	}
+	changes, _, err := diff(current.Values, desired)
+	if err != nil {
+		return Changes{}, fmt.Errorf("reading secret %s: %w", name, err)
+	}
+	return changes, nil
+}
+
 // Prune deletes the keys the secret has and desired does not, keeping the
 // excluded ones. It runs once every function deployed, so no deployed version
 // reads them anymore.
