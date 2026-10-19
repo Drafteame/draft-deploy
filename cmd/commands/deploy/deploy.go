@@ -33,7 +33,13 @@ Every function publishes to the Lambda alias defined in service.pkl
 (platform default "live"); all triggers bind to the alias, never to $LATEST.
 
 The deploy flow per function:
-  pkl eval → resolve SSM refs → build → update code → update config → set concurrency → publish version → update alias → sync events`,
+  pkl eval → resolve SSM refs → build → update code → update config → set concurrency → publish version → update alias → sync events
+
+When service.pkl declares secrets, the deploy first adds and modifies the keys
+of its EJSON file in the service's Secrets Manager secret, and deletes the keys
+removed from the file once every function deployed. --function only checks the
+secret and warns when it is out of date; --dry-run does not decrypt the file.
+See docs/secrets.md.`,
 	Run: run,
 }
 

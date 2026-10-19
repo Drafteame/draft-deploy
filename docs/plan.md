@@ -17,7 +17,9 @@ Exit codes:
 - `1`: PKL evaluation, validation, SSM resolution, or AWS read error.
 
 JSON uses `schemaVersion: "v1"`. Secrets are never included: environment
-variable differences contain names and `<redacted>` values only. Warnings and
+variable differences contain names and `<redacted>` values only. The EJSON
+secrets a service declares under `secrets` are outside `plan`: only `deploy`
+reads and syncs them (see [secrets](secrets.md)). Warnings and
 unsupported verifications remain visible even when there are no differences.
 
 The current MVP covers Lambda configuration, SQS/Kinesis event source mappings,
