@@ -59,9 +59,13 @@ type Options struct {
 // Exec evaluates the service PKL config and deploys its functions.
 func Exec(ctx context.Context, opts Options) (err error) {
 	var roleResult *resources.RoleResult
+	var synced *secretSync
 	defer func() {
 		if roleResult != nil && err != nil {
 			log.Infof("partial deploy: IAM role %s remained created=%t updated=%t after failure", roleResult.Role.Name, roleResult.Created, roleResult.Updated)
+		}
+		if err != nil {
+			synced.reportFailure()
 		}
 	}()
 	serviceDir, err := resolveService(opts.ServiceDir, opts.ServiceName)
@@ -153,14 +157,15 @@ func Exec(ctx context.Context, opts Options) (err error) {
 		return fmt.Errorf("resolving SSM refs: %w", err)
 	}
 
-	if err := syncSecrets(ctx, secrets.NewAWSSecretsManager(cfg), ssm.NewFromConfig(cfg), svcCfg, serviceDir); err != nil {
-		return fmt.Errorf("syncing secrets: %w", err)
-	}
-
 	log.Info("Building app config...")
 
 	if err := build.AppConfig(ctx, serviceDir, opts.Stage, accountID); err != nil {
 		return fmt.Errorf("building app config: %w", err)
+	}
+
+	synced, err = syncSecrets(ctx, secrets.NewAWSSecretsManager(cfg), ssm.NewFromConfig(cfg), svcCfg, serviceDir)
+	if err != nil {
+		return fmt.Errorf("syncing secrets: %w", err)
 	}
 
 	d := deployer.New(cfg)
@@ -198,7 +203,7 @@ func Exec(ctx context.Context, opts Options) (err error) {
 		return fmt.Errorf("%d function(s) failed to deploy", failed)
 	}
 
-	return nil
+	return synced.prune(ctx)
 }
 
 func selectedPolicies(service *config.ServiceConfig) map[string]config.PolicyConfig {

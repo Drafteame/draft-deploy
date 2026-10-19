@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -24,11 +26,16 @@ type fakeStore struct {
 	puts    int
 }
 
-func (f *fakeStore) Get(context.Context, string) (map[string]any, error) {
+func (f *fakeStore) Get(context.Context, string) (Secret, error) {
 	if f.values == nil {
-		return nil, ErrNotFound
+		return Secret{}, ErrNotFound
 	}
-	return f.values, nil
+	return Secret{Values: f.values, Version: f.version()}, nil
+}
+
+// version names the secret's current version after its writes.
+func (f *fakeStore) version() string {
+	return fmt.Sprintf("v%d", f.creates+f.puts)
 }
 
 func (f *fakeStore) Create(_ context.Context, _ string, values map[string]any) error {
@@ -44,10 +51,10 @@ func (f *fakeStore) Create(_ context.Context, _ string, values map[string]any) e
 	return nil
 }
 
-func (f *fakeStore) Put(_ context.Context, _ string, values map[string]any) error {
+func (f *fakeStore) Put(_ context.Context, _ string, values map[string]any) (string, error) {
 	f.puts++
 	f.values = values
-	return nil
+	return f.version(), nil
 }
 
 // writeEJSON encrypts doc with a new keypair, writes it to a temp file and
@@ -122,12 +129,12 @@ func TestSyncAppliesChangesAndKeepsExcludedKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := Changes{Added: []string{"NEW"}, Modified: []string{"CHANGE"}, Deleted: []string{"STALE"}}
+	want := Changes{Added: []string{"NEW"}, Modified: []string{"CHANGE"}, Deleted: []string{"STALE"}, PreviousVersion: "v0", Version: "v1"}
 	if !reflect.DeepEqual(changes, want) {
 		t.Fatalf("changes = %+v, want %+v", changes, want)
 	}
-	// PORT keeps its stored number: it did not change.
-	wantValues := map[string]any{"KEEP": "same", "CHANGE": "new", "NEW": "added", "_MANUAL_TOKEN": "xyz", "PORT": json.Number("5432")}
+	// PORT keeps its stored number: it did not change. STALE stays until Prune.
+	wantValues := map[string]any{"KEEP": "same", "CHANGE": "new", "NEW": "added", "STALE": "gone", "_MANUAL_TOKEN": "xyz", "PORT": json.Number("5432")}
 	if store.puts != 1 || !reflect.DeepEqual(store.values, wantValues) {
 		t.Fatalf("puts=%d secret=%v, want %v", store.puts, store.values, wantValues)
 	}
@@ -213,5 +220,60 @@ func TestSyncFillsSecretWithoutValue(t *testing.T) {
 	}
 	if !reflect.DeepEqual(store.values, map[string]any{"A": "1"}) {
 		t.Fatalf("secret = %v", store.values)
+	}
+}
+
+func TestSyncKeepsRemovedKeysWithoutWriting(t *testing.T) {
+	store := &fakeStore{values: map[string]any{"A": "1", "STALE": "gone"}}
+
+	changes, err := Sync(context.Background(), store, "bets", map[string]string{"A": "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(changes.Deleted, []string{"STALE"}) || changes.Empty() || store.puts != 0 {
+		t.Fatalf("changes=%+v puts=%d, want STALE pending deletion and no write", changes, store.puts)
+	}
+}
+
+func TestSyncRefusesFileWithoutKeys(t *testing.T) {
+	store := &fakeStore{values: map[string]any{"A": "1", "B": "2", "_MANUAL_TOKEN": "xyz"}}
+
+	_, err := Sync(context.Background(), store, "bets", map[string]string{})
+	var empty *EmptyFileError
+	if !errors.As(err, &empty) || empty.Keys != 2 || store.puts != 0 {
+		t.Fatalf("err=%v puts=%d, want an EmptyFileError for 2 keys and no write", err, store.puts)
+	}
+}
+
+func TestSyncAcceptsFileWithoutKeysForSecretWithout(t *testing.T) {
+	store := &fakeStore{values: map[string]any{"_MANUAL_TOKEN": "xyz"}}
+
+	changes, err := Sync(context.Background(), store, "bets", map[string]string{})
+	if err != nil || !changes.Empty() || store.puts != 0 {
+		t.Fatalf("changes=%+v err=%v puts=%d, want nothing to do", changes, err, store.puts)
+	}
+}
+
+func TestPruneDeletesRemovedKeysAndKeepsExcluded(t *testing.T) {
+	store := &fakeStore{values: map[string]any{"A": "1", "STALE": "gone", "OLD": "x", "_MANUAL_TOKEN": "xyz"}}
+
+	deleted, err := Prune(context.Background(), store, "bets", map[string]string{"A": "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(deleted, []string{"OLD", "STALE"}) || store.puts != 1 {
+		t.Fatalf("deleted=%v puts=%d, want OLD and STALE in one write", deleted, store.puts)
+	}
+	if want := map[string]any{"A": "1", "_MANUAL_TOKEN": "xyz"}; !reflect.DeepEqual(store.values, want) {
+		t.Fatalf("secret = %v, want %v", store.values, want)
+	}
+}
+
+func TestPruneSkipsWriteWithoutRemovedKeys(t *testing.T) {
+	store := &fakeStore{values: map[string]any{"A": "1", "_MANUAL_TOKEN": "xyz"}}
+
+	deleted, err := Prune(context.Background(), store, "bets", map[string]string{"A": "1"})
+	if err != nil || deleted != nil || store.puts != 0 {
+		t.Fatalf("deleted=%v err=%v puts=%d, want no write", deleted, err, store.puts)
 	}
 }

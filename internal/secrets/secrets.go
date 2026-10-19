@@ -27,25 +27,48 @@ var (
 // are kept.
 const excludedPrefix = "_"
 
-// Store is the subset of Secrets Manager used to sync a secret. Get returns
-// ErrNotFound when the secret does not exist, and Create returns ErrExists
-// when it already does.
-type Store interface {
-	Get(ctx context.Context, name string) (map[string]any, error)
-	Create(ctx context.Context, name string, values map[string]any) error
-	Put(ctx context.Context, name string, values map[string]any) error
+// Secret is a secret's current value and the version that holds it.
+type Secret struct {
+	Values  map[string]any
+	Version string
 }
 
-// Changes lists the keys a sync added, modified and deleted.
+// Store is the subset of Secrets Manager used to sync a secret. Get returns
+// ErrNotFound when the secret does not exist, and Create returns ErrExists
+// when it already does. Put returns the version it wrote.
+type Store interface {
+	Get(ctx context.Context, name string) (Secret, error)
+	Create(ctx context.Context, name string, values map[string]any) error
+	Put(ctx context.Context, name string, values map[string]any) (string, error)
+}
+
+// Changes lists the keys a sync added and modified, and the keys removed from
+// the file. Sync keeps the removed keys in the secret; Prune deletes them once
+// the deploy completes.
 type Changes struct {
 	Created  bool
 	Added    []string
 	Modified []string
 	Deleted  []string
+	// PreviousVersion and Version are the secret's versions before and after
+	// Sync updated an existing secret.
+	PreviousVersion string
+	Version         string
 }
 
 func (c Changes) Empty() bool {
-	return len(c.Added) == 0 && len(c.Modified) == 0 && len(c.Deleted) == 0
+	return !c.Created && len(c.Added) == 0 && len(c.Modified) == 0 && len(c.Deleted) == 0
+}
+
+// EmptyFileError reports a file without keys for a secret that has some:
+// syncing it would delete every key, so Sync refuses.
+type EmptyFileError struct {
+	Name string
+	Keys int
+}
+
+func (e *EmptyFileError) Error() string {
+	return fmt.Sprintf("the file has no keys, but secret %s has %d", e.Name, e.Keys)
 }
 
 // Decrypt reads the EJSON file at path with privateKey, in memory, and returns
@@ -78,9 +101,10 @@ func Decrypt(path, privateKey string) (map[string]string, error) {
 	return values, nil
 }
 
-// Sync makes the secret hold exactly the desired keys, plus the excluded keys
-// it already has. It creates the secret when it does not exist, and writes
-// only when something changed.
+// Sync adds and modifies the secret's keys to match desired, creating the
+// secret when it does not exist, and writes only when something changed. It
+// keeps the keys desired no longer has, so the functions that still read them
+// keep working until the deploy completes and Prune deletes them.
 func Sync(ctx context.Context, store Store, name string, desired map[string]string) (Changes, error) {
 	current, err := store.Get(ctx, name)
 	if errors.Is(err, ErrNotFound) {
@@ -96,7 +120,7 @@ func Sync(ctx context.Context, store Store, name string, desired map[string]stri
 		// value. Read it again so the excluded keys it has are kept.
 		current, err = store.Get(ctx, name)
 		if errors.Is(err, ErrNotFound) {
-			if err := store.Put(ctx, name, toAny(desired)); err != nil {
+			if created.Version, err = store.Put(ctx, name, toAny(desired)); err != nil {
 				return Changes{}, fmt.Errorf("updating secret %s: %w", name, err)
 			}
 			return created, nil
@@ -106,29 +130,60 @@ func Sync(ctx context.Context, store Store, name string, desired map[string]stri
 		return Changes{}, fmt.Errorf("reading secret %s: %w", name, err)
 	}
 
-	changes, merged, err := diff(current, desired)
+	changes, merged, err := diff(current.Values, desired)
 	if err != nil {
 		return Changes{}, fmt.Errorf("reading secret %s: %w", name, err)
 	}
-	if changes.Empty() {
+	if len(desired) == 0 && len(changes.Deleted) > 0 {
+		return Changes{}, &EmptyFileError{Name: name, Keys: len(changes.Deleted)}
+	}
+	if len(changes.Added) == 0 && len(changes.Modified) == 0 {
 		return changes, nil
 	}
-	if err := store.Put(ctx, name, merged); err != nil {
+	version, err := store.Put(ctx, name, merged)
+	if err != nil {
 		return Changes{}, fmt.Errorf("updating secret %s: %w", name, err)
 	}
+	changes.PreviousVersion, changes.Version = current.Version, version
 	return changes, nil
 }
 
+// Prune deletes the keys the secret has and desired does not, keeping the
+// excluded ones. It runs once every function deployed, so no deployed version
+// reads them anymore.
+func Prune(ctx context.Context, store Store, name string, desired map[string]string) ([]string, error) {
+	current, err := store.Get(ctx, name)
+	if err != nil {
+		return nil, fmt.Errorf("reading secret %s: %w", name, err)
+	}
+	var deleted []string
+	kept := make(map[string]any, len(current.Values))
+	for key, value := range current.Values {
+		if _, ok := desired[key]; !ok && !excluded(key) {
+			deleted = append(deleted, key)
+			continue
+		}
+		kept[key] = value
+	}
+	if len(deleted) == 0 {
+		return nil, nil
+	}
+	if _, err := store.Put(ctx, name, kept); err != nil {
+		return nil, fmt.Errorf("updating secret %s: %w", name, err)
+	}
+	slices.Sort(deleted)
+	return deleted, nil
+}
+
 // diff compares the secret's current values with the desired ones and returns
-// the changes and the values to write. Keys it does not change keep their
-// current value as is.
+// the changes and the values to write. Keys it does not change, including the
+// ones desired no longer has, keep their current value as is.
 func diff(current map[string]any, desired map[string]string) (Changes, map[string]any, error) {
 	var changes Changes
 	merged := make(map[string]any, len(current)+len(desired))
 	for key, value := range current {
 		if _, ok := desired[key]; !ok && !excluded(key) {
 			changes.Deleted = append(changes.Deleted, key)
-			continue
 		}
 		merged[key] = value
 	}

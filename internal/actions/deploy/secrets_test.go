@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
 
 	"github.com/Drafteame/draft-deploy/internal/config"
+	"github.com/Drafteame/draft-deploy/internal/secrets"
 )
 
 type fakeKeySSM struct {
@@ -68,18 +69,18 @@ func TestEJSONKeyFailsWithoutSource(t *testing.T) {
 
 type failingStore struct{}
 
-func (failingStore) Get(context.Context, string) (map[string]any, error) {
-	return nil, errors.New("unexpected call")
+func (failingStore) Get(context.Context, string) (secrets.Secret, error) {
+	return secrets.Secret{}, errors.New("unexpected call")
 }
 func (failingStore) Create(context.Context, string, map[string]any) error {
 	return errors.New("unexpected call")
 }
-func (failingStore) Put(context.Context, string, map[string]any) error {
-	return errors.New("unexpected call")
+func (failingStore) Put(context.Context, string, map[string]any) (string, error) {
+	return "", errors.New("unexpected call")
 }
 
 func TestSyncSecretsSkipsServicesWithoutSecrets(t *testing.T) {
-	if err := syncSecrets(context.Background(), failingStore{}, &fakeKeySSM{}, &config.ServiceConfig{Name: "bets", Stage: "dev"}, t.TempDir()); err != nil {
+	if synced, err := syncSecrets(context.Background(), failingStore{}, &fakeKeySSM{}, &config.ServiceConfig{Name: "bets", Stage: "dev"}, t.TempDir()); err != nil || synced != nil {
 		t.Fatalf("syncSecrets() = %v, want no AWS call", err)
 	}
 }
