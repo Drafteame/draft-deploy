@@ -9,10 +9,22 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/Shopify/ejson"
 )
+
+// equalChanges compares two Changes treating nil and empty key lists as
+// equal, so the tests do not depend on how Sync builds them.
+func equalChanges(a, b Changes) bool {
+	return a.Created == b.Created &&
+		slices.Equal(a.Added, b.Added) &&
+		slices.Equal(a.Modified, b.Modified) &&
+		slices.Equal(a.Deleted, b.Deleted) &&
+		a.PreviousVersion == b.PreviousVersion &&
+		a.Version == b.Version
+}
 
 type fakeStore struct {
 	values map[string]any
@@ -147,7 +159,7 @@ func TestSyncAppliesChangesAndKeepsExcludedKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := Changes{Added: []string{"NEW"}, Modified: []string{"CHANGE"}, Deleted: []string{"STALE"}, PreviousVersion: "v0", Version: "v1"}
-	if !reflect.DeepEqual(changes, want) {
+	if !equalChanges(changes, want) {
 		t.Fatalf("changes = %+v, want %+v", changes, want)
 	}
 	// PORT keeps its stored number: it did not change. STALE stays until Prune.
@@ -303,7 +315,7 @@ func TestCheckReportsChangesWithoutWriting(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := Changes{Added: []string{"B"}, Modified: []string{"A"}, Deleted: []string{"STALE"}}
-	if !reflect.DeepEqual(changes, want) || store.puts != 0 || store.creates != 0 {
+	if !equalChanges(changes, want) || store.puts != 0 || store.creates != 0 {
 		t.Fatalf("changes=%+v puts=%d creates=%d, want %+v and no write", changes, store.puts, store.creates, want)
 	}
 }
