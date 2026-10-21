@@ -25,6 +25,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/pkg/log"
 	"github.com/Drafteame/draft-deploy/internal/pkg/pkl"
 	"github.com/Drafteame/draft-deploy/internal/resources"
+	"github.com/Drafteame/draft-deploy/internal/secrets"
 )
 
 // Options holds the deploy command inputs. Exactly one of ServiceDir or
@@ -58,9 +59,13 @@ type Options struct {
 // Exec evaluates the service PKL config and deploys its functions.
 func Exec(ctx context.Context, opts Options) (err error) {
 	var roleResult *resources.RoleResult
+	var synced *secretSync
 	defer func() {
 		if roleResult != nil && err != nil {
 			log.Infof("partial deploy: IAM role %s remained created=%t updated=%t after failure", roleResult.Role.Name, roleResult.Created, roleResult.Updated)
+		}
+		if err != nil {
+			synced.reportFailure()
 		}
 	}()
 	serviceDir, err := resolveService(opts.ServiceDir, opts.ServiceName)
@@ -94,7 +99,7 @@ func Exec(ctx context.Context, opts Options) (err error) {
 	}
 
 	if opts.DryRun {
-		return printDryRun(svcCfg, funcs)
+		return printDryRun(svcCfg, funcs, opts.Function)
 	}
 	if svcCfg.Role == "" {
 		svcCfg.Role, err = svcCfg.EffectiveRole(accountID)
@@ -158,6 +163,17 @@ func Exec(ctx context.Context, opts Options) (err error) {
 		return fmt.Errorf("building app config: %w", err)
 	}
 
+	if opts.Function != "" {
+		if err := checkSecrets(ctx, secrets.NewAWSSecretsManager(cfg), ssm.NewFromConfig(cfg), svcCfg, serviceDir); err != nil {
+			return fmt.Errorf("checking secrets: %w", err)
+		}
+	} else {
+		synced, err = syncSecrets(ctx, secrets.NewAWSSecretsManager(cfg), ssm.NewFromConfig(cfg), svcCfg, serviceDir)
+		if err != nil {
+			return fmt.Errorf("syncing secrets: %w", err)
+		}
+	}
+
 	d := deployer.New(cfg)
 
 	start := time.Now()
@@ -193,7 +209,7 @@ func Exec(ctx context.Context, opts Options) (err error) {
 		return fmt.Errorf("%d function(s) failed to deploy", failed)
 	}
 
-	return nil
+	return synced.prune(ctx)
 }
 
 func selectedPolicies(service *config.ServiceConfig) map[string]config.PolicyConfig {

@@ -38,6 +38,7 @@ must call it before rendering. A matching field is represented by a supported
 | HTTP route/integration | HTTP event method/path and function alias | API Gateway routes/integrations | ignore generated route/integration IDs | reimport definition |
 | HTTP stage | HTTP API stage settings | API Gateway stage | compare `autoDeploy` and supported metrics/CORS fields | ensure manual stage / promote deployment |
 | HTTP permission | HTTP route target | Lambda resource policy | compare statement meaning, not only Sid | add equivalent permission |
+| Secrets Manager secret | service `secrets` | not read by `plan` | — | add/update keys before the functions, delete removed keys after; see [secrets](secrets.md) |
 
 Route health and Lambda version/deployment pruning are outside this contract.
 The plan must not delete Lambda functions merely because their names share a

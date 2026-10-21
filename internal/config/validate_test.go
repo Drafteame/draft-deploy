@@ -118,3 +118,19 @@ func TestEffectiveRoleUsesStableOwnedARNWithoutAWS(t *testing.T) {
 		t.Fatalf("role=%q err=%v", got, err)
 	}
 }
+
+func TestValidateSecretsFileStaysInsideTheService(t *testing.T) {
+	for file, valid := range map[string]bool{
+		"":                  true,
+		"secrets/dev.ejson": true,
+		"config/dev.ejson":  true,
+		"/etc/dev.ejson":    false,
+		"../dev.ejson":      false,
+		"secrets/../../x":   false,
+	} {
+		s := &ServiceConfig{Name: "orders", Stage: "dev", Secrets: &SecretsConfig{File: file}}
+		if err := s.Validate(); (err == nil) != valid {
+			t.Errorf("Validate() with secrets.file %q = %v, want valid=%t", file, err, valid)
+		}
+	}
+}
