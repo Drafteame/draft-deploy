@@ -61,6 +61,8 @@ func syncSecrets(ctx context.Context, store secrets.Store, ssmClient aws.SSMPara
 		return s, nil
 	case len(s.changes.Added) > 0 || len(s.changes.Modified) > 0:
 		log.Infof("Secret %s updated: %d added, %d modified", s.name, len(s.changes.Added), len(s.changes.Modified))
+	default:
+		log.Infof("Secret %s: nothing to add or modify", s.name)
 	}
 	logKeys("add", s.changes.Added)
 	logKeys("mod", s.changes.Modified)
@@ -129,13 +131,13 @@ func (s *secretSync) reportFailure() {
 	}
 	switch {
 	case s.changes.Created:
-		log.Infof("partial deploy: secret %s was created and remains", s.name)
+		log.Warnf("partial deploy: secret %s was created and remains", s.name)
 	case s.changes.PreviousVersion != "" && s.changes.Version != "":
-		log.Infof("partial deploy: secret %s was updated and not rolled back. To restore its previous value: aws secretsmanager update-secret-version-stage --secret-id %s --version-stage AWSCURRENT --move-to-version-id %s --remove-from-version-id %s",
+		log.Warnf("partial deploy: secret %s was updated and not rolled back. To restore its previous value: aws secretsmanager update-secret-version-stage --secret-id %s --version-stage AWSCURRENT --move-to-version-id %s --remove-from-version-id %s",
 			s.name, s.name, s.changes.PreviousVersion, s.changes.Version)
 	}
 	if len(s.changes.Deleted) > 0 {
-		log.Infof("partial deploy: secret %s keeps %d key(s) removed from %s until a deploy completes: %s", s.name, len(s.changes.Deleted), s.file, strings.Join(s.changes.Deleted, ", "))
+		log.Warnf("partial deploy: secret %s keeps %d key(s) removed from %s until a deploy completes: %s", s.name, len(s.changes.Deleted), s.file, strings.Join(s.changes.Deleted, ", "))
 	}
 }
 
