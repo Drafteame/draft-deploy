@@ -12,6 +12,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
+	"github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
 	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/lambda/types"
@@ -42,6 +43,7 @@ type DeployParams struct {
 	Events                 []map[string]any
 	Destinations           *config.Destinations
 	Tags                   map[string]string
+	LogRetentionDays       int
 	KeepVersions           int
 	Logf                   LogFunc
 	HealthPayload          []byte
@@ -66,6 +68,7 @@ type Deployer struct {
 	lambda      *lambda.Client
 	eventbridge *eventbridge.Client
 	cloudwatch  *cloudwatch.Client
+	logs        logGroupClient
 }
 
 // New builds a Deployer on top of an already-loaded AWS config.
@@ -74,6 +77,7 @@ func New(cfg aws.Config) *Deployer {
 		lambda:      lambda.NewFromConfig(cfg),
 		eventbridge: eventbridge.NewFromConfig(cfg),
 		cloudwatch:  cloudwatch.NewFromConfig(cfg),
+		logs:        cloudwatchlogs.NewFromConfig(cfg),
 	}
 }
 
@@ -123,6 +127,8 @@ func (d *Deployer) Deploy(ctx context.Context, params DeployParams) (*DeployResu
 	if err != nil {
 		return result, err
 	}
+
+	d.applyLogRetention(ctx, params)
 
 	if params.KeepVersions > 0 {
 		pruned, err := d.pruneVersions(ctx, logf, params.FunctionName, params.KeepVersions)

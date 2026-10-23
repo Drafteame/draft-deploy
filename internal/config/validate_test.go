@@ -118,3 +118,60 @@ func TestEffectiveRoleUsesStableOwnedARNWithoutAWS(t *testing.T) {
 		t.Fatalf("role=%q err=%v", got, err)
 	}
 }
+
+func TestLogRetentionDays(t *testing.T) {
+	thirty, two := 30, 2
+	s := &ServiceConfig{Name: "orders", Stage: "dev", Alias: "live", Functions: map[string]FunctionConfig{
+		"consume": {},
+		"report":  {LogRetention: &thirty},
+	}}
+	if err := s.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolvedRetention(t, s, "consume"); got != DefaultLogRetentionDays {
+		t.Fatalf("unset retention = %d, want the %d-day default", got, DefaultLogRetentionDays)
+	}
+
+	s.LogRetention = 14
+	if got := resolvedRetention(t, s, "consume"); got != 14 {
+		t.Fatalf("service retention = %d, want 14", got)
+	}
+	if got := resolvedRetention(t, s, "report"); got != 30 {
+		t.Fatalf("function override = %d, want 30", got)
+	}
+
+	for _, days := range []int{2, -1, 4000} {
+		s.LogRetention = days
+		if err := s.Validate(); err == nil {
+			t.Errorf("Validate() with service logRetentionDays %d should fail", days)
+		}
+	}
+
+	s.LogRetention = 0
+	s.Functions["report"] = FunctionConfig{LogRetention: &two}
+	if err := s.Validate(); err == nil {
+		t.Error("Validate() with function logRetentionDays 2 should fail")
+	}
+}
+
+func TestParseReadsLogRetentionDays(t *testing.T) {
+	cfg, err := Parse([]byte(`{"name":"orders","stage":"dev","alias":"live","logRetentionDays":14,"functions":{"consume":{},"report":{"logRetentionDays":30}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := resolvedRetention(t, cfg, "consume"); got != 14 {
+		t.Fatalf("service retention = %d, want 14", got)
+	}
+	if got := resolvedRetention(t, cfg, "report"); got != 30 {
+		t.Fatalf("function retention = %d, want 30", got)
+	}
+}
+
+func resolvedRetention(t *testing.T, s *ServiceConfig, key string) int {
+	t.Helper()
+	fn, err := s.ResolveFunction(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fn.LogRetentionDays
+}

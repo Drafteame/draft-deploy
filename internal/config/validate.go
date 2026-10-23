@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -15,6 +16,14 @@ func (s *ServiceConfig) Validate() error {
 	}
 	if !stablePart.MatchString(s.Name) || !stablePart.MatchString(s.Stage) {
 		return fmt.Errorf("service name and stage must be non-empty stable identifiers")
+	}
+	if s.LogRetention != 0 && !slices.Contains(logRetentionDays, s.LogRetention) {
+		return fmt.Errorf("logRetentionDays %d is not a CloudWatch Logs retention; use one of %v", s.LogRetention, logRetentionDays)
+	}
+	for key, fn := range s.Functions {
+		if fn.LogRetention != nil && !slices.Contains(logRetentionDays, *fn.LogRetention) {
+			return fmt.Errorf("function %q: logRetentionDays %d is not a CloudWatch Logs retention; use one of %v", key, *fn.LogRetention, logRetentionDays)
+		}
 	}
 	if s.Resources == nil {
 		return nil

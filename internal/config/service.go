@@ -23,6 +23,7 @@ type ServiceConfig struct {
 	Layers        []string                  `json:"layers"`
 	VPC           *VPCConfig                `json:"vpc"`
 	Tags          map[string]string         `json:"tags"`
+	LogRetention  int                       `json:"logRetentionDays,omitempty"`
 	Alias         string                    `json:"alias"`
 	HTTPAPI       *HTTPAPIConfig            `json:"httpApi"`
 	Functions     map[string]FunctionConfig `json:"functions"`
@@ -82,6 +83,25 @@ func (h *HTTPAPIConfig) EffectiveMappingKey() string {
 	return h.BasePath
 }
 
+// DefaultLogRetentionDays is the platform log retention, the default of
+// backend-ci's set-lambda-retention.sh.
+const DefaultLogRetentionDays = 1
+
+// logRetentionDays are the values CloudWatch Logs accepts as a retention.
+var logRetentionDays = []int{1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653}
+
+// logRetention returns how many days a function's logs are kept: its own
+// value, else the service's, else the platform default.
+func (s *ServiceConfig) logRetention(fn FunctionConfig) int {
+	if fn.LogRetention != nil {
+		return *fn.LogRetention
+	}
+	if s.LogRetention != 0 {
+		return s.LogRetention
+	}
+	return DefaultLogRetentionDays
+}
+
 type VPCConfig struct {
 	SecurityGroupIDs []string `json:"securityGroupIds"`
 	SubnetIDs        []string `json:"subnetIds"`
@@ -96,6 +116,7 @@ type FunctionConfig struct {
 	Environment            map[string]string `json:"environment,omitempty"`
 	Destinations           *Destinations     `json:"destinations,omitempty"`
 	AllowUnsafeDeploy      bool              `json:"allowUnsafeDeploy,omitempty"`
+	LogRetention           *int              `json:"logRetentionDays,omitempty"`
 	Events                 []map[string]any  `json:"events,omitempty"`
 }
 
@@ -118,6 +139,7 @@ type ResolvedFunction struct {
 	ProvisionedConcurrency *int
 	Destinations           *Destinations
 	AllowUnsafeDeploy      bool
+	LogRetentionDays       int
 	Architecture           string
 	Runtime                string
 	BuildTags              string
@@ -180,6 +202,7 @@ func (s *ServiceConfig) ResolveFunction(funcKey string) (ResolvedFunction, error
 		BuildTags:         s.BuildTags,
 		VPC:               s.VPC,
 		AllowUnsafeDeploy: fn.AllowUnsafeDeploy,
+		LogRetentionDays:  s.logRetention(fn),
 	}
 
 	env := make(map[string]string, len(s.Environment))
