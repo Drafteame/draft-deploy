@@ -1,3 +1,9 @@
+## v0.4.0 (2026-10-23)
+
+### Features
+
+- set the log retention of each function's log group on deploy (#22)
+
 ## v0.3.0 (2026-10-16)
 
 ### Features
