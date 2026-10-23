@@ -128,7 +128,9 @@ func (d *Deployer) Deploy(ctx context.Context, params DeployParams) (*DeployResu
 		return result, err
 	}
 
-	d.applyLogRetention(ctx, params)
+	if params.LogRetentionDays > 0 {
+		d.applyLogRetention(ctx, params)
+	}
 
 	if params.KeepVersions > 0 {
 		pruned, err := d.pruneVersions(ctx, logf, params.FunctionName, params.KeepVersions)

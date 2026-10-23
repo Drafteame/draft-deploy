@@ -83,23 +83,13 @@ func (h *HTTPAPIConfig) EffectiveMappingKey() string {
 	return h.BasePath
 }
 
-// DefaultLogRetentionDays is the platform log retention, the default of
-// backend-ci's set-lambda-retention.sh.
-const DefaultLogRetentionDays = 1
-
-// logRetentionDays are the values CloudWatch Logs accepts as a retention.
-var logRetentionDays = []int{1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653}
-
 // logRetention returns how many days a function's logs are kept: its own
-// value, else the service's, else the platform default.
+// value, else the service's. Zero means the config sets none.
 func (s *ServiceConfig) logRetention(fn FunctionConfig) int {
 	if fn.LogRetention != nil {
 		return *fn.LogRetention
 	}
-	if s.LogRetention != 0 {
-		return s.LogRetention
-	}
-	return DefaultLogRetentionDays
+	return s.LogRetention
 }
 
 type VPCConfig struct {
