@@ -23,6 +23,7 @@ type ServiceConfig struct {
 	Layers        []string                  `json:"layers"`
 	VPC           *VPCConfig                `json:"vpc"`
 	Tags          map[string]string         `json:"tags"`
+	LogRetention  int                       `json:"logRetentionDays,omitempty"`
 	Alias         string                    `json:"alias"`
 	HTTPAPI       *HTTPAPIConfig            `json:"httpApi"`
 	Functions     map[string]FunctionConfig `json:"functions"`
@@ -82,6 +83,15 @@ func (h *HTTPAPIConfig) EffectiveMappingKey() string {
 	return h.BasePath
 }
 
+// logRetention returns how many days a function's logs are kept: its own
+// value, else the service's. Zero means the config sets none.
+func (s *ServiceConfig) logRetention(fn FunctionConfig) int {
+	if fn.LogRetention != nil {
+		return *fn.LogRetention
+	}
+	return s.LogRetention
+}
+
 type VPCConfig struct {
 	SecurityGroupIDs []string `json:"securityGroupIds"`
 	SubnetIDs        []string `json:"subnetIds"`
@@ -96,6 +106,7 @@ type FunctionConfig struct {
 	Environment            map[string]string `json:"environment,omitempty"`
 	Destinations           *Destinations     `json:"destinations,omitempty"`
 	AllowUnsafeDeploy      bool              `json:"allowUnsafeDeploy,omitempty"`
+	LogRetention           *int              `json:"logRetentionDays,omitempty"`
 	Events                 []map[string]any  `json:"events,omitempty"`
 }
 
@@ -118,6 +129,7 @@ type ResolvedFunction struct {
 	ProvisionedConcurrency *int
 	Destinations           *Destinations
 	AllowUnsafeDeploy      bool
+	LogRetentionDays       int
 	Architecture           string
 	Runtime                string
 	BuildTags              string
@@ -180,6 +192,7 @@ func (s *ServiceConfig) ResolveFunction(funcKey string) (ResolvedFunction, error
 		BuildTags:         s.BuildTags,
 		VPC:               s.VPC,
 		AllowUnsafeDeploy: fn.AllowUnsafeDeploy,
+		LogRetentionDays:  s.logRetention(fn),
 	}
 
 	env := make(map[string]string, len(s.Environment))

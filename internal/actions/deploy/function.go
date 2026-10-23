@@ -126,6 +126,7 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		Events:                 resolved.Events,
 		Destinations:           resolved.Destinations,
 		Tags:                   svcCfg.Tags,
+		LogRetentionDays:       resolved.LogRetentionDays,
 		KeepVersions:           opts.KeepVersions,
 		Logf:                   logf,
 		HealthEnabled:          healthEnabled,

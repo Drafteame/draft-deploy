@@ -20,6 +20,9 @@ func printDryRun(svcCfg *config.ServiceConfig, funcs []string) error {
 		log.Infof("  role:        %s", fn.Role)
 		log.Infof("  arch:        %s", fn.Architecture)
 		log.Infof("  env vars:    %d", len(fn.Environment))
+		if fn.LogRetentionDays > 0 {
+			log.Infof("  log retention: %dd", fn.LogRetentionDays)
+		}
 
 		if fn.Concurrency != nil {
 			log.Infof("  reserved:    %d", *fn.Concurrency)
