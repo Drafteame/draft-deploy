@@ -25,9 +25,9 @@ func LogGroupName(functionName string) string {
 
 // applyLogRetention sets the retention of the function's log group after it
 // deployed. Lambda creates the group on the first invocation, which for most
-// functions is the deploy's own healthcheck. A group that does not exist yet
-// gets its retention on a later deploy. Failures only warn: the function is
-// already deployed.
+// functions is the deploy's own healthcheck. A missing group is skipped: the
+// function was not invoked yet, or its logs do not go to CloudWatch Logs.
+// Failures only warn: the function is already deployed.
 func (d *Deployer) applyLogRetention(ctx context.Context, params DeployParams) {
 	name := LogGroupName(params.FunctionName)
 	set, err := putLogRetention(ctx, d.logs, name, params.LogRetentionDays)
@@ -37,7 +37,7 @@ func (d *Deployer) applyLogRetention(ctx context.Context, params DeployParams) {
 	case set:
 		params.Logf("Log retention: %d days", params.LogRetentionDays)
 	default:
-		params.Logf("Log group %s does not exist yet; its retention is set on a later deploy", name)
+		params.Logf("No log group %s; log retention skipped", name)
 	}
 }
 
