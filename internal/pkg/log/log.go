@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
@@ -112,15 +113,41 @@ func Errorf(format string, args ...any) {
 	out(os.Stderr, "ERROR", lblError, fmt.Sprintf(format, args...))
 }
 
+var (
+	exitHooksMu sync.Mutex
+	exitHooks   []func()
+)
+
+// OnExit registers fn to run before Exit / Exitf terminate the process, so
+// deferred cleanup that os.Exit would skip (flushing telemetry) still runs.
+// Hooks run in registration order and must not call Exit themselves.
+func OnExit(fn func()) {
+	exitHooksMu.Lock()
+	defer exitHooksMu.Unlock()
+	exitHooks = append(exitHooks, fn)
+}
+
+func runExitHooks() {
+	exitHooksMu.Lock()
+	hooks := exitHooks
+	exitHooks = nil
+	exitHooksMu.Unlock()
+	for _, fn := range hooks {
+		fn()
+	}
+}
+
 // Exitf prints a formatted error and exits with the given code.
 func Exitf(code int, msg string, args ...any) {
 	Errorf(msg, args...)
+	runExitHooks()
 	os.Exit(code)
 }
 
 // Exit prints an error and exits with the given code.
 func Exit(code int, args ...any) {
 	Error(args...)
+	runExitHooks()
 	os.Exit(code)
 }
 

@@ -8,6 +8,9 @@ import (
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
+	"go.opentelemetry.io/contrib/instrumentation/github.com/aws/aws-sdk-go-v2/otelaws"
+
+	"github.com/Drafteame/draft-deploy/internal/pkg/otel"
 )
 
 // LoadConfig loads the SDK config once for the whole run. An empty profile
@@ -26,6 +29,12 @@ func LoadConfig(ctx context.Context, profile string) (awssdk.Config, error) {
 
 	if cfg.Region == "" {
 		return awssdk.Config{}, errors.New("AWS region not set: configure it in the profile or AWS_REGION")
+	}
+
+	// One client span per AWS API call (Lambda.UpdateFunctionCode,
+	// Lambda.PublishVersion, ...), nested under whatever span is in ctx.
+	if otel.Enabled() {
+		otelaws.AppendMiddlewares(&cfg.APIOptions)
 	}
 
 	return cfg, nil

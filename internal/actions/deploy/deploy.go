@@ -14,7 +14,10 @@ import (
 	"sync"
 	"time"
 
+	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/Drafteame/draft-deploy/internal/config"
 	"github.com/Drafteame/draft-deploy/internal/deployer"
@@ -23,6 +26,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/pkg/build"
 	commande "github.com/Drafteame/draft-deploy/internal/pkg/exec"
 	"github.com/Drafteame/draft-deploy/internal/pkg/log"
+	"github.com/Drafteame/draft-deploy/internal/pkg/otel"
 	"github.com/Drafteame/draft-deploy/internal/pkg/pkl"
 	"github.com/Drafteame/draft-deploy/internal/resources"
 )
@@ -57,86 +61,96 @@ type Options struct {
 
 // Exec evaluates the service PKL config and deploys its functions.
 func Exec(ctx context.Context, opts Options) (err error) {
+	ctx, span := otel.Tracer().Start(ctx, "draft-deploy deploy", trace.WithAttributes(
+		attribute.String("deploy.stage", opts.Stage),
+		attribute.String("deploy.source", opts.Source),
+		attribute.String("deploy.rollout", opts.Rollout),
+		attribute.Bool("deploy.dry_run", opts.DryRun),
+	))
+	defer func() { otel.End(span, err) }()
+
 	var roleResult *resources.RoleResult
 	defer func() {
 		if roleResult != nil && err != nil {
 			log.Infof("partial deploy: IAM role %s remained created=%t updated=%t after failure", roleResult.Role.Name, roleResult.Created, roleResult.Updated)
 		}
 	}()
-	serviceDir, err := resolveService(opts.ServiceDir, opts.ServiceName)
+
+	// Everything up to the first mutation: service lookup, AWS identity, PKL
+	// evaluation, role compatibility, HTTP API preflight.
+	resolveCtx, resolveSpan := otel.Tracer().Start(ctx, "resolve-configuration")
+	serviceDir, cfg, accountID, svcCfg, funcs, err := resolveInputs(resolveCtx, opts)
 	if err != nil {
+		otel.End(resolveSpan, err)
 		return err
 	}
-
-	cfg, err := aws.LoadConfig(ctx, opts.Profile)
-	if err != nil {
-		return err
-	}
-
-	accountID, err := aws.GetAccountID(ctx, cfg)
-	if err != nil {
-		return err
-	}
-
-	log.Infof("AWS account: %s, region: %s", accountID, cfg.Region)
-	log.Infof("Evaluating PKL config for stage %s...", opts.Stage)
-
-	svcCfg, err := loadServiceConfig(ctx, serviceDir, opts.Stage, accountID, cfg.Region)
-	if err != nil {
-		return err
-	}
-
-	log.Infof("Service: %s (%d functions)", svcCfg.Name, len(svcCfg.Functions))
-
-	funcs, err := selectFunctions(svcCfg, opts.Function)
-	if err != nil {
-		return err
-	}
+	span.SetAttributes(
+		attribute.String("deploy.service", svcCfg.Name),
+		attribute.Int("deploy.functions.count", len(funcs)),
+		attribute.String("cloud.region", cfg.Region),
+	)
 
 	if opts.DryRun {
+		otel.End(resolveSpan, nil)
 		return printDryRun(svcCfg, funcs)
 	}
 	if svcCfg.Role == "" {
 		svcCfg.Role, err = svcCfg.EffectiveRole(accountID)
 		if err != nil {
+			otel.End(resolveSpan, err)
 			return err
 		}
 	}
 	for _, key := range funcs {
 		desired, resolveErr := svcCfg.ResolveFunction(key)
 		if resolveErr != nil {
+			otel.End(resolveSpan, resolveErr)
 			return resolveErr
 		}
-		observed, observeErr := deployer.New(cfg).ObserveRole(ctx, desired.AWSName, desired.Alias)
+		observed, observeErr := deployer.New(cfg).ObserveRole(resolveCtx, desired.AWSName, desired.Alias)
 		if observeErr != nil {
-			return fmt.Errorf("checking execution role compatibility: %w", observeErr)
+			err = fmt.Errorf("checking execution role compatibility: %w", observeErr)
+			otel.End(resolveSpan, err)
+			return err
 		}
 		if compatibilityErr := deployer.CheckRoleCompatibility(desired, observed); compatibilityErr != nil {
+			otel.End(resolveSpan, compatibilityErr)
 			return compatibilityErr
 		}
 	}
 	policy, err := buildRolloutPolicy(opts)
 	if err != nil {
+		otel.End(resolveSpan, err)
 		return err
 	}
 	httpDesired, err := httpapi.Compile(svcCfg)
 	if err != nil {
-		return fmt.Errorf("compiling HTTP API: %w", err)
+		err = fmt.Errorf("compiling HTTP API: %w", err)
+		otel.End(resolveSpan, err)
+		return err
 	}
 	if opts.Function != "" && len(httpDesired.Routes) > 0 {
-		return fmt.Errorf("--function cannot be combined with HTTP API routes; deploy the service to reconcile the complete API")
+		err = fmt.Errorf("--function cannot be combined with HTTP API routes; deploy the service to reconcile the complete API")
+		otel.End(resolveSpan, err)
+		return err
 	}
 	if httpDesired.Name != "" {
 		client := httpapi.NewAWSClient(cfg, accountID)
-		httpDesired, err = httpapi.Preflight(ctx, client, httpDesired)
+		httpDesired, err = httpapi.Preflight(resolveCtx, client, httpDesired)
 		if err != nil {
-			return fmt.Errorf("preflighting HTTP API: %w", err)
+			err = fmt.Errorf("preflighting HTTP API: %w", err)
+			otel.End(resolveSpan, err)
+			return err
 		}
 	}
+	otel.End(resolveSpan, nil)
+
 	if svcCfg.Resources != nil && svcCfg.Resources.Role != nil {
 		role := svcCfg.Resources.Role
-		result, err := resources.EnsureRole(ctx, resources.NewAWSIAM(cfg), svcCfg.Name, svcCfg.Stage, role.Resource, role.TrustServices, selectedPolicies(svcCfg))
+		roleCtx, roleSpan := otel.Tracer().Start(ctx, "ensure-iam-role", trace.WithAttributes(attribute.String("aws.iam.role", role.Resource.Name)))
+		result, err := resources.EnsureRole(roleCtx, resources.NewAWSIAM(cfg), svcCfg.Name, svcCfg.Stage, role.Resource, role.TrustServices, selectedPolicies(svcCfg))
 		roleResult = &result
+		otel.End(roleSpan, err)
 		if err != nil {
 			return fmt.Errorf("ensuring IAM role %s (created=%t updated=%t): %w", result.Role.Name, result.Created, result.Updated, err)
 		}
@@ -148,13 +162,19 @@ func Exec(ctx context.Context, opts Options) (err error) {
 
 	log.Info("Resolving SSM references...")
 
-	if err := aws.ResolveSSMRefs(ctx, ssm.NewFromConfig(cfg), svcCfg.Environments(funcs...)...); err != nil {
+	ssmCtx, ssmSpan := otel.Tracer().Start(ctx, "resolve-ssm-references")
+	err = aws.ResolveSSMRefs(ssmCtx, ssm.NewFromConfig(cfg), svcCfg.Environments(funcs...)...)
+	otel.End(ssmSpan, err)
+	if err != nil {
 		return fmt.Errorf("resolving SSM refs: %w", err)
 	}
 
 	log.Info("Building app config...")
 
-	if err := build.AppConfig(ctx, serviceDir, opts.Stage, accountID); err != nil {
+	buildCtx, buildSpan := otel.Tracer().Start(ctx, "build-app-config")
+	err = build.AppConfig(buildCtx, serviceDir, opts.Stage, accountID)
+	otel.End(buildSpan, err)
+	if err != nil {
 		return fmt.Errorf("building app config: %w", err)
 	}
 
@@ -163,6 +183,14 @@ func Exec(ctx context.Context, opts Options) (err error) {
 	start := time.Now()
 	var results []*functionResult
 	hasHTTPAPI := svcCfg.HTTPAPI != nil || len(httpDesired.Routes) > 0
+	ctx, deploySpan := otel.Tracer().Start(ctx, "deploy-functions", trace.WithAttributes(
+		attribute.Int("deploy.functions.count", len(funcs)),
+		attribute.Bool("deploy.http_api", hasHTTPAPI),
+	))
+	defer func() {
+		deploySpan.SetAttributes(attribute.Int("deploy.functions.failed", countErrors(results)))
+		otel.End(deploySpan, err)
+	}()
 	if hasHTTPAPI {
 		log.Infof("HTTP API deploy selected api=%q name=%q stage=%q routes=%d", httpDesired.APIID, httpDesired.Name, httpDesired.Stage, len(httpDesired.Routes))
 		revision, err := gitRevision(ctx, serviceDir)
@@ -194,6 +222,44 @@ func Exec(ctx context.Context, opts Options) (err error) {
 	}
 
 	return nil
+}
+
+// resolveInputs performs the read-only part of a deploy: locate the service,
+// load AWS config and identity, evaluate the PKL config and select functions.
+func resolveInputs(ctx context.Context, opts Options) (serviceDir string, cfg awssdk.Config, accountID string, svcCfg *config.ServiceConfig, funcs []string, err error) {
+	serviceDir, err = resolveService(opts.ServiceDir, opts.ServiceName)
+	if err != nil {
+		return "", awssdk.Config{}, "", nil, nil, err
+	}
+
+	cfg, err = aws.LoadConfig(ctx, opts.Profile)
+	if err != nil {
+		return "", awssdk.Config{}, "", nil, nil, err
+	}
+
+	accountID, err = aws.GetAccountID(ctx, cfg)
+	if err != nil {
+		return "", awssdk.Config{}, "", nil, nil, err
+	}
+
+	log.Infof("AWS account: %s, region: %s", accountID, cfg.Region)
+	log.Infof("Evaluating PKL config for stage %s...", opts.Stage)
+
+	pklCtx, pklSpan := otel.Tracer().Start(ctx, "evaluate-service-pkl")
+	svcCfg, err = loadServiceConfig(pklCtx, serviceDir, opts.Stage, accountID, cfg.Region)
+	otel.End(pklSpan, err)
+	if err != nil {
+		return "", awssdk.Config{}, "", nil, nil, err
+	}
+
+	log.Infof("Service: %s (%d functions)", svcCfg.Name, len(svcCfg.Functions))
+
+	funcs, err = selectFunctions(svcCfg, opts.Function)
+	if err != nil {
+		return "", awssdk.Config{}, "", nil, nil, err
+	}
+
+	return serviceDir, cfg, accountID, svcCfg, funcs, nil
 }
 
 func selectedPolicies(service *config.ServiceConfig) map[string]config.PolicyConfig {
