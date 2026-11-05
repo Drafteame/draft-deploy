@@ -9,10 +9,14 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/Drafteame/draft-deploy/internal/config"
 	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/pkg/format"
 	"github.com/Drafteame/draft-deploy/internal/pkg/log"
+	"github.com/Drafteame/draft-deploy/internal/pkg/otel"
 )
 
 type functionResult struct {
@@ -40,11 +44,21 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 	start := time.Now()
 	result := &functionResult{funcKey: funcKey}
 
+	ctx, span := otel.Tracer().Start(ctx, "function "+funcKey, trace.WithAttributes(
+		attribute.String("faas.name", funcKey),
+	))
 	defer func() {
 		result.duration = time.Since(start)
 		if result.err != nil {
 			log.Errorf("[%s] deploy failed after %s: %v", result.funcKey, format.Duration(result.duration), result.err)
 		}
+		span.SetAttributes(
+			attribute.String("aws.lambda.function_name", result.awsName),
+			attribute.String("aws.lambda.version", result.version),
+			attribute.Int("deploy.code_size_bytes", result.codeSize),
+			attribute.Bool("deploy.created", result.created),
+		)
+		otel.End(span, result.err)
 	}()
 
 	resolved, err := svcCfg.ResolveFunction(funcKey)
@@ -91,9 +105,14 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 
 	logf("Compiling (%s)...", resolved.Architecture)
 
-	zipPath, err := builder.BuildAndPackage(ctx)
+	buildCtx, buildSpan := otel.Tracer().Start(ctx, "build", trace.WithAttributes(
+		attribute.String("deploy.go.arch", goarch),
+		attribute.String("deploy.go.build_tags", resolved.BuildTags),
+	))
+	zipPath, err := builder.BuildAndPackage(buildCtx)
 	if err != nil {
 		result.err = fmt.Errorf("build: %w", err)
+		otel.End(buildSpan, result.err)
 		return result
 	}
 	defer func() { _ = os.RemoveAll(filepath.Dir(zipPath)) }()
@@ -101,10 +120,13 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 	zipData, err := os.ReadFile(zipPath)
 	if err != nil {
 		result.err = fmt.Errorf("reading zip: %w", err)
+		otel.End(buildSpan, result.err)
 		return result
 	}
 
 	result.codeSize = len(zipData)
+	buildSpan.SetAttributes(attribute.Int("deploy.code_size_bytes", len(zipData)))
+	otel.End(buildSpan, nil)
 	logf("Compiled (%s)", format.Size(len(zipData)))
 
 	params := deployer.DeployParams{
@@ -136,11 +158,21 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		Source:                 source,
 	}
 
-	deployResult, err := d.Deploy(ctx, params)
+	// The AWS SDK middleware adds one child span per API call under this one
+	// (Lambda.UpdateFunctionCode, Lambda.PublishVersion, Lambda.UpdateAlias…).
+	deployCtx, deploySpan := otel.Tracer().Start(ctx, "lambda.deploy", trace.WithAttributes(
+		attribute.String("aws.lambda.function_name", resolved.AWSName),
+		attribute.String("aws.lambda.alias", resolved.Alias),
+		attribute.String("deploy.rollout", string(strategy)),
+	))
+	deployResult, err := d.Deploy(deployCtx, params)
 	if err != nil {
 		result.err = fmt.Errorf("deploy: %w", err)
+		otel.End(deploySpan, result.err)
 		return result
 	}
+	deploySpan.SetAttributes(attribute.String("aws.lambda.version", deployResult.Version))
+	otel.End(deploySpan, nil)
 
 	result.version = deployResult.Version
 	result.created = deployResult.Created

@@ -16,6 +16,8 @@ import (
 	"time"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/Drafteame/draft-deploy/internal/config"
 	"github.com/Drafteame/draft-deploy/internal/deployer"
@@ -24,6 +26,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/pkg/build"
 	commande "github.com/Drafteame/draft-deploy/internal/pkg/exec"
 	"github.com/Drafteame/draft-deploy/internal/pkg/log"
+	"github.com/Drafteame/draft-deploy/internal/pkg/otel"
 	"github.com/Drafteame/draft-deploy/internal/pkg/pkl"
 	"github.com/Drafteame/draft-deploy/internal/recovery/strategy"
 	"github.com/Drafteame/draft-deploy/internal/resources"
@@ -142,6 +145,16 @@ func Exec(ctx context.Context, opts Options) error {
 
 // ExecWith is Exec with its dependencies supplied by the caller.
 func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
+	// Root span of the run (a no-op without a provider, see internal/pkg/otel). The recoverable
+	// deploy's spans (recovery.run and below) and the AWS client spans nest under it.
+	ctx, span := otel.Tracer().Start(ctx, "draft-deploy deploy", trace.WithAttributes(
+		attribute.String("deploy.stage", opts.Stage),
+		attribute.String("deploy.source", opts.Source),
+		attribute.String("deploy.rollout", opts.Rollout),
+		attribute.Bool("deploy.dry_run", opts.DryRun),
+	))
+	defer func() { otel.End(span, err) }()
+
 	var roleResult *resources.RoleResult
 	defer func() {
 		if roleResult != nil && err != nil {
@@ -206,6 +219,11 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 	}
 
 	log.Infof("Service: %s (%d functions)", svcCfg.Name, len(svcCfg.Functions))
+	span.SetAttributes(
+		attribute.String("deploy.service", svcCfg.Name),
+		attribute.Int("deploy.functions.count", len(svcCfg.Functions)),
+		attribute.String("cloud.region", cfg.Region),
+	)
 	if len(svcCfg.Skipped) > 0 {
 		log.Infof("skipped (disabled for stage %s): %s", svcCfg.Stage, strings.Join(svcCfg.Skipped, ", "))
 	}
