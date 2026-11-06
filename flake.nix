@@ -40,7 +40,7 @@
           env.CGO_ENABLED = false;
 
           # Recomputed by update-nix-hashes.sh on every release.
-          vendorHash = "sha256-isglQdKmKqe1Y+vaHFewK5NYcWtXJCT0xA3U/BKKNoo=";
+          vendorHash = "sha256-Z8u9po7kqGk7LKcPwxBCvzt1kj9+fl5uYNfvTupftTY=";
 
           meta = {
             description = "Deploys Draftea Lambda services from their PKL configuration";
