@@ -442,12 +442,17 @@ recovery.run
 | `recovery.close` | S5 `Start(ctx, SpanClose, DBInfo)` | `db.*` |
 | `recovery.observe` / `.function` | L1 | `observe.functions.count` (addition); `function.name` (addition) and `lambda.*` read from AWS |
 | `recovery.baseline.put/.get` | S4 `Start(ctx, SpanBaselinePut/Get, BaselineInfo)` | `baseline.sha256`, `baseline.bytes` (additions) |
-| `recovery.onboard`, `.takeover`, `.adopt`, `.reauthorize`, `.cancel` | their owners | the common attributes of the run are on the parent; add only what the action decides |
+| `recovery.onboard` | S6 (calls the M1 stack check) | `Annotate(OnboardInfo)`: `onboard.stack.checked` (bool, always), `onboard.stack.state` (`absent`/`present`/`unverified`, closed); event `onboard.stack_gone` |
+| `recovery.cancel` | R6 `Start(ctx, SpanCancel, CancelInfo)` | `deploy.cancel.actor` (hash or role), `deploy.cancel.reason` (max 128 bytes, no PII); the run ends with `deploy.outcome=canceled` |
+| `recovery.reauthorize` | L4 `Start(ctx, SpanReauthorize, ReauthorizeInfo)` | `deploy.reauthorize.actor` (hash or role), `deploy.reauthorize.reason` (max 128 bytes, no PII) |
+| `recovery.takeover`, `.adopt` | their owners | the common attributes of the run are on the parent; add only what the action decides |
 
 Common attributes (written on `recovery.run`, copied to every `recovery.step`): `deploy.command` (addition),
 `deploy.service`, `deploy.stage`, `deploy.op.id`, `deploy.op.kind`, `deploy.op.direction`, `deploy.request.hash`,
 `deploy.release.id`, `deploy.generation.base`, `deploy.generation.closed`, `deploy.lease.epoch`, `deploy.run.attempt`,
-`deploy.resumed`, `deploy.functions.count`, `deploy.steps.count`. Zero values mean "not known yet" and are omitted;
+`deploy.resumed`, `deploy.functions.count`, `deploy.steps.count`, and `deploy.request.resolution` (contract addition requested
+by S3: `new|resume|done|in_progress|orphan|package_mismatch`, closed enum, `RunInfo.Resolution`; a value outside the enum is not
+written). Zero values mean "not known yet" and are omitted;
 `deploy.resumed` is always written (`false` is a filter value) and is forced to `true` when the run has a previous
 traceparent. `deploy.outcome`, `deploy.block.reason`, `deploy.block.step` (`<op id>#STEP#<%012d>`) stay on `recovery.run`.
 `StepResult` always writes `step.status`, `step.attempts`, `step.retry.count`, `step.retry.backoff_ms`,
@@ -474,14 +479,26 @@ attributes (`step.retry.count`) for queries; every occurrence is also an event s
 | `own_write_recognized` | `db.own_write` | S1 (rule 4 is implemented once there), on the span in the ctx of the write |
 | `verify.already_applied` | `step.already_applied` | X1/X2, on `recovery.step.verify` |
 | `package.verified` | `package.hash` | P2, on `recovery.package.fetch` |
+| `onboard.stack_gone` | none | S6/M1, on `recovery.onboard`: the stack is gone, onboarding allowed |
 
 ### Catalog additions (relative to the PLAN)
 
 Spans: `recovery.baseline.put`, `recovery.baseline.get` (S4), `recovery.takeover`, `recovery.adopt`, `recovery.reauthorize`,
 `recovery.cancel`. Attributes: `deploy.command`, `function.name`, `observe.functions.count`, `baseline.sha256`,
 `baseline.bytes`; event-only: `attempt`, `backoff_ms`. `recovery.run` is reused for rollback (direction ROLLBACK) and for
-every command that acts on an operation; there is no `recovery.rollback` span. The ten events are the PLAN's addition
+every command that acts on an operation; there is no `recovery.rollback` span. The eleven events are the PLAN's addition
 requested by the orchestrator, not part of the original tree.
+
+Contract additions (PR `rd/o0-contract-1`, requested by the task reports): `deploy.request.resolution` (S3), `onboard.stack.checked`,
+`onboard.stack.state` and event `onboard.stack_gone` (M1, run by S6 inside `recovery.onboard`), `OutcomeCanceled`
+(`deploy.outcome=canceled`), `deploy.cancel.actor|reason` (`CancelInfo`, R6), `deploy.reauthorize.actor|reason`
+(`ReauthorizeInfo`, L4) and the constructor `telemetry.PackageHash(hash)` (hash only, O1/P2).
+Actor and reason rules: the actor is an `telemetry.Actor`, built only with `ActorHash(identity)` (`sha256:` plus 16 hex of a
+salted digest) or `ActorRole(role)` (`role:<word>`, anything that is not a lowercase word becomes `unknown`), never free
+text. The reason is a short operational text of at most `MaxReasonBytes` (128) bytes, cut and marked `…[truncated]`; it MUST
+NOT contain PII (names, emails, tokens, account ids). Email-shaped tokens are replaced with `[redacted]` as a safety net
+only; `TestCancelAndReauthorizeCarryNoPII` pins it with `AssertNoValue`.
+Not applied, pending a definition: the PruneInfo extension (candidates, protected and errors per class) requested for X9/O1.
 
 ### How to instrument (5 lines) and how to test
 
