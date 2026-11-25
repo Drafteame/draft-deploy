@@ -32,6 +32,9 @@ Legend:
 - **READ** = read only, safe to repeat.
 - **MUTATES** = changes AWS or the service. Run it with care, one at a time, only after the checks above it passed.
 
+Copy the `bash -euo pipefail <<'"'"'EOF'"'"'` blocks from the rendered Markdown (or strip the list indentation): the closing
+`EOF` must start at column 0 or the heredoc never ends.
+
 The example is `platform-test` in `dev`. Replace the variables for any other service.
 
 ## 0. Preconditions and variables
