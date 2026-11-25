@@ -7,6 +7,7 @@ import (
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
 // ErrCloseTooLarge: the close needs more operations than one DynamoDB
@@ -140,15 +141,25 @@ func CloseWrites(in CloseInput) ([]Write, error) {
 // and nothing written when the generation moved, the lease is not ours any more
 // (old epoch), a row has another revision, or another process closed;
 // *CloseTooLargeError; ErrInvalidInput; or a wrapped transient error to retry.
-// One case is not a replay: if our close was applied and then someone acquired
+// The call is the span recovery.close (db.* attributes; own_write_recognized
+// when the retry is recognised as ours). One case is not a replay: if our close was applied and then someone acquired
 // the lease again, a retry sees a newer epoch and fails. The caller then reads
 // the OP (status final, closedGeneration = base+1) to know it was closed.
-func (s *Store) Close(ctx context.Context, in CloseInput) error {
+func (s *Store) Close(ctx context.Context, in CloseInput) (err error) {
+	ctx, end := telemetry.Start(ctx, telemetry.SpanClose)
+	defer telemetry.EndWith(end, &err)()
 	ws, err := CloseWrites(in)
 	if err != nil {
 		return err
 	}
-	return s.Transact(ctx, ws...)
+	info, err := s.TransactInfo(ctx, ws...)
+	var tce *TransactionCanceledError
+	telemetry.Annotate(ctx, telemetry.DBInfo{
+		OwnWrite:         info.OwnReplay,
+		TransactionItems: int64(info.Items),
+		ConditionFailed:  errors.As(err, &tce),
+	})
+	return err
 }
 
 // closeStateChanges are the STATE changes of the close. They are the release of
