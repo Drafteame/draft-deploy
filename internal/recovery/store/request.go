@@ -26,6 +26,13 @@ const requestHashDomain = "draft-deploy/request/v1\x00"
 // hashed: the PK (model.PartitionKey) already scopes the row to one
 // service/stage, so the same id on two services is two requests.
 //
+// Discrepancy with the SPEC: it says the hash "comes from the package and the
+// service". Here it comes from the request id only (the PK carries service and
+// stage). With the package in the hash, a re-run of the same deploy with a
+// recompiled, different package would stop resuming. The substitute is an
+// explicit comparison of the expected package with OP.packageRef:
+// ResolveRequest(..., WithExpectedPackage(ref)) returns RequestPackageMismatch.
+//
 // An empty id means "no id" (the flag was not given) and returns "": there is
 // no idempotency without an id, and CreateRequestWrite and ResolveRequest
 // refuse an empty hash.

@@ -304,3 +304,76 @@ func TestCreateRequestWriteInTransaction(t *testing.T) {
 		t.Fatalf("resolve = %+v, %v; want op-A", got, err)
 	}
 }
+
+func seedPkgOp(t *testing.T, s *Store, hash string, status model.OpStatus, pkg string) {
+	t.Helper()
+	op := testOp("op-X", 1, status)
+	op.PackageRef = pkg
+	mustDo(t, s, Create(op))
+	mustDo(t, s, CreateRequestWrite(testPK, hash, "op-X"))
+}
+
+func TestResolveRequestPackage(t *testing.T) {
+	t.Parallel()
+	const old, fresh = "s3://b/pkg-1/manifest.json", "s3://b/pkg-2/manifest.json"
+	tests := []struct {
+		name   string
+		status model.OpStatus
+		pkg    string
+		opts   []ResolveOption
+		want   RequestClass
+	}{
+		{"open same package", model.OpRunning, old, []ResolveOption{WithExpectedPackage(old)}, RequestResume},
+		{"open other package", model.OpRunning, old, []ResolveOption{WithExpectedPackage(fresh)}, RequestPackageMismatch},
+		{"done other package", model.OpSucceeded, old, []ResolveOption{WithExpectedPackage(fresh)}, RequestPackageMismatch},
+		{"done same package", model.OpSucceeded, old, []ResolveOption{WithExpectedPackage(old)}, RequestDone},
+		{"no option open", model.OpRunning, old, nil, RequestResume},
+		{"no option done", model.OpSucceeded, old, nil, RequestDone},
+		{"empty packageRef", model.OpPending, "", []ResolveOption{WithExpectedPackage(fresh)}, RequestResume},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s, _, _ := newTestStore(t)
+			hash := RequestHash("run-1")
+			seedPkgOp(t, s, hash, tt.status, tt.pkg)
+			got, err := s.ResolveRequest(t.Context(), testPK, hash, tt.opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Class != tt.want {
+				t.Fatalf("class = %v, want %v", got.Class, tt.want)
+			}
+			if tt.want == RequestPackageMismatch && (got.ExpectedPackage != fresh || got.Op.PackageRef != old || got.OperationID != "op-X") {
+				t.Errorf("mismatch details = %+v", got)
+			}
+		})
+	}
+}
+
+func TestResolveRequestReleasedLeaseIsNotInProgress(t *testing.T) {
+	t.Parallel()
+	s, _, _ := newTestStore(t)
+	hash := RequestHash("run-1")
+	seedRequestOp(t, s, hash, "op-X", model.OpBlocked)
+	st := testState("", 4)
+	st.ActiveOperationID = "op-X"
+	st.LeaseExpiresAt = testNow.UnixMilli() + 300000
+	mustDo(t, s, Create(st))
+	got, err := s.ResolveRequest(t.Context(), testPK, hash)
+	if err != nil || got.Class != RequestResume {
+		t.Fatalf("resolve = %+v, %v; want RequestResume (no leaseOwner)", got, err)
+	}
+}
+
+func TestResolveRequestBlockedOpWithLiveLeaseIsInProgress(t *testing.T) {
+	t.Parallel()
+	s, _, _ := newTestStore(t)
+	hash := RequestHash("run-1")
+	seedRequestOp(t, s, hash, "op-X", model.OpBlocked)
+	seedState(t, s, "op-X", testNow.UnixMilli()+300000)
+	got, err := s.ResolveRequest(t.Context(), testPK, hash)
+	if err != nil || got.Class != RequestInProgress {
+		t.Fatalf("resolve = %+v, %v; want RequestInProgress", got, err)
+	}
+}

@@ -31,6 +31,12 @@ const (
 	// the two are not created in one transaction). The caller decides; the
 	// store never deletes the row.
 	RequestOrphan
+	// RequestPackageMismatch: the same request id now comes with another
+	// package. The existing OP (open or closed) has a non-empty PackageRef
+	// different from the expected one (WithExpectedPackage). Resuming would
+	// deploy the old package silently and Done would hide that the new one never
+	// shipped: the caller reports it. See RequestResolution.ExpectedPackage.
+	RequestPackageMismatch
 )
 
 // String implements fmt.Stringer.
@@ -46,6 +52,8 @@ func (c RequestClass) String() string {
 		return "IN_PROGRESS"
 	case RequestOrphan:
 		return "ORPHAN"
+	case RequestPackageMismatch:
+		return "PACKAGE_MISMATCH"
 	}
 	return fmt.Sprintf("RequestClass(%d)", int(c))
 }
@@ -60,15 +68,35 @@ type RequestResolution struct {
 	// Op is the OP row for Resume, Done and InProgress (zero for New and Orphan).
 	Op model.Op
 	// State is the STATE row read to decide between Resume and InProgress (zero
-	// when the op was closed, or STATE does not exist). For RequestResume with
-	// an expired lease, State.LeaseRunID and State.LeaseOwner say who held it
-	// before: the takeover (S6) asks GitHub about that run.
+	// when the op was closed, or STATE does not exist). In RequestResume it can
+	// belong to ANOTHER op (an expired lease of a different operation) and then
+	// it is no use for the takeover of this one: check State.ActiveOperationID
+	// == OperationID before using State.LeaseRunID or State.LeaseOwner (the
+	// takeover, S6, asks GitHub about that run).
 	State model.State
 	// RunID is the live lease holder's "<run>/<attempt>" (RequestInProgress only).
 	RunID string
 	// LeaseExpiresAt is when that lease expires, epoch milliseconds
 	// (RequestInProgress only).
 	LeaseExpiresAt int64
+	// ExpectedPackage is the package ref the caller expected (RequestPackageMismatch
+	// only); the one found is Op.PackageRef.
+	ExpectedPackage string
+}
+
+// ResolveOption tunes ResolveRequest.
+type ResolveOption func(*resolveConfig)
+
+type resolveConfig struct {
+	expectedPackage string
+}
+
+// WithExpectedPackage makes ResolveRequest compare the existing OP's PackageRef
+// with ref: a non-empty PackageRef that differs gives RequestPackageMismatch,
+// for an open or a closed OP. An empty PackageRef (not fixed yet) never
+// mismatches, and without the option nothing is compared.
+func WithExpectedPackage(ref string) ResolveOption {
+	return func(c *resolveConfig) { c.expectedPackage = ref }
 }
 
 // ResolveRequest classifies REQUEST#<hash> with consistent reads (rule 3). It
@@ -90,7 +118,23 @@ type RequestResolution struct {
 // transaction (CreateRequestWrite with Create(OP)) removes it. The answer is a
 // photograph: whoever acts on RequestResume still has to win the lease (S2), which
 // is what makes two simultaneous re-runs safe (CH-04.8).
-func (s *Store) ResolveRequest(ctx context.Context, pk, hash string) (RequestResolution, error) {
+//
+// Notes for G1:
+//   - RequestDone is not success: ROLLED_BACK and CANCELLED are final too. G1
+//     decides the exit code from Op.Status.
+//   - RequestOrphan does not block the service, but it blocks that request id
+//     forever if G1 treats it as an error. Recommended: create the OP with that
+//     OperationID and the reservation in one transaction, or fail with an
+//     actionable message.
+//   - OperationIDs must be unique per run. If they were derived from the hash,
+//     two simultaneous re-runs would both "win" by equality.
+//   - WithExpectedPackage is the defence against the same id with another
+//     package (see RequestHash).
+func (s *Store) ResolveRequest(ctx context.Context, pk, hash string, opts ...ResolveOption) (RequestResolution, error) {
+	var cfg resolveConfig
+	for _, o := range opts {
+		o(&cfg)
+	}
 	if hash == "" {
 		return RequestResolution{}, fmt.Errorf("%w: empty request hash", ErrInvalidInput)
 	}
@@ -112,6 +156,11 @@ func (s *Store) ResolveRequest(ctx context.Context, pk, hash string) (RequestRes
 		return RequestResolution{}, err
 	}
 	res.Op = op
+	if cfg.expectedPackage != "" && op.PackageRef != "" && op.PackageRef != cfg.expectedPackage {
+		res.Class = RequestPackageMismatch
+		res.ExpectedPackage = cfg.expectedPackage
+		return res, nil
+	}
 	if op.Status.IsFinal() {
 		res.Class = RequestDone
 		return res, nil
