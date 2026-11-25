@@ -161,7 +161,13 @@ func TestReauthorizePasses(t *testing.T) {
 	if err := planner.CheckOpGeneration(op, state); err != nil {
 		t.Fatalf("after reauthorize the op must pass: %v", err)
 	}
-	if op.Revision != 2 || op.AdoptActor != "nico" || op.AdoptReason == "" || op.Status != model.OpPending {
+	if op.ReauthorizedBy != "nico" || op.ReauthorizeReason != input().Reason || op.ReauthorizedFromGeneration != 12 {
+		t.Fatalf("reauthorize record = %q / %q / %d", op.ReauthorizedBy, op.ReauthorizeReason, op.ReauthorizedFromGeneration)
+	}
+	if op.AdoptActor != "" || op.AdoptReason != "" {
+		t.Fatalf("adopt fields touched: %+v", op)
+	}
+	if op.Revision != 2 || op.Status != model.OpPending {
 		t.Fatalf("op = %+v", op)
 	}
 }
@@ -412,20 +418,47 @@ func TestReauthorizeOnlyPendingForwardDeploys(t *testing.T) {
 	}
 }
 
-// TestReauthorizeKeepsExistingAuthorizationRecord: a record by someone else
-// (adopt or an earlier reauthorize) is never overwritten.
-func TestReauthorizeKeepsExistingAuthorizationRecord(t *testing.T) {
+// TestReauthorizeWithAdoptRecorded: an op that already has an adopt record can
+// be reauthorized; both records stay intact.
+func TestReauthorizeWithAdoptRecorded(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t, 13, 12)
 	f.do(t, store.UpdateRow(model.Key{PK: testPK, SK: model.OpSK(testOpID)}, 1, []store.Change{
 		store.Set("adoptActor", "otra"), store.Set("adoptReason", "adopt drift"),
 	}))
-	_, err := Reauthorize(t.Context(), f.st, input())
+	if _, err := Reauthorize(t.Context(), f.st, input()); err != nil {
+		t.Fatalf("Reauthorize: %v", err)
+	}
+	got := f.op(t)
+	if got.AdoptActor != "otra" || got.AdoptReason != "adopt drift" {
+		t.Fatalf("adopt record changed: %+v", got)
+	}
+	if got.ReauthorizedBy != "nico" || got.ReauthorizedFromGeneration != 12 || got.BaseGeneration != 13 {
+		t.Fatalf("op = %+v", got)
+	}
+}
+
+// TestReauthorizeKeepsExistingReauthorizationRecord: a second reauthorization
+// with another base (another deploy closed again) is refused and the first
+// record stays.
+func TestReauthorizeKeepsExistingReauthorizationRecord(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, 13, 12)
+	if _, err := Reauthorize(t.Context(), f.st, input()); err != nil {
+		t.Fatal(err)
+	}
+	f.do(t, store.UpdateState(testPK, store.Fence{}, []store.Change{store.Set("generation", int64(14))}))
+	f.db.writes.Store(0)
+	in := input()
+	in.Actor = "otra"
+	in.Reason = "second try"
+	_, err := Reauthorize(t.Context(), f.st, in)
 	if !errors.Is(err, ErrAuthorizationRecorded) {
 		t.Fatalf("err = %v, want ErrAuthorizationRecorded", err)
 	}
-	if got := f.op(t); got.AdoptActor != "otra" || got.BaseGeneration != 12 {
-		t.Fatalf("op = %+v", got)
+	got := f.op(t)
+	if got.ReauthorizedBy != "nico" || got.ReauthorizedFromGeneration != 12 || got.BaseGeneration != 13 || f.db.writes.Load() != 0 {
+		t.Fatalf("first record overwritten: %+v", got)
 	}
 }
 

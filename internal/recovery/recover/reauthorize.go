@@ -18,8 +18,8 @@ var (
 	// ErrNotReauthorizable: only a PENDING, FORWARD DEPLOY (nothing applied in
 	// AWS yet) can be rebased.
 	ErrNotReauthorizable = errors.New("recover: op cannot be reauthorized")
-	// ErrAuthorizationRecorded: the op already has an authorization record
-	// (adoptActor/adoptReason) that is not this one; it is never overwritten.
+	// ErrAuthorizationRecorded: the op already has a reauthorization record
+	// (reauthorizedBy); it is never overwritten.
 	ErrAuthorizationRecorded = errors.New("recover: op already has an authorization record")
 	// ErrReauthorizeConflict: the OP or STATE changed between the read and the
 	// write (another reauthorize, another deploy closing, a lease change). Read
@@ -68,18 +68,17 @@ type ReauthorizeResult struct {
 //     write); base > current is planner.ErrGenerationIntegrity and is never
 //     reauthorized; base < current continues.
 //  5. One Transact: UpdateRow on the OP (revision = the one read) setting
-//     baseGeneration = current, adoptActor = Actor and adoptReason = a text that
-//     starts with "reauthorize" and carries both generations and the reason; and
+//     baseGeneration = current, reauthorizedBy = Actor, reauthorizeReason = Reason and
+//     reauthorizedFromGeneration = the previous base (never 0: generations start at 1); and
 //     a Check on STATE (generation = current, leaseOwner and leaseEpoch = Fence).
 //     If anything moved, the transaction is rejected and the error is
 //     ErrReauthorizeConflict (errors.Is also store.ErrTransactionCanceled).
 //     Of two concurrent reauthorize, one wins; the other sees the new revision.
 //
-// Record: the model has no reauthorize fields, so the record lives in
-// OP.adoptActor/adoptReason, prefixed "reauthorize" so it is not mistaken for an
-// adopt. An op that already has a different record is refused
-// (ErrAuthorizationRecorded) rather than overwritten. A dedicated field or step
-// is a contract change requested from K0.
+// Record: OP.reauthorizedBy/reauthorizeReason/reauthorizedFromGeneration, apart
+// from adoptActor/adoptReason, which are never touched: an op with an adopt
+// already recorded can be reauthorized and keeps both. An op that already has a
+// reauthorization record is refused (ErrAuthorizationRecorded), not overwritten.
 func Reauthorize(ctx context.Context, st ReauthorizeStore, in ReauthorizeInput) (ReauthorizeResult, error) {
 	if err := validateReauthorize(in); err != nil {
 		return ReauthorizeResult{}, err
@@ -109,19 +108,20 @@ func Reauthorize(ctx context.Context, st ReauthorizeStore, in ReauthorizeInput) 
 		return ReauthorizeResult{}, err
 	}
 
-	record := fmt.Sprintf("reauthorize base generation %d -> %d: %s", op.BaseGeneration, state.Generation, strings.TrimSpace(in.Reason))
-	actor := strings.TrimSpace(in.Actor)
-	if (op.AdoptActor != "" || op.AdoptReason != "") && (op.AdoptActor != actor || op.AdoptReason != record) {
-		return ReauthorizeResult{}, fmt.Errorf("%w: by %q", ErrAuthorizationRecorded, op.AdoptActor)
+	if op.ReauthorizedBy != "" {
+		return ReauthorizeResult{}, fmt.Errorf("%w: by %q from generation %d", ErrAuthorizationRecorded, op.ReauthorizedBy, op.ReauthorizedFromGeneration)
 	}
+	actor := strings.TrimSpace(in.Actor)
+	reason := strings.TrimSpace(in.Reason)
 
 	opKey := model.Key{PK: in.PK, SK: model.OpSK(in.OpID)}
 	stateKey := model.Key{PK: in.PK, SK: model.SKState}
 	err = st.Transact(ctx,
 		store.UpdateRow(opKey, op.Revision, []store.Change{
 			store.Set("baseGeneration", state.Generation),
-			store.Set("adoptActor", actor),
-			store.Set("adoptReason", record),
+			store.Set("reauthorizedBy", actor),
+			store.Set("reauthorizeReason", reason),
+			store.Set("reauthorizedFromGeneration", op.BaseGeneration),
 		}),
 		store.Check(stateKey, store.And(
 			store.Eq("generation", state.Generation),
