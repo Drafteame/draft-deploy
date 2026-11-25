@@ -285,3 +285,52 @@ by `go get` as a consequence). No GitHub client library was added: the `GitHub` 
   configuration (resolution happens at deploy time, as it does today) or compare references with references. Drift (L3)
   compares the observed state now with the baseline, which is also observed, so it does not have this problem.
   `SnapStart` is normalized by the comparer: an empty value and `None` are the same.
+
+## Contract adjustments after the S1 review (rd/k0-contract-4)
+
+- `model.Step` and `model.FunctionRow` gain `Revision int64` (`dynamodbav:"revision,omitempty"`). Without it a caller cannot
+  read the revision a row has, so it cannot issue the second update of a step (INTENT, then UNKNOWN or CONFIRMED). A missing
+  attribute means 0, so rows written before the field existed read and update as before. SPEC #campos lists `revision` on OP;
+  the same optimistic control applies to the other mutable rows.
+- Rule 4 ("own write") as implemented by the store (S1), with its refinements and its limits. Implemented once, in the store; S2,
+  S3, S5 and S7 reuse it.
+  - STATE: the returned row is ours if `leaseOwner` and `leaseEpoch` equal what the write set. This applies only when the write
+    changes the lease identity; a write that keeps the identity (a renewal, a block, a close that does not release the lease)
+    is a replay of ours if the row keeps that owner and epoch and carries the values the write set. Only the holder of that
+    fence can have written them.
+  - OP, FUNCTION, STEP: `revision` equals the expected one plus one AND the attributes the write set hold their values. Revision
+    alone is not enough: the loser of a race would see the winner's revision and believe the write was its own.
+  - Create: the returned row must be identical to the one written (these rows have no revision to compare).
+  - Transactions: a replay of ours only if every modifying operation failed with a row that is ours (or passed because it keeps
+    the lease identity), at least one is positively ours and every Check passed. Any reason other than none or
+    `ConditionalCheckFailed` (for example `TransactionConflict` or throttling) is transient and is returned untyped, never as a
+    lost race.
+  - Limits, accepted and documented: two writers that set exactly the same values on the same revision are indistinguishable
+    (both report success); two jobs that use the same `leaseOwner` string are indistinguishable, so S2 must build a unique
+    owner (run id, attempt and an execution id); `Incr` and `Remove` are not verified, so a write that only increments or only
+    removes is rejected as invalid input and callers use `Set` with the computed value.
+
+## Contract adjustment (rd/k0-contract-5)
+
+- `model.State` gains `BaselineSHA256` (`dynamodbav:"baselineSha256,omitempty"`). `baselineRef` is the S3 link of the last good
+  state (SPEC #campos) and has no place for the integrity hash that the baseline store (S4) returns. The close transaction (S5)
+  writes both together: `baselineRef` is `Ref.URI` and `baselineSha256` is `Ref.SHA256`, and every reader of the baseline (drift L3,
+  rollback R4, adopt R5) passes the stored hash to `baseline.Get(..., wantSHA256)`. An empty hash means the service has no
+  baseline yet (first deploy) or a state written before the field existed; a reader must treat "baselineRef set but
+  baselineSha256 empty" as a service to adopt, never as a baseline it can trust without verifying.
+
+## Contract adjustment after the L4 delivery (rd/k0-contract-6)
+
+- `model.Op` gains `ReauthorizedBy`, `ReauthorizeReason` and `ReauthorizedFromGeneration` (all `omitempty`) for `reauthorize`
+  (L4). They are separate from `AdoptActor`/`AdoptReason`: a deploy can carry an adopted drift (`--adopt-drift --reason`) and a
+  reauthorization on the same op, and each must stay as its own audit record (who, why, and the generation the package was
+  prepared against). `reauthorize` never overwrites an existing reauthorization record and never touches the adopt fields.
+  The reason and the actor are mandatory; `ReauthorizedFromGeneration` is 0 only when the record is absent (generation starts at 1).
+
+## Contract adjustment: package base generation (rd/k0-contract-7)
+Closes the L4 hole (DEV-821): a package prepared before another deploy must be rejected unless reauthorized.
+
+- `model.Manifest.BaseGeneration *int64` (`baseGeneration`, omitempty). `prepare` (P1), only when `--state-table` is set, reads `STATE.generation` with a read-only `GetItem` and stores it. A missing STATE row stores 0.
+- It is **not** part of `Manifest.Hash`: same code and config keep the same hash.
+- The new OP takes `baseGeneration` from the manifest (G1/L4). If the generation moved (another deploy committed in between), L4 returns `StalePackageError`; it passes with `--reauthorize`. A second reauthorization of the same OP returns `ErrAuthorizationRecorded`.
+- Without table or without the field (older prepare): current behavior, the OP takes the generation current at its start. Documented limitation.
