@@ -16,6 +16,7 @@ import (
 
 	"github.com/Drafteame/draft-deploy/internal/actions/prepare"
 	"github.com/Drafteame/draft-deploy/internal/config"
+	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/pkgstore"
 	"github.com/Drafteame/draft-deploy/internal/recovery/pkgstore/s3fake"
 )
@@ -279,5 +280,69 @@ func TestPrepareManifestHasArchitectureAndSortedVPC(t *testing.T) {
 	cfg = res.Manifest.Functions["api"].Config
 	if _, ok := cfg["vpcSubnetIds"]; ok || fmt.Sprint(cfg["architectures"].Value) != "[arm64]" {
 		t.Fatalf("cfg = %v", cfg)
+	}
+}
+
+func runWith(t *testing.T, svc *config.ServiceConfig) *prepare.Result {
+	t.Helper()
+	build, _ := builder(map[string]string{"bootstrap": "x"})
+	d := deps(s3fake.New(), build)
+	d.Service = svc
+	res, err := prepare.Run(t.Context(), prepare.Options{Bucket: "b"}, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+func TestPrepareEmitsExplicitRemoveForUnsetConcurrency(t *testing.T) {
+	t.Parallel()
+	without := runWith(t, testService())
+	cfg := without.Manifest.Functions["api"].Config
+	for _, k := range []string{"concurrency", "provisionedConcurrency"} {
+		if cfg[k].Action != model.FieldRemove {
+			t.Errorf("%s = %+v, want REMOVE", k, cfg[k])
+		}
+	}
+	// main never removes destinations, layers, VPC or empty environment: absent.
+	for _, k := range []string{"destinations", "layers", "vpcSubnetIds", "vpcSecurityGroupIds"} {
+		if _, ok := cfg[k]; ok {
+			t.Errorf("%s must be absent (PRESERVE)", k)
+		}
+	}
+
+	svc := testService()
+	svc.Functions["api"] = config.FunctionConfig{Concurrency: intp(5), ProvisionedConcurrency: intp(2)}
+	with := runWith(t, svc)
+	wcfg := with.Manifest.Functions["api"].Config
+	if wcfg["concurrency"].Action != model.FieldSet || wcfg["concurrency"].Value != 5 ||
+		wcfg["provisionedConcurrency"].Action != model.FieldSet {
+		t.Fatalf("cfg = %+v", wcfg)
+	}
+	if with.Manifest.Hash == without.Manifest.Hash {
+		t.Fatal("concurrency must change the hash")
+	}
+	if again := runWith(t, testService()); again.Manifest.Hash != without.Manifest.Hash {
+		t.Fatal("hash must be stable")
+	}
+}
+
+func TestPrepareEmitsTagsAsDesiredSet(t *testing.T) {
+	t.Parallel()
+	a := testService()
+	a.Tags = map[string]string{"team": "x", "env": "dev", "aws:cloudformation:stack": "s"}
+	b := testService()
+	b.Tags = map[string]string{"env": "dev", "team": "x"}
+	ra, rb := runWith(t, a), runWith(t, b)
+	got := ra.Manifest.Functions["api"].Config["tags"]
+	if got.Action != model.FieldSet || fmt.Sprint(got.Value) != "map[env:dev team:x]" {
+		t.Fatalf("tags = %+v", got)
+	}
+	if ra.Manifest.Hash != rb.Manifest.Hash {
+		t.Fatal("tag order and aws:* must not change the hash")
+	}
+	none := runWith(t, testService()).Manifest.Functions["api"].Config["tags"]
+	if none.Action != model.FieldSet || fmt.Sprint(none.Value) != "map[]" {
+		t.Fatalf("no tags must be an empty SET, got %+v", none)
 	}
 }

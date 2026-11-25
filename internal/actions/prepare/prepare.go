@@ -208,7 +208,7 @@ func Run(ctx context.Context, opts Options, d Deps) (*Result, error) {
 				out[i] = built{zip: norm, fn: model.ManifestFunction{
 					Name:      resolved.AWSName,
 					ZipSHA256: pkgstore.SHA256Hex(norm),
-					Config:    manifestConfig(resolved),
+					Config:    manifestConfig(resolved, svc.Tags),
 				}}
 				return nil
 			}()
@@ -245,21 +245,55 @@ func Run(ctx context.Context, opts Options, d Deps) (*Result, error) {
 	return &Result{Manifest: m, ManifestKey: mkey, ManifestURI: store.URI(mkey)}, nil
 }
 
-// manifestConfig lists the desired configuration of a function, every field
-// with action SET. Environment values that are SSM references ("ssm:/path")
+// manifestConfig lists the desired configuration of a function. It mirrors
+// what `main` (internal/deployer) applies, field by field, so a change that
+// main applies is never ignored in recoverable mode. Absent key means PRESERVE;
+// REMOVE is emitted only where main itself removes the thing.
+//
+//	field                   | main when unset/removed              | prepare emits
+//	------------------------+--------------------------------------+------------------------
+//	concurrency             | DeleteFunctionConcurrency (update)   | REMOVE explicit
+//	provisionedConcurrency  | deletes it (prepareAliasResources)   | REMOVE explicit
+//	destinations            | not touched (only synced if set)     | absent (PRESERVE)
+//	layers                  | only sent if len>0, never cleared    | absent (PRESERVE)
+//	vpc subnets / sgs       | only sent if set, never cleared      | absent (PRESERVE)
+//	environment             | only sent if len>0, never cleared    | absent (PRESERVE)
+//	tags                    | syncTags: adds and removes (not aws:)| SET, even empty map
+//	timeout, memorySize,    | always sent from resolved config     | SET
+//	role, runtime, arch,    |                                      |
+//	alias                   |                                      |
+//	logRetentionDays        | applied to the log group by deploy   | SET, but NOT applied by
+//	                        |                                      | recoverable mode (MVP
+//	                        |                                      | limitation: it does not
+//	                        |                                      | live on the function)
+//
+// Tags are exactly the service tags (draft-deploy adds none of its own) minus
+// reserved aws:* keys. Environment values that are SSM references ("ssm:/path")
 // are kept unresolved: the manifest never holds secrets.
-func manifestConfig(r config.ResolvedFunction) map[string]model.ManifestField {
+func manifestConfig(r config.ResolvedFunction, tags map[string]string) map[string]model.ManifestField {
 	set := func(v any) model.ManifestField { return model.ManifestField{Action: model.FieldSet, Value: v} }
+	remove := model.ManifestField{Action: model.FieldRemove}
+	desiredTags := make(map[string]string, len(tags))
+	for k, v := range tags {
+		if !strings.HasPrefix(k, "aws:") {
+			desiredTags[k] = v
+		}
+	}
 	cfg := map[string]model.ManifestField{
-		"alias":            set(r.Alias),
-		"architecture":     set(r.Architecture),
-		"architectures":    set([]string{normalizedArch(r.Architecture)}),
-		"runtime":          set(r.Runtime),
-		"role":             set(r.Role),
-		"timeout":          set(r.Timeout),
-		"memorySize":       set(r.MemorySize),
-		"logRetentionDays": set(r.LogRetentionDays),
-		"environment":      set(r.Environment),
+		"alias":                  set(r.Alias),
+		"architecture":           set(r.Architecture),
+		"architectures":          set([]string{normalizedArch(r.Architecture)}),
+		"runtime":                set(r.Runtime),
+		"role":                   set(r.Role),
+		"timeout":                set(r.Timeout),
+		"memorySize":             set(r.MemorySize),
+		"logRetentionDays":       set(r.LogRetentionDays),
+		"tags":                   set(desiredTags),
+		"concurrency":            remove,
+		"provisionedConcurrency": remove,
+	}
+	if len(r.Environment) > 0 {
+		cfg["environment"] = set(r.Environment)
 	}
 	if len(r.Layers) > 0 {
 		cfg["layers"] = set(r.Layers)
