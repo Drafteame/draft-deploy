@@ -391,3 +391,44 @@ func TestTransactionRejectsDuplicateOperationsOnOneItem(t *testing.T) {
 		t.Fatalf("different items: %v", err)
 	}
 }
+
+// DynamoDB validates expressions before it looks at any item, so an empty
+// table must give the same ValidationException as a full one.
+func TestExpressionsAreValidatedOnAnEmptyTable(t *testing.T) {
+	t.Parallel()
+	d := NewDynamoDB(tbl)
+	pk := map[string]types.AttributeValue{":pk": s("p")}
+	query := func(in *dynamodb.QueryInput) error {
+		in.TableName = aws.String(tbl)
+		if in.KeyConditionExpression == nil {
+			in.KeyConditionExpression = aws.String("PK = :pk")
+		}
+		if in.ExpressionAttributeValues == nil {
+			in.ExpressionAttributeValues = pk
+		}
+		_, err := d.Query(t.Context(), in)
+		return err
+	}
+	withVals := func(extra string, v types.AttributeValue) map[string]types.AttributeValue {
+		return map[string]types.AttributeValue{":pk": s("p"), extra: v}
+	}
+	wantValidation(t, query(&dynamodb.QueryInput{FilterExpression: aws.String("status = :p"), ExpressionAttributeValues: withVals(":p", s("x"))}), "reserved keyword")
+	wantValidation(t, query(&dynamodb.QueryInput{ProjectionExpression: aws.String("status")}), "reserved keyword")
+	wantValidation(t, query(&dynamodb.QueryInput{FilterExpression: aws.String("kind = = :p"), ExpressionAttributeValues: withVals(":p", s("x"))}), "")
+	wantValidation(t, query(&dynamodb.QueryInput{FilterExpression: aws.String("kind BETWEEN :b AND :a"), ExpressionAttributeValues: map[string]types.AttributeValue{":pk": s("p"), ":a": n("1"), ":b": n("2")}}), "BETWEEN")
+	wantValidation(t, query(&dynamodb.QueryInput{ExpressionAttributeNames: map[string]string{"#x": "x"}}), "unused")
+	wantValidation(t, query(&dynamodb.QueryInput{KeyConditionExpression: aws.String("PK = :pk AND SK =")}), "KeyConditionExpression")
+	wantValidation(t, query(&dynamodb.QueryInput{FilterExpression: aws.String("kind = :p AND"), ExpressionAttributeValues: withVals(":p", s("x"))}), "")
+
+	_, err := d.GetItem(t.Context(), &dynamodb.GetItemInput{TableName: aws.String(tbl), Key: key("p", "nope"), ProjectionExpression: aws.String("status")})
+	wantValidation(t, err, "reserved keyword")
+	_, err = d.GetItem(t.Context(), &dynamodb.GetItemInput{TableName: aws.String(tbl), Key: key("p", "nope"), ProjectionExpression: aws.String("a.b")})
+	wantValidation(t, err, "nested")
+	_, err = d.GetItem(t.Context(), &dynamodb.GetItemInput{TableName: aws.String(tbl), Key: key("p", "nope"), ProjectionExpression: aws.String("#u"), ExpressionAttributeNames: map[string]string{"#u": "ok", "#v": "v"}})
+	wantValidation(t, err, "unused")
+
+	// Valid expressions still work on the empty table.
+	if err := query(&dynamodb.QueryInput{FilterExpression: aws.String("#s = :p"), ProjectionExpression: aws.String("#s"), ExpressionAttributeNames: map[string]string{"#s": "status"}, ExpressionAttributeValues: withVals(":p", s("x"))}); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -213,11 +213,11 @@ func (p *parser) primary() (bool, error) {
 		if err != nil {
 			return false, err
 		}
+		if c, ok := compare(lo, hi); look && hiok && ok && c > 0 {
+			return false, validation("invalid ConditionExpression: BETWEEN lower bound is greater than upper bound")
+		}
 		if !lok || !look || !hiok {
 			return false, nil
-		}
-		if c, ok := compare(lo, hi); ok && c > 0 {
-			return false, validation("invalid ConditionExpression: BETWEEN lower bound is greater than upper bound")
 		}
 		c1, ok1 := compare(left, lo)
 		c2, ok2 := compare(left, hi)

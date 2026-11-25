@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 
 	rfault "github.com/Drafteame/draft-deploy/internal/recovery/fault"
 )
@@ -22,12 +23,34 @@ type noopHook struct{}
 
 func (noopHook) Cut(string, rfault.Phase) error { return nil }
 
+// current is the hook this package last installed (the env hook from init, or
+// the one from Install). rfault.Install cannot read the active hook, so the
+// package keeps its own record to restore the previous one.
+var (
+	currentMu sync.Mutex
+	current   rfault.Hook = noopHook{}
+)
+
 // Install makes h the active hook of internal/recovery/fault (through
 // rfault.Install, which only exists with the faultinject tag) and returns a
-// function that puts the no-op hook back.
+// function that puts back the hook that was active before, for example the one
+// the env-driven init installed.
 func Install(h rfault.Hook) (restore func()) {
+	currentMu.Lock()
+	defer currentMu.Unlock()
+	prev := current
+	set(h)
+	return func() {
+		currentMu.Lock()
+		defer currentMu.Unlock()
+		set(prev)
+	}
+}
+
+// set installs h and records it. Callers hold currentMu.
+func set(h rfault.Hook) {
+	current = h
 	rfault.Install(h)
-	return func() { rfault.Install(noopHook{}) }
 }
 
 // ParseCut parses "<step>:<phase>".

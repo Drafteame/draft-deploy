@@ -305,6 +305,9 @@ func (d *DynamoDB) GetItem(_ context.Context, in *dynamodb.GetItemInput, _ ...fu
 	if err := checkPlaceholders(in.ExpressionAttributeNames, nil, aws.ToString(in.ProjectionExpression)); err != nil {
 		return nil, err
 	}
+	if _, err := project(attrs{}, aws.ToString(in.ProjectionExpression), in.ExpressionAttributeNames); err != nil {
+		return nil, err
+	}
 	k, err := keyOf(in.Key)
 	if err != nil {
 		return nil, err
@@ -371,6 +374,17 @@ func (d *DynamoDB) Query(_ context.Context, in *dynamodb.QueryInput, _ ...func(*
 		return nil, validation("filter expressions cannot contain key attributes (PK, SK)")
 	}
 	if err := checkPlaceholders(in.ExpressionAttributeNames, in.ExpressionAttributeValues, keyCond, filter, aws.ToString(in.ProjectionExpression)); err != nil {
+		return nil, err
+	}
+	// Parse everything against an empty item before touching the table, so an
+	// empty result set still reports invalid expressions.
+	dry := &exprEnv{names: in.ExpressionAttributeNames, values: in.ExpressionAttributeValues, item: attrs{}}
+	for _, e := range []string{keyCond, filter} {
+		if _, err := evalCondition(e, dry); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := project(attrs{}, aws.ToString(in.ProjectionExpression), in.ExpressionAttributeNames); err != nil {
 		return nil, err
 	}
 	d.mu.Lock()
@@ -519,10 +533,10 @@ func (d *DynamoDB) TransactWriteItems(_ context.Context, in *dynamodb.TransactWr
 }
 
 func fingerprint(ws []write) string {
-	var b strings.Builder
-	for _, w := range ws {
-		b.WriteString(fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s|%s|%t;", w.kind, aws.ToString(w.table), canonItem(w.key), canonItem(w.item),
-			w.update, w.cond, canonNames(w.names), canonItem(w.values), w.retOld))
+	parts := make([]string, len(ws))
+	for i, w := range ws {
+		parts[i] = fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s|%s|%t", w.kind, aws.ToString(w.table), canonItem(w.key), canonItem(w.item),
+			w.update, w.cond, canonNames(w.names), canonItem(w.values), w.retOld)
 	}
-	return b.String()
+	return strings.Join(parts, ";")
 }

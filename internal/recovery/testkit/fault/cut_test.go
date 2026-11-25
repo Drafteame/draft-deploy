@@ -107,3 +107,25 @@ func TestEnvCutStopsTheProcess(t *testing.T) {
 		}
 	}
 }
+
+// Not parallel: it swaps the process-wide hook.
+func TestInstallRestoresThePreviousHook(t *testing.T) {
+	first, _ := NewCutHook("1:after_call", nil)
+	second, _ := NewCutHook("2:after_call", nil)
+	restoreFirst := Install(first)
+	restoreSecond := Install(second)
+	if err := rfault.Cut("2", rfault.AfterCall); !errors.Is(err, ErrCut) {
+		t.Fatalf("second hook not active: %v", err)
+	}
+	restoreSecond()
+	if err := rfault.Cut("1", rfault.AfterCall); !errors.Is(err, ErrCut) {
+		t.Fatalf("restore must bring back the first hook: %v", err)
+	}
+	if err := rfault.Cut("2", rfault.AfterCall); err != nil {
+		t.Fatalf("second hook still active after restore: %v", err)
+	}
+	restoreFirst()
+	if err := rfault.Cut("1", rfault.AfterCall); err != nil {
+		t.Fatalf("first hook still active after restore: %v", err)
+	}
+}
