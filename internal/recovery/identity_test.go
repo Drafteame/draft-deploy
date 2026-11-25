@@ -8,6 +8,9 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 )
 
+// An IdentityClientFactory is a ClientFactory (compile-time).
+var _ recovery.ClientFactory = recovery.IdentityClientFactory(nil)
+
 type plainFactory struct{}
 
 func (plainFactory) NewDynamoDB(context.Context) (awsapi.DynamoDB, error) { return nil, nil }

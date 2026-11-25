@@ -2,6 +2,7 @@ package awsapi_test
 
 import (
 	"context"
+	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 
@@ -27,3 +28,15 @@ func (scanFake) Scan(context.Context, *dynamodb.ScanInput, ...func(*dynamodb.Opt
 }
 
 var _ awsapi.DynamoDBScanner = scanFake{}
+
+// scanVia calls Scan through the interface, so emptying DynamoDBScanner fails to compile.
+func scanVia(s awsapi.DynamoDBScanner) error {
+	_, err := s.Scan(context.Background(), &dynamodb.ScanInput{})
+	return err
+}
+
+func TestDynamoDBScannerIsCallable(t *testing.T) {
+	if err := scanVia(scanFake{}); err != nil {
+		t.Fatal(err)
+	}
+}
