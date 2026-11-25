@@ -97,7 +97,7 @@ func (s *Store) Upload(ctx context.Context, m model.Manifest, zips map[string][]
 		if err := CheckFunctionKey(fn); err != nil {
 			return "", err
 		}
-		if err := checkZipKey(Prefix(m.Service, m.Stage, m.Hash), mf.ZipKey); err != nil {
+		if err := checkUploadZipKey(Prefix(m.Service, m.Stage, m.Hash), mf.ZipKey); err != nil {
 			return "", err
 		}
 	}
@@ -173,8 +173,8 @@ func CheckFunctionKey(key string) error {
 	return nil
 }
 
-// checkZipKey requires key to be exactly <prefix>/<name>.zip, one level deep.
-func checkZipKey(prefix, key string) error {
+// checkUploadZipKey requires key to be exactly <prefix>/<name>.zip, one level deep.
+func checkUploadZipKey(prefix, key string) error {
 	rest, ok := strings.CutPrefix(key, prefix+"/")
 	if !ok || rest == "" || path.Clean(key) != key || strings.Contains(rest, "/") ||
 		!strings.HasSuffix(rest, ".zip") || rest == ".zip" {
