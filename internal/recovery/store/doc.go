@@ -57,8 +57,11 @@
 //     Set and the computed value. UpdateRow needs at least one Set and refuses
 //     Incr (two writers on one revision that only Incr or only Remove would both
 //     be reported as own writes and an increment would be lost). Incr is allowed
-//     in UpdateState, where the fence admits one writer; it needs a delta >= 1,
-//     and leaseEpoch cannot be removed.
+//     in UpdateState only when the write changes the lease identity (acquire,
+//     takeover, release; leaseEpoch uses it); in a write that keeps the identity
+//     counters are written with Set and the computed value (S5: generation =
+//     base+1 with Set), because an Incr cannot be verified on replay. Incr needs
+//     a delta >= 1, and leaseEpoch cannot be removed.
 //   - A STATE write that keeps the lease identity (renew, block, close without
 //     releasing) is recognised as an own write only if it has a Set: the row must
 //     keep the fence's owner and epoch and hold the Set values.

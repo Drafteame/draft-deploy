@@ -167,9 +167,12 @@ type Fence struct {
 // leaseOwner and leaseEpoch (or Incr leaseEpoch); to renew, fence with your own
 // identity and Set leaseExpiresAt; to release, Remove leaseOwner.
 //
-// Incr is allowed here (unlike UpdateRow): the fence admits a single writer, so
-// an increment cannot be lost to a concurrent one. Deltas must be >= 1 and
-// leaseEpoch cannot be removed. A counter that must survive an own-write check
+// Incr is allowed here (unlike UpdateRow) only when the write CHANGES the lease
+// identity (acquire, takeover, release): the fence is then exclusive and an
+// increment cannot be lost. In a write that KEEPS the identity, Incr is refused
+// with ErrInvalidInput because it cannot be verified on replay: counters are
+// written with Set and the computed value (S5: generation = base+1 with Set).
+// Deltas must be >= 1 and leaseEpoch cannot be removed. A counter that must survive an own-write check
 // (generation at close) should be written with Set and the computed value.
 //
 // Own write: when the changes alter the lease identity, a failed condition is our
@@ -210,6 +213,9 @@ func UpdateState(pk string, fence Fence, changes []Change, extra ...Cond) Write 
 	if next != fence {
 		w.own = func(cur item) bool { return cur != nil && sameIdentity(cur, next) }
 		return w
+	}
+	if len(c.incr) > 0 {
+		return invalidWrite(fmt.Errorf("%w: a STATE write that keeps the lease identity cannot Incr (an Incr cannot be verified on replay): write counters with Set and the computed value", ErrInvalidInput))
 	}
 	if len(c.set) == 0 {
 		return w

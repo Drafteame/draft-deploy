@@ -217,7 +217,7 @@ func TestTransactReplayCriterion(t *testing.T) {
 		mustDo(t, s, Create(testOp("op-Z", 1, model.OpPending)))
 		// The renewal has no Set to compare (Incr only) and the check fails.
 		err := s.Transact(t.Context(),
-			UpdateState(testPK, Fence{Owner: "exec-1", Epoch: 4}, []Change{Incr("generation", 1)}),
+			UpdateState(testPK, Fence{Owner: "exec-1", Epoch: 4}, []Change{Remove("activeOperationId")}),
 			Check(opKey("op-Z"), Eq("status", model.OpRunning)))
 		if !errors.Is(err, ErrTransactionCanceled) {
 			t.Fatalf("err = %v, want ErrTransactionCanceled", err)
@@ -256,7 +256,7 @@ func TestStateWriteWithoutSetIsNeverOwn(t *testing.T) {
 	t.Parallel()
 	s, _, _ := newTestStore(t)
 	mustDo(t, s, Create(testState("exec-1", 4)))
-	err := s.Do(t.Context(), UpdateState(testPK, Fence{Owner: "exec-1", Epoch: 4}, []Change{Incr("generation", 1)}, Eq("generation", int64(99))))
+	err := s.Do(t.Context(), UpdateState(testPK, Fence{Owner: "exec-1", Epoch: 4}, []Change{Remove("activeOperationId")}, Eq("generation", int64(99))))
 	if !errors.Is(err, ErrConditionFailed) {
 		t.Fatalf("err = %v, want ErrConditionFailed", err)
 	}
@@ -309,4 +309,36 @@ func TestMixedCancellationReasonsAreTransient(t *testing.T) {
 			t.Fatalf("err = %v, want a transient error", err)
 		}
 	})
+}
+
+// Probe C: a STATE write that keeps the lease identity with an Incr cannot be
+// verified on replay (only Sets are compared), so a transaction where someone
+// else applied the same OP change would be reported as ours while generation
+// never moved. The write is refused; counters use Set and the computed value.
+func TestIncrIsRefusedWhenTheLeaseIdentityIsKept(t *testing.T) {
+	t.Parallel()
+	s, _, g := newTestStore(t)
+	seedBusy(t, s)
+	opChange := UpdateRow(opKey("op-X"), 1, []Change{Set("status", model.OpSucceeded)})
+	mustDo(t, s, opChange) // the other writer's identical OP change
+	calls := g.Calls()
+	err := s.Transact(t.Context(),
+		UpdateState(testPK, Fence{Owner: "exec-1", Epoch: 4},
+			[]Change{Set("availability", model.AvailabilityBusy), Incr("generation", 1)}),
+		opChange)
+	if !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("err = %v, want ErrInvalidInput", err)
+	}
+	if g.Calls() != calls {
+		t.Fatal("the refused write reached DynamoDB")
+	}
+	if st := mustGetState(t, s); st.Generation != 12 {
+		t.Fatalf("generation = %d, want 12", st.Generation)
+	}
+	// With a changed identity the fence is exclusive and Incr stays allowed.
+	mustDo(t, s, UpdateState(testPK, Fence{Owner: "exec-1", Epoch: 4},
+		[]Change{Set("leaseOwner", "exec-2"), Incr("leaseEpoch", 1), Incr("generation", 1)}))
+	if st := mustGetState(t, s); st.LeaseEpoch != 5 || st.Generation != 13 {
+		t.Fatalf("state = %+v", st)
+	}
 }
