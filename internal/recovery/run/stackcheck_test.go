@@ -47,23 +47,14 @@ const stack = "platform-test-dev"
 
 func TestOnboardRefusesWhenStackExists(t *testing.T) {
 	t.Parallel()
-	statuses := []types.StackStatus{
-		types.StackStatusCreateComplete,
-		types.StackStatusUpdateComplete,
-		types.StackStatusUpdateRollbackComplete,
-		types.StackStatusRollbackComplete,
-		types.StackStatusCreateInProgress,
-		types.StackStatusCreateFailed,
-		types.StackStatusUpdateInProgress,
-		types.StackStatusUpdateRollbackFailed,
-		types.StackStatusUpdateRollbackInProgress,
-		types.StackStatusRollbackFailed,
-		types.StackStatusRollbackInProgress,
-		types.StackStatusDeleteInProgress,
-		types.StackStatusDeleteFailed,
-		types.StackStatusReviewInProgress,
-		types.StackStatusImportComplete,
-		types.StackStatusImportInProgress,
+	var statuses []types.StackStatus
+	for _, st := range types.StackStatus("").Values() {
+		if st != types.StackStatusDeleteComplete {
+			statuses = append(statuses, st)
+		}
+	}
+	if len(statuses) < 20 {
+		t.Fatalf("expected the SDK to list all stack statuses, got %d", len(statuses))
 	}
 	for _, st := range statuses {
 		t.Run(string(st), func(t *testing.T) {
@@ -128,7 +119,11 @@ func TestOnboardFailsClosedOnCloudFormationErrors(t *testing.T) {
 		"plain error":             errors.New("connection reset by peer"),
 		"context canceled":        context.Canceled,
 		"deadline exceeded":       context.DeadlineExceeded,
-		"does not exist but code": apiErr("AccessDenied", "Stack with id x does not exist"),
+		"does not exist but code": apiErr("AccessDenied", "Stack with id "+stack+" does not exist"),
+		"validation, other stack": apiErr("ValidationError", "Stack with id someone-else does not exist"),
+		"validation, loose text":  apiErr("ValidationError", "Parameter does not exist for stack "+stack),
+		"validation, no prefix":   apiErr("ValidationError", stack+" does not exist"),
+		"validation, suffix":      apiErr("ValidationError", "Stack with id "+stack+" does not exist anymore"),
 	}
 	for name, cause := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -238,5 +233,29 @@ func TestCheckNoServerlessStackDerivesName(t *testing.T) {
 	}
 	if err := run.CheckNoServerlessStack(t.Context(), cfn, "platform-test", ""); !errors.Is(err, run.ErrStackUnverified) {
 		t.Fatalf("empty stage: %v", err)
+	}
+}
+
+// The real SDK returns OperationError -> ResponseError -> GenericAPIError, so
+// the error code must be read with errors.As, not a type assertion.
+func wrapOp(err error) error {
+	return &smithy.OperationError{ServiceID: "CloudFormation", OperationName: "DescribeStacks", Err: err}
+}
+
+func TestOnboardPassesWhenStackMissingWrappedInOperationError(t *testing.T) {
+	t.Parallel()
+	cfn := &failingCFN{inner: fakes.NewCloudFormation(), err: wrapOp(apiErr("ValidationError", "Stack with id "+stack+" does not exist"))}
+	if err := run.CheckNoStack(t.Context(), cfn, stack); err != nil {
+		t.Fatalf("wrapped not-found must pass: %v", err)
+	}
+}
+
+func TestOnboardFailsClosedWhenWrappedInOperationError(t *testing.T) {
+	t.Parallel()
+	cause := wrapOp(apiErr("AccessDenied", "nope"))
+	cfn := &failingCFN{inner: fakes.NewCloudFormation(), err: cause}
+	err := run.CheckNoStack(t.Context(), cfn, stack)
+	if err == nil || errors.Is(err, run.ErrStackExists) || !errors.Is(err, run.ErrStackUnverified) || !errors.Is(err, cause) {
+		t.Fatalf("err = %v", err)
 	}
 }

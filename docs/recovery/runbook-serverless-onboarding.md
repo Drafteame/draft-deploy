@@ -3,10 +3,26 @@
 Audience: the person doing the migration (Nico for the pilot). Nothing in this runbook is run by an agent or by CI:
 every command is typed by a human, in order, and each step has a check before the next one.
 
+> **Status banner: this runbook is not fully executable yet.**
+>
+> - `draft-deploy status` and `draft-deploy rollback` are stubs today: they return `ErrNotImplemented` and have no
+>   flags of their own. `--state-table` and `--package-bucket` are only persistent flags of the root command, and
+>   `--service-name` / `--stage` would fail with `unknown flag`. The status and rollback commands below are
+>   **pending the R tasks** (R6 `status`, R4 `rollback`). Do not invent flags: run `draft-deploy <command> --help`
+>   once they land and use what it prints. The same goes for steps 4 and 5 below, which depend on them.
+> - The onboarding itself (S6) and its call to `run.CheckNoStack` also have to land before step 4 does anything.
+> - **Step 5 (test rollback) is pending R4.**
+> - The state table and package bucket come from the infra PRs #4415 / #4416, which are OPEN (not applied) at the time
+>   of writing. Step 0.4 fails until they are applied.
+
 Source of truth: SPEC "Open decision 3" (retain and delete the stack) and "Onboarding" (step 0 of the deploy). Failure
-rows: Annex A CH-09.3 and CH-09.4 of the plan. The code side is `run.CheckNoStack` in
-`internal/recovery/run/stackcheck.go`: the onboarding (first deploy) REFUSES to start while the stack exists, in any
-state, and also refuses when it cannot verify that it is gone (fail closed).
+rows: Annex A CH-09.3 and CH-09.4 of the plan. The code side is in `internal/recovery/run/stackcheck.go`:
+
+- `CheckNoStack(ctx, cfn, stackName)`: the onboarding (first deploy) REFUSES to start while the stack exists, in any
+  state, and also refuses when it cannot verify that it is gone (fail closed).
+- `CheckFunctionsNotManagedByStack`: a second check that does not depend on the stack name. If a function still
+  carries the tag `aws:cloudformation:stack-name`, a stack still owns it, whatever it is called (custom
+  `provider.stackName`).
 
 Legend:
 
@@ -18,339 +34,401 @@ The example is `platform-test` in `dev`. Replace the variables for any other ser
 ## 0. Preconditions and variables
 
 ```bash
-export AWS_PROFILE=draftea-dev          # the profile of the account being migrated (dev first, prod later)
-export AWS_REGION=us-east-1             # the service's region; use the one in its serverless.yml
+export AWS_PROFILE=draftea-dev          # assumed name: CONFIRM it is the profile of the account being migrated
+export REGION=us-east-2                 # platform-test dev: ${opt:region,"us-east-2"} in its serverless.yml (PILOT-1, api #12465)
 export SERVICE=platform-test
 export STAGE=dev
-export STACK="$SERVICE-$STAGE"          # Serverless names the stack <service>-<stage>
+export STACK="$SERVICE-$STAGE"          # Serverless default <service>-<stage>; use provider.stackName if the service sets one
 export STATE_TABLE=draft_deploy_state
-export PKG_BUCKET=draft-deploy-packages-$STAGE
+export PKG_BUCKET=draft-deploy-packages-$STAGE   # the -dev suffix follows the S3 module convention: CONFIRM with head-bucket (0.4)
 ```
 
-If the service sets a custom stack name (`provider.stackName` in `serverless.yml`), use that value for `STACK`; the
-code's `StackName(service, stage)` only derives the default.
+Every `aws` command below carries `--region "$REGION"` on purpose: not every AWS CLI version honors `AWS_REGION`,
+and a wrong region makes step 3.1 answer "Stack ... does not exist" for a stack that is alive in another region.
+The region comes from the service's own `serverless.yml`, not from the shell default.
 
 Check before starting (all READ):
 
-1. Who you are and where (confirm it is the intended account):
+1. Who you are, which region, which account (confirm they are the intended ones; stop if not):
 
    ```bash
-   aws sts get-caller-identity
+   aws configure list
+   aws sts get-caller-identity --region "$REGION"
+   export ACCOUNT_ID=$(aws sts get-caller-identity --region "$REGION" --query Account --output text)
+   echo "account=$ACCOUNT_ID region=$REGION stage=$STAGE"
+   grep -n 'region' services/$SERVICE/serverless.yml     # in the api repo: the region Serverless really deploys to
    ```
 
-   Expected: the account id of the target environment. If it is the other environment, stop.
+   Expected: the account id of the target environment, `region` equal to what `serverless.yml` resolves for this
+   stage. Write both in the ticket (they are part of the "done" criterion).
 
-2. The stack exists and nobody else is deploying it:
+2. The stack exists, in this region, and nobody else is deploying it. Capture its id (needed after deletion, when the
+   name stops working) and keep full evidence:
 
    ```bash
-   aws cloudformation describe-stacks --stack-name "$STACK" \
-     --query 'Stacks[0].[StackName,StackStatus,EnableTerminationProtection]' --output text
+   aws cloudformation describe-stacks --region "$REGION" --stack-name "$STACK" \
+     --query 'Stacks[0].[StackName,StackStatus,EnableTerminationProtection,StackId]' --output text
+   export STACK_ID=$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$STACK" --query 'Stacks[0].StackId' --output text)
+   aws cloudformation describe-stacks --region "$REGION" --stack-name "$STACK" --output json > "describe-$STACK.json"
+   aws cloudformation get-template --region "$REGION" --stack-name "$STACK" --template-stage Original --output json > "template-original-$STACK.json"
    ```
 
-   Expected: `platform-test-dev  UPDATE_COMPLETE  False` (or `CREATE_COMPLETE`). A state ending in `_IN_PROGRESS`
-   means a deploy is running: wait. `*_FAILED` or `UPDATE_ROLLBACK_COMPLETE`: fix that first (see "Failure
-   handling" in step 1).
+   Expected: `platform-test-dev  UPDATE_COMPLETE  False  arn:aws:cloudformation:us-east-2:<acct>:stack/platform-test-dev/<uuid>`.
+   A state ending in `_IN_PROGRESS` means a deploy is running: wait. `*_FAILED` or `UPDATE_ROLLBACK_COMPLETE`: fix
+   that first (see "Failure handling" in step 1). Re-run the `get-template` evidence capture right after step 1 (the
+   file saved here is the pre-Retain template).
 
 3. Freeze the service. Agree with the team that nobody deploys this service (Serverless, console, CI) until step 5
    is done. Pause the CI release for it if there is one. (Annex A CH-09.4: Serverless over a migrated service makes
    CloudFormation try to create resources that already exist.)
 
-4. The package bucket and state table exist and are the real names (`draft_deploy_state`,
-   `draft-deploy-packages-<env>`):
+4. The package bucket and state table exist (READ). These come from infra #4415 / #4416; until they are applied this
+   fails, and the migration waits:
 
    ```bash
-   aws s3api head-bucket --bucket "$PKG_BUCKET"
-   aws dynamodb describe-table --table-name "$STATE_TABLE" --query 'Table.TableStatus' --output text
+   aws s3api head-bucket --region "$REGION" --bucket "$PKG_BUCKET"
+   aws dynamodb describe-table --region "$REGION" --table-name "$STATE_TABLE" --query 'Table.TableStatus' --output text
    ```
 
-   Expected: `head-bucket` prints nothing and exits 0; `describe-table` prints `ACTIVE`.
+   Expected: `head-bucket` prints nothing and exits 0 (if it says 404, the real bucket name differs from the
+   `-<env>` convention: take it from the infra module outputs); `describe-table` prints `ACTIVE`.
 
 5. Save the inventory of the stack now. After step 2 this is no longer available from CloudFormation:
 
    ```bash
-   aws cloudformation list-stack-resources --stack-name "$STACK" --output json > "inventory-$STACK.json"
+   aws cloudformation list-stack-resources --region "$REGION" --stack-name "$STACK" --output json > "inventory-$STACK.json"
    jq -r '.StackResourceSummaries[] | [.ResourceType,.LogicalResourceId,.PhysicalResourceId,.ResourceStatus] | @tsv' \
      "inventory-$STACK.json"
    ```
 
-   Expected: one line per resource (Lambda functions, `AWS::Lambda::Version`, permissions, log groups, IAM role,
-   HTTP API pieces, ...), all in `CREATE_COMPLETE` or `UPDATE_COMPLETE`. Keep this file: step 3 compares against it.
+   Expected: one line per resource, all in `CREATE_COMPLETE` or `UPDATE_COMPLETE`. For platform-test that is Lambda
+   functions, `AWS::Lambda::Version`, `AWS::Lambda::Alias` named `live` (created by `serverless-plugin-lambda-deployments`),
+   permissions, the IAM role `PlatformTestLambdaRole-dev`, the HTTP API pieces (Api, Stage, routes, integrations), the SQS
+   queue `platform-test-trace-consumer-dev` with its `AWS::Lambda::EventSourceMapping`, and maybe a layer. There are
+   NO log groups in the stack (`disableLogs: true`). Keep the file: step 3 compares against it.
+
+6. **Decision of Nico, BEFORE step 2 (the point of no return).** Decide how draft-deploy will own what Serverless
+   leaves behind, because step 4 can fail AFTER the stack is deleted if this is not settled:
+
+   - **IAM role.** draft-deploy (`EnsureRole`, `internal/resources/iam.go`) names a role it manages
+     `<service>-<stage>-<name>` and, if a role with that name already exists WITHOUT the `ManagedBy` tag, fails with
+     `role "..." exists but is not managed by ...`. The retained role is `PlatformTestLambdaRole-dev` (a fixed name),
+     so it will not collide by name, but draft-deploy would then create a second role and the functions would keep
+     running with the old one until changed. Choose one, and write it in `service.pkl`:
+     (a) point at the existing role with `ref:` (draft-deploy then neither reads nor writes it), or
+     (b) tag/adopt the retained role as draft-deploy-managed (a human action on IAM, mutating), or
+     (c) let draft-deploy create its own role and move the functions to it in the first deploy.
+   - **SQS queue `platform-test-trace-consumer-dev` and its event source mapping.** draft-deploy probably does not
+     manage SQS. Decide where the queue and the mapping live from now on (left in place unmanaged, or declared in
+     `service.pkl` if the events support it) and check that the first deploy will not try to create a second mapping.
+   - Anything else in the inventory that `service.pkl` does not declare: leave it, delete it later by hand, or
+     declare it.
+
+   Step 3.5 (below) is how to check that decision against what draft-deploy resolves. **If this decision is not
+   taken, do not go to step 2.**
 
 ## 1. Last Serverless deploy with `Retain` (MUTATES)
 
 Goal: every resource of the stack carries `DeletionPolicy: Retain`, so deleting the stack in step 2 deletes nothing
-in AWS. For the pilot this is PILOT-1 (`chore(platform-test): retain resources before stack removal`) in the api
-repo: it adds `DeletionPolicy: Retain` to every resource in `serverless.yml`, including the ones Serverless
-generates (Lambda functions and versions, log groups, IAM role, HTTP API, and so on; use `resources.extensions` or
-the plugin the PR uses so the generated ones are covered too).
+in AWS. For the pilot this is PILOT-1 (`chore(platform-test): retain resources before stack removal`, api #12465):
+it adds `DeletionPolicy: Retain` to every resource in `serverless.yml`, including the ones Serverless and its plugins
+generate (Lambda functions, versions and aliases, IAM role, HTTP API, queue, mapping; use `resources.extensions` or the
+plugin the PR uses so the generated ones are covered too).
 
 1. Merge and deploy that change with the normal Serverless pipeline, one last time. **MUTATES**: this is a normal
    Serverless deploy, run by CI or by you, not by an agent.
 
-2. Verify (READ). Every resource of the deployed template must say `Retain`:
+2. Verify (READ). Every resource of the deployed template must say `Retain`. The `Original` template may come back as
+   a JSON string or as an object depending on the CLI version, hence the `fromjson` guard; a YAML template (not
+   produced by Serverless) would need `yq` instead:
 
    ```bash
-   aws cloudformation get-template --stack-name "$STACK" --template-stage Original --query TemplateBody --output json \
+   aws cloudformation get-template --region "$REGION" --stack-name "$STACK" --template-stage Original --output json \
+     --query TemplateBody > "template-original-$STACK.after-retain.json"
+   jq 'if type=="string" then fromjson else . end' "template-original-$STACK.after-retain.json" \
      | jq -r '.Resources | to_entries[] | select(.value.DeletionPolicy != "Retain") | "\(.key) \(.value.Type)"'
    ```
 
    Expected: NO output. Any line printed is a resource that would be deleted with the stack: go back, fix
-   `serverless.yml`, deploy again, and repeat this check. Do not go on with a single line printed.
+   `serverless.yml`, deploy again, and repeat this check.
 
    Also confirm the deploy finished:
 
    ```bash
-   aws cloudformation describe-stacks --stack-name "$STACK" --query 'Stacks[0].StackStatus' --output text
+   aws cloudformation describe-stacks --region "$REGION" --stack-name "$STACK" --query 'Stacks[0].StackStatus' --output text
    ```
 
    Expected: `UPDATE_COMPLETE`.
+
+   **If this step 1.2 is not green, do NOT go to step 2.**
 
 Failure handling:
 
 - Deploy failed and the stack is `UPDATE_ROLLBACK_COMPLETE`: the template is still the old one (no Retain). Fix the
   cause and deploy again; do not delete the stack.
-- Stack is `UPDATE_ROLLBACK_FAILED`: run `aws cloudformation continue-update-rollback --stack-name "$STACK"`
-  (**MUTATES**) and read the failure reason with
-  `aws cloudformation describe-stack-events --stack-name "$STACK" --max-items 20` (READ).
-- Undo: this step has no undo needed. `Retain` only matters when something is deleted.
+- Stack is `UPDATE_ROLLBACK_FAILED`: run
+  `aws cloudformation continue-update-rollback --region "$REGION" --stack-name "$STACK"` (**MUTATES**) and read the
+  failure reason with `aws cloudformation describe-stack-events --region "$REGION" --stack-name "$STACK" --max-items 20`
+  (READ).
+- Undo: nothing to undo. `Retain` only matters when something is deleted.
+
+## POINT OF NO RETURN: checklist before step 2
+
+Do not run step 2 until every line is true, with its output in the ticket:
+
+- [ ] Step 1.2 is green: `Retain` verified in the `Original` template ALREADY DEPLOYED (not just in the PR).
+- [ ] The stack is `UPDATE_COMPLETE`.
+- [ ] `inventory-$STACK.json` and the evidence from 0.2 are saved.
+- [ ] Termination protection is off (or you will turn it off in 2.1).
+- [ ] Region and account were confirmed in 0.1 (`$REGION`, `$ACCOUNT_ID` match the service).
+- [ ] The decision in 0.6 (role, queue, mapping) is taken and written in `service.pkl`.
+- [ ] The service is frozen (0.3).
 
 ## 2. Delete the CloudFormation stack (MUTATES, no way back for the stack)
 
-Run only if step 1's check printed nothing and the inventory file from step 0 exists.
-
 1. Termination protection must be off (READ; if it prints `True`, turn it off with
-   `aws cloudformation update-termination-protection --no-enable-termination-protection --stack-name "$STACK"`,
+   `aws cloudformation update-termination-protection --region "$REGION" --no-enable-termination-protection --stack-name "$STACK"`,
    which **MUTATES**):
 
    ```bash
-   aws cloudformation describe-stacks --stack-name "$STACK" --query 'Stacks[0].EnableTerminationProtection' --output text
+   aws cloudformation describe-stacks --region "$REGION" --stack-name "$STACK" --query 'Stacks[0].EnableTerminationProtection' --output text
    ```
 
 2. Delete (**MUTATES**):
 
    ```bash
-   aws cloudformation delete-stack --stack-name "$STACK"
-   aws cloudformation wait stack-delete-complete --stack-name "$STACK"
+   aws cloudformation delete-stack --region "$REGION" --stack-name "$STACK"
+   aws cloudformation wait stack-delete-complete --region "$REGION" --stack-name "$STACK_ID"
    ```
 
-   Expected: `delete-stack` prints nothing; `wait` returns 0 after a few minutes (long-running: no output until it
-   finishes). The deletion events should all say `DELETE_SKIPPED` (that is what `Retain` does):
+   Expected: `delete-stack` prints nothing; `wait` returns 0 after a few minutes (no output until it finishes). The
+   deletion events should say `DELETE_SKIPPED` for every resource (that is what `Retain` does). After deletion the
+   NAME no longer works for `describe-stack-events`: use `$STACK_ID` (captured in 0.2):
 
    ```bash
-   aws cloudformation describe-stack-events --stack-name "$STACK" \
+   aws cloudformation describe-stack-events --region "$REGION" --stack-name "$STACK_ID" \
      --query 'StackEvents[?ResourceStatus==`DELETE_SKIPPED`].[LogicalResourceId,ResourceStatus]' --output text
    ```
-
-   After deletion `describe-stack-events` by name stops working; use the stack id from `describe-stacks` before the
-   delete if you want the events afterwards.
 
 Failure handling:
 
 - `wait` times out or the stack ends `DELETE_FAILED`: read the reason
-  (`aws cloudformation describe-stack-events --stack-name "$STACK" --max-items 20`). Typical cause: a resource that
-  could not be deleted and does not have `Retain` (go back to step 1 and fix), or a dependent resource in use. Retry
-  the delete only after fixing; it can be retried with `delete-stack --retain-resources <LogicalId> ...` for the
-  failed logical ids (**MUTATES**) when the resource is already gone or must be kept.
+  (`aws cloudformation describe-stack-events --region "$REGION" --stack-name "$STACK_ID" --max-items 20`). Typical
+  cause: a resource without `Retain` that could not be deleted (go back to step 1). Only when the stack is in
+  `DELETE_FAILED`, `aws cloudformation delete-stack --region "$REGION" --stack-name "$STACK" --retain-resources <LogicalId> ...`
+  can be retried for the failed logical ids (**MUTATES**); `--retain-resources` is not valid on a healthy stack.
 - Undo: the stack cannot be brought back, but nothing in AWS was deleted. The service keeps running as it is. If you
   need Serverless to manage it again, that is a new CloudFormation import; ask before doing it.
 
 ## 3. Verify nothing was left behind (READ)
 
-Three questions: the stack is gone, every retained resource still exists, and nothing orphaned will break the first
-deploy.
+Three questions: the stack is gone, every retained resource still exists, and nothing will break the first deploy.
 
-1. The stack no longer exists. This is exactly what `run.CheckNoStack` will check:
+1. The stack no longer exists, in the right region. This is exactly what `run.CheckNoStack` checks:
 
    ```bash
-   aws cloudformation describe-stacks --stack-name "$STACK"
+   aws cloudformation describe-stacks --region "$REGION" --stack-name "$STACK"
    ```
 
    Expected (non-zero exit): `An error occurred (ValidationError) when calling the DescribeStacks operation: Stack
    with id platform-test-dev does not exist`. If it prints a stack, in any state, the onboarding will refuse to run.
-   Any other error here (AccessDenied, throttling, timeout) is NOT proof the stack is gone: fix the access and ask
-   again; the code also refuses in that case.
+   Any other error (AccessDenied, throttling, timeout) is NOT proof the stack is gone: fix it and ask again; the
+   code also refuses in that case. The `ValidationError` is only meaningful with the correct `$REGION` (0.1).
 
-2. The stack does not appear in the account any more, not even as leftover:
+2. The stack does not appear in the region any more, not even half-deleted:
 
    ```bash
-   aws cloudformation list-stacks \
+   aws cloudformation list-stacks --region "$REGION" \
      --query "StackSummaries[?StackName=='$STACK' && StackStatus!='DELETE_COMPLETE'].[StackName,StackStatus]" --output text
    ```
 
    Expected: no output (a `DELETE_COMPLETE` entry is fine, it is history).
 
-3. Every Lambda still exists, with its versions and the alias that triggers will use. For each function in the
-   inventory:
+3. Every Lambda still exists, with its versions and its aliases. In platform-test `serverless-plugin-lambda-deployments`
+   already created `AWS::Lambda::Alias` `live` in the stack and it was retained, so the aliases are NOT empty:
 
    ```bash
    jq -r '.StackResourceSummaries[] | select(.ResourceType=="AWS::Lambda::Function") | .PhysicalResourceId' \
      "inventory-$STACK.json" | while read -r fn; do
      echo "== $fn"
-     aws lambda get-function --function-name "$fn" --query 'Configuration.[FunctionName,State,LastUpdateStatus,Version]' --output text
-     aws lambda list-versions-by-function --function-name "$fn" --query 'Versions[].Version' --output text
-     aws lambda list-aliases --function-name "$fn" --query 'Aliases[].[Name,FunctionVersion]' --output text
+     aws lambda get-function --region "$REGION" --function-name "$fn" --query 'Configuration.[FunctionName,State,LastUpdateStatus,Version]' --output text
+     aws lambda list-versions-by-function --region "$REGION" --function-name "$fn" --query 'Versions[].Version' --output text
+     aws lambda list-aliases --region "$REGION" --function-name "$fn" --query 'Aliases[].[Name,FunctionVersion]' --output text
+     aws lambda list-tags --region "$REGION" --resource "$(aws lambda get-function --region "$REGION" --function-name "$fn" --query 'Configuration.FunctionArn' --output text)"
    done
    ```
 
-   Expected per function: `Active  Successful  $LATEST`, then a list of versions (`$LATEST 1 2 ...`), then the
-   aliases (maybe empty: the first deploy creates `live`, see step 4). `ResourceNotFoundException` means the function
-   was deleted: STOP, this is an incident, do not onboard (the code is not what failed; step 1 did not hold).
+   Expected per function: `Active  Successful  $LATEST`, then versions (`$LATEST 1 2 ...`), then
+   `live  <version>`. NOTE: this changes what S6 observes in the onboarding: the photo of AWS already has a `live`
+   alias on a published version, so S6 adopts it instead of creating one. The tags list still shows
+   `aws:cloudformation:stack-name` (CloudFormation tags are informational and stay on retained resources): that is why
+   the code's second check, `CheckFunctionsNotManagedByStack`, will see the tag on a retained function. See the note
+   at the end of step 3.
 
-4. The other retained resources exist. Spot-check by type from the inventory:
+   `ResourceNotFoundException` means the function was deleted: STOP, this is an incident, do not onboard (step 1 did
+   not hold).
+
+4. The other retained resources exist (one line per resource of the inventory; a missing one is an incident):
 
    ```bash
    # IAM role
    jq -r '.StackResourceSummaries[] | select(.ResourceType=="AWS::IAM::Role") | .PhysicalResourceId' "inventory-$STACK.json" \
      | xargs -I{} aws iam get-role --role-name {} --query 'Role.[RoleName,Arn]' --output text
-   # log groups
-   jq -r '.StackResourceSummaries[] | select(.ResourceType=="AWS::Logs::LogGroup") | .PhysicalResourceId' "inventory-$STACK.json" \
-     | xargs -I{} aws logs describe-log-groups --log-group-name-prefix {} --query 'logGroups[].logGroupName' --output text
-   # HTTP API
+   # HTTP API (and its stage)
    jq -r '.StackResourceSummaries[] | select(.ResourceType=="AWS::ApiGatewayV2::Api") | .PhysicalResourceId' "inventory-$STACK.json" \
-     | xargs -I{} aws apigatewayv2 get-api --api-id {} --query '[ApiId,Name]' --output text
+     | while read -r api; do
+       aws apigatewayv2 get-api --region "$REGION" --api-id "$api" --query '[ApiId,Name]' --output text
+       aws apigatewayv2 get-stages --region "$REGION" --api-id "$api" --query 'Items[].StageName' --output text
+     done
+   # SQS: the PhysicalResourceId of AWS::SQS::Queue is the queue URL
+   jq -r '.StackResourceSummaries[] | select(.ResourceType=="AWS::SQS::Queue") | .PhysicalResourceId' "inventory-$STACK.json" \
+     | xargs -I{} aws sqs get-queue-attributes --region "$REGION" --queue-url {} --attribute-names QueueArn
+   # Event source mappings: the PhysicalResourceId is the UUID
+   jq -r '.StackResourceSummaries[] | select(.ResourceType=="AWS::Lambda::EventSourceMapping") | .PhysicalResourceId' "inventory-$STACK.json" \
+     | xargs -I{} aws lambda get-event-source-mapping --region "$REGION" --uuid {} --query '[UUID,State,EventSourceArn,FunctionArn]' --output text
+   # Layers (the PhysicalResourceId is the layer version ARN)
+   jq -r '.StackResourceSummaries[] | select(.ResourceType=="AWS::Lambda::LayerVersion") | .PhysicalResourceId' "inventory-$STACK.json" \
+     | xargs -I{} aws lambda get-layer-version-by-arn --region "$REGION" --arn {} --query '[LayerVersionArn,Version]' --output text
+   # Serverless deployment bucket (lives outside the stack; it must still be there)
+   aws s3api head-bucket --region "$REGION" --bucket <serverless-deployment-bucket>
    ```
 
-   Expected: one line per resource in the inventory. A missing one is an incident: stop.
+   Expected: each prints its identifiers. Log groups are NOT in this list on purpose: the platform-test stack has
+   `disableLogs: true`, so the inventory has no `AWS::Logs::LogGroup` and an empty loop for them is normal, not an alarm.
 
-5. No orphan that will break the first deploy. The first deploy creates or updates what `service.pkl` declares; a
-   retained resource with the same name is fine, but a resource that exists under a different name than draft-deploy
-   will use, or that draft-deploy wants to create and already exists, can fail the first deploy with `AlreadyExists`.
-   Compare the physical names in the inventory against the names draft-deploy resolves (READ; `--dry-run` prints
-   the resolved config and deploys nothing):
+5. The first deploy will not collide with what is left. `deploy --dry-run` does not mutate AWS (it returns before
+   deploying), but it does call `sts:GetCallerIdentity` and evaluates the PKL. What it prints: function name, role
+   (it can come out empty, because the effective role is resolved later), timeout and memory. It does NOT print log
+   group names, so it is not enough for a full name cross-check. The better tool is `draft-deploy plan`, which is
+   read-only and compares the PKL with AWS (`--service-name`, `--stage`, `--profile`, `--json`); run it and read what
+   it says it would create or change. I did not run either, so how much of the role, queue and mapping `plan` covers
+   has to be confirmed from its output:
 
    ```bash
+   draft-deploy plan --service-name "$SERVICE" --stage "$STAGE" --profile "$AWS_PROFILE"
    draft-deploy deploy --service-name "$SERVICE" --stage "$STAGE" --dry-run --profile "$AWS_PROFILE"
    ```
 
-   Expected: function names, role and log group names equal to the physical ids in `inventory-$STACK.json`. Any
-   difference is a decision for a human (rename in `service.pkl`, or leave the old resource unused and delete it
-   later by hand). Do not go on with an unexplained difference.
+   A retained resource with the same name is NOT always fine. For the IAM role it is not: see the decision in 0.6
+   (`role ... exists but is not managed by ...`). If `plan` shows draft-deploy creating a role, queue, mapping or
+   function that already exists in the inventory, or a role name different from `PlatformTestLambdaRole-dev` with no
+   `ref:`, stop and settle it before the first deploy. The first deploy runs AFTER the stack is gone, so a mistake here
+   cannot be undone by going back to CloudFormation.
 
-6. Nothing still ties the service to CloudFormation: no function carries the `aws:cloudformation:stack-name` tag
-   that would make a later reader think the stack is alive (tags are only informational; this is a note, not a
-   blocker):
+   Note on the second code check: since retained Lambdas keep the tag `aws:cloudformation:stack-name`, S6 must not
+   treat that tag as proof the stack is alive once step 3.1 confirmed it is gone. This is a point for S6 to settle (for
+   example: refuse only if the tag names a stack that `DescribeStacks` still finds, and refuse if it cannot ask). Until
+   that is decided, `CheckFunctionsNotManagedByStack` is useful BEFORE step 2 and for services with a custom stack
+   name; do not call it after the stack is deleted without resolving this.
 
-   ```bash
-   aws lambda list-tags --resource "$(aws lambda get-function --function-name <one-function> --query 'Configuration.FunctionArn' --output text)"
-   ```
+Undo: nothing to undo in this step. If a check fails after step 2 there is no stack to go back to; fix forward. Record
+the outputs in the ticket.
 
-Undo: nothing to undo in this step. If a check fails after step 2 there is no stack to go back to; fix forward (see
-the failure notes in each check). Record the outputs in the ticket.
+## 4. First deploy with draft-deploy (the onboarding) (MUTATES, pending S6 and R6)
 
-## 4. First deploy with draft-deploy (the onboarding) (MUTATES)
-
-What happens (SPEC, step 0, case B): the onboarding first runs `run.CheckNoStack` (refuses if the stack exists or
-cannot be checked), then creates the `STATE` row already reserved, then takes the photo of what is in AWS as
+What happens (SPEC, step 0, case B): the onboarding first runs the stack checks (refuses if the stack exists or cannot
+be checked), then creates the `STATE` row already reserved, then takes the photo of what is in AWS as
 `observed-op-0.json`, makes sure every function has a published version and the `live` alias pointing at it (creating
-them over the code that already runs if missing), and closes with `generation 1`, `baseline-1.json` and an `OP#op-0`
-of kind `ONBOARD`, status `ADOPTED`. Then the normal deploy continues.
+them over the code that already runs if missing; for platform-test they exist, see 3.3), and closes with
+`generation 1`, `baseline-1.json` and an `OP#op-0` of kind `ONBOARD`, status `ADOPTED`. Then the normal deploy continues.
 
-Prerequisites: steps 1 to 3 done; `deploy.yml` of the service says `type: draft-deploy` and `recovery: { dev: true }`
-(PILOT-2); the service is frozen.
+Prerequisites: steps 1 to 3 done, with the decision of 0.6 applied in `service.pkl`; `deploy.yml` of the service says
+`type: draft-deploy` and `recovery: { dev: true }` (PILOT-2); the service is frozen.
 
-Before: confirm there is no state yet (READ):
+Before: confirm there is no state yet (READ). The partition key is the full form from `docs/recovery/CONTRACTS.md`,
+`SERVICE#<acct>#<region>#<service>#<stage>`:
 
 ```bash
-aws dynamodb query --table-name "$STATE_TABLE" \
+aws dynamodb query --region "$REGION" --table-name "$STATE_TABLE" \
   --key-condition-expression 'PK = :pk' \
-  --expression-attribute-values '{":pk":{"S":"SERVICE#<account-or-env-prefix>#platform-test#dev"}}' \
+  --expression-attribute-values "{\":pk\":{\"S\":\"SERVICE#$ACCOUNT_ID#$REGION#$SERVICE#$STAGE\"}}" \
   --select COUNT
 ```
 
-Replace the PK prefix with the one `draft-deploy status` prints (the key format is in `docs/recovery/CONTRACTS.md`).
-Expected: `Count: 0`. A non-zero count means the service was already onboarded or an onboarding was interrupted: do
-not run the first deploy; use `draft-deploy status` and the recover commands.
+Expected: `Count: 0`. A non-zero count means the service was already onboarded or an onboarding was interrupted: do not
+run the first deploy; use `draft-deploy status` and the recover commands (when they exist).
 
-Run (**MUTATES**, from the CI job `deploy.yml` of backend-ci with the draft-deploy preset, or locally with a
-profile if that is what was agreed). The CI command is the same one `scripts/bash/draft_deploy.sh` runs:
+Run (**MUTATES**, from the CI job `deploy.yml` of backend-ci with the draft-deploy preset, or locally with a profile
+if that is what was agreed). This is the command `scripts/bash/draft_deploy.sh` runs, with the recovery flags
+(persistent root flags, or `DRAFT_DEPLOY_STATE_TABLE` and `DRAFT_DEPLOY_PACKAGE_BUCKET`; both or none):
 
 ```bash
 draft-deploy deploy --service-name "$SERVICE" --stage "$STAGE" --source CI \
   --state-table "$STATE_TABLE" --package-bucket "$PKG_BUCKET"
 ```
 
-The flags can also come from the environment: `DRAFT_DEPLOY_STATE_TABLE` and `DRAFT_DEPLOY_PACKAGE_BUCKET`. Both
-must be set or none (half configured fails loudly).
-
-Verify (READ):
+Verify (READ). **Pending R6 (`status`)**: today it is a stub. When it lands, run
+`draft-deploy status --help` and use the flags it prints; do not guess them. Until then verify in AWS:
 
 ```bash
-draft-deploy status --service-name "$SERVICE" --stage "$STAGE" --state-table "$STATE_TABLE" --package-bucket "$PKG_BUCKET"
+aws lambda get-alias --region "$REGION" --function-name <function> --name live --query '[Name,FunctionVersion]' --output text
 ```
 
-Expected: availability `AVAILABLE`, generation at least `1` (`1` if the first deploy did only the onboarding, `2` if
-it also deployed the package), baseline present, and the `OP#op-0` operation `ONBOARD` / `ADOPTED`. Then per function:
-
-```bash
-aws lambda get-alias --function-name <function> --name live --query '[Name,FunctionVersion]' --output text
-```
-
-Expected: `live  <version>`, a version that exists in `list-versions-by-function`.
+Expected: `live  <version>`, a version that exists in `list-versions-by-function`. And in DynamoDB, the `STATE` item of
+the PK above exists, with `generation` at least `1`, a `baselineRef`, and an `OP#op-0` of kind `ONBOARD`, status
+`ADOPTED`.
 
 Failure handling:
 
-- Error `serverless cloudformation stack still exists ... stack "platform-test-dev" is in state ...`: the stack is
-  still there; go back to step 2. Nothing was written (the check runs before the STATE row).
+- Error `serverless cloudformation stack still exists ...`: the stack is still there; go back to step 2. Nothing was
+  written (the check runs before the STATE row).
 - Error `cannot verify that the serverless cloudformation stack is gone`: the check could not ask CloudFormation (read
   the wrapped cause: AccessDenied means the role needs `cloudformation:DescribeStacks`; throttling or timeout: retry).
   Nothing was written. Do not bypass it.
-- The deploy fails after the onboarding wrote state: do not delete rows by hand. Use `draft-deploy status`, then the
-  recover commands (`resume`, `rollback`) as the emergency runbook says. A failed first deploy is rolled back to
-  `baseline-1`, the photo of what Serverless left.
-- Undo: `draft-deploy rollback` (next step) returns to baseline 1 (what Serverless left). The stack is not coming
-  back; that is expected.
+- `role ... exists but is not managed by ...`, or any collision with a retained resource: you skipped or got wrong the
+  decision of 0.6. Fix `service.pkl` (or the resource) and run again; the stack is gone, so there is no going back.
+- The deploy fails after the onboarding wrote state: do not delete rows by hand. Use `status`, then the recover
+  commands (`resume`, `rollback`) as the emergency runbook says, when they exist. A failed first deploy is rolled back
+  to `baseline-1`, the photo of what Serverless left.
+- Undo: rollback (step 5) returns to baseline 1. The stack is not coming back; that is expected.
 
-## 5. Test rollback (MUTATES)
+## 5. Test rollback (MUTATES): pending R4
+
+**This whole step is pending R4 (`rollback`) and R6 (`status`).** Both are stubs today and have no flags. Do not run it,
+and do not invent flags: use `draft-deploy rollback --help` and `draft-deploy status --help` when they land.
 
 Goal: prove, on the migrated service, that a rollback goes back to a known good state, before anyone depends on it.
 Do it in dev, once, with the service still frozen.
 
 1. Make a small, harmless second deploy so there is something to roll back from (for example a changed env var
-   value, a log level). Deploy it as in step 4 (**MUTATES**), and note the version of each function before and after:
+   value or a log level). Deploy it as in step 4 (**MUTATES**), and note the version of each function before and
+   after:
 
    ```bash
-   aws lambda get-alias --function-name <function> --name live --query FunctionVersion --output text
+   aws lambda get-alias --region "$REGION" --function-name <function> --name live --query FunctionVersion --output text
    ```
 
-2. Roll back (**MUTATES**):
+2. Roll back (**MUTATES**): `draft-deploy rollback <flags from --help>`.
 
-   ```bash
-   draft-deploy rollback --service-name "$SERVICE" --stage "$STAGE" --state-table "$STATE_TABLE" --package-bucket "$PKG_BUCKET"
-   ```
-
-3. Verify (READ):
-
-   ```bash
-   draft-deploy status --service-name "$SERVICE" --stage "$STAGE" --state-table "$STATE_TABLE" --package-bucket "$PKG_BUCKET"
-   aws lambda get-alias --function-name <function> --name live --query FunctionVersion --output text
-   ```
+3. Verify (READ): `draft-deploy status <flags from --help>` and the same `get-alias` as above.
 
    Expected: the last operation `ROLLED_BACK`, availability `AVAILABLE`, and each `live` alias back on the version it
-   had before step 1's second deploy; the configuration (env vars, memory, timeout) equal to that version's.
-   If `draft-deploy status` and AWS disagree, that is a bug: stop and report it with both outputs.
+   had before step 1's second deploy; the configuration (env vars, memory, timeout) equal to that version's. If
+   `status` and AWS disagree, that is a bug: stop and report it with both outputs.
 
-Failure handling: if the rollback ends `BLOCKED`, `status` prints the reason and the suggested command; do not edit
-the state table by hand. Undo: a new normal deploy puts the service forward again.
+Failure handling: if the rollback ends `BLOCKED`, `status` prints the reason and the suggested command; do not edit the
+state table by hand. Undo: a new normal deploy puts the service forward again.
 
 ## Done: the migration is finished when
 
 All of these hold (and are written in the ticket with the command outputs):
 
-1. `describe-stacks --stack-name "$STACK"` fails with `ValidationError ... does not exist`.
-2. Every Lambda, role, log group and API from the inventory still exists (step 3).
-3. `draft-deploy status` shows the service `AVAILABLE`, with `generation >= 1`, a baseline, and `OP#op-0` `ONBOARD`.
+1. `describe-stacks --stack-name "$STACK"` fails with `ValidationError ... does not exist` in the right region.
+2. Every Lambda, role, queue, mapping and API from the inventory still exists (step 3).
+3. The `STATE` item exists with `generation >= 1`, a baseline, and `OP#op-0` `ONBOARD` (and `draft-deploy status` says
+   `AVAILABLE`, once R6 lands).
 4. Every function has the `live` alias on an existing version, and triggers point at the alias.
-5. The test rollback in dev ended `ROLLED_BACK` and AWS matches `status`.
-6. Nobody deploys the service with Serverless or the console from now on (CH-09.4); the Serverless pipeline for it
-   is removed or skipped.
+5. The test rollback in dev ended `ROLLED_BACK` and AWS matches `status` (once R4 lands).
+6. Nobody deploys the service with Serverless or the console from now on (CH-09.4); the Serverless pipeline for it is
+   removed or skipped.
+7. The region and the account id (`$REGION`, `$ACCOUNT_ID`) are recorded in the ticket.
 
 ## Notes and assumptions
 
-- The agent that wrote this runbook did not run any command in it. Commands and expected outputs were written from
-  the SPEC, the plan, the AWS CLI documentation and the current draft-deploy flags (`--service-name`, `--stage`,
-  `--source`, `--state-table`, `--package-bucket`, `--dry-run`, `--profile`).
-- `status` and `rollback` are still stubs when this was written. Their flags here assume they take the same
-  `--service-name` and `--stage` as `deploy`; confirm with `draft-deploy <command> --help` when R tasks land.
-- The state row key (`PK`) format is in `docs/recovery/CONTRACTS.md`; the `status` output is the reference.
-- prod: repeat the whole runbook with `AWS_PROFILE`, `STAGE=prod` and `PKG_BUCKET=draft-deploy-packages-prod`, with
+- The agent that wrote this runbook did not run any command in it. Commands and expected outputs come from the SPEC,
+  the plan, the AWS CLI documentation and the current draft-deploy flags (`--service-name`, `--stage`, `--source`,
+  `--state-table`, `--package-bucket`, `--dry-run`, `--profile`; `plan` has `--json`).
+- `AWS_PROFILE=draftea-dev` is an assumed name: confirm it.
+- The state row key format is in `docs/recovery/CONTRACTS.md`.
+- prod: repeat the whole runbook with `AWS_PROFILE`, the prod region, `STAGE=prod` and `PKG_BUCKET` of prod, with
   approval; do not start prod before dev ended with the criterion above.
