@@ -69,6 +69,20 @@ type LambdaInvoker interface {
 	Invoke(ctx context.Context, in *lambda.InvokeInput, opts ...func(*lambda.Options)) (*lambda.InvokeOutput, error)
 }
 
+// LambdaAliasLister lists the aliases of a function. It is separate from
+// LambdaReader so existing fakes keep compiling; version pruning (X9) and the
+// observation of non-production aliases ask for it explicitly.
+type LambdaAliasLister interface {
+	ListAliases(ctx context.Context, in *lambda.ListAliasesInput, opts ...func(*lambda.Options)) (*lambda.ListAliasesOutput, error)
+}
+
+// LambdaPermissions is the resource-policy surface guarded by RevisionId (X7).
+// Separate from LambdaWriter for the same reason as LambdaAliasLister.
+type LambdaPermissions interface {
+	AddPermission(ctx context.Context, in *lambda.AddPermissionInput, opts ...func(*lambda.Options)) (*lambda.AddPermissionOutput, error)
+	RemovePermission(ctx context.Context, in *lambda.RemovePermissionInput, opts ...func(*lambda.Options)) (*lambda.RemovePermissionOutput, error)
+}
+
 // Lambda is the full Lambda surface of the recoverable mode.
 type Lambda interface {
 	LambdaReader

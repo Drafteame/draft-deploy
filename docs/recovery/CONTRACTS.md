@@ -255,3 +255,288 @@ by `go get` as a consequence). No GitHub client library was added: the `GitHub` 
   `awsapi.Lambda`, so fakes written against `Lambda` keep compiling.
 - `fault.Install(Hook)` exists only with the `faultinject` build tag (`internal/recovery/fault/install.go`). The
   faultinject implementation in `internal/recovery/testkit/fault` uses it instead of linkname.
+
+## Contract adjustments after wave 1 (rd/k0-contract-2)
+
+- `go.mod` adds `feature/dynamodb/attributevalue` for the store (S1); `TestRowsRoundTripThroughAttributeValue` pins that
+  rows marshal with their `dynamodbav` tags and that a zero `leaseExpiresAt` is omitted.
+- `awsapi.LambdaAliasLister` (`ListAliases`, for X9 and non-production aliases) and `awsapi.LambdaPermissions`
+  (`AddPermission`, `RemovePermission`, guarded by RevisionId in X7). Both are separate from `Lambda`, so existing fakes
+  keep compiling; B1 extends its fake when a task needs them.
+- `model.FunctionSnapshot` gains `PublishedCodeSHA256` (code hash of the aliased version, for L3/X2/X3),
+  `ProvisionedStatus` (IN_PROGRESS, READY or FAILED) and `ProvisionedReason`. All are `omitempty`, so existing
+  manifests and baselines do not change.
+- `--request-id` (env `DRAFT_DEPLOY_REQUEST_ID`) is a root persistent flag, like `--state-table`. It is inert until G1/S3
+  wire it: a re-run with the same id resumes the same operation. `recovery.ResolveRequestID` resolves it (flag wins);
+  empty means "no id" and never errors. backend-ci (C1) passes it only for services that opted in to recovery.
+- Mapping for G1 of the package verification errors (P2): `ErrManifestVersion` goes to `INCOMPATIBLE_EXECUTOR`;
+  `ErrPackageIncomplete`, `ErrManifestTampered`, `ErrManifestIdentity`, `ErrZipKeyOutsidePrefix`, `ErrZipMissing`,
+  `ErrZipTampered`, `ErrZipTooLarge` and `ErrVersionIDMissing` go to `ARTIFACT_UNAVAILABLE`.
+
+## Contract adjustments after the L1 review (rd/k0-contract-3)
+
+- `model.PublishedConfig` gains `Architectures`, `VPCSubnetIDs` and `VPCSecurityGroupIDs` (sorted, `omitempty`): draft-deploy
+  writes them (`internal/deployer`), so a drift or rollback of the architecture or the VPC must not be invisible.
+  `prepare` (P1) fills them into the manifest and `observe` (L1) reads them; both are `omitempty`, so a manifest
+  without them hashes as before.
+- `model.FunctionSnapshot` gains `State` and `LastUpdateStatus`, so a photo taken in the middle of an update is not read as stable.
+- Comparing desired with observed (L2, L3): the manifest keeps `ssm:/...` references unresolved and never stores secret
+  values, while `observe` returns the values AWS holds. Whoever compares must compare against the RESOLVED desired
+  configuration (resolution happens at deploy time, as it does today) or compare references with references. Drift (L3)
+  compares the observed state now with the baseline, which is also observed, so it does not have this problem.
+  `SnapStart` is normalized by the comparer: an empty value and `None` are the same.
+
+## Contract adjustments after the S1 review (rd/k0-contract-4)
+
+- `model.Step` and `model.FunctionRow` gain `Revision int64` (`dynamodbav:"revision,omitempty"`). Without it a caller cannot
+  read the revision a row has, so it cannot issue the second update of a step (INTENT, then UNKNOWN or CONFIRMED). A missing
+  attribute means 0, so rows written before the field existed read and update as before. SPEC #campos lists `revision` on OP;
+  the same optimistic control applies to the other mutable rows.
+- Rule 4 ("own write") as implemented by the store (S1), with its refinements and its limits. Implemented once, in the store; S2,
+  S3, S5 and S7 reuse it.
+  - STATE: the returned row is ours if `leaseOwner` and `leaseEpoch` equal what the write set. This applies only when the write
+    changes the lease identity; a write that keeps the identity (a renewal, a block, a close that does not release the lease)
+    is a replay of ours if the row keeps that owner and epoch and carries the values the write set. Only the holder of that
+    fence can have written them.
+  - OP, FUNCTION, STEP: `revision` equals the expected one plus one AND the attributes the write set hold their values. Revision
+    alone is not enough: the loser of a race would see the winner's revision and believe the write was its own.
+  - Create: the returned row must be identical to the one written (these rows have no revision to compare).
+  - Transactions: a replay of ours only if every modifying operation failed with a row that is ours (or passed because it keeps
+    the lease identity), at least one is positively ours and every Check passed. Any reason other than none or
+    `ConditionalCheckFailed` (for example `TransactionConflict` or throttling) is transient and is returned untyped, never as a
+    lost race.
+  - Limits, accepted and documented: two writers that set exactly the same values on the same revision are indistinguishable
+    (both report success); two jobs that use the same `leaseOwner` string are indistinguishable, so S2 must build a unique
+    owner (run id, attempt and an execution id); `Incr` and `Remove` are not verified, so a write that only increments or only
+    removes is rejected as invalid input and callers use `Set` with the computed value.
+
+## Contract adjustment (rd/k0-contract-5)
+
+- `model.State` gains `BaselineSHA256` (`dynamodbav:"baselineSha256,omitempty"`). `baselineRef` is the S3 link of the last good
+  state (SPEC #campos) and has no place for the integrity hash that the baseline store (S4) returns. The close transaction (S5)
+  writes both together: `baselineRef` is `Ref.URI` and `baselineSha256` is `Ref.SHA256`, and every reader of the baseline (drift L3,
+  rollback R4, adopt R5) passes the stored hash to `baseline.Get(..., wantSHA256)`. An empty hash means the service has no
+  baseline yet (first deploy) or a state written before the field existed; a reader must treat "baselineRef set but
+  baselineSha256 empty" as a service to adopt, never as a baseline it can trust without verifying.
+
+## Contract adjustment after the L4 delivery (rd/k0-contract-6)
+
+- `model.Op` gains `ReauthorizedBy`, `ReauthorizeReason` and `ReauthorizedFromGeneration` (all `omitempty`) for `reauthorize`
+  (L4). They are separate from `AdoptActor`/`AdoptReason`: a deploy can carry an adopted drift (`--adopt-drift --reason`) and a
+  reauthorization on the same op, and each must stay as its own audit record (who, why, and the generation the package was
+  prepared against). `reauthorize` never overwrites an existing reauthorization record and never touches the adopt fields.
+  The reason and the actor are mandatory; `ReauthorizedFromGeneration` is 0 only when the record is absent (generation starts at 1).
+
+## Telemetry (O0, rd/o0-telemetry)
+
+Source of truth: PLAN "Trazas (OpenTelemetry → Datadog)". Package `internal/recovery/telemetry` (helpers, names) and
+`internal/recovery/telemetry/telemetrytest` (in-memory recorder). Span names, event names and attribute keys are a
+public API: dashboards and queries depend on them. Changing or adding one is an O0 change (`rd/o0-*`), never a local
+decision of a task.
+
+### Rules
+
+1. Only the global OpenTelemetry API. The recovery code never configures a provider or exporter (PR #23 does). Without
+   #23 every helper is a no-op and nothing changes. `go.mod` uses the same `go.opentelemetry.io/otel*` versions as #23
+   (otel, trace, sdk v1.47.0; otel/metric, otel/log, auto/sdk, logr, uuid, x/sys as in its go.mod). Expected: a textual conflict with #23 in go.mod/go.sum on the aws-sdk-go-v2 and smithy-go versions; the higher version wins, so its merge does not conflict.
+2. Telemetry never changes the result of a deploy: helpers return no error and never panic (internal `recover`).
+3. Names are fixed, variable data is always an attribute. `SpanName`, `EventName` and `PhaseName` are struct types: no
+   helper can be called with a free string. Attributes are built only by typed constructors and `*Info` structs
+   (`telemetry.Attr`); there is no `SetAttributes(map[string]any)` and none must be added.
+4. Tracer resolution (this is what makes tests parallel-safe): the tracer comes from the provider of the RECORDING span
+   in the context (`trace.SpanFromContext(ctx).TracerProvider()`); with no recording span it falls back to
+   `otel.GetTracerProvider()`. `telemetrytest.NewRecorder(t)` returns a recorder with its own provider and a context with a
+   root span: everything started from that context is recorded there only. A non-recording span (for example a remote
+   parent from `TRACEPARENT` before the provider exists) is skipped on purpose. Production: global (#23).
+5. Prohibited in any attribute, event or span name: environment variable values, SSM values, secrets, payloads, bodies
+   of Lambda responses, and AWS error text. Error text goes ONLY in `error.message` (written by `SetError`).
+   `telemetrytest.AssertNoValue(t, rec, "sentinel", ...)` scans names, attribute keys and values, events, status and link
+   attributes of every span; G2/O2 use it with sentinel secrets in env and SSM.
+6. Errors: `SetError(span, err)` or `end(err)`. Status Error, `error.message` (truncated to 1 KiB), `error.type` (`%T`),
+   `error.stack` (`runtime.Stack` of the current goroutine, truncated to 4 KiB, same as `oteltracer.SetError` in api)
+   and `error.class`. Never `RecordError` (Datadog does not show the exception event in Errors); a test asserts there is
+   no `exception` event. Deliberate differences from api: the status description is the class, not the message (the text
+   lives only in `error.message`); the first error of a span wins (a later one does not replace message, type or
+   stack). A canceled context is recorded like any other error: status Error, `error.class=canceled`, `error.message` and
+   `error.stack`, on the span where it is detected, so a deploy cut by SIGTERM or a runner timeout shows in Datadog's
+   Errors tab (PLAN: status Error for every class). The result of the deploy is separate: G1 sets `deploy.outcome`
+   (`failed`, `blocked`, `canceled`...) on `recovery.run` itself; a span error does not decide it.
+   Log an error once, at the edge, adding `telemetry.LogFields(ctx)`.
+   String attribute values are bounded to 256 bytes (`MaxAttrStringBytes`, rune-safe, marked `…[truncated]`); this does not
+   apply to `error.message` (1 KiB) and `error.stack` (4 KiB).
+7. `error.class` is the closed enum `throttle`, `timeout`, `server_5xx`, `conditional_failed`, `lost_response`,
+   `validation`, `permission`, `not_found`, `conflict`, `canceled`, `unknown` (`telemetry.Class*`, `telemetry.IsClass`).
+   `ClassifyError(nil)` returns `""`. Order: canceled; registered classifiers and lost-response sentinels; DynamoDB
+   transaction cancellation reasons (ConditionalCheckFailed, then TransactionConflict, then throttling, then
+   ValidationError); smithy API error code; HTTP status (5xx, 429, 408, 401/403, 404, 409/412, 400); timeouts
+   (`context.DeadlineExceeded`, `os.ErrDeadlineExceeded`, `net.Error.Timeout()`); `unknown`.
+   Packages that telemetry cannot import teach it their errors without a cycle: `telemetry.RegisterClassifier(func(error)
+   (class string, ok bool))` and `telemetry.RegisterLostResponse(sentinels...)` (errors.Is), called from an `init`.
+   The registration of the store's sentinels belongs to S1 AND S2 together: S1 registers its own (a lost race, an
+   own-write conflict) as `conditional_failed`; S2 registers `ErrLeaseLost` (it lives in S2) with its class. B2's
+   `ErrLostResponse` lives behind a build tag and is NOT imported. `lost_response` stays `unknown` unless someone calls
+   `RegisterLostResponse` with the sentinel of an ambiguous result (a timeout after sending): that is S1's job too, and it
+   must be done for the class to ever appear.
+8. `end` hygiene: every `Start*`/`Phase` returns `end func(error)` that is idempotent (the first call wins), always ends the
+   span, never uses a context (safe when the context is canceled), and when deferred DIRECTLY (`defer end(nil)`) it
+   notices a panic: it marks the span failed, ends it and panics again with the same value. The form
+   `defer func() { end(nil) }()` loses the panic mark (recover cannot see it) but still ends the span.
+   Recommended pattern, with a named return: `defer telemetry.EndWith(end, &err)()`: the span ends with the error the
+   function returns, so no return path can forget it, and it also marks a panic. `end(nil)` leaves the status Unset (OK in
+   Datadog). Without a recording span `end` is a shared no-op (zero allocations).
+   `end(err)` only sets the error attributes and status: it does NOT set `step.status=FAILED`; the caller annotates
+   `StepResult` (`Annotate`) before ending. Forgetting `end(err)` (ending with `end(nil)` on a failure path) leaves the span
+   OK, which is why `EndWith` is recommended.
+   Helpers never panic: a nil typed pointer or a panicking `Attributer` contributes no attributes, and the span is still
+   created and ended.
+   Rule for the recorder: a span started in a test and never ended fails the test at cleanup.
+9. All AWS clients of the recoverable mode come from the SAME `aws.Config` returned by `internal/pkg/aws.LoadConfig`, so
+   they inherit the otelaws spans of #23, the retryer and the HTTP client. `recovery.NewClientFactory(cfg)` is the
+   production `ClientFactory` (DynamoDB, S3 via `NewFromConfig(cfg)`); `TestClientsComeFromTheSharedAWSConfig` pins it. P1
+   (`s3.NewFromConfig(cfg)`), S4, observe, engine and the rest take the client from there or from the same `cfg`.
+   K0 had no recovery client factory yet (nothing built a second config), so no fix was needed beyond the factory.
+
+### Span tree and owners
+
+`recovery.run` is the span of ONE run of an operation; every command that acts on an operation opens it with `StartRun`
+and sets `deploy.command` (`deploy`, `resume`, `rollback` (direction ROLLBACK), `takeover`, `adopt`, `reauthorize`,
+`cancel`). The dedicated `recovery.takeover|adopt|reauthorize|cancel` spans describe the action itself inside that run.
+
+```text
+recovery.run
+├── recovery.package.fetch            P2 pkgstore.Verify
+├── recovery.lease.acquire            S2 store (lease)
+├── recovery.lease.renew              S2 store (lease), one per renewal
+├── recovery.onboard                  S6
+├── recovery.observe                  L1 observe
+│   └── recovery.observe.function     L1 observe, one per function
+├── recovery.plan                     G1 opens it; planner packages return info (see below)
+├── recovery.step                     X1 engine, one per step
+│   ├── recovery.step.intent          X1 engine
+│   ├── <otelaws span>                from #23 (e.g. Lambda.UpdateFunctionCode)
+│   ├── recovery.step.wait            X1 engine (steps/* provide the poll loop and counters)
+│   ├── recovery.step.verify          X1/X2 engine
+│   └── recovery.step.confirm         X1 engine
+├── recovery.validate                 X6
+├── recovery.prune                    X9
+├── recovery.close                    S5 store (close transaction + baseline)
+├── recovery.baseline.put / .get      S4 baseline        (addition)
+├── recovery.takeover                 R3                 (addition)
+├── recovery.adopt                    R5                 (addition)
+├── recovery.reauthorize              L4/R2              (addition)
+└── recovery.cancel                   R6                 (addition)
+```
+
+| Span | Opened by | Attributes (`telemetry` helper) |
+|---|---|---|
+| `recovery.run` | `StartRun(ctx, RunInfo, op.TraceParent)` by G1 and by resume, rollback, takeover, adopt, reauthorize, cancel (R2-R6, L4) | common (below), `UpdateRun` as the run learns them, `FinishRun(RunResult)`: `deploy.outcome`, `deploy.block.reason`, `deploy.block.step` |
+| `recovery.step` | `StartStep(ctx, StepInfo)` by X1 | `step.seq`, `step.kind`, `step.function`, a copy of the common attributes; at the end `Annotate(StepResult)` and the `lambda.*` attributes the step type contributes |
+| `recovery.step.intent`/`.confirm` | `Phase(ctx, PhaseIntent/PhaseConfirm)` by X1 | `Annotate(DBInfo)`: `db.condition_failed`, `db.own_write`, `db.transaction.items` |
+| `recovery.step.wait` | `Phase(ctx, PhaseWait)` by X1 | `step.wait_ms`, `step.wait.polls` (also in the step's `StepResult`) |
+| `recovery.step.verify` | `Phase(ctx, PhaseVerify)` | event `verify.already_applied` when it finds the change done |
+| `recovery.lease.acquire`/`.renew` | S2 `Start(ctx, SpanLeaseAcquire/Renew, LeaseInfo)` | `lease.outcome`, `lease.remaining_ms` (renew), `lease.holder.run_id` (busy), `deploy.lease.epoch` |
+| `recovery.plan` | G1 `Start(ctx, SpanPlan, PlanInfo)` | `plan.functions.new/changed_code/changed_config/runtime_only/unchanged/delete`, `plan.drift.detected`, `plan.drift.functions` (sorted, max 20, then `…+N`), `plan.iam.removals` |
+| `recovery.validate` | X6 `Start(ctx, SpanValidate, ValidationInfo)` | `validation.traffic_class`, `.invocations`, `.window_s`, `.error_rate`/`.threshold` (only `with_traffic`), `.healthcheck.status`/`.latency_ms` (only when a healthcheck ran), `.cloudwatch_error`, `.decision` |
+| `recovery.package.fetch` | P2 `Start(ctx, SpanPackageFetch, PackageInfo)` | `package.hash`, `package.bytes`, `package.files` |
+| `recovery.prune` | X9 `Start(ctx, SpanPrune, PruneInfo)` | `prune.deleted`, `prune.kept.baseline`, `prune.kept.open_op` |
+| `recovery.close` | S5 `Start(ctx, SpanClose, DBInfo)` | `db.*` |
+| `recovery.observe` / `.function` | L1 | `observe.functions.count` (addition); `function.name` (addition) and `lambda.*` read from AWS |
+| `recovery.baseline.put/.get` | S4 `Start(ctx, SpanBaselinePut/Get, BaselineInfo)` | `baseline.sha256`, `baseline.bytes` (additions) |
+| `recovery.onboard`, `.takeover`, `.adopt`, `.reauthorize`, `.cancel` | their owners | the common attributes of the run are on the parent; add only what the action decides |
+
+Common attributes (written on `recovery.run`, copied to every `recovery.step`): `deploy.command` (addition),
+`deploy.service`, `deploy.stage`, `deploy.op.id`, `deploy.op.kind`, `deploy.op.direction`, `deploy.request.hash`,
+`deploy.release.id`, `deploy.generation.base`, `deploy.generation.closed`, `deploy.lease.epoch`, `deploy.run.attempt`,
+`deploy.resumed`, `deploy.functions.count`, `deploy.steps.count`. Zero values mean "not known yet" and are omitted;
+`deploy.resumed` is always written (`false` is a filter value) and is forced to `true` when the run has a previous
+traceparent. `deploy.outcome`, `deploy.block.reason`, `deploy.block.step` (`<op id>#STEP#<%012d>`) stay on `recovery.run`.
+`StepResult` always writes `step.status`, `step.attempts`, `step.retry.count`, `step.retry.backoff_ms`,
+`step.throttled.count` and `step.already_applied` (zero is queryable) and `step.wait_ms`/`step.wait.polls` only when the
+step waited.
+
+Planner packages (L2-L5) do not open spans: they return counts and drift names (for example a `planner.TraceInfo(result)`
+returning `telemetry.PlanInfo`) and G1 passes them to the `recovery.plan` span. P1, S4, L5 and X9 are retrofitted by O1.
+
+### Events (closed catalog, `telemetry.Event(ctx, telemetry.Event*, attrs...)`)
+
+An event is one occurrence at an instant inside a span; an attribute is a value of the span. Aggregates stay in
+attributes (`step.retry.count`) for queries; every occurrence is also an event so each retry is visible by itself.
+
+| Event | Attributes | Emitted by, on which span |
+|---|---|---|
+| `retry` | `attempt`, `backoff_ms`, `error.class` | X1, on `recovery.step` (one per retry) |
+| `throttled` | `attempt`, `error.class` | X1, on `recovery.step` |
+| `lease.renew_failed` | `error.class` | S2, on `recovery.lease.renew` |
+| `lease.lost` | `deploy.lease.epoch` | S2 only (the renewer), on `recovery.lease.renew`; G1 does not emit it |
+| `takeover` | `lease.holder.run_id`, `deploy.lease.epoch` | R3, on `recovery.takeover` |
+| `drift.detected` | `plan.drift.functions` | G1, on `recovery.plan` |
+| `blocked` | `deploy.block.reason`, `deploy.block.step` | G1, on `recovery.run`, where it writes the block |
+| `own_write_recognized` | `db.own_write` | S1 (rule 4 is implemented once there), on the span in the ctx of the write |
+| `verify.already_applied` | `step.already_applied` | X1/X2, on `recovery.step.verify` |
+| `package.verified` | `package.hash` | P2, on `recovery.package.fetch` |
+
+### Catalog additions (relative to the PLAN)
+
+Spans: `recovery.baseline.put`, `recovery.baseline.get` (S4), `recovery.takeover`, `recovery.adopt`, `recovery.reauthorize`,
+`recovery.cancel`. Attributes: `deploy.command`, `function.name`, `observe.functions.count`, `baseline.sha256`,
+`baseline.bytes`; event-only: `attempt`, `backoff_ms`. `recovery.run` is reused for rollback (direction ROLLBACK) and for
+every command that acts on an operation; there is no `recovery.rollback` span. The ten events are the PLAN's addition
+requested by the orchestrator, not part of the original tree.
+
+### How to instrument (5 lines) and how to test
+
+```go
+func prune(ctx context.Context) (err error) {                   // named return
+	ctx, end := telemetry.Start(ctx, telemetry.SpanPrune)       // or StartStep / Phase / StartRun
+	defer telemetry.EndWith(end, &err)()                         // ends with the returned err; marks a panic
+	telemetry.Annotate(ctx, telemetry.PruneInfo{Deleted: 3})     // typed attributes only
+	return nil
+}
+```
+
+This snippet is compiled and run as `ExampleEndWith` in `internal/recovery/telemetry/example_test.go`. Anti-pattern:
+`defer telemetry.EndWith(end, &err)` WITHOUT the final `()` compiles, defers only building the closure and never ends the
+span (a leaked span is never exported). `TestNoDeferEndWithWithoutCall` walks `internal/recovery/**` and fails on it.
+
+```go
+// sketch of a test (real ones: internal/recovery/telemetry/*_test.go)
+rec, ctx := telemetrytest.NewRecorder(t)                         // own provider; t.Parallel() is safe
+ctx, endRun := telemetry.StartRun(ctx, telemetry.RunInfo{...}, "")
+// call the code under test with ctx
+endRun(nil)
+rec.One(t, telemetry.SpanStep).RequireAttr(t, "step.kind", "UPDATE_CODE")
+rec.One(t, telemetry.SpanStep).RequireError(t, telemetry.ClassThrottle) // error path
+if got := rec.Tree(telemetry.AttrStepKind); got != golden { ... }        // names + parents, no times
+telemetrytest.AssertNoValue(t, rec, sentinelSecret)
+```
+
+Every task from here on tests name, parent, mandatory attributes and `SetError` + `error.class` with `telemetrytest`.
+
+### Correlation across re-runs
+
+- `model.Op` gains `TraceParent string` (`dynamodbav:"traceParent,omitempty"`): the W3C traceparent of the `recovery.run` of the
+  FIRST run of the operation. The first run stores `telemetry.TraceParent(ctx)` (after `StartRun`) when it creates or first
+  writes the OP row; later runs (resume, takeover, re-run, rollback) never overwrite it and pass it as
+  `previousTraceParent` to `StartRun`, which links the new `recovery.run` to it. Empty without tracing.
+- `telemetry.TraceID(ctx)`, `TraceParent(ctx)`, `LinkFromTraceParent(tp)`, `LogFields(ctx)` (`trace_id`, `span_id`, and Datadog's
+  decimal `dd.trace_id`, `dd.span_id`) are the correlation API.
+- Requirements for later tasks: R6 `status` prints the trace id of the op (`Op.TraceParent`'s trace id); G1 includes `traceId`
+  in the result file that C3 reads and C3 includes it in the Slack notice; every structured log of the CLI adds
+  `telemetry.LogFields(ctx)`.
+
+### Request for S1 (contract request, not implemented here)
+
+Today an own write recognized by rule 4 returns nil and cannot be told apart from a plain success, and the number of items of a
+transaction is not visible. S1 should expose it: `type WriteInfo struct { OwnReplay bool; Items int }` returned by
+`DoInfo(ctx, ...)` and `TransactInfo(ctx, ...)` variants, and the same `...Info` variants for the lease operations that write
+(`Lease.Transact`/`TransactState`, `Renew`, `Release`); the plain methods keep their signature and call them.
+`ConditionFailed` is not in `WriteInfo`: it is redundant (the caller sees `conditional_failed` from `ClassifyError` on the
+error, or `OwnReplay`). The owner of the span (X1 for intent/confirm, S5 for close, S2 for lease) then calls
+`telemetry.Annotate(ctx, telemetry.DBInfo{ConditionFailed: failed, OwnWrite: i.OwnReplay, TransactionItems: int64(i.Items)})`
+and S1 emits the `own_write_recognized` event itself. S1 also registers its sentinels with `telemetry.RegisterClassifier`.
+
+### Known limits (documented decisions)
+
+- Zero means unknown in `RunInfo`: `deploy.generation.base` and `deploy.lease.epoch` are omitted when 0. Generation and epoch
+  start at 1, so a real value is never 0 and the omission is unambiguous; no pointers were used to keep the API simple.
+- `AssertNoValue` matches substrings (also each item of a list, raw and JSON-escaped): use long sentinels.
