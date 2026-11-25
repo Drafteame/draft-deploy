@@ -326,3 +326,11 @@ by `go get` as a consequence). No GitHub client library was added: the `GitHub` 
   reauthorization on the same op, and each must stay as its own audit record (who, why, and the generation the package was
   prepared against). `reauthorize` never overwrites an existing reauthorization record and never touches the adopt fields.
   The reason and the actor are mandatory; `ReauthorizedFromGeneration` is 0 only when the record is absent (generation starts at 1).
+
+## Contract adjustment: package base generation (rd/k0-contract-7)
+Closes the L4 hole (DEV-821): a package prepared before another deploy must be rejected unless reauthorized.
+
+- `model.Manifest.BaseGeneration *int64` (`baseGeneration`, omitempty). `prepare` (P1), only when `--state-table` is set, reads `STATE.generation` with a read-only `GetItem` and stores it. A missing STATE row stores 0.
+- It is **not** part of `Manifest.Hash`: same code and config keep the same hash.
+- The new OP takes `baseGeneration` from the manifest (G1/L4). If the generation moved (another deploy committed in between), L4 returns `StalePackageError`; it passes with `--reauthorize`. A second reauthorization of the same OP returns `ErrAuthorizationRecorded`.
+- Without table or without the field (older prepare): current behavior, the OP takes the generation current at its start. Documented limitation.
