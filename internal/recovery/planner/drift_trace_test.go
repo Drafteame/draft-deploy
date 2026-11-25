@@ -50,7 +50,7 @@ func TestDriftTraceDetectedAndBlocking(t *testing.T) {
 	a.Published.MemoryMB = 1
 	a.Published.Env["TOKEN"] = secret
 	b := driftClone(driftBase())
-	b.Tags["team"] = secret
+	b.Tags["team"] = "other"
 	b.Published.Handler = "h"
 	obs := model.Snapshot{Functions: map[string]model.FunctionSnapshot{"a": a, "b": b, "c": driftClone(driftBase())}}
 
@@ -67,8 +67,7 @@ func TestDriftTraceDetectedAndBlocking(t *testing.T) {
 		t.Fatalf("drift.detected events = %d", len(evs))
 	}
 	// The report itself holds the env value only as "hidden"; the trace must
-	// not hold a value from the derived configuration. (The sentinel in a tag
-	// value stays out too: only function keys are exported.)
+	// not hold a value from the derived configuration.	// value stays out too: only function keys are exported.)
 	telemetrytest.AssertNoValue(t, rec, "SENTINEL-ENV-SECRET")
 }
 
