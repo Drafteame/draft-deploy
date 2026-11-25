@@ -199,20 +199,20 @@ func (l *Lease) setExpiry(ms int64) {
 }
 
 // renew is Renew without telemetry (see lease_telemetry.go for the contract).
-func (l *Lease) renew(ctx context.Context) error {
+func (l *Lease) renew(ctx context.Context) (WriteInfo, error) {
 	l.mu.Lock()
 	lost := l.lost
 	l.mu.Unlock()
 	if lost {
-		return fmt.Errorf("%w: cannot renew", ErrLeaseLost)
+		return WriteInfo{}, fmt.Errorf("%w: cannot renew", ErrLeaseLost)
 	}
 	exp := l.s.NowMillis() + LeaseDuration.Milliseconds()
-	err := l.s.Do(ctx, UpdateState(l.PK, l.Fence(), []Change{Set(attrLeaseExpiresAt, exp)}))
+	info, err := l.s.DoInfo(ctx, UpdateState(l.PK, l.Fence(), []Change{Set(attrLeaseExpiresAt, exp)}))
 	if err != nil {
-		return l.lostIfRefused(err)
+		return info, l.lostIfRefused(err)
 	}
 	l.setExpiry(exp)
-	return nil
+	return info, nil
 }
 
 // lostIfRefused marks the lease lost when the error is a verdict of the fence.
@@ -246,14 +246,22 @@ func (l *Lease) ReleaseWrite(extra ...Change) Write {
 
 // Release frees the service (ReleaseWrite alone). The lease is unusable after.
 func (l *Lease) Release(ctx context.Context) error {
-	if err := l.s.Do(ctx, l.ReleaseWrite()); err != nil {
-		return l.lostIfRefused(err)
+	_, err := l.ReleaseInfo(ctx)
+	return err
+}
+
+// ReleaseInfo is Release plus what the write did (S1's WriteInfo), for the
+// caller that owns the span to annotate.
+func (l *Lease) ReleaseInfo(ctx context.Context) (WriteInfo, error) {
+	info, err := l.s.DoInfo(ctx, l.ReleaseWrite())
+	if err != nil {
+		return info, l.lostIfRefused(err)
 	}
 	l.setExpiry(0)
 	l.mu.Lock()
 	l.released = true
 	l.mu.Unlock()
-	return nil
+	return info, nil
 }
 
 // FenceCheck is a Check on STATE that holds only while this lease is the current
@@ -280,15 +288,23 @@ func (l *Lease) Fenced(ws ...Write) []Write {
 // for TransactionConflict or throttling is returned untyped (transient): retry.
 // To change STATE too (OP=BLOCKED with STATE=BLOCKED) use TransactState.
 func (l *Lease) Transact(ctx context.Context, ws ...Write) error {
+	_, err := l.TransactInfo(ctx, ws...)
+	return err
+}
+
+// TransactInfo is Transact plus what the write did (S1's WriteInfo: own replay
+// and number of items, the fence check included), for the caller that owns the
+// span (X1, S5) to annotate with telemetry.DBInfo.
+func (l *Lease) TransactInfo(ctx context.Context, ws ...Write) (WriteInfo, error) {
 	if err := l.GuardWrite(); err != nil {
-		return err
+		return WriteInfo{}, err
 	}
-	err := l.s.Transact(ctx, l.Fenced(ws...)...)
+	info, err := l.s.TransactInfo(ctx, l.Fenced(ws...)...)
 	var tce *TransactionCanceledError
 	if errors.As(err, &tce) && len(tce.Reasons) > 0 && tce.Reasons[0].ConditionFailed() {
-		return l.lostIfRefused(err) // the fence (index 0) failed
+		return info, l.lostIfRefused(err) // the fence (index 0) failed
 	}
-	return err
+	return info, err
 }
 
 // TransactState is Transact for a transaction that also changes STATE: it builds
@@ -304,11 +320,17 @@ func (l *Lease) Transact(ctx context.Context, ws ...Write) error {
 // (the write keeps the lease identity; S1 refuses Incr there). Acquire, takeover
 // and release have their own forms.
 func (l *Lease) TransactState(ctx context.Context, changes []Change, conds []Cond, ws ...Write) error {
+	_, err := l.TransactStateInfo(ctx, changes, conds, ws...)
+	return err
+}
+
+// TransactStateInfo is TransactState plus what the write did (S1's WriteInfo).
+func (l *Lease) TransactStateInfo(ctx context.Context, changes []Change, conds []Cond, ws ...Write) (WriteInfo, error) {
 	if err := l.GuardWrite(); err != nil {
-		return err
+		return WriteInfo{}, err
 	}
 	all := append([]Write{UpdateState(l.PK, l.Fence(), changes, conds...)}, ws...)
-	err := l.s.Transact(ctx, all...)
+	info, err := l.s.TransactInfo(ctx, all...)
 	var tce *TransactionCanceledError
 	if errors.As(err, &tce) && len(tce.Reasons) > 0 && tce.Reasons[0].ConditionFailed() {
 		// Lost only when the row decodes and shows another identity. A missing
@@ -316,10 +338,10 @@ func (l *Lease) TransactState(ctx context.Context, changes []Change, conds []Con
 		// who holds the lease: return the error as it is.
 		var cur model.State
 		if tce.Reasons[0].Decode(&cur) == nil && (cur.LeaseOwner != l.Owner || cur.LeaseEpoch != l.Epoch) {
-			return l.lostIfRefused(err)
+			return info, l.lostIfRefused(err)
 		}
 	}
-	return err
+	return info, err
 }
 
 // CurrentState extracts the STATE row from an ErrConditionFailed or
@@ -380,33 +402,36 @@ func (s *Store) AcquireWrite(seen model.State, owner Owner, baseGeneration int64
 const maxAcquireTries = 3
 
 // acquire is Acquire without telemetry (see lease_telemetry.go for the contract).
-func (s *Store) acquire(ctx context.Context, pk string, owner Owner, baseGeneration int64, operationID string) (*Lease, error) {
+func (s *Store) acquire(ctx context.Context, pk string, owner Owner, baseGeneration int64, operationID string) (*Lease, WriteInfo, error) {
 	if err := owner.valid(); err != nil {
-		return nil, err
+		return nil, WriteInfo{}, err
 	}
-	var lastErr error
+	var (
+		lastErr error
+		info    WriteInfo // of the last write sent
+	)
 	for range maxAcquireTries {
 		seen, err := s.GetState(ctx, pk)
 		if err != nil {
-			return nil, err
+			return nil, info, err
 		}
 		if seen.LeaseOwner == owner.Name && seen.LeaseRunID == owner.RunID &&
 			seen.Availability == model.AvailabilityBusy && seen.Generation == baseGeneration && seen.ActiveOperationID == operationID {
-			return newLease(s, pk, owner, seen.LeaseEpoch, seen.LeaseExpiresAt), nil
+			return newLease(s, pk, owner, seen.LeaseEpoch, seen.LeaseExpiresAt), info, nil
 		}
 		w, l, err := s.AcquireWrite(seen, owner, baseGeneration, operationID)
 		if err != nil {
-			return nil, err
+			return nil, info, err
 		}
-		if err = s.Do(ctx, w); err == nil {
-			return l, nil
+		if info, err = s.DoInfo(ctx, w); err == nil {
+			return l, info, nil
 		}
 		lastErr = err
 		cur, ok := CurrentState(err)
 		if !errors.Is(err, ErrConditionFailed) || !ok ||
 			cur.Availability != model.AvailabilityAvailable || cur.Generation != baseGeneration {
-			return nil, err
+			return nil, info, err
 		}
 	}
-	return nil, lastErr
+	return nil, info, lastErr
 }

@@ -18,11 +18,12 @@ import (
 // wait for S1 to publish it.
 
 func init() {
-	// S2 teaches telemetry its own sentinels. A lost lease is a failed fence, that
-	// is conditional_failed. The store sentinels are registered with the same class
-	// as S1 will (CONTRACTS item 7); registering them twice is harmless.
+	// S2 teaches telemetry its own sentinel: a lost lease is a failed fence, that
+	// is conditional_failed. The store's sentinels are registered by S1
+	// (store_telemetry.go); ErrLeaseLost needs its own entry because it can be
+	// returned without wrapping any of them (a lease already known to be lost).
 	telemetry.RegisterClassifier(func(err error) (string, bool) {
-		if errors.Is(err, ErrLeaseLost) || errors.Is(err, ErrConditionFailed) || errors.Is(err, ErrTransactionCanceled) {
+		if errors.Is(err, ErrLeaseLost) {
 			return telemetry.ClassConditionalFailed, true
 		}
 		return "", false
@@ -43,7 +44,9 @@ func init() {
 func (s *Store) Acquire(ctx context.Context, pk string, owner Owner, baseGeneration int64, operationID string) (l *Lease, err error) {
 	ctx, end := telemetry.Start(ctx, telemetry.SpanLeaseAcquire)
 	defer telemetry.EndWith(end, &err)()
-	l, err = s.acquire(ctx, pk, owner, baseGeneration, operationID)
+	var info WriteInfo
+	l, info, err = s.acquire(ctx, pk, owner, baseGeneration, operationID)
+	annotateDB(ctx, info, err)
 	switch {
 	case err == nil:
 		telemetry.Annotate(ctx, telemetry.LeaseInfo{Outcome: telemetry.LeaseAcquired, Epoch: l.Epoch})
@@ -78,11 +81,20 @@ func (s *Store) Acquire(ctx context.Context, pk string, owner Owner, baseGenerat
 // lease.remaining_ms, the time that was left when the renewal started (how close
 // to expiry the holder runs). A failure adds the event lease.renew_failed
 // (error.class), and a lost lease also lease.lost (deploy.lease.epoch).
-func (l *Lease) Renew(ctx context.Context) (err error) {
+func (l *Lease) Renew(ctx context.Context) error {
+	_, err := l.RenewInfo(ctx)
+	return err
+}
+
+// RenewInfo is Renew plus what the write did (S1's WriteInfo). The same span and
+// events are emitted; DBInfo (db.own_write, db.transaction.items,
+// db.condition_failed) is written on recovery.lease.renew whenever a write was sent.
+func (l *Lease) RenewInfo(ctx context.Context) (winfo WriteInfo, err error) {
 	ctx, end := telemetry.Start(ctx, telemetry.SpanLeaseRenew)
 	defer telemetry.EndWith(end, &err)()
 	left := time.Duration(l.ExpiresAt()-l.s.NowMillis()) * time.Millisecond
-	err = l.renew(ctx)
+	winfo, err = l.renew(ctx)
+	annotateDB(ctx, winfo, err)
 	info := telemetry.LeaseInfo{Outcome: telemetry.LeaseRenewed, RemainingMS: max(left.Milliseconds(), 0), Epoch: l.Epoch}
 	if err != nil {
 		telemetry.Event(ctx, telemetry.EventLeaseRenewFailed, telemetry.ErrorClassOf(err))
@@ -93,5 +105,16 @@ func (l *Lease) Renew(ctx context.Context) (err error) {
 		}
 	}
 	telemetry.Annotate(ctx, info)
-	return err
+	return winfo, err
+}
+
+// annotateDB writes DBInfo on the span in ctx for a write that was sent.
+// db.condition_failed is true for a refused write and for an own replay (the
+// condition failed because the write had already been applied).
+func annotateDB(ctx context.Context, info WriteInfo, err error) {
+	if info.Items == 0 {
+		return // refused before reaching DynamoDB
+	}
+	failed := errors.Is(err, ErrConditionFailed) || errors.Is(err, ErrTransactionCanceled) || info.OwnReplay
+	telemetry.Annotate(ctx, telemetry.DBInfo{ConditionFailed: failed, OwnWrite: info.OwnReplay, TransactionItems: int64(info.Items)})
 }

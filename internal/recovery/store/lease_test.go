@@ -1096,6 +1096,14 @@ func (c *countDB) UpdateItem(ctx context.Context, in *dynamodb.UpdateItemInput, 
 	return c.DynamoDB.UpdateItem(ctx, in, o...)
 }
 
+// GetItem honours a canceled context, as the real client does.
+func (c *countDB) GetItem(ctx context.Context, in *dynamodb.GetItemInput, o ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return c.DynamoDB.GetItem(ctx, in, o...)
+}
+
 func (c *countDB) set(fail bool) {
 	c.mu.Lock()
 	c.failUpd = fail
