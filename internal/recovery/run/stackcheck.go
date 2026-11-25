@@ -14,6 +14,7 @@ import (
 	"github.com/aws/smithy-go"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
 // runbookDoc is where the refusal messages send the operator.
@@ -37,6 +38,27 @@ var (
 	// context, empty name, unexpected response). It never matches ErrStackExists.
 	ErrStackUnverified = errors.New("cannot verify that the serverless cloudformation stack is gone")
 )
+
+// errBadInput marks an unverifiable outcome that comes from invalid input or an
+// unexpected AWS answer (not from AWS failing). It only drives the telemetry
+// class (validation); callers match ErrStackUnverified.
+var errBadInput = errors.New("invalid input or unexpected response")
+
+func init() {
+	// The stack checks are classified for the trace (the error.class that S6's
+	// recovery.onboard span gets through telemetry.SetError). An unverifiable
+	// outcome caused by AWS keeps the class of its cause (permission, throttle,
+	// timeout, canceled...), which the built-in rules give.
+	telemetry.RegisterClassifier(func(err error) (string, bool) {
+		switch {
+		case errors.Is(err, ErrStackExists):
+			return telemetry.ClassConflict, true
+		case errors.Is(err, errBadInput):
+			return telemetry.ClassValidation, true
+		}
+		return "", false
+	})
+}
 
 // StackExistsError says which stack blocks the onboarding and in which state.
 // errors.Is(err, ErrStackExists) is true for it.
@@ -77,7 +99,7 @@ func StackName(service, stage string) string { return service + "-" + stage }
 // CheckFunctionsNotManagedByStack, which does not depend on the name.
 func CheckNoServerlessStack(ctx context.Context, cfn awsapi.CloudFormation, service, stage string) error {
 	if strings.TrimSpace(service) == "" || strings.TrimSpace(stage) == "" {
-		return fmt.Errorf("%w: service %q and stage %q must both be set", ErrStackUnverified, service, stage)
+		return fmt.Errorf("%w: %w: service %q and stage %q must both be set", ErrStackUnverified, errBadInput, service, stage)
 	}
 	return CheckNoStack(ctx, cfn, StackName(service, stage))
 }
@@ -104,7 +126,7 @@ func CheckNoServerlessStack(ctx context.Context, cfn awsapi.CloudFormation, serv
 func CheckNoStack(ctx context.Context, cfn awsapi.CloudFormation, stackName string) error {
 	if strings.TrimSpace(stackName) == "" {
 		// An empty StackName would make DescribeStacks list every stack.
-		return fmt.Errorf("%w: empty stack name", ErrStackUnverified)
+		return fmt.Errorf("%w: %w: empty stack name", ErrStackUnverified, errBadInput)
 	}
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("%w: %q: %w", ErrStackUnverified, stackName, err)
@@ -122,15 +144,15 @@ func CheckNoStack(ctx context.Context, cfn awsapi.CloudFormation, stackName stri
 		if out != nil {
 			n = len(out.Stacks)
 		}
-		return fmt.Errorf("%w: describe stack %q returned %d stacks, want 1", ErrStackUnverified, stackName, n)
+		return fmt.Errorf("%w: %w: describe stack %q returned %d stacks, want 1", ErrStackUnverified, errBadInput, stackName, n)
 	}
 	st := out.Stacks[0]
 	if !matchesStack(st, stackName) {
-		return fmt.Errorf("%w: describe stack %q returned a different stack", ErrStackUnverified, stackName)
+		return fmt.Errorf("%w: %w: describe stack %q returned a different stack", ErrStackUnverified, errBadInput, stackName)
 	}
 	switch st.StackStatus {
 	case "":
-		return fmt.Errorf("%w: stack %q came back without a status", ErrStackUnverified, stackName)
+		return fmt.Errorf("%w: %w: stack %q came back without a status", ErrStackUnverified, errBadInput, stackName)
 	case types.StackStatusDeleteComplete:
 		return nil
 	default:
@@ -191,11 +213,11 @@ func isStackNotFound(err error, name string) bool {
 // name tag or the check fails closed.
 func CheckFunctionsNotManagedByStack(ctx context.Context, lam awsapi.LambdaReader, cfn awsapi.CloudFormation, functionNames []string) error {
 	if len(functionNames) == 0 {
-		return fmt.Errorf("%w: no function names to check", ErrStackUnverified)
+		return fmt.Errorf("%w: %w: no function names to check", ErrStackUnverified, errBadInput)
 	}
 	for _, fn := range functionNames {
 		if strings.TrimSpace(fn) == "" {
-			return fmt.Errorf("%w: empty function name", ErrStackUnverified)
+			return fmt.Errorf("%w: %w: empty function name", ErrStackUnverified, errBadInput)
 		}
 	}
 	resolved := map[string]error{} // stack name from a tag -> CheckNoStack result
@@ -213,10 +235,10 @@ func CheckFunctionsNotManagedByStack(ctx context.Context, lam awsapi.LambdaReade
 			return fmt.Errorf("%w: get function %q: %w", ErrStackUnverified, fn, err)
 		}
 		if out == nil {
-			return fmt.Errorf("%w: get function %q returned nothing", ErrStackUnverified, fn)
+			return fmt.Errorf("%w: %w: get function %q returned nothing", ErrStackUnverified, errBadInput, fn)
 		}
 		if out.Configuration == nil || aws.ToString(out.Configuration.FunctionArn) == "" {
-			return fmt.Errorf("%w: get function %q returned no ARN", ErrStackUnverified, fn)
+			return fmt.Errorf("%w: %w: get function %q returned no ARN", ErrStackUnverified, errBadInput, fn)
 		}
 		// Tags are read with ListTags on purpose: GetFunction only returns them
 		// when the role has lambda:ListTags, and a hidden tag would read as "no tag".
@@ -230,7 +252,7 @@ func CheckFunctionsNotManagedByStack(ctx context.Context, lam awsapi.LambdaReade
 			return fmt.Errorf("%w: list tags of %q (needs lambda:ListTags): %w", ErrStackUnverified, fn, err)
 		}
 		if tagsOut == nil {
-			return fmt.Errorf("%w: list tags of %q returned nothing", ErrStackUnverified, fn)
+			return fmt.Errorf("%w: %w: list tags of %q returned nothing", ErrStackUnverified, errBadInput, fn)
 		}
 		stackName, err := stackFromTags(fn, tagsOut.Tags)
 		if err != nil {
@@ -264,17 +286,17 @@ func stackFromTags(fn string, tags map[string]string) (string, error) {
 	name, hasName := tags[cfnStackTag]
 	id, hasID := tags[cfnStackIDTag]
 	if hasName && strings.TrimSpace(name) == "" {
-		return "", fmt.Errorf("%w: function %q has an empty %s tag", ErrStackUnverified, fn, cfnStackTag)
+		return "", fmt.Errorf("%w: %w: function %q has an empty %s tag", ErrStackUnverified, errBadInput, fn, cfnStackTag)
 	}
 	if hasID && strings.TrimSpace(id) == "" {
-		return "", fmt.Errorf("%w: function %q has an empty %s tag", ErrStackUnverified, fn, cfnStackIDTag)
+		return "", fmt.Errorf("%w: %w: function %q has an empty %s tag", ErrStackUnverified, errBadInput, fn, cfnStackIDTag)
 	}
 	switch {
 	case hasName && hasID:
 		got, ok := stackNameFromARN(id)
 		if !ok || got != name {
-			return "", fmt.Errorf("%w: function %q has contradicting tags %s=%q and %s=%q",
-				ErrStackUnverified, fn, cfnStackTag, name, cfnStackIDTag, id)
+			return "", fmt.Errorf("%w: %w: function %q has contradicting tags %s=%q and %s=%q",
+				ErrStackUnverified, errBadInput, fn, cfnStackTag, name, cfnStackIDTag, id)
 		}
 		return name, nil
 	case hasName:
