@@ -1,0 +1,510 @@
+package fakes_test
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	"github.com/aws/aws-sdk-go-v2/service/lambda/types"
+
+	"github.com/Drafteame/draft-deploy/internal/recovery/testkit/fakes"
+)
+
+func withAlias(t *testing.T, l *fakes.Lambda) {
+	t.Helper()
+	publish(t, l)
+	if _, err := l.CreateAlias(t.Context(), &lambda.CreateAliasInput{FunctionName: aws.String(fn), Name: aws.String("live"), FunctionVersion: aws.String("1")}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLambdaPublishVersionChecksCodeSha256(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	sha := latest(t, l).CodeSha256
+	_, err := l.PublishVersion(t.Context(), &lambda.PublishVersionInput{FunctionName: aws.String(fn), CodeSha256: aws.String("other")})
+	if !isType[*types.InvalidParameterValueException](err) {
+		t.Fatalf("mismatching CodeSha256 err = %v", err)
+	}
+	vs, _ := l.ListVersionsByFunction(t.Context(), &lambda.ListVersionsByFunctionInput{FunctionName: aws.String(fn)})
+	if len(vs.Versions) != 1 {
+		t.Fatal("a rejected publish created a version")
+	}
+	out, err := l.PublishVersion(t.Context(), &lambda.PublishVersionInput{FunctionName: aws.String(fn), CodeSha256: sha})
+	if err != nil || aws.ToString(out.Version) != "1" {
+		t.Fatalf("matching CodeSha256: %+v, %v", out, err)
+	}
+}
+
+func provStatus(t *testing.T, l *fakes.Lambda, q string) *lambda.GetProvisionedConcurrencyConfigOutput {
+	t.Helper()
+	out, err := l.GetProvisionedConcurrencyConfig(t.Context(), &lambda.GetProvisionedConcurrencyConfigInput{FunctionName: aws.String(fn), Qualifier: aws.String(q)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func putProv(t *testing.T, l *fakes.Lambda, n int32) *lambda.PutProvisionedConcurrencyConfigOutput {
+	t.Helper()
+	out, err := l.PutProvisionedConcurrencyConfig(t.Context(), &lambda.PutProvisionedConcurrencyConfigInput{FunctionName: aws.String(fn), Qualifier: aws.String("live"), ProvisionedConcurrentExecutions: aws.Int32(n)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestLambdaProvisionedReadyAfterNReads(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	withAlias(t, l)
+	l.SetProvisionedReadyAfter(2)
+	if out := putProv(t, l, 3); out.Status != types.ProvisionedConcurrencyStatusEnumInProgress {
+		t.Fatalf("put status = %s", out.Status)
+	}
+	for i := range 2 {
+		g := provStatus(t, l, "live")
+		if g.Status != types.ProvisionedConcurrencyStatusEnumInProgress || aws.ToInt32(g.AllocatedProvisionedConcurrentExecutions) != 0 || aws.ToInt32(g.RequestedProvisionedConcurrentExecutions) != 3 {
+			t.Fatalf("read %d = %+v", i, g)
+		}
+	}
+	g := provStatus(t, l, "live")
+	if g.Status != types.ProvisionedConcurrencyStatusEnumReady || aws.ToInt32(g.AllocatedProvisionedConcurrentExecutions) != 3 || aws.ToInt32(g.AvailableProvisionedConcurrentExecutions) != 3 {
+		t.Fatalf("third read = %+v", g)
+	}
+}
+
+func TestLambdaProvisionedSetStatus(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	withAlias(t, l)
+	if err := l.SetProvisionedStatus(fn, "live", types.ProvisionedConcurrencyStatusEnumFailed, "no capacity"); !isType[*types.ProvisionedConcurrencyConfigNotFoundException](err) {
+		t.Fatalf("set on missing config err = %v", err)
+	}
+	putProv(t, l, 3)
+	if err := l.SetProvisionedStatus(fn, "live", types.ProvisionedConcurrencyStatusEnumFailed, "no capacity"); err != nil {
+		t.Fatal(err)
+	}
+	g := provStatus(t, l, "live")
+	if g.Status != types.ProvisionedConcurrencyStatusEnumFailed || aws.ToString(g.StatusReason) != "no capacity" || aws.ToInt32(g.AllocatedProvisionedConcurrentExecutions) != 0 {
+		t.Fatalf("failed status = %+v", g)
+	}
+	// A FAILED status is sticky: reading does not move it.
+	if g := provStatus(t, l, "live"); g.Status != types.ProvisionedConcurrencyStatusEnumFailed {
+		t.Fatalf("second read = %s", g.Status)
+	}
+	// A new Put starts over.
+	putProv(t, l, 4)
+	if g := provStatus(t, l, "live"); g.Status != types.ProvisionedConcurrencyStatusEnumReady || aws.ToInt32(g.AllocatedProvisionedConcurrentExecutions) != 4 {
+		t.Fatalf("after re-put = %+v", g)
+	}
+}
+
+func TestLambdaDeletingVersionClearsItsProvisionedConfig(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	publish(t, l)
+	if _, err := l.PutProvisionedConcurrencyConfig(t.Context(), &lambda.PutProvisionedConcurrencyConfigInput{FunctionName: aws.String(fn), Qualifier: aws.String("1"), ProvisionedConcurrentExecutions: aws.Int32(1)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.DeleteFunction(t.Context(), &lambda.DeleteFunctionInput{FunctionName: aws.String(fn), Qualifier: aws.String("1")}); err != nil {
+		t.Fatal(err)
+	}
+	// Version numbers are never reused: the next publish is 2, and nothing leaks into it.
+	if _, err := setMemory(t, l, 256, nil); err != nil {
+		t.Fatal(err)
+	}
+	publish(t, l)
+	_, err := l.GetProvisionedConcurrencyConfig(t.Context(), &lambda.GetProvisionedConcurrencyConfigInput{FunctionName: aws.String(fn), Qualifier: aws.String("1")})
+	if !isType[*types.ResourceNotFoundException](err) && !isType[*types.ProvisionedConcurrencyConfigNotFoundException](err) {
+		t.Fatalf("config of deleted version err = %v", err)
+	}
+	if n := l.ProvisionedConfigCount(fn); n != 0 {
+		t.Fatalf("%d provisioned configs left after deleting the version", n)
+	}
+}
+
+func TestLambdaAliasRoutingIntegrity(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	ctx := t.Context()
+	publish(t, l)
+	if _, err := setMemory(t, l, 256, nil); err != nil {
+		t.Fatal(err)
+	}
+	publish(t, l)
+	weights := func(m map[string]float64) *types.AliasRoutingConfiguration {
+		return &types.AliasRoutingConfiguration{AdditionalVersionWeights: m}
+	}
+	_, err := l.CreateAlias(ctx, &lambda.CreateAliasInput{FunctionName: aws.String(fn), Name: aws.String("a"), FunctionVersion: aws.String("1"), RoutingConfig: weights(map[string]float64{"1": 0.1})})
+	if !isType[*types.InvalidParameterValueException](err) {
+		t.Fatalf("weight on the primary version err = %v", err)
+	}
+	_, err = l.CreateAlias(ctx, &lambda.CreateAliasInput{FunctionName: aws.String(fn), Name: aws.String("a"), FunctionVersion: aws.String("$LATEST"), RoutingConfig: weights(map[string]float64{"2": 0.1})})
+	if !isType[*types.InvalidParameterValueException](err) {
+		t.Fatalf("routing on an alias to $LATEST err = %v", err)
+	}
+	if _, err := l.CreateAlias(ctx, &lambda.CreateAliasInput{FunctionName: aws.String(fn), Name: aws.String("live"), FunctionVersion: aws.String("1"), RoutingConfig: weights(map[string]float64{"2": 0.1})}); err != nil {
+		t.Fatal(err)
+	}
+	// Moving the primary onto the weighted version is rejected.
+	_, err = l.UpdateAlias(ctx, &lambda.UpdateAliasInput{FunctionName: aws.String(fn), Name: aws.String("live"), FunctionVersion: aws.String("2")})
+	if !isType[*types.InvalidParameterValueException](err) {
+		t.Fatalf("primary onto weighted version err = %v", err)
+	}
+	// Pointing the alias to $LATEST while it still routes is rejected; clearing both is fine.
+	_, err = l.UpdateAlias(ctx, &lambda.UpdateAliasInput{FunctionName: aws.String(fn), Name: aws.String("live"), FunctionVersion: aws.String("$LATEST")})
+	if !isType[*types.InvalidParameterValueException](err) {
+		t.Fatalf("$LATEST with routing err = %v", err)
+	}
+	_, err = l.UpdateAlias(ctx, &lambda.UpdateAliasInput{FunctionName: aws.String(fn), Name: aws.String("live"), RoutingConfig: weights(map[string]float64{"1": 0.5})})
+	if !isType[*types.InvalidParameterValueException](err) {
+		t.Fatalf("update weight on primary err = %v", err)
+	}
+	if _, err := l.UpdateAlias(ctx, &lambda.UpdateAliasInput{FunctionName: aws.String(fn), Name: aws.String("live"), FunctionVersion: aws.String("2"), RoutingConfig: weights(nil)}); err != nil {
+		t.Fatalf("moving the primary and clearing routing together: %v", err)
+	}
+}
+
+func TestLambdaDeleteFunctionRejectsLatestAndAliasQualifier(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	withAlias(t, l)
+	for _, q := range []string{"$LATEST", "live"} {
+		_, err := l.DeleteFunction(t.Context(), &lambda.DeleteFunctionInput{FunctionName: aws.String(fn), Qualifier: aws.String(q)})
+		if !isType[*types.InvalidParameterValueException](err) {
+			t.Fatalf("qualifier %s err = %v", q, err)
+		}
+	}
+	if _, err := l.GetFunction(t.Context(), &lambda.GetFunctionInput{FunctionName: aws.String(fn)}); err != nil {
+		t.Fatal("a rejected delete removed the function")
+	}
+}
+
+func TestLambdaInvokeDefaultAndHandler(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	withAlias(t, l)
+	out, err := l.Invoke(t.Context(), &lambda.InvokeInput{FunctionName: aws.String(fn), Qualifier: aws.String("live"), Payload: []byte(`{"healthcheck":true}`)})
+	if err != nil || out.StatusCode != 200 || string(out.Payload) != "null" || aws.ToString(out.ExecutedVersion) != "1" || out.FunctionError != nil {
+		t.Fatalf("default invoke = %+v, %v", out, err)
+	}
+	var gotVersion string
+	var gotPayload []byte
+	l.SetInvokeHandler(fn, "live", func(v string, p []byte) (fakes.InvokeResult, error) {
+		gotVersion, gotPayload = v, p
+		return fakes.InvokeResult{Payload: []byte(`{"ok":true}`)}, nil
+	})
+	out, err = l.Invoke(t.Context(), &lambda.InvokeInput{FunctionName: aws.String(fn), Qualifier: aws.String("live"), Payload: []byte("ping")})
+	if err != nil || string(out.Payload) != `{"ok":true}` || out.StatusCode != 200 || gotVersion != "1" || string(gotPayload) != "ping" {
+		t.Fatalf("handler invoke = %+v, %v (version %q payload %q)", out, err, gotVersion, gotPayload)
+	}
+	if l.CallCount("Invoke") != 2 {
+		t.Fatalf("Invoke count = %d", l.CallCount("Invoke"))
+	}
+	inv := l.Invocations(fn)
+	if len(inv) != 2 || inv[1].Qualifier != "live" || inv[1].Version != "1" || string(inv[1].Payload) != "ping" {
+		t.Fatalf("invocations = %+v", inv)
+	}
+}
+
+func TestLambdaInvokeFunctionErrorAndInvocationError(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	l.SetInvokeHandler(fn, "", func(string, []byte) (fakes.InvokeResult, error) {
+		return fakes.InvokeResult{FunctionError: "Unhandled", Payload: []byte(`{"errorMessage":"boom"}`)}, nil
+	})
+	out, err := l.Invoke(t.Context(), &lambda.InvokeInput{FunctionName: aws.String(fn)})
+	if err != nil || out.StatusCode != 200 || aws.ToString(out.FunctionError) != "Unhandled" || aws.ToString(out.ExecutedVersion) != "$LATEST" {
+		t.Fatalf("function error invoke = %+v, %v", out, err)
+	}
+	boom := errors.New("timeout")
+	l.SetInvokeHandler(fn, "", func(string, []byte) (fakes.InvokeResult, error) { return fakes.InvokeResult{}, boom })
+	if _, err := l.Invoke(t.Context(), &lambda.InvokeInput{FunctionName: aws.String(fn)}); !errors.Is(err, boom) {
+		t.Fatalf("invocation error = %v", err)
+	}
+	out, _ = func() (*lambda.InvokeOutput, error) {
+		l.SetInvokeHandler(fn, "", func(string, []byte) (fakes.InvokeResult, error) {
+			return fakes.InvokeResult{StatusCode: 202}, nil
+		})
+		return l.Invoke(t.Context(), &lambda.InvokeInput{FunctionName: aws.String(fn)})
+	}()
+	if out.StatusCode != 202 {
+		t.Fatalf("custom StatusCode = %d", out.StatusCode)
+	}
+}
+
+func TestLambdaInvokeHandlerLookupOrder(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	withAlias(t, l)
+	res := func(s string) fakes.InvokeHandler {
+		return func(string, []byte) (fakes.InvokeResult, error) { return fakes.InvokeResult{Payload: []byte(s)}, nil }
+	}
+	l.SetInvokeHandler(fn, "", res("default"))
+	l.SetInvokeHandler(fn, "1", res("version"))
+	call := func(q string) string {
+		in := &lambda.InvokeInput{FunctionName: aws.String(fn)}
+		if q != "" {
+			in.Qualifier = aws.String(q)
+		}
+		out, err := l.Invoke(t.Context(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out.Payload)
+	}
+	if got := call("live"); got != "version" {
+		t.Fatalf("alias resolved to v1: %q, want the version handler", got)
+	}
+	if got := call(""); got != "default" {
+		t.Fatalf("unqualified: %q", got)
+	}
+	l.SetInvokeHandler(fn, "live", res("alias"))
+	if got := call("live"); got != "alias" {
+		t.Fatalf("alias handler: %q", got)
+	}
+}
+
+func TestLambdaInvokeRoutesThroughAliasWeights(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	publish(t, l)
+	if _, err := setMemory(t, l, 256, nil); err != nil {
+		t.Fatal(err)
+	}
+	publish(t, l)
+	if _, err := l.CreateAlias(t.Context(), &lambda.CreateAliasInput{FunctionName: aws.String(fn), Name: aws.String("live"), FunctionVersion: aws.String("1"),
+		RoutingConfig: &types.AliasRoutingConfiguration{AdditionalVersionWeights: map[string]float64{"2": 0.25}}}); err != nil {
+		t.Fatal(err)
+	}
+	roll := 0.1
+	l.SetRoller(func() float64 { return roll })
+	exec := func() string {
+		out, err := l.Invoke(t.Context(), &lambda.InvokeInput{FunctionName: aws.String(fn), Qualifier: aws.String("live")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return aws.ToString(out.ExecutedVersion)
+	}
+	if got := exec(); got != "2" {
+		t.Fatalf("roll 0.1 -> %s", got)
+	}
+	roll = 0.9
+	if got := exec(); got != "1" {
+		t.Fatalf("roll 0.9 -> %s", got)
+	}
+}
+
+func TestLambdaInvokeTypesAndMissing(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	called := false
+	l.SetInvokeHandler(fn, "", func(string, []byte) (fakes.InvokeResult, error) { called = true; return fakes.InvokeResult{}, nil })
+	out, err := l.Invoke(t.Context(), &lambda.InvokeInput{FunctionName: aws.String(fn), InvocationType: types.InvocationTypeDryRun})
+	if err != nil || out.StatusCode != 204 || called {
+		t.Fatalf("dry run = %+v, %v, called %v", out, err, called)
+	}
+	out, err = l.Invoke(t.Context(), &lambda.InvokeInput{FunctionName: aws.String(fn), InvocationType: types.InvocationTypeEvent})
+	if err != nil || out.StatusCode != 202 {
+		t.Fatalf("event = %+v, %v", out, err)
+	}
+	if _, err := l.Invoke(t.Context(), &lambda.InvokeInput{FunctionName: aws.String("nope")}); !isType[*types.ResourceNotFoundException](err) {
+		t.Fatalf("missing function err = %v", err)
+	}
+	if _, err := l.Invoke(t.Context(), &lambda.InvokeInput{FunctionName: aws.String(fn), Qualifier: aws.String("7")}); !isType[*types.ResourceNotFoundException](err) {
+		t.Fatalf("missing version err = %v", err)
+	}
+}
+
+func TestLambdaInvokeRejectAndLoseResponse(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	runs := 0
+	l.SetInvokeHandler(fn, "", func(string, []byte) (fakes.InvokeResult, error) { runs++; return fakes.InvokeResult{}, nil })
+	boom := errors.New("throttled")
+	l.RejectNext("Invoke", boom)
+	if _, err := l.Invoke(t.Context(), &lambda.InvokeInput{FunctionName: aws.String(fn)}); !errors.Is(err, boom) || runs != 0 {
+		t.Fatalf("reject: err %v runs %d", err, runs)
+	}
+	l.LoseResponse("Invoke", 1)
+	out, err := l.Invoke(t.Context(), &lambda.InvokeInput{FunctionName: aws.String(fn)})
+	if !errors.Is(err, fakes.ErrResponseLost) || out != nil || runs != 1 {
+		t.Fatalf("lose: out %v err %v runs %d (the handler must have run)", out, err, runs)
+	}
+}
+
+func TestLambdaLostResponseOnAllFifteenWriters(t *testing.T) {
+	t.Parallel()
+	f := aws.String(fn)
+	arn := aws.String(fakes.FunctionARN(fn))
+	live := aws.String("live")
+	type tc struct {
+		name    string
+		setup   func(t *testing.T, l *fakes.Lambda)
+		call    func(l *fakes.Lambda) error
+		applied func(t *testing.T, l *fakes.Lambda) bool
+	}
+	ctx := t.Context
+	none := func(*testing.T, *fakes.Lambda) {}
+	cases := []tc{
+		{"CreateFunction", none,
+			func(l *fakes.Lambda) error {
+				_, err := l.CreateFunction(ctx(), &lambda.CreateFunctionInput{FunctionName: aws.String("other")})
+				return err
+			},
+			func(t *testing.T, l *fakes.Lambda) bool {
+				_, err := l.GetFunction(ctx(), &lambda.GetFunctionInput{FunctionName: aws.String("other")})
+				return err == nil
+			}},
+		{"DeleteFunction", none,
+			func(l *fakes.Lambda) error {
+				_, err := l.DeleteFunction(ctx(), &lambda.DeleteFunctionInput{FunctionName: f})
+				return err
+			},
+			func(t *testing.T, l *fakes.Lambda) bool {
+				_, err := l.GetFunction(ctx(), &lambda.GetFunctionInput{FunctionName: f})
+				return err != nil
+			}},
+		{"UpdateFunctionCode", none,
+			func(l *fakes.Lambda) error {
+				_, err := l.UpdateFunctionCode(ctx(), &lambda.UpdateFunctionCodeInput{FunctionName: f, ZipFile: []byte("z")})
+				return err
+			},
+			func(t *testing.T, l *fakes.Lambda) bool {
+				return aws.ToString(latest(t, l).CodeSha256) != aws.ToString(latest(t, newLambda(t)).CodeSha256)
+			}},
+		{"UpdateFunctionConfiguration", none,
+			func(l *fakes.Lambda) error {
+				_, err := l.UpdateFunctionConfiguration(ctx(), &lambda.UpdateFunctionConfigurationInput{FunctionName: f, MemorySize: aws.Int32(512)})
+				return err
+			},
+			func(t *testing.T, l *fakes.Lambda) bool { return aws.ToInt32(latest(t, l).MemorySize) == 512 }},
+		{"PublishVersion", none,
+			func(l *fakes.Lambda) error {
+				_, err := l.PublishVersion(ctx(), &lambda.PublishVersionInput{FunctionName: f})
+				return err
+			},
+			func(t *testing.T, l *fakes.Lambda) bool {
+				vs, _ := l.ListVersionsByFunction(ctx(), &lambda.ListVersionsByFunctionInput{FunctionName: f})
+				return len(vs.Versions) == 2
+			}},
+		{"CreateAlias", func(t *testing.T, l *fakes.Lambda) { publish(t, l) },
+			func(l *fakes.Lambda) error {
+				_, err := l.CreateAlias(ctx(), &lambda.CreateAliasInput{FunctionName: f, Name: live, FunctionVersion: aws.String("1")})
+				return err
+			},
+			func(t *testing.T, l *fakes.Lambda) bool {
+				_, err := l.GetAlias(ctx(), &lambda.GetAliasInput{FunctionName: f, Name: live})
+				return err == nil
+			}},
+		{"UpdateAlias", func(t *testing.T, l *fakes.Lambda) {
+			withAlias(t, l)
+			if _, err := setMemory(t, l, 256, nil); err != nil {
+				t.Fatal(err)
+			}
+			publish(t, l)
+		},
+			func(l *fakes.Lambda) error {
+				_, err := l.UpdateAlias(ctx(), &lambda.UpdateAliasInput{FunctionName: f, Name: live, FunctionVersion: aws.String("2")})
+				return err
+			},
+			func(t *testing.T, l *fakes.Lambda) bool {
+				a, _ := l.GetAlias(ctx(), &lambda.GetAliasInput{FunctionName: f, Name: live})
+				return aws.ToString(a.FunctionVersion) == "2"
+			}},
+		{"PutFunctionConcurrency", none,
+			func(l *fakes.Lambda) error {
+				_, err := l.PutFunctionConcurrency(ctx(), &lambda.PutFunctionConcurrencyInput{FunctionName: f, ReservedConcurrentExecutions: aws.Int32(1)})
+				return err
+			},
+			func(t *testing.T, l *fakes.Lambda) bool {
+				o, _ := l.GetFunctionConcurrency(ctx(), &lambda.GetFunctionConcurrencyInput{FunctionName: f})
+				return o.ReservedConcurrentExecutions != nil
+			}},
+		{"DeleteFunctionConcurrency", func(t *testing.T, l *fakes.Lambda) {
+			if _, err := l.PutFunctionConcurrency(ctx(), &lambda.PutFunctionConcurrencyInput{FunctionName: f, ReservedConcurrentExecutions: aws.Int32(1)}); err != nil {
+				t.Fatal(err)
+			}
+		},
+			func(l *fakes.Lambda) error {
+				_, err := l.DeleteFunctionConcurrency(ctx(), &lambda.DeleteFunctionConcurrencyInput{FunctionName: f})
+				return err
+			},
+			func(t *testing.T, l *fakes.Lambda) bool {
+				o, _ := l.GetFunctionConcurrency(ctx(), &lambda.GetFunctionConcurrencyInput{FunctionName: f})
+				return o.ReservedConcurrentExecutions == nil
+			}},
+		{"PutProvisionedConcurrencyConfig", func(t *testing.T, l *fakes.Lambda) { withAlias(t, l) },
+			func(l *fakes.Lambda) error {
+				_, err := l.PutProvisionedConcurrencyConfig(ctx(), &lambda.PutProvisionedConcurrencyConfigInput{FunctionName: f, Qualifier: live, ProvisionedConcurrentExecutions: aws.Int32(1)})
+				return err
+			},
+			func(t *testing.T, l *fakes.Lambda) bool { return l.ProvisionedConfigCount(fn) == 1 }},
+		{"DeleteProvisionedConcurrencyConfig", func(t *testing.T, l *fakes.Lambda) { withAlias(t, l); putProv(t, l, 1) },
+			func(l *fakes.Lambda) error {
+				_, err := l.DeleteProvisionedConcurrencyConfig(ctx(), &lambda.DeleteProvisionedConcurrencyConfigInput{FunctionName: f, Qualifier: live})
+				return err
+			},
+			func(t *testing.T, l *fakes.Lambda) bool { return l.ProvisionedConfigCount(fn) == 0 }},
+		{"PutFunctionEventInvokeConfig", none,
+			func(l *fakes.Lambda) error {
+				_, err := l.PutFunctionEventInvokeConfig(ctx(), &lambda.PutFunctionEventInvokeConfigInput{FunctionName: f, MaximumRetryAttempts: aws.Int32(0)})
+				return err
+			},
+			func(t *testing.T, l *fakes.Lambda) bool {
+				_, err := l.GetFunctionEventInvokeConfig(ctx(), &lambda.GetFunctionEventInvokeConfigInput{FunctionName: f})
+				return err == nil
+			}},
+		{"DeleteFunctionEventInvokeConfig", func(t *testing.T, l *fakes.Lambda) {
+			if _, err := l.PutFunctionEventInvokeConfig(ctx(), &lambda.PutFunctionEventInvokeConfigInput{FunctionName: f, MaximumRetryAttempts: aws.Int32(0)}); err != nil {
+				t.Fatal(err)
+			}
+		},
+			func(l *fakes.Lambda) error {
+				_, err := l.DeleteFunctionEventInvokeConfig(ctx(), &lambda.DeleteFunctionEventInvokeConfigInput{FunctionName: f})
+				return err
+			},
+			func(t *testing.T, l *fakes.Lambda) bool {
+				_, err := l.GetFunctionEventInvokeConfig(ctx(), &lambda.GetFunctionEventInvokeConfigInput{FunctionName: f})
+				return err != nil
+			}},
+		{"TagResource", none,
+			func(l *fakes.Lambda) error {
+				_, err := l.TagResource(ctx(), &lambda.TagResourceInput{Resource: arn, Tags: map[string]string{"k": "v"}})
+				return err
+			},
+			func(t *testing.T, l *fakes.Lambda) bool {
+				o, _ := l.ListTags(ctx(), &lambda.ListTagsInput{Resource: arn})
+				return o.Tags["k"] == "v"
+			}},
+		{"UntagResource", none,
+			func(l *fakes.Lambda) error {
+				_, err := l.UntagResource(ctx(), &lambda.UntagResourceInput{Resource: arn, TagKeys: []string{"service"}})
+				return err
+			},
+			func(t *testing.T, l *fakes.Lambda) bool {
+				o, _ := l.ListTags(ctx(), &lambda.ListTagsInput{Resource: arn})
+				_, has := o.Tags["service"]
+				return !has
+			}},
+	}
+	if len(cases) != 15 {
+		t.Fatalf("%d cases, want one per LambdaWriter method (15)", len(cases))
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			l := newLambda(t)
+			c.setup(t, l)
+			l.LoseResponse(c.name, 1)
+			if err := c.call(l); !errors.Is(err, fakes.ErrResponseLost) {
+				t.Fatalf("err = %v, want ErrResponseLost", err)
+			}
+			if !c.applied(t, l) {
+				t.Fatal("the change was not applied")
+			}
+		})
+	}
+}
