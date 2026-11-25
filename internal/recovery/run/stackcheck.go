@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
@@ -21,6 +22,10 @@ const runbookDoc = "docs/recovery/runbook-serverless-onboarding.md"
 // cfnStackTag is the tag CloudFormation adds to every Lambda function it
 // creates, whatever the stack is called.
 const cfnStackTag = "aws:cloudformation:stack-name"
+
+// cfnStackIDTag is the companion tag with the stack ARN
+// (arn:aws:cloudformation:<region>:<account>:stack/<name>/<uuid>).
+const cfnStackIDTag = "aws:cloudformation:stack-id"
 
 var (
 	// ErrStackExists is matched with errors.Is when the Serverless CloudFormation
@@ -177,7 +182,13 @@ func isStackNotFound(err error, name string) bool {
 // touching aliases or versions: CheckNoStack with the explicit stackName from the
 // service config (CheckNoServerlessStack only as a fallback when there is none),
 // and this one with the real function names of the service in that stage. It is
-// read only (GetFunction returns the tags; DescribeStacks).
+// read only. Required IAM permissions: lambda:GetFunction, lambda:ListTags and
+// cloudformation:DescribeStacks. Without lambda:ListTags the tags would be
+// invisible, so the check fails closed (ErrStackUnverified) instead of passing.
+//
+// Besides aws:cloudformation:stack-name it reads aws:cloudformation:stack-id (an
+// ARN): alone it is resolved as is; with both, the name in the ARN must match the
+// name tag or the check fails closed.
 func CheckFunctionsNotManagedByStack(ctx context.Context, lam awsapi.LambdaReader, cfn awsapi.CloudFormation, functionNames []string) error {
 	if len(functionNames) == 0 {
 		return fmt.Errorf("%w: no function names to check", ErrStackUnverified)
@@ -204,12 +215,29 @@ func CheckFunctionsNotManagedByStack(ctx context.Context, lam awsapi.LambdaReade
 		if out == nil {
 			return fmt.Errorf("%w: get function %q returned nothing", ErrStackUnverified, fn)
 		}
-		stackName, tagged := out.Tags[cfnStackTag]
-		if !tagged {
-			continue
+		if out.Configuration == nil || aws.ToString(out.Configuration.FunctionArn) == "" {
+			return fmt.Errorf("%w: get function %q returned no ARN", ErrStackUnverified, fn)
 		}
-		if strings.TrimSpace(stackName) == "" {
-			return fmt.Errorf("%w: function %q has an empty %s tag", ErrStackUnverified, fn, cfnStackTag)
+		// Tags are read with ListTags on purpose: GetFunction only returns them
+		// when the role has lambda:ListTags, and a hidden tag would read as "no tag".
+		arn := aws.ToString(out.Configuration.FunctionArn)
+		tagsOut, err := lam.ListTags(ctx, &lambda.ListTagsInput{Resource: &arn})
+		if err != nil {
+			var nf *lambdatypes.ResourceNotFoundException
+			if errors.As(err, &nf) {
+				continue
+			}
+			return fmt.Errorf("%w: list tags of %q (needs lambda:ListTags): %w", ErrStackUnverified, fn, err)
+		}
+		if tagsOut == nil {
+			return fmt.Errorf("%w: list tags of %q returned nothing", ErrStackUnverified, fn)
+		}
+		stackName, err := stackFromTags(fn, tagsOut.Tags)
+		if err != nil {
+			return err
+		}
+		if stackName == "" {
+			continue
 		}
 		res, seen := resolved[stackName]
 		if !seen {
@@ -223,7 +251,46 @@ func CheckFunctionsNotManagedByStack(ctx context.Context, lam awsapi.LambdaReade
 		if errors.As(res, &se) {
 			return &StackExistsError{Name: se.Name, Status: se.Status, Function: fn}
 		}
-		return fmt.Errorf("function %q carries %s=%q: %w", fn, cfnStackTag, stackName, res)
+		return fmt.Errorf("function %q points to stack %q: %w", fn, stackName, res)
 	}
 	return nil
+}
+
+// stackFromTags returns the stack identifier a function's tags point to, or ""
+// when it has no CloudFormation tag. The name tag wins; the id tag alone is used
+// as is (CheckNoStack accepts an id). With both, the name inside the stack ARN
+// must agree with the name tag. Empty or contradicting tags are ErrStackUnverified.
+func stackFromTags(fn string, tags map[string]string) (string, error) {
+	name, hasName := tags[cfnStackTag]
+	id, hasID := tags[cfnStackIDTag]
+	if hasName && strings.TrimSpace(name) == "" {
+		return "", fmt.Errorf("%w: function %q has an empty %s tag", ErrStackUnverified, fn, cfnStackTag)
+	}
+	if hasID && strings.TrimSpace(id) == "" {
+		return "", fmt.Errorf("%w: function %q has an empty %s tag", ErrStackUnverified, fn, cfnStackIDTag)
+	}
+	switch {
+	case hasName && hasID:
+		got, ok := stackNameFromARN(id)
+		if !ok || got != name {
+			return "", fmt.Errorf("%w: function %q has contradicting tags %s=%q and %s=%q",
+				ErrStackUnverified, fn, cfnStackTag, name, cfnStackIDTag, id)
+		}
+		return name, nil
+	case hasName:
+		return name, nil
+	case hasID:
+		return id, nil
+	}
+	return "", nil
+}
+
+// stackNameFromARN extracts <name> from arn:...:stack/<name>/<uuid>.
+func stackNameFromARN(arn string) (string, bool) {
+	_, rest, ok := strings.Cut(arn, ":stack/")
+	if !ok {
+		return "", false
+	}
+	name, _, ok := strings.Cut(rest, "/")
+	return name, ok && name != ""
 }

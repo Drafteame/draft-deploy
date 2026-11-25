@@ -36,9 +36,20 @@ func newLambda(t *testing.T, fns map[string]map[string]string) *fakes.Lambda {
 // with RejectNext, this wrapper also counts calls.
 type errLambda struct {
 	awsapi.LambdaReader
-	err   error
-	calls atomic.Int32
+	err     error // GetFunction
+	tagsErr error // ListTags
+	calls   atomic.Int32
 }
+
+func (e *errLambda) ListTags(ctx context.Context, in *lambda.ListTagsInput, opts ...func(*lambda.Options)) (*lambda.ListTagsOutput, error) {
+	if e.tagsErr != nil {
+		return nil, e.tagsErr
+	}
+	return e.LambdaReader.ListTags(ctx, in, opts...)
+}
+
+// getOnlyLambda makes GetFunction report tags but ListTags report none, to prove
+// that the tags are read with ListTags and not from GetFunction.
 
 func (e *errLambda) GetFunction(ctx context.Context, in *lambda.GetFunctionInput, opts ...func(*lambda.Options)) (*lambda.GetFunctionOutput, error) {
 	e.calls.Add(1)
@@ -251,5 +262,100 @@ func TestFunctionsEmptyTagFailsClosed(t *testing.T) {
 		if cfn.calls.Load() != 0 {
 			t.Fatalf("tag %q: CloudFormation was called", v)
 		}
+	}
+}
+
+func TestFunctionsListTagsAccessDeniedFailsClosed(t *testing.T) {
+	t.Parallel()
+	// Without lambda:ListTags the tags are invisible: that must not read as "no tag".
+	for name, cause := range map[string]error{
+		"access denied": apiErr("AccessDeniedException", "not authorized to perform: lambda:ListTags"),
+		"wrapped": &smithy.OperationError{ServiceID: "Lambda", OperationName: "ListTags",
+			Err: apiErr("AccessDeniedException", "nope")},
+		"throttling": &types.TooManyRequestsException{Message: aws.String("slow")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			l := &errLambda{LambdaReader: newLambda(t, map[string]map[string]string{"a": {cfnTag: "svc-dev"}}), tagsErr: cause}
+			err := run.CheckFunctionsNotManagedByStack(t.Context(), l, fakes.NewCloudFormation(), []string{"a"})
+			if err == nil || errors.Is(err, run.ErrStackExists) || !errors.Is(err, run.ErrStackUnverified) || !errors.Is(err, cause) {
+				t.Fatalf("err = %v", err)
+			}
+		})
+	}
+}
+
+func TestFunctionsReallyEmptyTagsPass(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t, map[string]map[string]string{"a": {}, "b": nil})
+	if err := run.CheckFunctionsNotManagedByStack(t.Context(), l, fakes.NewCloudFormation(), []string{"a", "b"}); err != nil {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+const (
+	stackARN   = "arn:aws:cloudformation:us-east-2:123456789012:stack/svc-dev/8a1b2c3d-0000-1111-2222-333344445555"
+	stackIDTag = "aws:cloudformation:stack-id"
+	otherARN   = "arn:aws:cloudformation:us-east-2:123456789012:stack/other-dev/8a1b2c3d-0000-1111-2222-333344445555"
+)
+
+// liveByID answers DescribeStacks for the stack ARN like AWS does.
+func liveByID(status cfntypes.StackStatus) *failingCFN {
+	return &failingCFN{inner: fakes.NewCloudFormation(), out: &cloudformation.DescribeStacksOutput{Stacks: []cfntypes.Stack{
+		{StackName: aws.String("svc-dev"), StackId: aws.String(stackARN), StackStatus: status},
+	}}}
+}
+
+func TestFunctionsStackIDOnlyIsResolved(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t, map[string]map[string]string{"a": {stackIDTag: stackARN}})
+	err := run.CheckFunctionsNotManagedByStack(t.Context(), l, liveByID(cfntypes.StackStatusUpdateComplete), []string{"a"})
+	var se *run.StackExistsError
+	if !errors.As(err, &se) || se.Function != "a" || !errors.Is(err, run.ErrStackExists) {
+		t.Fatalf("err = %v", err)
+	}
+	// Orphan: the stack by id is gone.
+	if err := run.CheckFunctionsNotManagedByStack(t.Context(), l, fakes.NewCloudFormation(), []string{"a"}); err != nil {
+		t.Fatalf("orphan stack-id must pass: %v", err)
+	}
+	if err := run.CheckFunctionsNotManagedByStack(t.Context(), l, liveByID(cfntypes.StackStatusDeleteComplete), []string{"a"}); err != nil {
+		t.Fatalf("DELETE_COMPLETE by id must pass: %v", err)
+	}
+}
+
+func TestFunctionsBothTagsConsistent(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t, map[string]map[string]string{"a": {cfnTag: "svc-dev", stackIDTag: stackARN}})
+	cfn := fakes.NewCloudFormation()
+	cfn.AddStack("svc-dev", cfntypes.StackStatusCreateComplete)
+	err := run.CheckFunctionsNotManagedByStack(t.Context(), l, cfn, []string{"a"})
+	var se *run.StackExistsError
+	if !errors.As(err, &se) || se.Name != "svc-dev" {
+		t.Fatalf("name wins over id: %v", err)
+	}
+	if err := run.CheckFunctionsNotManagedByStack(t.Context(), l, fakes.NewCloudFormation(), []string{"a"}); err != nil {
+		t.Fatalf("orphan with both tags must pass: %v", err)
+	}
+}
+
+func TestFunctionsContradictingTagsFailClosed(t *testing.T) {
+	t.Parallel()
+	for name, tags := range map[string]map[string]string{
+		"different stack":   {cfnTag: "svc-dev", stackIDTag: otherARN},
+		"malformed id":      {cfnTag: "svc-dev", stackIDTag: "not-an-arn"},
+		"empty id":          {cfnTag: "svc-dev", stackIDTag: ""},
+		"empty id only":     {stackIDTag: "  "},
+		"empty name, id ok": {cfnTag: "", stackIDTag: stackARN},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			l := newLambda(t, map[string]map[string]string{"a": tags})
+			cfn := fakes.NewCloudFormation()
+			cfn.AddStack("svc-dev", cfntypes.StackStatusCreateComplete)
+			err := run.CheckFunctionsNotManagedByStack(t.Context(), l, cfn, []string{"a"})
+			if err == nil || errors.Is(err, run.ErrStackExists) || !errors.Is(err, run.ErrStackUnverified) {
+				t.Fatalf("err = %v", err)
+			}
+		})
 	}
 }
