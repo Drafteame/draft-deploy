@@ -130,7 +130,12 @@ func WithExpectedPackage(ref string) ResolveOption {
 //     two simultaneous re-runs would both "win" by equality.
 //   - WithExpectedPackage is the defence against the same id with another
 //     package (see RequestHash).
-func (s *Store) ResolveRequest(ctx context.Context, pk, hash string, opts ...ResolveOption) (RequestResolution, error) {
+func (s *Store) ResolveRequest(ctx context.Context, pk, hash string, opts ...ResolveOption) (res RequestResolution, err error) {
+	defer func() {
+		if err == nil {
+			traceRequest(ctx, hash, res.OperationID, res.Class == RequestResume)
+		}
+	}()
 	var cfg resolveConfig
 	for _, o := range opts {
 		o(&cfg)
@@ -145,7 +150,7 @@ func (s *Store) ResolveRequest(ctx context.Context, pk, hash string, opts ...Res
 	if err != nil {
 		return RequestResolution{}, err
 	}
-	res := RequestResolution{Hash: hash, OperationID: req.OperationID}
+	res = RequestResolution{Hash: hash, OperationID: req.OperationID}
 
 	op, err := s.GetOp(ctx, pk, req.OperationID)
 	if errors.Is(err, ErrNotFound) {

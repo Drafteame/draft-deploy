@@ -74,6 +74,11 @@ func CreateRequestWrite(pk, hash, opID string) Write {
 // callers that register before creating the OP, which can leave an orphan
 // (RequestOrphan).
 func (s *Store) RegisterRequest(ctx context.Context, pk, hash, opID string) (created bool, existing model.Request, err error) {
+	defer func() {
+		if err == nil {
+			traceRequest(ctx, hash, existing.OperationID, false)
+		}
+	}()
 	err = s.Do(ctx, CreateRequestWrite(pk, hash, opID))
 	if err == nil {
 		return true, model.Request{Key: model.Key{PK: pk, SK: model.RequestSK(hash)}, OperationID: opID}, nil
