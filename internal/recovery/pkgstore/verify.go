@@ -19,6 +19,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
 // Limits on what Verify accepts from the (untrusted) bucket.
@@ -104,10 +105,18 @@ type VerifiedPackage struct {
 // larger than the cap give ErrZipTooLarge (by ContentLength without reading,
 // or after reading cap+1 bytes).
 //
+// Telemetry: Verify opens recovery.package.fetch under ctx. It carries
+// package.hash (once the hash is known to be well formed),
+// package.bytes (total size of the verified ZIPs) and package.files (their
+// count; on failure, those verified before it), plus the package.verified
+// event on success. A failure sets error.class.
+//
 // Note: without s3:ListBucket on the role, S3 answers AccessDenied instead of
 // NoSuchKey for absent keys, so an incomplete package shows up as an untyped
 // S3 error rather than ErrPackageIncomplete. That is still fail-closed.
-func (s *Store) Verify(ctx context.Context, service, stage, account, region, hash string, opts ...VerifyOption) (*VerifiedPackage, error) {
+func (s *Store) Verify(ctx context.Context, service, stage, account, region, hash string, opts ...VerifyOption) (pkg *VerifiedPackage, err error) {
+	ctx, end := telemetry.Start(ctx, telemetry.SpanPackageFetch)
+	defer telemetry.EndWith(end, &err)()
 	cfg := verifyConfig{maxZip: DefaultMaxZipBytes}
 	for _, o := range opts {
 		o(&cfg)
@@ -124,6 +133,10 @@ func (s *Store) Verify(ctx context.Context, service, stage, account, region, has
 	if !hashRe.MatchString(hash) {
 		return nil, fmt.Errorf("invalid package hash %q", hash)
 	}
+	// info is written when Verify returns, on success and on failure: Bytes
+	// and Files then count the ZIPs verified so far.
+	info := telemetry.PackageInfo{Hash: hash}
+	defer func() { telemetry.Annotate(ctx, info) }()
 	mkey := ManifestKey(service, stage, hash)
 	m, mver, err := s.readManifest(ctx, mkey)
 	if err != nil {
@@ -147,7 +160,10 @@ func (s *Store) Verify(ctx context.Context, service, stage, account, region, has
 			return nil, fmt.Errorf("function %q (%s): %w: got %s want %s", fk, fn.ZipKey, ErrZipTampered, z.SHA256, fn.ZipSHA256)
 		}
 		out.Zips[fk] = z
+		info.Bytes += z.Size
+		info.Files++
 	}
+	telemetry.Event(ctx, telemetry.EventPackageVerified, info)
 	return out, nil
 }
 

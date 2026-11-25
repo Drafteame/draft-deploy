@@ -11,6 +11,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
+
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
 // DefaultKeep is the number of most recent versions that are never deleted.
@@ -206,12 +208,66 @@ func (r Result) Summary() string {
 // error: failures are recorded in the results and the remaining versions and
 // functions are still attempted. A cancelled context stops further deletes,
 // which are reported as failures.
+//
+// Telemetry: Prune opens one recovery.prune span under ctx with prune.deleted
+// (versions deleted), prune.kept.baseline and prune.kept.open_op (versions kept
+// because of a baseline or an open deploy; a version kept for both counts in
+// each). Prune still returns no error, but when any function failed the span
+// ends with the first failure (in function order), so error.class says why and
+// Datadog shows the run in its Errors tab. Function names do not go to the span.
 func Prune(ctx context.Context, l Lister, d Deleter, fns []Function) []Result {
+	var spanErr error
+	ctx, end := telemetry.Start(ctx, telemetry.SpanPrune)
+	defer func() { end(spanErr) }()
 	results := make([]Result, 0, len(fns))
 	for _, fn := range fns {
 		results = append(results, pruneOne(ctx, l, d, fn))
 	}
+	telemetry.Annotate(ctx, traceInfo(results))
+	spanErr = firstFailure(results)
 	return results
+}
+
+// traceInfo sums the results of every function into PruneInfo.
+func traceInfo(results []Result) telemetry.PruneInfo {
+	var info telemetry.PruneInfo
+	for _, r := range results {
+		info.Deleted += int64(len(r.Deleted))
+		for _, reasons := range r.Protected {
+			if slices.Contains(reasons, ReasonBaseline) {
+				info.KeptBaseline++
+			}
+			if slices.Contains(reasons, ReasonOpenDeploy) {
+				info.KeptOpenOp++
+			}
+		}
+	}
+	return info
+}
+
+// firstFailure returns the first error of the results, nil when none failed.
+func firstFailure(results []Result) error {
+	for _, r := range results {
+		switch {
+		case r.ListErr != nil:
+			return r.ListErr
+		case r.InputErr != nil:
+			return r.InputErr
+		case len(r.Failed) > 0:
+			return r.Failed[0].Err
+		}
+	}
+	return nil
+}
+
+// The typed errors of this package teach telemetry their error.class.
+func init() {
+	telemetry.RegisterClassifier(func(err error) (string, bool) {
+		if errors.Is(err, ErrInputsNotObserved) || errors.Is(err, ErrInvalidInput) {
+			return telemetry.ClassValidation, true
+		}
+		return "", false
+	})
 }
 
 func pruneOne(ctx context.Context, l Lister, d Deleter, fn Function) Result {

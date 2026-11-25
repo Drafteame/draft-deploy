@@ -16,6 +16,7 @@ import (
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
 // maxParallel bounds how many functions are read at once.
@@ -70,7 +71,14 @@ type Target struct {
 // Observe reads every target from AWS and returns a Snapshot keyed by
 // Target.Key. aliasName is the production alias (live). See the package doc for
 // the failure model and consistency caveats.
-func Observe(ctx context.Context, r awsapi.LambdaReader, aliasName string, targets []Target) (model.Snapshot, error) {
+//
+// Telemetry: Observe opens recovery.observe (observe.functions.count) under ctx
+// and one recovery.observe.function per target under it (function.name and, for
+// a function that exists, lambda.code_sha256, lambda.memory_mb and
+// lambda.timeout_s as read from AWS).
+func Observe(ctx context.Context, r awsapi.LambdaReader, aliasName string, targets []Target) (_ model.Snapshot, err error) {
+	ctx, end := telemetry.Start(ctx, telemetry.SpanObserve, telemetry.ObservedFunctions(int64(len(targets))))
+	defer telemetry.EndWith(end, &err)()
 	if err := validate(aliasName, targets); err != nil {
 		return model.Snapshot{}, err
 	}
@@ -111,7 +119,7 @@ dispatch:
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			fs, err := observeFunction(ctx, r, aliasName, targets[i].Name)
+			fs, err := observeTraced(ctx, r, aliasName, targets[i].Name)
 			if err != nil {
 				fail(err)
 				return
@@ -171,6 +179,27 @@ func call[T any](ctx context.Context, name, op string, f func() (*T, error)) (*T
 		return out, &Error{Function: name, Op: op, Err: err}
 	}
 	return out, nil
+}
+
+// observeTraced runs observeFunction inside a recovery.observe.function span.
+func observeTraced(ctx context.Context, r awsapi.LambdaReader, aliasName, name string) (fs model.FunctionSnapshot, err error) {
+	ctx, end := telemetry.Start(ctx, telemetry.SpanObserveFunction, telemetry.FunctionName(name))
+	defer telemetry.EndWith(end, &err)()
+	fs, err = observeFunction(ctx, r, aliasName, name)
+	if err == nil && fs.Exists {
+		var attrs []telemetry.Attributer
+		if fs.CodeSHA256 != "" {
+			attrs = append(attrs, telemetry.LambdaCodeSHA256(fs.CodeSHA256))
+		}
+		if fs.Published.MemoryMB > 0 {
+			attrs = append(attrs, telemetry.LambdaMemoryMB(int64(fs.Published.MemoryMB)))
+		}
+		if fs.Published.TimeoutSec > 0 {
+			attrs = append(attrs, telemetry.LambdaTimeoutS(int64(fs.Published.TimeoutSec)))
+		}
+		telemetry.Annotate(ctx, attrs...)
+	}
+	return fs, err
 }
 
 func observeFunction(ctx context.Context, r awsapi.LambdaReader, aliasName, name string) (model.FunctionSnapshot, error) {

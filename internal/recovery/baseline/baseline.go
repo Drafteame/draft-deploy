@@ -18,6 +18,7 @@ import (
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
 // FormatVersion is the baseline document format this build understands.
@@ -119,7 +120,9 @@ func NewS3(client awsapi.S3, bucket string) *S3Baseline {
 
 // Put implements Baseline. The equality criterion on a retry is the SHA-256 of
 // the content, not the ETag (which is not an MD5 with SSE-KMS).
-func (s *S3Baseline) Put(ctx context.Context, service, stage string, generation int64, snap model.Snapshot) (Ref, error) {
+func (s *S3Baseline) Put(ctx context.Context, service, stage string, generation int64, snap model.Snapshot) (ref Ref, err error) {
+	ctx, end := telemetry.Start(ctx, telemetry.SpanBaselinePut)
+	defer telemetry.EndWith(end, &err)()
 	if err := validate(service, stage, generation); err != nil {
 		return Ref{}, err
 	}
@@ -129,6 +132,7 @@ func (s *S3Baseline) Put(ctx context.Context, service, stage string, generation 
 	if err != nil {
 		return Ref{}, err
 	}
+	telemetry.Annotate(ctx, telemetry.BaselineInfo{SHA256: sum, Bytes: int64(len(body))})
 	out, err := s.client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket:            aws.String(s.bucket),
 		Key:               aws.String(key),
@@ -158,7 +162,9 @@ func (s *S3Baseline) Put(ctx context.Context, service, stage string, generation 
 }
 
 // Get implements Baseline.
-func (s *S3Baseline) Get(ctx context.Context, service, stage string, generation int64, wantSHA256 string) (Doc, error) {
+func (s *S3Baseline) Get(ctx context.Context, service, stage string, generation int64, wantSHA256 string) (doc Doc, err error) {
+	ctx, end := telemetry.Start(ctx, telemetry.SpanBaselineGet)
+	defer telemetry.EndWith(end, &err)()
 	if err := validate(service, stage, generation); err != nil {
 		return Doc{}, err
 	}
@@ -168,6 +174,7 @@ func (s *S3Baseline) Get(ctx context.Context, service, stage string, generation 
 	if err != nil {
 		return Doc{}, err
 	}
+	telemetry.Annotate(ctx, telemetry.BaselineInfo{SHA256: sha256Hex(b), Bytes: int64(len(b))})
 	if wantSHA256 != "" && sha256Hex(b) != wantSHA256 {
 		return Doc{}, fmt.Errorf("%w: hash mismatch: %s", ErrIntegrity, uri)
 	}
