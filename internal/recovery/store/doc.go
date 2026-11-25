@@ -86,6 +86,17 @@
 // never retry and never sleep (the SDK retries before the error reaches here; the
 // policy above that is the step engine's, X1).
 //
+// # Telemetry
+//
+// The store emits no span. DoInfo and TransactInfo return a WriteInfo{OwnReplay,
+// Items} so the span owner (X1, S2, S5, G1) annotates its span with
+// telemetry.DBInfo; Do and Transact delegate to them. When rule 4 recognises an
+// own write the store records the catalog event own_write_recognized on the span
+// in ctx. The sentinels are registered with telemetry (conditional_failed,
+// not_found, validation); a write that may have been applied (timeout, 5xx) wraps
+// ErrResultUnknown, class lost_response; a transaction canceled for a retryable
+// reason keeps that reason's class (conflict, throttle, validation).
+//
 // # Rows
 //
 // Rows are the model types, encoded with attributevalue and their dynamodbav
