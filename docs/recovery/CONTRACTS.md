@@ -546,10 +546,10 @@ and S1 emits the `own_write_recognized` event itself. S1 also registers its sent
 - `status --json` and `status --blocked --json` stay at `schemaVersion` 1. Added, optional and additive: `operation.traceId` (status) and
   `blocked[].traceId` (`--blocked`), the trace id of the FIRST run of the operation, taken from `Op.TraceParent`; omitted when the
   operation was recorded without tracing. `status --blocked --json` also gained `unreadable` (always an array of `{pk, error}`);
-  the exit code is != 0 when it is not empty. Readers must ignore unknown fields. The text output prints `Trace:` when known.
+  the exit code is != 0 when it is not empty. WARNING for consumers of `status --blocked` (C4, the daily reminder of api): this is a BEHAVIOR change, not only an additive field. Before, an unreadable row aborted the whole command (exit != 0, no output); now the command prints every readable blocked service AND exits != 0 when some row is unreadable. A consumer that treats exit != 0 as "no data" must read stdout anyway and look at `unreadable`. Readers must ignore unknown fields. The text output prints `Trace:` when known.
 - `cancel` opens `recovery.run` (`deploy.command=cancel`, linked to `Op.TraceParent`) and `recovery.cancel` inside it, with the
   common attributes, `lease.outcome` (`acquired` or `busy`, `lease.holder.run_id`), `db.transaction.items` and
   `db.condition_failed`. It does not record the actor or the reason: the closed catalog has no attribute for them and free text
   could hold personal data. On success `deploy.outcome` is left unset (the catalog has no `canceled` outcome); busy and failed are
   written. Sentinels are registered as classes: `ErrCancelInput` validation, `ErrNothingToCancel` not_found, `ErrCancelConflict`
-  conditional_failed, `ErrCancelBusy` and `ErrCannotCancel` conflict.
+  conditional_failed, `ErrCancelBusy` and `ErrCannotCancel` conflict. The busy error message names the holder (opaque lease owner and run id, not secrets) and is therefore also the `error.message` of the span; the reason is never recorded.

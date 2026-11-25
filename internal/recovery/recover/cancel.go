@@ -79,7 +79,11 @@ func (e *CannotCancelError) Error() string {
 // Is makes errors.Is(err, ErrCannotCancel) true.
 func (e *CannotCancelError) Is(target error) bool { return target == ErrCannotCancel }
 
-// CancelBusyError is ErrCancelBusy with who holds the service.
+// CancelBusyError is ErrCancelBusy with who holds the service. Its message
+// names the owner and the run id of the holder: both are opaque ids (a lease
+// owner string and "<github run>/<attempt>"), never secrets, and the operator
+// needs them to know whom to wait for. As error.message they also reach the
+// recovery.cancel span (a test pins this).
 type CancelBusyError struct {
 	Service, Stage string
 	OperationID    string
@@ -191,6 +195,9 @@ func (c *Canceller) Cancel(ctx context.Context, req CancelRequest) (res CancelRe
 // previousTraceParent reads Op.TraceParent of the open operation, best effort:
 // any failure gives "" (no link) and the real reads below report their errors.
 func (c *Canceller) previousTraceParent(ctx context.Context, req CancelRequest) string {
+	if cancelValidate(req) != nil {
+		return "" // an invalid request touches nothing, not even a read
+	}
 	pk := model.PartitionKey(req.Account, req.Region, req.Service, req.Stage)
 	st, err := c.store.GetState(ctx, pk)
 	if err != nil || st.ActiveOperationID == "" {
@@ -216,12 +223,20 @@ func cancelFinishRun(ctx context.Context, err error) {
 	}
 }
 
-func (c *Canceller) cancel(ctx context.Context, req CancelRequest) (CancelResult, error) {
+// cancelValidate checks the request without reading anything.
+func cancelValidate(req CancelRequest) error {
 	if strings.TrimSpace(req.Reason) == "" {
-		return CancelResult{}, fmt.Errorf("%w: --reason is required", ErrCancelInput)
+		return fmt.Errorf("%w: --reason is required", ErrCancelInput)
 	}
 	if req.Service == "" || req.Stage == "" || req.Owner == "" {
-		return CancelResult{}, fmt.Errorf("%w: service, stage and owner are required", ErrCancelInput)
+		return fmt.Errorf("%w: service, stage and owner are required", ErrCancelInput)
+	}
+	return nil
+}
+
+func (c *Canceller) cancel(ctx context.Context, req CancelRequest) (CancelResult, error) {
+	if err := cancelValidate(req); err != nil {
+		return CancelResult{}, err
 	}
 	pk := model.PartitionKey(req.Account, req.Region, req.Service, req.Stage)
 	pre, err := c.store.GetState(ctx, pk)
@@ -238,6 +253,7 @@ func (c *Canceller) cancel(ctx context.Context, req CancelRequest) (CancelResult
 	fence, err := c.lease.Acquire(ctx, pk, req.Owner, req.RunID)
 	if err != nil {
 		if errors.Is(err, store.ErrConditionFailed) || errors.Is(err, store.ErrTransactionCanceled) {
+			telemetry.UpdateRun(ctx, telemetry.RunInfo{OpID: pre.ActiveOperationID})
 			busy := c.busy(ctx, pk, req, pre)
 			var b *CancelBusyError
 			if errors.As(busy, &b) {
