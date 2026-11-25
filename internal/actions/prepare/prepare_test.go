@@ -4,9 +4,10 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	ddbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
@@ -352,17 +353,16 @@ func TestPrepareEmitsTagsAsDesiredSet(t *testing.T) {
 }
 
 type fakeDDB struct {
-	awsapi.DynamoDB
 	gen   int64
 	found bool
 	err   error
 	calls int
-	key   map[string]ddbtypes.AttributeValue
+	in    *dynamodb.GetItemInput
 }
 
 func (f *fakeDDB) GetItem(_ context.Context, in *dynamodb.GetItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
 	f.calls++
-	f.key = in.Key
+	f.in = in
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -373,7 +373,7 @@ func (f *fakeDDB) GetItem(_ context.Context, in *dynamodb.GetItemInput, _ ...fun
 	return &dynamodb.GetItemOutput{Item: item}, err
 }
 
-func runGen(t *testing.T, table string, ddb awsapi.DynamoDB) (*prepare.Result, error) {
+func runGen(t *testing.T, table string, ddb prepare.StateReader) (*prepare.Result, error) {
 	t.Helper()
 	build, _ := builder(map[string]string{"bootstrap": "x"})
 	d := deps(s3fake.New(), build)
@@ -394,9 +394,15 @@ func TestPrepareStoresBaseGenerationWithTable(t *testing.T) {
 	if ddb.calls != 1 {
 		t.Fatalf("GetItem calls = %d", ddb.calls)
 	}
-	pk := ddb.key["PK"].(*ddbtypes.AttributeValueMemberS).Value
-	if pk != model.PartitionKey("1", "r", "svc", "dev") || ddb.key["SK"].(*ddbtypes.AttributeValueMemberS).Value != model.SKState {
-		t.Fatalf("key = %v", ddb.key)
+	in := ddb.in
+	if aws.ToString(in.TableName) != "tbl" || !aws.ToBool(in.ConsistentRead) {
+		t.Fatalf("table=%q consistent=%v", aws.ToString(in.TableName), aws.ToBool(in.ConsistentRead))
+	}
+	pk, _ := in.Key["PK"].(*ddbtypes.AttributeValueMemberS)
+	sk, _ := in.Key["SK"].(*ddbtypes.AttributeValueMemberS)
+	if len(in.Key) != 2 || pk == nil || sk == nil ||
+		pk.Value != model.PartitionKey("1", "r", "svc", "dev") || sk.Value != model.SKState {
+		t.Fatalf("key = %v", in.Key)
 	}
 }
 
@@ -449,5 +455,56 @@ func TestPrepareTableWithoutClientIsAnError(t *testing.T) {
 	t.Parallel()
 	if _, err := runGen(t, "tbl", nil); err == nil {
 		t.Fatal("expected error")
+	}
+}
+
+func TestManifestBaseGenerationJSONRoundTrip(t *testing.T) {
+	t.Parallel()
+	nilGen, _ := json.MarshalIndent(model.Manifest{Version: 1}, "", "  ")
+	if strings.Contains(string(nilGen), "baseGeneration") {
+		t.Fatalf("nil must be omitted: %s", nilGen)
+	}
+	var back model.Manifest
+	if err := json.Unmarshal(nilGen, &back); err != nil || back.BaseGeneration != nil {
+		t.Fatalf("err=%v gen=%v", err, back.BaseGeneration)
+	}
+	zero := int64(0)
+	withZero, _ := json.MarshalIndent(model.Manifest{Version: 1, BaseGeneration: &zero}, "", "  ")
+	if !strings.Contains(string(withZero), `"baseGeneration": 0`) {
+		t.Fatalf("0 must serialize: %s", withZero)
+	}
+	back = model.Manifest{}
+	if err := json.Unmarshal(withZero, &back); err != nil || back.BaseGeneration == nil || *back.BaseGeneration != 0 {
+		t.Fatalf("err=%v gen=%v", err, back.BaseGeneration)
+	}
+}
+
+func TestRepeatedPrepareKeepsFirstBaseGeneration(t *testing.T) {
+	t.Parallel()
+	s3c := s3fake.New()
+	build, _ := builder(map[string]string{"bootstrap": "x"})
+	prep := func(gen int64) *prepare.Result {
+		d := deps(s3c, build)
+		d.DynamoDB = &fakeDDB{gen: gen, found: true}
+		res, err := prepare.Run(t.Context(), prepare.Options{Bucket: "b", StateTable: "tbl"}, d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	first, second := prep(4), prep(9)
+	if *second.Manifest.BaseGeneration != 9 {
+		t.Fatalf("result carries this run's generation, got %d", *second.Manifest.BaseGeneration)
+	}
+	raw, ok := s3c.Object(first.ManifestKey)
+	if !ok {
+		t.Fatal("manifest missing")
+	}
+	var stored model.Manifest
+	if err := json.Unmarshal(raw, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.BaseGeneration == nil || *stored.BaseGeneration != 4 {
+		t.Fatalf("stored generation = %v, want first writer's 4", stored.BaseGeneration)
 	}
 }

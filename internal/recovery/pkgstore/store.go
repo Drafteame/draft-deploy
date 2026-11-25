@@ -90,8 +90,8 @@ func (s *Store) URI(key string) string { return "s3://" + s.bucket + "/" + key }
 // Concurrent writers of the same key can get 409 ConditionalRequestConflict;
 // that is retried (3 attempts, doubling wait) and a later 412 means the object
 // exists. Because ReleaseID is not part of the hash, when the package already
-// existed the stored manifest keeps the ReleaseID of the first writer, not the
-// one passed here.
+// existed (412) the stored manifest keeps the ReleaseID and the BaseGeneration
+// of the first writer, not the ones passed here.
 func (s *Store) Upload(ctx context.Context, m model.Manifest, zips map[string][]byte) (string, error) {
 	for fn, mf := range m.Functions {
 		if err := CheckFunctionKey(fn); err != nil {

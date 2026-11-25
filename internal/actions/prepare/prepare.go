@@ -53,6 +53,12 @@ type Options struct {
 // BuildFunc compiles one function and returns its ZIP bytes.
 type BuildFunc func(ctx context.Context, sourceDir, buildTags, goarch string) ([]byte, error)
 
+// StateReader is the single DynamoDB call prepare may make. awsapi.DynamoDB
+// satisfies it.
+type StateReader interface {
+	GetItem(ctx context.Context, in *dynamodb.GetItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error)
+}
+
 // Deps are the collaborators of Run, injectable so tests need no AWS or compiler.
 type Deps struct {
 	Service    *config.ServiceConfig
@@ -60,8 +66,9 @@ type Deps struct {
 	Account    string
 	Region     string
 	S3         awsapi.S3
-	// DynamoDB is only used (read-only) when Options.StateTable is set.
-	DynamoDB awsapi.DynamoDB
+	// DynamoDB is only used when Options.StateTable is set. Its type has
+	// GetItem only, so "read-only" is guaranteed by the compiler.
+	DynamoDB StateReader
 	Build    BuildFunc
 	// SourceOf returns the source dir of a function key.
 	SourceOf func(serviceDir, funcKey string) (string, error)
@@ -135,7 +142,7 @@ func Exec(ctx context.Context, opts Options) (*Result, error) {
 	if err := build.AppConfig(ctx, serviceDir, opts.Stage, account); err != nil {
 		return nil, fmt.Errorf("building app config: %w", err)
 	}
-	var ddb awsapi.DynamoDB
+	var ddb StateReader
 	if opts.StateTable != "" {
 		ddb = dynamodb.NewFromConfig(cfg)
 	}
@@ -369,7 +376,7 @@ func sortedCopy(in []string) []string {
 // readGeneration reads STATE.generation with one consistent, read-only
 // GetItem. A missing STATE row (service never deployed in recoverable mode)
 // is generation 0.
-func readGeneration(ctx context.Context, c awsapi.DynamoDB, table, pk string) (int64, error) {
+func readGeneration(ctx context.Context, c StateReader, table, pk string) (int64, error) {
 	out, err := c.GetItem(ctx, &dynamodb.GetItemInput{
 		TableName: awssdk.String(table),
 		Key: map[string]ddbtypes.AttributeValue{
