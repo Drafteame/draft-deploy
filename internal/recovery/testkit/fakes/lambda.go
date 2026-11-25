@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,13 +42,22 @@ type alias struct {
 	revisionID  string
 }
 
+// provConfig is one provisioned concurrency configuration.
+type provConfig struct {
+	requested int32
+	status    types.ProvisionedConcurrencyStatusEnum
+	reason    string
+	pending   int // reads that still report IN_PROGRESS
+}
+
 type function struct {
 	latest       types.FunctionConfiguration
 	dirty        bool // $LATEST changed since the last published version
 	versions     []*version
 	aliases      map[string]*alias
 	reserved     *int32
-	provisioned  map[string]int32
+	provisioned  map[string]*provConfig
+	lastVersion  int
 	eventInvoke  map[string]lambda.PutFunctionEventInvokeConfigInput
 	eventInvokeT map[string]time.Time
 	tags         map[string]string
@@ -60,7 +68,18 @@ type function struct {
 // rejected when it does not match), immutable published versions, aliases with
 // weighted routing, reserved and provisioned concurrency, asynchronous
 // invocation config and tags. It can also lose a response after applying the
-// change (LoseResponse) or reject a call without applying it (RejectNext).
+// change (LoseResponse) or reject a call without applying it (RejectNext), and
+// it implements awsapi.LambdaInvoker (see Invoke).
+//
+// RevisionId follows the SPEC (it changes with code, configuration, version
+// publication and alias changes, and not with concurrency, tags or async
+// invocation config). That is the SPEC's statement, not something verified
+// against real AWS.
+//
+// Known limits, not modeled: provisioned concurrency is not checked against
+// reserved concurrency (the real limit is not verified here); versions are never
+// reclaimed; ListVersionsByFunction does not page; updates are applied
+// instantly (LastUpdateStatus is never InProgress).
 type Lambda struct {
 	mu     sync.Mutex
 	clock  func() time.Time
@@ -69,6 +88,11 @@ type Lambda struct {
 	calls  map[string]int
 	lose   map[string]int
 	reject map[string][]error
+
+	provReadyAfter int
+	handlers       map[handlerKey]InvokeHandler
+	invocations    map[string][]Invocation
+	roller         func() float64
 }
 
 // NewLambda returns an empty fake. A nil clock uses time.Now.
@@ -82,6 +106,10 @@ func NewLambda(clock func() time.Time) *Lambda {
 		calls:  map[string]int{},
 		lose:   map[string]int{},
 		reject: map[string][]error{},
+
+		handlers:    map[handlerKey]InvokeHandler{},
+		invocations: map[string][]Invocation{},
+		roller:      func() float64 { return 0.999 },
 	}
 }
 
@@ -95,7 +123,13 @@ func (l *Lambda) LoseResponse(method string, n int) {
 }
 
 // RejectNext makes the next call of method fail with err without applying
-// anything (throttling, a rejected request).
+// anything. Use it for throttling, a 5xx, or to simulate an update in progress:
+//
+//	l.RejectNext("UpdateFunctionConfiguration", &types.ResourceConflictException{Message: aws.String("The operation cannot be performed at this time. An update is in progress for resource")})
+//
+// Errors are returned raw, as the typed SDK errors or the error passed in, and
+// not wrapped in *smithy.OperationError as the real client does: match them with
+// errors.As, never with a type assertion or a comparison.
 func (l *Lambda) RejectNext(method string, err error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -110,8 +144,10 @@ func (l *Lambda) CallCount(method string) int {
 }
 
 // RouteInvocation returns the version an invocation of the alias would reach
-// given roll in [0,1). A roll below the additional-version weight goes to that
-// version; the rest goes to the alias primary version.
+// given roll in [0,1). It is a test helper, not a Lambda API: additional
+// versions are taken in alphabetical order of version string, each owning the
+// next slice [acc, acc+weight) of the roll; whatever is left goes to the alias
+// primary version. Real Lambda routes randomly.
 func (l *Lambda) RouteInvocation(fnName, aliasName string, roll float64) (string, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -119,23 +155,10 @@ func (l *Lambda) RouteInvocation(fnName, aliasName string, roll float64) (string
 	if err != nil {
 		return "", err
 	}
-	a, ok := f.aliases[aliasName]
-	if !ok {
+	if _, ok := f.aliases[aliasName]; !ok {
 		return "", notFound("Alias not found: " + aliasName)
 	}
-	keys := make([]string, 0, len(a.weights))
-	for v := range a.weights {
-		keys = append(keys, v)
-	}
-	sort.Strings(keys)
-	acc := 0.0
-	for _, v := range keys {
-		acc += a.weights[v]
-		if roll < acc {
-			return v, nil
-		}
-	}
-	return a.version, nil
+	return f.route(aliasName, roll), nil
 }
 
 func notFound(msg string) error { return &types.ResourceNotFoundException{Message: aws.String(msg)} }
@@ -254,11 +277,8 @@ func (f *function) publish(l *Lambda, desc *string) *types.FunctionConfiguration
 		c := f.versions[len(f.versions)-1].cfg
 		return &c
 	}
-	n := len(f.versions) + 1
-	if len(f.versions) > 0 {
-		last, _ := strconv.Atoi(aws.ToString(f.versions[len(f.versions)-1].cfg.Version))
-		n = last + 1
-	}
+	f.lastVersion++
+	n := f.lastVersion
 	c := f.latest
 	c.Version = aws.String(strconv.Itoa(n))
 	c.FunctionArn = aws.String(FunctionARN(aws.ToString(f.latest.FunctionName)) + ":" + strconv.Itoa(n))
@@ -330,7 +350,7 @@ func (l *Lambda) CreateFunction(_ context.Context, in *lambda.CreateFunctionInpu
 			latest:       cfg,
 			dirty:        true,
 			aliases:      map[string]*alias{},
-			provisioned:  map[string]int32{},
+			provisioned:  map[string]*provConfig{},
 			eventInvoke:  map[string]lambda.PutFunctionEventInvokeConfigInput{},
 			eventInvokeT: map[string]time.Time{},
 			tags:         copyTags(in.Tags),
@@ -381,6 +401,9 @@ func (l *Lambda) DeleteFunction(_ context.Context, in *lambda.DeleteFunctionInpu
 			delete(l.funcs, baseName(aws.ToString(in.FunctionName)))
 			return &lambda.DeleteFunctionOutput{}, nil
 		}
+		if _, isAlias := f.aliases[q]; q == latestQualifier || isAlias {
+			return nil, &types.InvalidParameterValueException{Message: aws.String("Deleting " + q + " is not allowed: the qualifier must be a version number")}
+		}
 		for i, v := range f.versions {
 			if aws.ToString(v.cfg.Version) != q {
 				continue
@@ -391,6 +414,9 @@ func (l *Lambda) DeleteFunction(_ context.Context, in *lambda.DeleteFunctionInpu
 				}
 			}
 			f.versions = append(f.versions[:i], f.versions[i+1:]...)
+			delete(f.provisioned, q)
+			delete(f.eventInvoke, q)
+			delete(f.eventInvokeT, q)
 			return &lambda.DeleteFunctionOutput{}, nil
 		}
 		return nil, notFound("Function version not found: " + q)
@@ -485,13 +511,25 @@ func (l *Lambda) PublishVersion(_ context.Context, in *lambda.PublishVersionInpu
 		if err := checkRevision(aws.ToString(f.latest.RevisionId), in.RevisionId); err != nil {
 			return nil, err
 		}
+		if in.CodeSha256 != nil && *in.CodeSha256 != aws.ToString(f.latest.CodeSha256) {
+			return nil, &types.InvalidParameterValueException{Message: aws.String(
+				"CodeSHA256 (" + *in.CodeSha256 + ") is different from current CodeSHA256 in $LATEST (" + aws.ToString(f.latest.CodeSha256) + "). Please try again with the CodeSHA256 in $LATEST.")}
+		}
 		out := copyFields(&lambda.PublishVersionOutput{}, *f.publish(l, in.Description))
 		return out, nil
 	})
 }
 
-func (f *function) checkWeights(w map[string]float64) error {
+// checkRouting validates the final state of an alias: every weighted version
+// exists, none is the primary version, and an alias on $LATEST cannot route.
+func (f *function) checkRouting(primary string, w map[string]float64) error {
+	if len(w) > 0 && primary == latestQualifier {
+		return &types.InvalidParameterValueException{Message: aws.String("Alias routing is not supported on an alias that points to $LATEST")}
+	}
 	for v := range w {
+		if v == primary {
+			return &types.InvalidParameterValueException{Message: aws.String("Alias routing configuration must not include the alias primary version " + v)}
+		}
 		if _, ok := f.version(v); !ok {
 			return notFound("Function version not found: " + v)
 		}
@@ -536,10 +574,10 @@ func (l *Lambda) CreateAlias(_ context.Context, in *lambda.CreateAliasInput, _ .
 		}
 		a := &alias{name: name, description: aws.ToString(in.Description), version: ver, revisionID: l.nextRev()}
 		if in.RoutingConfig != nil {
-			if err := f.checkWeights(in.RoutingConfig.AdditionalVersionWeights); err != nil {
-				return nil, err
-			}
 			a.weights = in.RoutingConfig.AdditionalVersionWeights
+		}
+		if err := f.checkRouting(ver, a.weights); err != nil {
+			return nil, err
 		}
 		f.aliases[name] = a
 		return copyFields(&lambda.CreateAliasOutput{}, aliasOutput(f, a)), nil
@@ -566,19 +604,20 @@ func (l *Lambda) UpdateAlias(_ context.Context, in *lambda.UpdateAliasInput, _ .
 				return nil, notFound("Function version not found: " + *in.FunctionVersion)
 			}
 		}
-		if in.RoutingConfig != nil {
-			if err := f.checkWeights(in.RoutingConfig.AdditionalVersionWeights); err != nil {
-				return nil, err
-			}
-		}
+		newVersion, newWeights := a.version, a.weights
 		if in.FunctionVersion != nil {
-			a.version = *in.FunctionVersion
+			newVersion = *in.FunctionVersion
 		}
+		if in.RoutingConfig != nil {
+			newWeights = in.RoutingConfig.AdditionalVersionWeights
+		}
+		if err := f.checkRouting(newVersion, newWeights); err != nil {
+			return nil, err
+		}
+		a.version = newVersion
+		a.weights = newWeights
 		if in.Description != nil {
 			a.description = *in.Description
-		}
-		if in.RoutingConfig != nil {
-			a.weights = in.RoutingConfig.AdditionalVersionWeights
 		}
 		a.revisionID = l.nextRev()
 		return copyFields(&lambda.UpdateAliasOutput{}, aliasOutput(f, a)), nil
@@ -633,13 +672,18 @@ func (l *Lambda) PutProvisionedConcurrencyConfig(_ context.Context, in *lambda.P
 		if err != nil {
 			return nil, err
 		}
-		n := aws.ToInt32(in.ProvisionedConcurrentExecutions)
-		f.provisioned[q] = n
+		p := &provConfig{requested: aws.ToInt32(in.ProvisionedConcurrentExecutions), status: types.ProvisionedConcurrencyStatusEnumReady}
+		if l.provReadyAfter > 0 {
+			p.status, p.pending = types.ProvisionedConcurrencyStatusEnumInProgress, l.provReadyAfter
+		}
+		f.provisioned[q] = p
+		out := p.view()
 		return &lambda.PutProvisionedConcurrencyConfigOutput{
-			RequestedProvisionedConcurrentExecutions: aws.Int32(n),
-			AllocatedProvisionedConcurrentExecutions: aws.Int32(n),
-			AvailableProvisionedConcurrentExecutions: aws.Int32(n),
-			Status:                                   types.ProvisionedConcurrencyStatusEnumReady,
+			RequestedProvisionedConcurrentExecutions: out.RequestedProvisionedConcurrentExecutions,
+			AllocatedProvisionedConcurrentExecutions: out.AllocatedProvisionedConcurrentExecutions,
+			AvailableProvisionedConcurrentExecutions: out.AvailableProvisionedConcurrentExecutions,
+			Status:                                   out.Status,
+			StatusReason:                             out.StatusReason,
 			LastModified:                             aws.String(l.now()),
 		}, nil
 	})
@@ -814,16 +858,20 @@ func (l *Lambda) GetProvisionedConcurrencyConfig(_ context.Context, in *lambda.G
 		if err != nil {
 			return nil, err
 		}
-		n, ok := f.provisioned[q]
+		p, ok := f.provisioned[q]
 		if !ok {
 			return nil, &types.ProvisionedConcurrencyConfigNotFoundException{Message: aws.String("No provisioned concurrency config for " + q)}
 		}
-		return &lambda.GetProvisionedConcurrencyConfigOutput{
-			RequestedProvisionedConcurrentExecutions: aws.Int32(n),
-			AllocatedProvisionedConcurrentExecutions: aws.Int32(n),
-			AvailableProvisionedConcurrentExecutions: aws.Int32(n),
-			Status:                                   types.ProvisionedConcurrencyStatusEnumReady,
-		}, nil
+		out := p.view()
+		if p.status == types.ProvisionedConcurrencyStatusEnumInProgress {
+			if p.pending > 0 {
+				p.pending--
+			} else if p.pending == 0 {
+				p.status = types.ProvisionedConcurrencyStatusEnumReady
+				out = p.view()
+			}
+		}
+		return out, nil
 	})
 }
 
@@ -859,4 +907,62 @@ func (l *Lambda) ListTags(_ context.Context, in *lambda.ListTagsInput, _ ...func
 		}
 		return &lambda.ListTagsOutput{Tags: copyTags(f.tags)}, nil
 	})
+}
+
+// view is what Get returns for the config in its current status: nothing is
+// allocated or available until it is READY.
+func (p *provConfig) view() *lambda.GetProvisionedConcurrencyConfigOutput {
+	out := &lambda.GetProvisionedConcurrencyConfigOutput{
+		RequestedProvisionedConcurrentExecutions: aws.Int32(p.requested),
+		AllocatedProvisionedConcurrentExecutions: aws.Int32(0),
+		AvailableProvisionedConcurrentExecutions: aws.Int32(0),
+		Status:                                   p.status,
+	}
+	if p.status == types.ProvisionedConcurrencyStatusEnumReady {
+		out.AllocatedProvisionedConcurrentExecutions = aws.Int32(p.requested)
+		out.AvailableProvisionedConcurrentExecutions = aws.Int32(p.requested)
+	}
+	if p.reason != "" {
+		out.StatusReason = aws.String(p.reason)
+	}
+	return out
+}
+
+// SetProvisionedReadyAfter makes provisioned concurrency configs created from
+// now on report IN_PROGRESS for the next n reads (GetProvisionedConcurrencyConfig)
+// and READY afterwards. The default, 0, is READY immediately.
+func (l *Lambda) SetProvisionedReadyAfter(n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.provReadyAfter = n
+}
+
+// SetProvisionedStatus forces the status (and reason) of an existing config,
+// for example FAILED with a StatusReason. The status stays until the next Put.
+// Not counted as a call.
+func (l *Lambda) SetProvisionedStatus(fnName, qualifier string, status types.ProvisionedConcurrencyStatusEnum, reason string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	f, err := l.fn(fnName)
+	if err != nil {
+		return err
+	}
+	p, ok := f.provisioned[qualifier]
+	if !ok {
+		return &types.ProvisionedConcurrencyConfigNotFoundException{Message: aws.String("No provisioned concurrency config for " + qualifier)}
+	}
+	p.status, p.reason, p.pending = status, reason, -1 // -1: sticky, reads do not advance it
+	return nil
+}
+
+// ProvisionedConfigCount returns how many provisioned concurrency configs a
+// function has (test introspection).
+func (l *Lambda) ProvisionedConfigCount(fnName string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	f, err := l.fn(fnName)
+	if err != nil {
+		return 0
+	}
+	return len(f.provisioned)
 }

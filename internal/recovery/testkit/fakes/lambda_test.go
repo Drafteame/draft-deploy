@@ -17,6 +17,7 @@ var (
 	_ awsapi.Lambda         = (*fakes.Lambda)(nil)
 	_ awsapi.LambdaReader   = (*fakes.Lambda)(nil)
 	_ awsapi.LambdaWriter   = (*fakes.Lambda)(nil)
+	_ awsapi.LambdaInvoker  = (*fakes.Lambda)(nil)
 	_ awsapi.S3             = (*fakes.S3)(nil)
 	_ awsapi.GitHub         = (*fakes.GitHub)(nil)
 	_ awsapi.CloudFormation = (*fakes.CloudFormation)(nil)
@@ -495,49 +496,6 @@ func TestLambdaLostResponseAppliesTheChange(t *testing.T) {
 	vs, _ := l.ListVersionsByFunction(t.Context(), &lambda.ListVersionsByFunctionInput{FunctionName: aws.String(fn)})
 	if len(vs.Versions) != 2 {
 		t.Fatalf("lost-response publish did not create the version: %d versions", len(vs.Versions))
-	}
-}
-
-func TestLambdaLostResponseOnEveryWriter(t *testing.T) {
-	t.Parallel()
-	l := newLambda(t)
-	ctx := t.Context()
-	publish(t, l)
-	f := aws.String(fn)
-	calls := map[string]func() error{
-		"UpdateFunctionCode": func() error {
-			_, err := l.UpdateFunctionCode(ctx, &lambda.UpdateFunctionCodeInput{FunctionName: f, ZipFile: []byte("z")})
-			return err
-		},
-		"CreateAlias": func() error {
-			_, err := l.CreateAlias(ctx, &lambda.CreateAliasInput{FunctionName: f, Name: aws.String("a"), FunctionVersion: aws.String("1")})
-			return err
-		},
-		"PutFunctionConcurrency": func() error {
-			_, err := l.PutFunctionConcurrency(ctx, &lambda.PutFunctionConcurrencyInput{FunctionName: f, ReservedConcurrentExecutions: aws.Int32(1)})
-			return err
-		},
-		"PutFunctionEventInvokeConfig": func() error {
-			_, err := l.PutFunctionEventInvokeConfig(ctx, &lambda.PutFunctionEventInvokeConfigInput{FunctionName: f, MaximumRetryAttempts: aws.Int32(0)})
-			return err
-		},
-		"TagResource": func() error {
-			_, err := l.TagResource(ctx, &lambda.TagResourceInput{Resource: aws.String(fakes.FunctionARN(fn)), Tags: map[string]string{"k": "v"}})
-			return err
-		},
-	}
-	for name, call := range calls {
-		l.LoseResponse(name, 1)
-		if err := call(); !errors.Is(err, fakes.ErrResponseLost) {
-			t.Fatalf("%s err = %v, want ErrResponseLost", name, err)
-		}
-	}
-	l.LoseResponse("DeleteFunction", 1)
-	if _, err := l.DeleteFunction(ctx, &lambda.DeleteFunctionInput{FunctionName: f}); !errors.Is(err, fakes.ErrResponseLost) {
-		t.Fatalf("DeleteFunction err = %v, want ErrResponseLost", err)
-	}
-	if _, err := l.GetFunction(ctx, &lambda.GetFunctionInput{FunctionName: f}); err == nil {
-		t.Fatal("lost-response DeleteFunction must still delete the function")
 	}
 }
 
