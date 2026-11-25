@@ -89,9 +89,12 @@ type CloseInput struct {
 //     AVAILABLE; leaseOwner, activeOperationId, leaseExpiresAt and leaseRunId
 //     removed (leaseEpoch is kept). Conditions: generation = BaseGeneration and
 //     activeOperationId = OpID. The close releases the lease, so it changes the
-//     lease identity: S1's own-write criterion is then "owner and epoch are
-//     what this write left" (owner empty, same epoch); the Set values make the
-//     retry recognisable and the OP's criterion (below) completes it. Incr is
+//     lease identity, and S1's own-write criterion applies as for any STATE
+//     write: the row must hold the identity the write leaves (owner empty, same
+//     epoch) AND every Set value (generation = base+1, baselineRef,
+//     baselineSha256, availability) AND have every Remove absent. A retry after
+//     a lost response therefore succeeds only when this very close was applied;
+//     another closer's baseline, or a release without close, is not ours. Incr is
 //     not used for generation: it cannot be verified on replay.
 //  2. OP, revision OpRevision: status final, phase DONE, closedGeneration =
 //     base+1 (Set), only if direction, status and baseGeneration are still what
@@ -110,16 +113,7 @@ func CloseWrites(in CloseInput) ([]Write, error) {
 	next := in.BaseGeneration + 1
 	opKey := model.Key{PK: in.PK, SK: model.OpSK(in.OpID)}
 
-	state := UpdateState(in.PK, in.Fence, []Change{
-		Set("generation", next),
-		Set("baselineRef", in.Baseline.URI),
-		Set("baselineSha256", in.Baseline.SHA256),
-		Set("availability", model.AvailabilityAvailable),
-		Remove("leaseOwner"),
-		Remove("activeOperationId"),
-		Remove("leaseExpiresAt"),
-		Remove("leaseRunId"),
-	}, Eq("generation", in.BaseGeneration), Eq("activeOperationId", in.OpID))
+	state := UpdateState(in.PK, in.Fence, closeStateChanges(in, next), Eq("generation", in.BaseGeneration), Eq("activeOperationId", in.OpID))
 
 	opChanges := append([]Change{
 		Set("status", final),
@@ -155,6 +149,27 @@ func (s *Store) Close(ctx context.Context, in CloseInput) error {
 		return err
 	}
 	return s.Transact(ctx, ws...)
+}
+
+// closeStateChanges are the STATE changes of the close. They are the release of
+// S2's Lease.ReleaseWrite(extra...) (Remove leaseOwner, leaseExpiresAt,
+// leaseRunId and activeOperationId; Set availability = AVAILABLE; leaseEpoch
+// untouched, so it is kept) with the extras generation = base+1, baselineRef and
+// baselineSha256, and the conditions generation = base and activeOperationId =
+// op on top of the fence. It is spelled out here, in the same order, so S5 does
+// not depend on S2's branch; TestCloseStateWriteMatchesLeaseReleaseWrite keeps
+// the two equal.
+func closeStateChanges(in CloseInput, next int64) []Change {
+	return []Change{
+		Remove("leaseOwner"),
+		Remove("leaseExpiresAt"),
+		Remove("leaseRunId"),
+		Remove("activeOperationId"),
+		Set("availability", model.AvailabilityAvailable),
+		Set("generation", next),
+		Set("baselineRef", in.Baseline.URI),
+		Set("baselineSha256", in.Baseline.SHA256),
+	}
 }
 
 func (in CloseInput) statuses() (from, final model.OpStatus) {

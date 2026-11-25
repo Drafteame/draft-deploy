@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"sync"
 	"testing"
 
@@ -520,4 +521,77 @@ func (f *closeS3) GetObject(_ context.Context, in *s3.GetObjectInput, _ ...func(
 
 func (f *closeS3) HeadObject(context.Context, *s3.HeadObjectInput, ...func(*s3.Options)) (*s3.HeadObjectOutput, error) {
 	return nil, &s3types.NotFound{}
+}
+
+// TestCloseRetryWhenAnotherCloserWonWithAnotherBaseline (probe C): another
+// closer with the same fence got in first with a different baseline. STATE is
+// released with the same owner and epoch our close would leave, but not with our
+// values, so our retry is not an own write.
+func TestCloseRetryWhenAnotherCloserWonWithAnotherBaseline(t *testing.T) {
+	t.Parallel()
+	s, _, _ := newTestStore(t)
+	closeFixture(t, s, model.DirectionForward)
+	other := closeInput(model.DirectionForward)
+	other.Baseline = baseline.Ref{URI: "s3://b/other.json", SHA256: "other-sha"}
+	if err := s.Close(t.Context(), other); err != nil {
+		t.Fatalf("other close: %v", err)
+	}
+	before := readCloseRows(t, s)
+	if err := s.Close(t.Context(), closeInput(model.DirectionForward)); !errors.Is(err, ErrTransactionCanceled) {
+		t.Fatalf("retry = %v, want ErrTransactionCanceled (not ours)", err)
+	}
+	if after := readCloseRows(t, s); fmt.Sprint(after) != fmt.Sprint(before) || after.State.BaselineSHA256 != "other-sha" {
+		t.Fatalf("the loser changed rows: %+v", after)
+	}
+}
+
+// TestCloseRetryWhenStateWasReleasedWithoutClose (probe D2): STATE was released
+// without a close (generation unchanged) and the OP was closed by someone else
+// with values identical to ours. The OP looks ours but STATE does not, so the
+// transaction is not a replay.
+func TestCloseRetryWhenStateWasReleasedWithoutClose(t *testing.T) {
+	t.Parallel()
+	s, _, _ := newTestStore(t)
+	closeFixture(t, s, model.DirectionForward)
+	mustDo(t, s, UpdateState(testPK, Fence{Owner: closeOwner, Epoch: closeEpoch}, []Change{
+		Remove("leaseOwner"), Remove("leaseExpiresAt"), Remove("leaseRunId"), Remove("activeOperationId"),
+		Set("availability", model.AvailabilityAvailable), Set("baselineRef", "s3://b/baselines/platform-test/dev/13.json"), Set("baselineSha256", "new-sha"),
+	}))
+	mustDo(t, s, UpdateRow(opKey("op-X"), 3, []Change{
+		Set("status", model.OpSucceeded), Set("phase", model.PhaseDone), Set("closedGeneration", closeGen+1),
+	}))
+	in := closeInput(model.DirectionForward)
+	in.Functions = nil
+	if err := s.Close(t.Context(), in); !errors.Is(err, ErrTransactionCanceled) {
+		t.Fatalf("retry = %v, want ErrTransactionCanceled (not ours)", err)
+	}
+	if st := mustGetState(t, s); st.Generation != closeGen {
+		t.Fatalf("generation = %d: nothing must have closed", st.Generation)
+	}
+}
+
+// TestCloseStateWriteMatchesLeaseReleaseWrite: the STATE write of the close is
+// S2's Lease.ReleaseWrite(extra...) plus the two close conditions. The
+// replica below is that function's body (S2, lease.go); if it changes, this
+// fails.
+func TestCloseStateWriteMatchesLeaseReleaseWrite(t *testing.T) {
+	t.Parallel()
+	in := closeInput(model.DirectionForward)
+	ws, err := CloseWrites(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseWrite := func(f Fence, extra ...Change) []Change {
+		return append([]Change{
+			Remove("leaseOwner"), Remove("leaseExpiresAt"), Remove("leaseRunId"), Remove("activeOperationId"),
+			Set("availability", model.AvailabilityAvailable),
+		}, extra...)
+	}
+	want := UpdateState(testPK, in.Fence, releaseWrite(in.Fence,
+		Set("generation", closeGen+1), Set("baselineRef", in.Baseline.URI), Set("baselineSha256", in.Baseline.SHA256)),
+		Eq("generation", in.BaseGeneration), Eq("activeOperationId", in.OpID))
+	got := ws[0]
+	if got.expr != want.expr || got.cond != want.cond || !reflect.DeepEqual(got.names, want.names) || !reflect.DeepEqual(got.vals, want.vals) {
+		t.Fatalf("STATE write differs from ReleaseWrite(extra...):\n got %+v\nwant %+v", got, want)
+	}
 }
