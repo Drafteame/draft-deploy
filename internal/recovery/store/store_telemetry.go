@@ -3,8 +3,10 @@ package store
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"os"
+	"syscall"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
@@ -27,7 +29,9 @@ type WriteInfo struct {
 }
 
 // ErrResultUnknown is wrapped by the error of a write that may or may not have
-// been applied: a timeout after sending, or a 5xx. Retrying through the same
+// been applied: a 5xx, a timeout or deadline, or a connection that broke after
+// the dial (reset, broken pipe, EOF). Not a dial failure, not context.Canceled and
+// not the failure of the read the store makes to check for its own replay. Retrying through the same
 // Write resolves it (the own-write criterion). It is not a verdict on the data
 // (it is never ErrConditionFailed or ErrTransactionCanceled), and the class of
 // such an error in telemetry is lost_response.
@@ -98,8 +102,19 @@ func cancelClass(rs []types.CancellationReason) string {
 }
 
 // resultUnknown: the request may have been sent and applied without us hearing.
+// Conservative on purpose: an error counts only if the write could really have
+// reached the service. Included: a 5xx, a timeout or deadline, a connection that
+// broke after the dial (reset, broken pipe, EOF, unexpected EOF, any other
+// net.OpError that is not a dial). Excluded: context.Canceled (class canceled),
+// a dial failure (nothing was sent), throttling and every definite rejection.
+// A write error before the request was fully sent is also marked unknown: the
+// direction is safe (a retry resolves it through the own-write criterion).
 func resultUnknown(err error) bool {
 	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	var op *net.OpError
+	if errors.As(err, &op) && op.Op == "dial" {
 		return false
 	}
 	var status interface{ HTTPStatusCode() int }
@@ -110,7 +125,12 @@ func resultUnknown(err error) bool {
 	if errors.As(err, &ne) && ne.Timeout() {
 		return true
 	}
-	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded)
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) ||
+		errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	return op != nil
 }
 
 // recordOwnWrite records the catalog event own_write_recognized on the span in

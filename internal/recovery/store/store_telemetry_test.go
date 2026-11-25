@@ -1,12 +1,19 @@
 package store
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"os"
+	"syscall"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
@@ -189,4 +196,95 @@ func TestNoRowValuesReachTelemetry(t *testing.T) {
 	end(err)
 	rec.One(t, telemetry.SpanClose).RequireError(t, telemetry.ClassConditionalFailed)
 	telemetrytest.AssertNoValue(t, rec, secret)
+}
+
+// A failed read of the row while checking for an own replay does not make the
+// transaction "unknown": it is known canceled and not applied.
+func TestReplayCheckReadFailureIsNotALostResponse(t *testing.T) {
+	t.Parallel()
+	fake := &readFailsDB{}
+	s, err := New(fake, testTable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The renewal passes ("None") on the second attempt, so the replay check reads its row.
+	fake.getErr = timeoutErr{}
+	err = s.Transact(t.Context(),
+		UpdateState(testPK, Fence{Owner: "exec-1", Epoch: 4}, []Change{Set("leaseExpiresAt", int64(7))}),
+		Create(testStep("op-X", 1, model.StepIntent)))
+	if err == nil {
+		t.Fatal("want an error")
+	}
+	if errors.Is(err, ErrResultUnknown) || errors.Is(err, ErrTransactionCanceled) || errors.Is(err, ErrConditionFailed) {
+		t.Fatalf("err typed as a state or lost response: %v", err)
+	}
+	if got := telemetry.ClassifyError(err); got == telemetry.ClassLostResponse {
+		t.Fatalf("class = %q, must not be lost_response", got)
+	}
+}
+
+// readFailsDB cancels every transaction on its second item (a failed condition)
+// and fails GetItem.
+type readFailsDB struct {
+	failingDB
+	getErr error
+}
+
+func (d *readFailsDB) TransactWriteItems(context.Context, *dynamodb.TransactWriteItemsInput, ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+	return nil, &types.TransactionCanceledException{CancellationReasons: []types.CancellationReason{
+		{Code: aws.String("None")}, {Code: aws.String("ConditionalCheckFailed"), Item: keyItem(testKeyStep())},
+	}}
+}
+
+func (d *readFailsDB) GetItem(context.Context, *dynamodb.GetItemInput, ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	return nil, d.getErr
+}
+
+func testKeyStep() model.Key { return model.Key{PK: testPK, SK: model.StepSK("op-X", 1)} }
+
+func TestResultUnknownCoverage(t *testing.T) {
+	t.Parallel()
+	status := func(code int) error {
+		return &awshttp.ResponseError{ResponseError: &smithyhttp.ResponseError{
+			Response: &smithyhttp.Response{Response: &http.Response{StatusCode: code}}, Err: errors.New("x")}}
+	}
+	reset := &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", syscall.ECONNRESET)}
+	for name, tc := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"5xx":               {status(503), true},
+		"4xx":               {status(400), false},
+		"timeout":           {timeoutErr{}, true},
+		"deadline":          {context.DeadlineExceeded, true},
+		"connection reset":  {reset, true},
+		"econnreset bare":   {syscall.ECONNRESET, true},
+		"broken pipe":       {&net.OpError{Op: "write", Err: os.NewSyscallError("write", syscall.EPIPE)}, true},
+		"unexpected EOF":    {io.ErrUnexpectedEOF, true},
+		"EOF":               {io.EOF, true},
+		"wrapped reset":     {fmt.Errorf("send: %w", reset), true},
+		"read op error":     {&net.OpError{Op: "read", Err: errors.New("weird")}, true},
+		"dial refused":      {&net.OpError{Op: "dial", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}, false},
+		"dial reset":        {&net.OpError{Op: "dial", Err: os.NewSyscallError("connect", syscall.ECONNRESET)}, false},
+		"canceled":          {context.Canceled, false},
+		"canceled with EOF": {fmt.Errorf("%w: %w", context.Canceled, io.EOF), false},
+		"throttling":        {&smithy.GenericAPIError{Code: "ThrottlingException"}, false},
+		"validation":        {&smithy.GenericAPIError{Code: "ValidationException"}, false},
+		"plain error":       {errors.New("nope"), false},
+	} {
+		if got := resultUnknown(tc.err); got != tc.want {
+			t.Errorf("%s: resultUnknown = %v, want %v", name, got, tc.want)
+		}
+	}
+	// End to end: a reset on a write is wrapped and classified lost_response.
+	s, _ := New(failingDB{err: reset}, testTable)
+	err := s.Do(t.Context(), Create(testOp("a", 1, model.OpPending)))
+	if !errors.Is(err, ErrResultUnknown) || telemetry.ClassifyError(err) != telemetry.ClassLostResponse {
+		t.Fatalf("reset on a write: err = %v, class = %q", err, telemetry.ClassifyError(err))
+	}
+	s, _ = New(failingDB{err: &net.OpError{Op: "dial", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}}, testTable)
+	err = s.Do(t.Context(), Create(testOp("a", 1, model.OpPending)))
+	if errors.Is(err, ErrResultUnknown) || telemetry.ClassifyError(err) == telemetry.ClassLostResponse {
+		t.Fatalf("dial failure is not unknown: err = %v", err)
+	}
 }

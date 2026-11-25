@@ -443,7 +443,9 @@ func (s *Store) TransactInfo(ctx context.Context, ws ...Write) (WriteInfo, error
 	}
 	own, rerr := s.replayOfOurs(ctx, ws, reasons)
 	if rerr != nil {
-		return info, wrapWriteError(fmt.Sprintf("store: transact %d writes (checking for our own replay)", len(ws)), rerr)
+		// The transaction is known to be canceled and not applied; only the
+		// check failed. Retryable, and never a lost response.
+		return info, &wrappedError{op: fmt.Sprintf("store: transact %d writes (checking for our own replay)", len(ws)), err: rerr}
 	}
 	if own {
 		info.OwnReplay = true
