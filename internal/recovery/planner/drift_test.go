@@ -133,6 +133,7 @@ func TestDetectDriftIgnoresVolatileFields(t *testing.T) {
 		"ProvisionedStatus": func(f *model.FunctionSnapshot) { f.ProvisionedStatus = "IN_PROGRESS" },
 		"ProvisionedReason": func(f *model.FunctionSnapshot) { f.ProvisionedReason = "scaling" },
 		"Name":              func(f *model.FunctionSnapshot) { f.Name = "renamed" },
+		"aws tag added":     func(f *model.FunctionSnapshot) { f.Tags["aws:cloudformation:stack-name"] = "s" },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -199,10 +200,24 @@ func TestDetectDriftFunctionDeletedByHand(t *testing.T) {
 	if !rep.Drifted() || !reflect.DeepEqual(driftFields(rep), []string{"a/exists"}) {
 		t.Fatalf("report = %+v", rep)
 	}
-	// A key missing from the observation is the same as absent.
-	rep = DetectDrift(&b, model.Snapshot{})
-	if !rep.Drifted() {
-		t.Fatalf("missing key: report = %+v", rep)
+}
+
+func TestDetectDriftBaselineKeyNotObserved(t *testing.T) {
+	t.Parallel()
+	b := driftSnap(driftBase())
+	rep := DetectDrift(&b, model.Snapshot{})
+	if rep.Status != DriftStatusNotObserved || rep.Drifted() || !reflect.DeepEqual(rep.NotObserved, []string{"a"}) {
+		t.Fatalf("report = %+v", rep)
+	}
+	err := CheckDrift(&b, model.Snapshot{})
+	var ne *NotObservedError
+	if !errors.Is(err, ErrNotObserved) || errors.Is(err, ErrDrift) || !errors.As(err, &ne) || !strings.Contains(err.Error(), "a") {
+		t.Fatalf("err = %v", err)
+	}
+	// A baseline function recorded as absent and not observed is harmless.
+	absent := model.Snapshot{Functions: map[string]model.FunctionSnapshot{"a": {Name: "n"}}}
+	if rep := DetectDrift(&absent, model.Snapshot{}); rep.Status != DriftStatusClean {
+		t.Fatalf("absent in baseline, unobserved: %+v", rep)
 	}
 }
 
@@ -214,44 +229,119 @@ func TestDetectDriftAbsentInBoth(t *testing.T) {
 	}
 }
 
-func TestDetectDriftFunctionCreatedByHandIsNotDrift(t *testing.T) {
+func TestDetectDriftFunctionCreatedByHandIsDrift(t *testing.T) {
+	t.Parallel()
+	absent := model.FunctionSnapshot{Name: "n"}
+	cases := map[string]model.Snapshot{
+		"not in baseline":    {Functions: map[string]model.FunctionSnapshot{"a": driftBase()}},
+		"absent in baseline": {Functions: map[string]model.FunctionSnapshot{"a": driftBase(), "z": absent}},
+	}
+	obs := model.Snapshot{Functions: map[string]model.FunctionSnapshot{"a": driftBase(), "z": driftBase()}}
+	for name, base := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			rep := DetectDrift(&base, obs)
+			if !rep.Drifted() || rep.BlockReason != model.BlockDrift || !reflect.DeepEqual(driftFields(rep), []string{"z/exists"}) {
+				t.Fatalf("report = %+v", rep)
+			}
+			if d := rep.Drifts[0]; d.Baseline != "false" || d.Observed != "true" {
+				t.Fatalf("drift = %+v", d)
+			}
+			if err := CheckDrift(&base, obs); !errors.Is(err, ErrDrift) {
+				t.Fatalf("err = %v", err)
+			}
+		})
+	}
+}
+
+func TestDetectDriftUnbaselinedUnstableCannotBeJudged(t *testing.T) {
 	t.Parallel()
 	base := model.Snapshot{Functions: map[string]model.FunctionSnapshot{"a": driftBase()}}
-	obs := model.Snapshot{Functions: map[string]model.FunctionSnapshot{
-		"a": driftBase(), "z": driftBase(), "m": driftBase(),
-	}}
+	z := driftBase()
+	z.LastUpdateStatus = "InProgress"
+	obs := model.Snapshot{Functions: map[string]model.FunctionSnapshot{"a": driftBase(), "z": z}}
 	rep := DetectDrift(&base, obs)
-	if rep.Status != DriftStatusClean || !reflect.DeepEqual(rep.Unbaselined, []string{"m", "z"}) {
+	if rep.Status != DriftStatusUnstable || !reflect.DeepEqual(rep.Unbaselined, []string{"z"}) || rep.Drifted() {
 		t.Fatalf("report = %+v", rep)
 	}
 }
 
-func TestDetectDriftUnstableObservation(t *testing.T) {
+func TestDetectDriftStability(t *testing.T) {
 	t.Parallel()
-	cases := map[string]func(f *model.FunctionSnapshot){
-		"update in progress": func(f *model.FunctionSnapshot) { f.LastUpdateStatus = "InProgress" },
-		"update failed":      func(f *model.FunctionSnapshot) { f.LastUpdateStatus = "Failed" },
-		"state pending":      func(f *model.FunctionSnapshot) { f.State = "Pending" },
-		"state failed":       func(f *model.FunctionSnapshot) { f.State = "Failed" },
+	cases := []struct {
+		name      string
+		mutate    func(f *model.FunctionSnapshot)
+		status    DriftStatus
+		retryable bool
+	}{
+		{"inactive is stable", func(f *model.FunctionSnapshot) { f.State = "Inactive" }, DriftStatusClean, false},
+		{"empty last update is stable", func(f *model.FunctionSnapshot) { f.LastUpdateStatus = "" }, DriftStatusClean, false},
+		{"update in progress", func(f *model.FunctionSnapshot) { f.LastUpdateStatus = "InProgress" }, DriftStatusUnstable, true},
+		{"state pending", func(f *model.FunctionSnapshot) { f.State = "Pending" }, DriftStatusUnstable, true},
+		{"update failed", func(f *model.FunctionSnapshot) { f.LastUpdateStatus = "Failed" }, DriftStatusUnstable, false},
+		{"state failed", func(f *model.FunctionSnapshot) { f.State = "Failed" }, DriftStatusUnstable, false},
+		{"empty state", func(f *model.FunctionSnapshot) { f.State = "" }, DriftStatusUnstable, false},
+		{"unknown state", func(f *model.FunctionSnapshot) { f.State = "Weird" }, DriftStatusUnstable, false},
+		{"unknown last update", func(f *model.FunctionSnapshot) { f.LastUpdateStatus = "Weird" }, DriftStatusUnstable, false},
 	}
-	for name, mutate := range cases {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			base := driftBase()
 			obs := driftClone(base)
-			obs.Published.MemoryMB = 512 // would be drift, but we cannot tell
-			mutate(&obs)
+			tc.mutate(&obs)
 			b := driftSnap(base)
 			rep := DetectDrift(&b, driftSnap(obs))
-			if rep.Status != DriftStatusUnstable || rep.Drifted() || !reflect.DeepEqual(rep.Unstable, []string{"a"}) {
-				t.Fatalf("report = %+v", rep)
+			if rep.Status != tc.status || rep.Drifted() {
+				t.Fatalf("report = %+v, want %s", rep, tc.status)
 			}
 			err := CheckDrift(&b, driftSnap(obs))
+			if tc.status == DriftStatusClean {
+				if err != nil {
+					t.Fatalf("err = %v", err)
+				}
+				return
+			}
 			var ue *UnstableError
 			if !errors.Is(err, ErrUnstableObservation) || errors.Is(err, ErrDrift) || !errors.As(err, &ue) {
 				t.Fatalf("err = %v", err)
 			}
+			if ue.Retryable() != tc.retryable || errors.Is(err, ErrUnstableRetryable) != tc.retryable || errors.Is(err, ErrUnstableTerminal) == tc.retryable {
+				t.Fatalf("retryable = %v, err = %v", ue.Retryable(), err)
+			}
 		})
+	}
+}
+
+func TestUnstableErrorKeepsDriftOfOtherFunctions(t *testing.T) {
+	t.Parallel()
+	base := model.Snapshot{Functions: map[string]model.FunctionSnapshot{"a": driftBase(), "b": driftBase(), "c": driftBase()}}
+	a := driftClone(driftBase())
+	a.Published.MemoryMB = 999
+	a.Published.Env["TOKEN"] = "LEAKED-VALUE"
+	b := driftClone(driftBase())
+	b.State = "Failed"
+	c := driftClone(driftBase())
+	c.LastUpdateStatus = "InProgress"
+	obs := model.Snapshot{Functions: map[string]model.FunctionSnapshot{"a": a, "b": b, "c": c}}
+	rep := DetectDrift(&base, obs)
+	if rep.Status != DriftStatusUnstable || rep.BlockReason != model.BlockDrift || !rep.Drifted() ||
+		!reflect.DeepEqual(rep.Terminal, []string{"b"}) || !reflect.DeepEqual(rep.Retryable, []string{"c"}) ||
+		!reflect.DeepEqual(driftFields(rep), []string{"a/env.TOKEN", "a/memoryMb"}) {
+		t.Fatalf("report = %+v", rep)
+	}
+	err := CheckDrift(&base, obs)
+	var ue *UnstableError
+	if !errors.As(err, &ue) || ue.Retryable() || !errors.Is(err, ErrUnstableTerminal) || !errors.Is(err, ErrDrift) || !errors.Is(err, ErrUnstableObservation) {
+		t.Fatalf("err = %v", err)
+	}
+	for _, want := range []string{"b", "c", "a: memoryMb was 128, now 999", "a: env.TOKEN changed"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("message lacks %q:\n%s", want, err)
+		}
+	}
+	if strings.Contains(err.Error(), "LEAKED-VALUE") {
+		t.Errorf("message leaks env value:\n%s", err)
 	}
 }
 
