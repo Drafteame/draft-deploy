@@ -272,3 +272,40 @@ by `go get` as a consequence). No GitHub client library was added: the `GitHub` 
 - Mapping for G1 of the package verification errors (P2): `ErrManifestVersion` goes to `INCOMPATIBLE_EXECUTOR`;
   `ErrPackageIncomplete`, `ErrManifestTampered`, `ErrManifestIdentity`, `ErrZipKeyOutsidePrefix`, `ErrZipMissing`,
   `ErrZipTampered`, `ErrZipTooLarge` and `ErrVersionIDMissing` go to `ARTIFACT_UNAVAILABLE`.
+
+## Contract adjustments after the L1 review (rd/k0-contract-3)
+
+- `model.PublishedConfig` gains `Architectures`, `VPCSubnetIDs` and `VPCSecurityGroupIDs` (sorted, `omitempty`): draft-deploy
+  writes them (`internal/deployer`), so a drift or rollback of the architecture or the VPC must not be invisible.
+  `prepare` (P1) fills them into the manifest and `observe` (L1) reads them; both are `omitempty`, so a manifest
+  without them hashes as before.
+- `model.FunctionSnapshot` gains `State` and `LastUpdateStatus`, so a photo taken in the middle of an update is not read as stable.
+- Comparing desired with observed (L2, L3): the manifest keeps `ssm:/...` references unresolved and never stores secret
+  values, while `observe` returns the values AWS holds. Whoever compares must compare against the RESOLVED desired
+  configuration (resolution happens at deploy time, as it does today) or compare references with references. Drift (L3)
+  compares the observed state now with the baseline, which is also observed, so it does not have this problem.
+  `SnapStart` is normalized by the comparer: an empty value and `None` are the same.
+
+## Contract adjustments after the S1 review (rd/k0-contract-4)
+
+- `model.Step` and `model.FunctionRow` gain `Revision int64` (`dynamodbav:"revision,omitempty"`). Without it a caller cannot
+  read the revision a row has, so it cannot issue the second update of a step (INTENT, then UNKNOWN or CONFIRMED). A missing
+  attribute means 0, so rows written before the field existed read and update as before. SPEC #campos lists `revision` on OP;
+  the same optimistic control applies to the other mutable rows.
+- Rule 4 ("own write") as implemented by the store (S1), with its refinements and its limits. Implemented once, in the store; S2,
+  S3, S5 and S7 reuse it.
+  - STATE: the returned row is ours if `leaseOwner` and `leaseEpoch` equal what the write set. This applies only when the write
+    changes the lease identity; a write that keeps the identity (a renewal, a block, a close that does not release the lease)
+    is a replay of ours if the row keeps that owner and epoch and carries the values the write set. Only the holder of that
+    fence can have written them.
+  - OP, FUNCTION, STEP: `revision` equals the expected one plus one AND the attributes the write set hold their values. Revision
+    alone is not enough: the loser of a race would see the winner's revision and believe the write was its own.
+  - Create: the returned row must be identical to the one written (these rows have no revision to compare).
+  - Transactions: a replay of ours only if every modifying operation failed with a row that is ours (or passed because it keeps
+    the lease identity), at least one is positively ours and every Check passed. Any reason other than none or
+    `ConditionalCheckFailed` (for example `TransactionConflict` or throttling) is transient and is returned untyped, never as a
+    lost race.
+  - Limits, accepted and documented: two writers that set exactly the same values on the same revision are indistinguishable
+    (both report success); two jobs that use the same `leaseOwner` string are indistinguishable, so S2 must build a unique
+    owner (run id, attempt and an execution id); `Incr` and `Remove` are not verified, so a write that only increments or only
+    removes is rejected as invalid input and callers use `Set` with the computed value.

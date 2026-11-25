@@ -1,8 +1,11 @@
 package model
 
 import (
+	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
+
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 )
 
@@ -89,5 +92,49 @@ func TestRowsRoundTripThroughAttributeValue(t *testing.T) {
 	}
 	if _, ok := zero["leaseExpiresAt"]; ok {
 		t.Fatalf("zero leaseExpiresAt must be omitted, got %v", zero["leaseExpiresAt"])
+	}
+}
+
+// The new contract fields are omitempty: a manifest or baseline written before
+// they existed must serialize exactly as it did.
+func TestNewSnapshotFieldsAreOmittedWhenEmpty(t *testing.T) {
+	t.Parallel()
+	b, err := json.Marshal(FunctionSnapshot{Name: "f", Exists: true})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, key := range []string{"state", "lastUpdateStatus", "architectures", "vpcSubnetIds", "vpcSecurityGroupIds", "publishedCodeSha256", "provisionedStatus"} {
+		if strings.Contains(string(b), `"`+key+`"`) {
+			t.Fatalf("empty %s must be omitted, got %s", key, b)
+		}
+	}
+}
+
+// A row written before Revision existed must read as revision 0 and, because the
+// field is omitempty, a zero revision is not stored.
+func TestStepAndFunctionRevisionRoundTripAndOmit(t *testing.T) {
+	t.Parallel()
+	for name, row := range map[string]any{
+		"step":     Step{Revision: 3},
+		"function": FunctionRow{Revision: 3},
+	} {
+		av, err := attributevalue.MarshalMap(row)
+		if err != nil {
+			t.Fatalf("%s marshal: %v", name, err)
+		}
+		if _, ok := av["revision"]; !ok {
+			t.Fatalf("%s: revision 3 must be stored", name)
+		}
+	}
+	zeroStep, err := attributevalue.MarshalMap(Step{})
+	if err != nil {
+		t.Fatalf("marshal zero step: %v", err)
+	}
+	if _, ok := zeroStep["revision"]; ok {
+		t.Fatalf("zero revision must be omitted, got %v", zeroStep["revision"])
+	}
+	var back Step
+	if err := attributevalue.UnmarshalMap(zeroStep, &back); err != nil || back.Revision != 0 {
+		t.Fatalf("a row without revision must read as 0, got %d (%v)", back.Revision, err)
 	}
 }
