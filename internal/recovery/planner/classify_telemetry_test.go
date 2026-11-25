@@ -42,27 +42,54 @@ func TestClassifyTraceInfoOnlyCreate(t *testing.T) {
 
 func TestClassifyTraceInfoMixed(t *testing.T) {
 	t.Parallel()
+	tags := func(c map[string]model.ManifestField) { c["tags"] = classifySet(map[string]string{}) }
+	timeout := func(c map[string]model.ManifestField) { c["timeout"] = classifySet(1) }
 	rec, _, err := classifyTrace(t, ClassifyInput{
 		Manifest: classifyManifest(map[string]model.ManifestFunction{
 			"new":    classifyDesired("c", nil),
 			"code":   classifyDesired("code-2", nil),
-			"both":   classifyDesired("code-2", func(c map[string]model.ManifestField) { c["timeout"] = classifySet(1) }),
-			"config": classifyDesired("code-1", func(c map[string]model.ManifestField) { c["timeout"] = classifySet(1) }),
-			"tags":   classifyDesired("code-1", func(c map[string]model.ManifestField) { c["tags"] = classifySet(map[string]string{}) }),
+			"both":   classifyDesired("code-2", timeout),
+			"config": classifyDesired("code-1", timeout),
+			"tags":   classifyDesired("code-1", tags),
+			"conc":   classifyDesired("code-1", func(c map[string]model.ManifestField) { c["concurrency"] = classifySet(1) }),
+			"prov":   classifyDesired("code-1", func(c map[string]model.ManifestField) { c["provisionedConcurrency"] = classifySet(1) }),
 			"same":   classifyDesired("code-1", nil),
 		}),
 		Snapshot: model.Snapshot{Functions: map[string]model.FunctionSnapshot{
 			"new": {Name: "svc-dev-new"}, "code": classifyBaseObserved(), "both": classifyBaseObserved(),
-			"config": classifyBaseObserved(), "tags": classifyBaseObserved(), "same": classifyBaseObserved(),
+			"config": classifyBaseObserved(), "tags": classifyBaseObserved(), "conc": classifyBaseObserved(),
+			"prov": classifyBaseObserved(), "same": classifyBaseObserved(),
 		}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := rec.One(t, telemetry.SpanPlan)
-	want := map[string]int64{"new": 1, "changed_code": 2, "changed_config": 2, "runtime_only": 1, "unchanged": 1, "delete": 0}
+	// 1 config-only in version, 3 runtime-only: asymmetric on purpose.
+	want := map[string]int64{"new": 1, "changed_code": 2, "changed_config": 2, "runtime_only": 3, "unchanged": 1, "delete": 0}
 	for k, v := range want {
 		s.RequireAttr(t, "plan.functions."+k, v)
+	}
+}
+
+func TestClassifyTraceInfoConfigFacets(t *testing.T) {
+	t.Parallel()
+	cases := map[string]struct {
+		fns                   []ClassifyFunction
+		changedConfig, rtOnly int64
+	}{
+		"config in version":  {[]ClassifyFunction{{Class: model.ClassConfigOnly}}, 1, 0},
+		"config out version": {[]ClassifyFunction{{Class: model.ClassConfigOnly, OutOfVersionOnly: true}}, 0, 1},
+		"code and config":    {[]ClassifyFunction{{Class: model.ClassCodeAndConfig}}, 1, 0},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			got := ClassifyTraceInfo(ClassifyResult{Functions: tc.fns})
+			if got.ChangedConfig != tc.changedConfig || got.RuntimeOnly != tc.rtOnly {
+				t.Fatalf("%+v", got)
+			}
+		})
 	}
 }
 
