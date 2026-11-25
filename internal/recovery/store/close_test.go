@@ -149,20 +149,50 @@ func TestCloseIsAtomic(t *testing.T) {
 // TestCloseIsAtomicForEachCondition fails each operation in turn.
 func TestCloseIsAtomicForEachCondition(t *testing.T) {
 	t.Parallel()
-	cases := map[string]func(in *CloseInput){
-		"state generation": func(in *CloseInput) { in.BaseGeneration = closeGen - 1 },
-		"state fence":      func(in *CloseInput) { in.Fence.Epoch = closeEpoch - 1 },
-		"op revision":      func(in *CloseInput) { in.OpRevision = 9 },
-		"function":         func(in *CloseInput) { in.Functions[0].Revision = 9 },
+	type tc struct {
+		input func(in *CloseInput)
+		setup func(t *testing.T, s *Store) // changes a row after the fixture
+		dir   model.Direction
 	}
-	for name, mutate := range cases {
+	cases := map[string]tc{
+		"state generation": {input: func(in *CloseInput) { in.BaseGeneration = closeGen - 1 }},
+		"state fence":      {input: func(in *CloseInput) { in.Fence.Epoch = closeEpoch - 1 }},
+		"op revision":      {input: func(in *CloseInput) { in.OpRevision = 9 }},
+		"function":         {input: func(in *CloseInput) { in.Functions[0].Revision = 9 }},
+		// STATE belongs to another op with the same generation and our fence.
+		"activeOperationId": {setup: func(t *testing.T, s *Store) {
+			mustDo(t, s, UpdateState(testPK, Fence{Owner: closeOwner, Epoch: closeEpoch}, []Change{Set("activeOperationId", "op-Y")}))
+		}},
+		// The OP is in another status (and the direction matches).
+		"op status": {setup: func(t *testing.T, s *Store) {
+			mustDo(t, s, UpdateRow(opKey("op-X"), 3, []Change{Set("status", model.OpBlocked)}))
+		}, input: func(in *CloseInput) { in.OpRevision = 4 }},
+		// An explicit FromStatus that matches, but the OP goes the other way.
+		"op direction": {dir: model.DirectionRollback, input: func(in *CloseInput) {
+			in.Direction, in.FromStatus, in.FinalStatus = model.DirectionForward, model.OpRollingBack, model.OpSucceeded
+		}},
+		// OP written for another base generation, STATE still at ours.
+		"op baseGeneration": {setup: func(t *testing.T, s *Store) {
+			mustDo(t, s, UpdateRow(opKey("op-X"), 3, []Change{Set("baseGeneration", closeGen-1)}))
+		}, input: func(in *CloseInput) { in.OpRevision = 4 }},
+	}
+	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			s, _, _ := newTestStore(t)
-			closeFixture(t, s, model.DirectionForward)
+			dir := c.dir
+			if dir == "" {
+				dir = model.DirectionForward
+			}
+			closeFixture(t, s, dir)
+			if c.setup != nil {
+				c.setup(t, s)
+			}
 			before := readCloseRows(t, s)
 			in := closeInput(model.DirectionForward)
-			mutate(&in)
+			if c.input != nil {
+				c.input(&in)
+			}
 			if err := s.Close(t.Context(), in); !errors.Is(err, ErrTransactionCanceled) {
 				t.Fatalf("err = %v, want ErrTransactionCanceled", err)
 			}
@@ -382,6 +412,12 @@ func TestCloseRejectsInvalidInput(t *testing.T) {
 		"no op":             func(in *CloseInput) { in.OpID = "" },
 		"function no class": func(in *CloseInput) { in.Functions[0].Classification = "" },
 	}
+	// OpChanges may not touch what the close owns (Set, Remove or Incr).
+	for _, attr := range []string{"status", "phase", "closedGeneration", "revision", "direction", "baseGeneration"} {
+		cases["opchange set "+attr] = func(in *CloseInput) { in.OpChanges = []Change{Set(attr, "x")} }
+		cases["opchange remove "+attr] = func(in *CloseInput) { in.OpChanges = []Change{Remove(attr)} }
+		cases["opchange incr "+attr] = func(in *CloseInput) { in.OpChanges = []Change{Incr(attr, 1)} }
+	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -445,7 +481,9 @@ func TestCloseReferencedBaselineCanBeReread(t *testing.T) {
 	}
 }
 
-// closeS3 is a minimal in-memory S3 for the baseline store.
+// closeS3 is a minimal in-memory S3 for the baseline store. baseline.Put and
+// baseline.Get only use PutObject and GetObject here; HeadObject is never called
+// on these paths, so it answers NotFound.
 type closeS3 struct {
 	mu   sync.Mutex
 	objs map[string][]byte

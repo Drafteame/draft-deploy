@@ -70,8 +70,12 @@ type CloseInput struct {
 	FromStatus  model.OpStatus
 	FinalStatus model.OpStatus
 	// Functions are optional FUNCTION rows to write in the same transaction.
+	// Normally leave it empty: the SPEC's close writes only STATE and OP, and
+	// every row adds an operation and brings the limit of 100 closer.
 	Functions []CloseFunction
-	// OpChanges are extra Sets for the OP row (adopt: adoptActor, adoptReason).
+	// OpChanges are extra changes for the OP row (adopt: adoptActor,
+	// adoptReason). They may not touch status, phase, closedGeneration,
+	// revision, direction or baseGeneration: the close owns them.
 	OpChanges []Change
 }
 
@@ -189,6 +193,12 @@ func (in CloseInput) validate() error {
 	}
 	if _, final := in.statuses(); !final.IsFinal() {
 		return bad("status %q is not final", final)
+	}
+	for _, ch := range in.OpChanges {
+		switch ch.attr {
+		case "status", "phase", "closedGeneration", "revision", "direction", "baseGeneration":
+			return bad("OpChanges cannot change %q: the close owns it", ch.attr)
+		}
 	}
 	for _, f := range in.Functions {
 		if f.Name == "" || f.Classification == "" {
