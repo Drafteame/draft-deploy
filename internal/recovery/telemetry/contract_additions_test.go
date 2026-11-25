@@ -30,7 +30,7 @@ func TestRequestResolutionIsAClosedEnum(t *testing.T) {
 	rctx, end := telemetry.StartRun(ctx, telemetry.RunInfo{Resolution: "bogus"}, "")
 	telemetry.UpdateRun(rctx, telemetry.RunInfo{Resolution: "also-bogus"})
 	end(nil)
-	rec.One(t, telemetry.SpanRun).RequireNoAttr(t, "deploy.request.resolution")
+	rec.One(t, telemetry.SpanRun).RequireAttr(t, "deploy.request.resolution", "unknown")
 
 	// UpdateRun fills it in once S3 resolves the request.
 	rec, ctx = telemetrytest.NewRecorder(t)
@@ -68,7 +68,12 @@ func TestOnboardStackCheck(t *testing.T) {
 	end(nil)
 	s := rec.One(t, telemetry.SpanOnboard)
 	s.RequireAttr(t, "onboard.stack.checked", false) // false is a filter value
-	s.RequireNoAttr(t, "onboard.stack.state")
+	s.RequireAttr(t, "onboard.stack.state", "unknown")
+
+	rec, ctx = telemetrytest.NewRecorder(t)
+	_, end = telemetry.Start(ctx, telemetry.SpanOnboard, telemetry.OnboardInfo{})
+	end(nil)
+	rec.One(t, telemetry.SpanOnboard).RequireNoAttr(t, "onboard.stack.state") // empty is not written
 }
 
 func TestPackageHashConstructor(t *testing.T) {
@@ -98,11 +103,17 @@ func TestActorIsAHashOrARoleNeverFreeText(t *testing.T) {
 	if h != telemetry.ActorHash(emailSentinel) || h == telemetry.ActorHash(emailSentinel+"x") {
 		t.Fatal("the hash must be stable and depend on the identity")
 	}
-	if got := telemetry.ActorRole("operator").String(); got != "role:operator" {
-		t.Fatalf("role = %q", got)
+	// Golden: pins the (public) salt. Changing it breaks correlation with past traces.
+	if got := telemetry.ActorHash("x").String(); got != "sha256:9446ba32b9b30976" {
+		t.Fatalf("ActorHash(x) = %q: the salt changed", got)
 	}
-	for _, bad := range []string{emailSentinel, "Nico Garcia", "role with spaces", "a.b", strings.Repeat("a", 33)} {
-		if got := telemetry.ActorRole(bad).String(); got != "unknown" {
+	for r, want := range map[telemetry.Role]string{telemetry.RoleCI: "role:ci", telemetry.RoleOperator: "role:operator", telemetry.RoleAdmin: "role:admin", telemetry.RoleSystem: "role:system"} {
+		if got := telemetry.ActorRole(r).String(); got != want {
+			t.Fatalf("role %q = %q, want %q", r, got, want)
+		}
+	}
+	for _, bad := range []string{emailSentinel, "jsmith", "Nico Garcia", "operator2", "CI", strings.Repeat("a", 33)} {
+		if got := telemetry.ActorRole(telemetry.Role(bad)).String(); got != "unknown" {
 			t.Errorf("ActorRole(%q) = %q, want unknown", bad, got)
 		}
 	}
@@ -134,7 +145,11 @@ func TestCancelAndReauthorizeCarryNoPII(t *testing.T) {
 func TestReasonLimitsAreExactAndRuneSafe(t *testing.T) {
 	t.Parallel()
 	rec, ctx := telemetrytest.NewRecorder(t)
-	exact, over := strings.Repeat("a", telemetry.MaxReasonBytes), strings.Repeat("a", telemetry.MaxReasonBytes+1)
+	const want = 128
+	if telemetry.MaxReasonBytes != want {
+		t.Fatalf("MaxReasonBytes = %d, want %d", telemetry.MaxReasonBytes, want)
+	}
+	exact, over := strings.Repeat("a", want), strings.Repeat("a", want+1)
 	for _, r := range []string{exact, over, strings.Repeat("é", 500)} {
 		_, e1 := telemetry.Start(ctx, telemetry.SpanCancel, telemetry.CancelInfo{Reason: r})
 		e1(nil)
@@ -149,7 +164,7 @@ func TestReasonLimitsAreExactAndRuneSafe(t *testing.T) {
 		}
 		for _, s := range spans[1:] {
 			v := s.String(key)
-			if len(v) > telemetry.MaxReasonBytes || !strings.HasSuffix(v, "[truncated]") {
+			if len(v) > want || !strings.HasSuffix(v, "[truncated]") {
 				t.Fatalf("%s: over the limit must be cut and marked (len %d)", key, len(v))
 			}
 			if !isValidUTF8(v) {

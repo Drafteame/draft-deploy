@@ -493,11 +493,15 @@ Contract additions (PR `rd/o0-contract-1`, requested by the task reports): `depl
 `onboard.stack.state` and event `onboard.stack_gone` (M1, run by S6 inside `recovery.onboard`), `OutcomeCanceled`
 (`deploy.outcome=canceled`), `deploy.cancel.actor|reason` (`CancelInfo`, R6), `deploy.reauthorize.actor|reason`
 (`ReauthorizeInfo`, L4) and the constructor `telemetry.PackageHash(hash)` (hash only, O1/P2).
-Actor and reason rules: the actor is an `telemetry.Actor`, built only with `ActorHash(identity)` (`sha256:` plus 16 hex of a
-salted digest) or `ActorRole(role)` (`role:<word>`, anything that is not a lowercase word becomes `unknown`), never free
-text. The reason is a short operational text of at most `MaxReasonBytes` (128) bytes, cut and marked `…[truncated]`; it MUST
-NOT contain PII (names, emails, tokens, account ids). Email-shaped tokens are replaced with `[redacted]` as a safety net
-only; `TestCancelAndReauthorizeCarryNoPII` pins it with `AssertNoValue`.
+Actor and reason rules: the actor is a `telemetry.Actor`, built only with `ActorHash(identity)` or `ActorRole(role)`, never free
+text. `ActorRole` takes a constant of the closed enum `Role` (`RoleCI`, `RoleOperator`, `RoleAdmin`, `RoleSystem`): the caller
+passes a constant, and anything else (a user name, an email) is written as `unknown`. `ActorHash` writes `sha256:` plus 16 hex of
+a salted digest and is PSEUDONYMIZATION, not anonymization: it is stable and correlatable, and the salt is a public constant of
+the code, so a guessable identity (an email, a known ARN) can be recovered by dictionary; a golden test pins the exact value of
+`ActorHash("x")`. The zero `Actor{}` (empty identity or role) is not written. A closed-enum value that is non-empty but outside
+the enum (`Resolution`, `StackState`) is written as `unknown`; empty is not written. The reason is a short operational text of at
+most `MaxReasonBytes` (128) bytes, cut and marked `…[truncated]`; it MUST NOT contain PII (names, emails, tokens, account ids).
+Email-shaped tokens are replaced with `[redacted]` as a safety net only; `TestCancelAndReauthorizeCarryNoPII` pins it with `AssertNoValue`.
 Not applied, pending a definition: the PruneInfo extension (candidates, protected and errors per class) requested for X9/O1.
 
 ### How to instrument (5 lines) and how to test

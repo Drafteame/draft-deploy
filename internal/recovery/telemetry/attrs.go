@@ -116,7 +116,8 @@ const (
 )
 
 // Resolution is deploy.request.resolution: what the request id lookup (S3)
-// decided. It is a closed enum; any other value is not written.
+// decided. It is a closed enum; a non-empty value outside it is written as
+// "unknown" (ResolutionUnknown, which is not in Resolutions()).
 type Resolution string
 
 // Request resolutions.
@@ -127,6 +128,8 @@ const (
 	ResolutionInProgress      Resolution = "in_progress"
 	ResolutionOrphan          Resolution = "orphan"
 	ResolutionPackageMismatch Resolution = "package_mismatch"
+	// ResolutionUnknown is what a non-empty value outside the enum is written as.
+	ResolutionUnknown Resolution = "unknown"
 )
 
 // Resolutions lists the closed enum of deploy.request.resolution.
@@ -157,7 +160,7 @@ type RunInfo struct {
 	OpKind           model.OpKind
 	Direction        model.Direction
 	RequestHash      string
-	Resolution       Resolution // closed enum; a value outside it is not written
+	Resolution       Resolution // closed enum; a non-empty value outside it is written as "unknown"
 	ReleaseID        string
 	BaseGeneration   int64
 	ClosedGeneration int64
@@ -178,8 +181,12 @@ func (r RunInfo) Attrs() []Attr {
 	b.str(AttrDeployOpKind, string(r.OpKind))
 	b.str(AttrDeployOpDirection, string(r.Direction))
 	b.str(AttrDeployRequestHash, r.RequestHash)
-	if IsResolution(r.Resolution) {
-		b.add(str(AttrDeployRequestResolution, string(r.Resolution)))
+	if r.Resolution != "" {
+		v := r.Resolution
+		if !IsResolution(v) {
+			v = ResolutionUnknown
+		}
+		b.add(str(AttrDeployRequestResolution, string(v)))
 	}
 	b.str(AttrDeployReleaseID, r.ReleaseID)
 	b.num(AttrDeployGenerationBase, r.BaseGeneration)
@@ -554,8 +561,6 @@ func reason(k attribute.Key, v string) Attr {
 	return Attr{k.String(truncate(emailRE.ReplaceAllString(v, "[redacted]"), MaxReasonBytes)), true}
 }
 
-var roleRE = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
-
 // Actor identifies who canceled or reauthorized, and it is never free text: it
 // is a hash of the identity (ActorHash) or a role word (ActorRole). The zero
 // value is empty and not written. The only ways to build one are the two
@@ -564,7 +569,13 @@ type Actor struct{ v string }
 
 // ActorHash identifies the actor by the first 16 hex characters of a salted
 // SHA-256 of identity (an ARN, a user id, an email), written as "sha256:<hex>".
-// The identity itself is never written. An empty identity gives the zero Actor.
+// The identity itself is never written. An empty identity gives the zero Actor,
+// and the zero Actor is not written at all.
+//
+// This is PSEUDONYMIZATION, not anonymization: the hash is stable, so the same
+// identity always gives the same value (that is what makes it correlatable), and
+// the salt is a public constant of this code, so a guessable identity (an email,
+// a known ARN) can be recovered by a dictionary attack.
 func ActorHash(identity string) Actor {
 	if identity == "" {
 		return Actor{}
@@ -573,17 +584,30 @@ func ActorHash(identity string) Actor {
 	return Actor{"sha256:" + hex.EncodeToString(sum[:8])}
 }
 
-// ActorRole identifies the actor by a role such as "ci" or "operator": lowercase
-// letters, digits and underscores, at most 32 characters, starting with a
-// letter. Anything else (an email, a name with spaces) becomes "unknown".
-func ActorRole(role string) Actor {
-	if role == "" {
+// Role is the closed enum of actor roles. The caller passes one of these
+// constants; ActorRole never writes any other text.
+type Role string
+
+// Actor roles.
+const (
+	RoleCI       Role = "ci"
+	RoleOperator Role = "operator"
+	RoleAdmin    Role = "admin"
+	RoleSystem   Role = "system"
+)
+
+// ActorRole identifies the actor by a role from the closed enum (RoleCI,
+// RoleOperator, RoleAdmin, RoleSystem), written as "role:<role>". The caller
+// passes a constant: any other value, including a user name or an email, is
+// written as "unknown". An empty role gives the zero Actor.
+func ActorRole(role Role) Actor {
+	switch role {
+	case "":
 		return Actor{}
+	case RoleCI, RoleOperator, RoleAdmin, RoleSystem:
+		return Actor{"role:" + string(role)}
 	}
-	if !roleRE.MatchString(role) {
-		return Actor{"unknown"}
-	}
-	return Actor{"role:" + role}
+	return Actor{"unknown"}
 }
 
 // String returns the value written in the span.
@@ -633,11 +657,13 @@ func (r ReauthorizeInfo) Attrs() []Attr {
 // StackState is onboard.stack.state, the result of M1's stack check.
 type StackState string
 
-// Stack states (closed enum; any other value is not written).
+// Stack states (closed enum; a non-empty value outside it is written as "unknown").
 const (
 	StackAbsent     StackState = "absent"     // the stack does not exist: onboarding allowed
 	StackPresent    StackState = "present"    // the stack exists: onboarding refused
 	StackUnverified StackState = "unverified" // the check could not be completed
+	// StackUnknown is what a non-empty value outside the enum is written as.
+	StackUnknown StackState = "unknown"
 )
 
 // OnboardInfo describes the stack check that runs inside recovery.onboard (M1,
@@ -652,8 +678,11 @@ func (o OnboardInfo) Attrs() []Attr {
 	var b builder
 	b.add(flag(AttrOnboardStackChecked, o.StackChecked))
 	switch o.StackState {
+	case "":
 	case StackAbsent, StackPresent, StackUnverified:
 		b.add(str(AttrOnboardStackState, string(o.StackState)))
+	default:
+		b.add(str(AttrOnboardStackState, string(StackUnknown)))
 	}
 	return b
 }
