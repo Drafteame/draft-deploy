@@ -138,3 +138,30 @@ func TestStepAndFunctionRevisionRoundTripAndOmit(t *testing.T) {
 		t.Fatalf("a row without revision must read as 0, got %d (%v)", back.Revision, err)
 	}
 }
+
+// Reauthorization is its own audit record: the fields are omitempty (an op that
+// was never reauthorized stores none of them) and they do not share attributes
+// with the adopt record.
+func TestOpReauthorizationFieldsAreSeparateFromAdopt(t *testing.T) {
+	t.Parallel()
+	zero, err := attributevalue.MarshalMap(Op{Kind: OpKindDeploy})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, k := range []string{"reauthorizedBy", "reauthorizeReason", "reauthorizedFromGeneration"} {
+		if _, ok := zero[k]; ok {
+			t.Fatalf("an op never reauthorized must not store %s", k)
+		}
+	}
+	av, err := attributevalue.MarshalMap(Op{AdoptActor: "a", AdoptReason: "drift", ReauthorizedBy: "b", ReauthorizeReason: "stale", ReauthorizedFromGeneration: 12})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var back Op
+	if err := attributevalue.UnmarshalMap(av, &back); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if back.AdoptActor != "a" || back.ReauthorizedBy != "b" || back.ReauthorizedFromGeneration != 12 {
+		t.Fatalf("the two audit records must coexist: %+v", back)
+	}
+}
