@@ -34,6 +34,7 @@ func init() {
 	// deploy behaves exactly as before. Env: DRAFT_DEPLOY_STATE_TABLE and
 	// DRAFT_DEPLOY_PACKAGE_BUCKET.
 	rootCmd.PersistentFlags().StringVar(&recovery.Flags.StateTable, "state-table", "", "DynamoDB state table that enables recoverable deploys (env DRAFT_DEPLOY_STATE_TABLE)")
+	rootCmd.PersistentFlags().StringVar(&recovery.Flags.RequestID, "request-id", "", "Stable id of this deploy request; a re-run with the same id resumes the same operation (env DRAFT_DEPLOY_REQUEST_ID)")
 	rootCmd.PersistentFlags().StringVar(&recovery.Flags.PackageBucket, "package-bucket", "", "S3 bucket for deploy packages (env DRAFT_DEPLOY_PACKAGE_BUCKET)")
 
 	rootCmd.AddCommand(

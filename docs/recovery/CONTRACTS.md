@@ -255,3 +255,20 @@ by `go get` as a consequence). No GitHub client library was added: the `GitHub` 
   `awsapi.Lambda`, so fakes written against `Lambda` keep compiling.
 - `fault.Install(Hook)` exists only with the `faultinject` build tag (`internal/recovery/fault/install.go`). The
   faultinject implementation in `internal/recovery/testkit/fault` uses it instead of linkname.
+
+## Contract adjustments after wave 1 (rd/k0-contract-2)
+
+- `go.mod` adds `feature/dynamodb/attributevalue` for the store (S1); `TestRowsRoundTripThroughAttributeValue` pins that
+  rows marshal with their `dynamodbav` tags and that a zero `leaseExpiresAt` is omitted.
+- `awsapi.LambdaAliasLister` (`ListAliases`, for X9 and non-production aliases) and `awsapi.LambdaPermissions`
+  (`AddPermission`, `RemovePermission`, guarded by RevisionId in X7). Both are separate from `Lambda`, so existing fakes
+  keep compiling; B1 extends its fake when a task needs them.
+- `model.FunctionSnapshot` gains `PublishedCodeSHA256` (code hash of the aliased version, for L3/X2/X3),
+  `ProvisionedStatus` (IN_PROGRESS, READY or FAILED) and `ProvisionedReason`. All are `omitempty`, so existing
+  manifests and baselines do not change.
+- `--request-id` (env `DRAFT_DEPLOY_REQUEST_ID`) is a root persistent flag, like `--state-table`. It is inert until G1/S3
+  wire it: a re-run with the same id resumes the same operation. `recovery.ResolveRequestID` resolves it (flag wins);
+  empty means "no id" and never errors. backend-ci (C1) passes it only for services that opted in to recovery.
+- Mapping for G1 of the package verification errors (P2): `ErrManifestVersion` goes to `INCOMPATIBLE_EXECUTOR`;
+  `ErrPackageIncomplete`, `ErrManifestTampered`, `ErrManifestIdentity`, `ErrZipKeyOutsidePrefix`, `ErrZipMissing`,
+  `ErrZipTampered`, `ErrZipTooLarge` and `ErrVersionIDMissing` go to `ARTIFACT_UNAVAILABLE`.
