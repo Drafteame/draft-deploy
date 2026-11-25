@@ -16,8 +16,17 @@ import (
 type S3 struct {
 	mu   sync.Mutex
 	objs map[string][]byte
-	// Puts counts PutObject calls, including rejected ones.
-	Puts int
+	puts int
+	// FailPut, if set, is consulted before each PutObject (call number from 1)
+	// and may return an error to inject.
+	FailPut func(call int, key string) error
+}
+
+// Puts returns the number of PutObject calls, including rejected ones.
+func (f *S3) Puts() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.puts
 }
 
 // New returns an empty fake.
@@ -42,8 +51,13 @@ func (f *S3) Object(key string) ([]byte, bool) {
 func (f *S3) PutObject(_ context.Context, in *s3.PutObjectInput, _ ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.Puts++
+	f.puts++
 	key := *in.Key
+	if f.FailPut != nil {
+		if err := f.FailPut(f.puts, key); err != nil {
+			return nil, err
+		}
+	}
 	if in.IfNoneMatch != nil && *in.IfNoneMatch == "*" {
 		if _, ok := f.objs[key]; ok {
 			return nil, &smithy.GenericAPIError{Code: "PreconditionFailed", Message: "exists"}
@@ -72,4 +86,15 @@ func (f *S3) HeadObject(_ context.Context, in *s3.HeadObjectInput, _ ...func(*s3
 		return nil, &smithy.GenericAPIError{Code: "NotFound", Message: "missing"}
 	}
 	return &s3.HeadObjectOutput{}, nil
+}
+
+// Keys returns the stored keys.
+func (f *S3) Keys() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	keys := make([]string, 0, len(f.objs))
+	for k := range f.objs {
+		keys = append(keys, k)
+	}
+	return keys
 }

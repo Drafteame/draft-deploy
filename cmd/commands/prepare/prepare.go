@@ -4,7 +4,6 @@ package prepare
 import (
 	"fmt"
 	"os"
-	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -30,7 +29,7 @@ it only needs the package bucket (--package-bucket or DRAFT_DEPLOY_PACKAGE_BUCKE
   draft-deploy prepare --service-name igaming --stage dev --package-bucket draft-deploy-packages-dev`,
 	RunE: func(cmd *cobra.Command, _ []string) error {
 		common.ChDir(cmd)
-		opts.Bucket = bucket(recovery.Flags.PackageBucket, os.Getenv)
+		opts.Bucket = recovery.ResolveBucket(recovery.Flags, os.Getenv)
 		if opts.Bucket == "" {
 			return fmt.Errorf("prepare: package bucket is required (--package-bucket or %s)", recovery.EnvPackageBucket)
 		}
@@ -41,16 +40,6 @@ it only needs the package bucket (--package-bucket or DRAFT_DEPLOY_PACKAGE_BUCKE
 		_, err = fmt.Fprintf(cmd.OutOrStdout(), "hash: %s\nmanifest: %s\n", res.Manifest.Hash, res.ManifestURI)
 		return err
 	},
-}
-
-// bucket resolves the package bucket: a non-empty flag wins over the env var.
-// recovery.Resolve is not used on purpose: it rejects a bucket without a
-// state table, and prepare never needs the table.
-func bucket(flag string, getenv func(string) string) string {
-	if b := strings.TrimSpace(flag); b != "" {
-		return b
-	}
-	return strings.TrimSpace(getenv(recovery.EnvPackageBucket))
 }
 
 func init() {

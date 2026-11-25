@@ -13,8 +13,15 @@ import (
 var fixedMTime = time.Date(1980, 1, 1, 0, 0, 0, 0, time.UTC)
 
 // Normalize rewrites a ZIP so that equal contents give equal bytes: entries
-// sorted by name, fixed mtime, mode 0755 for every file, no extra fields and
-// no comments. Directories are dropped (Lambda does not need them).
+// sorted by name, fixed mtime, mode 0755 for every file and no comments.
+// Setting Modified makes archive/zip write the Extended Timestamp extra field,
+// but always with the same fixed value, so the output stays deterministic.
+// Directories and non-regular entries (symlinks) are dropped: Lambda bundles
+// here only hold regular files.
+//
+// The bytes also depend on the Go toolchain (compress/flate with Deflate): a
+// different Go version may produce a different ZIP for the same input, hence a
+// new package hash. That is accepted, see ComputeHash.
 func Normalize(src []byte) ([]byte, error) {
 	r, err := zip.NewReader(bytes.NewReader(src), int64(len(src)))
 	if err != nil {
@@ -34,7 +41,7 @@ func Normalize(src []byte) ([]byte, error) {
 	var buf bytes.Buffer
 	w := zip.NewWriter(&buf)
 	for _, f := range files {
-		if f.FileInfo().IsDir() {
+		if !f.Mode().IsRegular() {
 			continue
 		}
 		rc, err := f.Open()

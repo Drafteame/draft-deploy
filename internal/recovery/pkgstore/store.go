@@ -9,6 +9,7 @@ import (
 	"maps"
 	"path"
 	"slices"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -25,10 +26,40 @@ const ManifestFile = "manifest.json"
 type Store struct {
 	s3     awsapi.S3
 	bucket string
+	// sleep waits between retries of a conflicting write; injectable for tests.
+	sleep func(ctx context.Context, d time.Duration) error
 }
 
+// Retry policy for ConditionalRequestConflict (HTTP 409).
+const (
+	putAttempts     = 3
+	putBackoff      = 100 * time.Millisecond
+	codeConflict    = "ConditionalRequestConflict"
+	codePrecondFail = "PreconditionFailed"
+)
+
 // New returns a Store over bucket.
-func New(c awsapi.S3, bucket string) *Store { return &Store{s3: c, bucket: bucket} }
+func New(c awsapi.S3, bucket string) *Store {
+	return &Store{s3: c, bucket: bucket, sleep: sleepCtx}
+}
+
+// WithSleep returns a copy whose retry wait is fn (tests use it to avoid real waits).
+func (s *Store) WithSleep(fn func(ctx context.Context, d time.Duration) error) *Store {
+	c := *s
+	c.sleep = fn
+	return &c
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
 
 // Prefix returns packages/<service>/<stage>/<hash>.
 func Prefix(service, stage, hash string) string {
@@ -53,6 +84,12 @@ func (s *Store) URI(key string) string { return "s3://" + s.bucket + "/" + key }
 // object uses If-None-Match: *, and an already existing object (precondition
 // failed) counts as success, so re-uploading a package is idempotent. The
 // manifest must already carry its Hash and ZipKeys. It returns the manifest key.
+//
+// Concurrent writers of the same key can get 409 ConditionalRequestConflict;
+// that is retried (3 attempts, doubling wait) and a later 412 means the object
+// exists. Because ReleaseID is not part of the hash, when the package already
+// existed the stored manifest keeps the ReleaseID of the first writer, not the
+// one passed here.
 func (s *Store) Upload(ctx context.Context, m model.Manifest, zips map[string][]byte) (string, error) {
 	for _, fn := range slices.Sorted(maps.Keys(m.Functions)) {
 		data, ok := zips[fn]
@@ -75,20 +112,37 @@ func (s *Store) Upload(ctx context.Context, m model.Manifest, zips map[string][]
 }
 
 func (s *Store) putOnce(ctx context.Context, key, contentType string, data []byte) error {
-	_, err := s.s3.PutObject(ctx, &s3.PutObjectInput{
-		Bucket:      aws.String(s.bucket),
-		Key:         aws.String(key),
-		Body:        bytes.NewReader(data),
-		ContentType: aws.String(contentType),
-		IfNoneMatch: aws.String("*"),
-	})
-	if err != nil && !isPreconditionFailed(err) {
-		return err
+	wait := putBackoff
+	var err error
+	for attempt := 1; attempt <= putAttempts; attempt++ {
+		_, err = s.s3.PutObject(ctx, &s3.PutObjectInput{
+			Bucket:      aws.String(s.bucket),
+			Key:         aws.String(key),
+			Body:        bytes.NewReader(data),
+			ContentType: aws.String(contentType),
+			IfNoneMatch: aws.String("*"),
+		})
+		switch {
+		case err == nil, errorCode(err) == codePrecondFail:
+			return nil
+		case errorCode(err) != codeConflict:
+			return err
+		}
+		if attempt == putAttempts {
+			break
+		}
+		if serr := s.sleep(ctx, wait); serr != nil {
+			return serr
+		}
+		wait *= 2
 	}
-	return nil
+	return fmt.Errorf("conflicting writes did not settle after %d attempts: %w", putAttempts, err)
 }
 
-func isPreconditionFailed(err error) bool {
+func errorCode(err error) string {
 	var ae smithy.APIError
-	return errors.As(err, &ae) && ae.ErrorCode() == "PreconditionFailed"
+	if errors.As(err, &ae) {
+		return ae.ErrorCode()
+	}
+	return ""
 }

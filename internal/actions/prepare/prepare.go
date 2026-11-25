@@ -11,7 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 
@@ -53,9 +55,42 @@ type Deps struct {
 	Build      BuildFunc
 	// SourceOf returns the source dir of a function key.
 	SourceOf func(serviceDir, funcKey string) (string, error)
+	// Sleep replaces the real wait between S3 write retries (tests only).
+	Sleep func(ctx context.Context, d time.Duration) error
 }
 
-// Result is what prepare produced.
+// BuildFlags are added to GOFLAGS for every compile so the binary does not
+// embed machine-dependent paths or VCS state: the same source and the same Go
+// toolchain then give the same binary from any checkout location.
+const BuildFlags = "-trimpath -buildvcs=false"
+
+// WithBuildFlags runs fn with BuildFlags appended to the GOFLAGS of the process
+// environment and restores the previous value afterwards. internal/pkg/build
+// runs `go build` with the inherited environment and cannot be changed by this
+// task, so the environment is the only hook. It is process-global: do not run
+// two prepare executions in one process concurrently.
+func WithBuildFlags(fn func() error) error {
+	old, had := os.LookupEnv("GOFLAGS")
+	flags := BuildFlags
+	if had && strings.TrimSpace(old) != "" {
+		flags = old + " " + BuildFlags
+	}
+	if err := os.Setenv("GOFLAGS", flags); err != nil {
+		return fmt.Errorf("setting GOFLAGS: %w", err)
+	}
+	defer func() {
+		if had {
+			_ = os.Setenv("GOFLAGS", old)
+		} else {
+			_ = os.Unsetenv("GOFLAGS")
+		}
+	}()
+	return fn()
+}
+
+// Result is what prepare produced. Manifest is the manifest built by this run.
+// ReleaseID is not part of the hash, so if the package already existed the
+// manifest stored in S3 keeps the ReleaseID of the first prepare.
 type Result struct {
 	Manifest    model.Manifest
 	ManifestKey string
@@ -88,10 +123,16 @@ func Exec(ctx context.Context, opts Options) (*Result, error) {
 	if err := build.AppConfig(ctx, serviceDir, opts.Stage, account); err != nil {
 		return nil, fmt.Errorf("building app config: %w", err)
 	}
-	return Run(ctx, opts, Deps{
-		Service: svc, ServiceDir: serviceDir, Account: account, Region: cfg.Region,
-		S3: s3.NewFromConfig(cfg), Build: defaultBuild, SourceOf: config.FindSourceDir,
+	var res *Result
+	err = WithBuildFlags(func() error {
+		var runErr error
+		res, runErr = Run(ctx, opts, Deps{
+			Service: svc, ServiceDir: serviceDir, Account: account, Region: cfg.Region,
+			S3: s3.NewFromConfig(cfg), Build: defaultBuild, SourceOf: config.FindSourceDir,
+		})
+		return runErr
 	})
+	return res, err
 }
 
 func defaultBuild(ctx context.Context, sourceDir, buildTags, goarch string) ([]byte, error) {
@@ -188,6 +229,9 @@ func Run(ctx context.Context, opts Options, d Deps) (*Result, error) {
 	}
 
 	store := pkgstore.New(d.S3, opts.Bucket)
+	if d.Sleep != nil {
+		store = store.WithSleep(d.Sleep)
+	}
 	mkey, err := store.Upload(ctx, m, zips)
 	if err != nil {
 		return nil, err
