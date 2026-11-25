@@ -309,3 +309,12 @@ by `go get` as a consequence). No GitHub client library was added: the `GitHub` 
     (both report success); two jobs that use the same `leaseOwner` string are indistinguishable, so S2 must build a unique
     owner (run id, attempt and an execution id); `Incr` and `Remove` are not verified, so a write that only increments or only
     removes is rejected as invalid input and callers use `Set` with the computed value.
+
+## Contract adjustment (rd/k0-contract-5)
+
+- `model.State` gains `BaselineSHA256` (`dynamodbav:"baselineSha256,omitempty"`). `baselineRef` is the S3 link of the last good
+  state (SPEC #campos) and has no place for the integrity hash that the baseline store (S4) returns. The close transaction (S5)
+  writes both together: `baselineRef` is `Ref.URI` and `baselineSha256` is `Ref.SHA256`, and every reader of the baseline (drift L3,
+  rollback R4, adopt R5) passes the stored hash to `baseline.Get(..., wantSHA256)`. An empty hash means the service has no
+  baseline yet (first deploy) or a state written before the field existed; a reader must treat "baselineRef set but
+  baselineSha256 empty" as a service to adopt, never as a baseline it can trust without verifying.
