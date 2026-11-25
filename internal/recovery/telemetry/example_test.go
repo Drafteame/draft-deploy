@@ -31,3 +31,16 @@ func ExampleClassifyError() {
 	_, _ = fmt.Println(telemetry.ClassifyError(context.Canceled))
 	// Output: canceled
 }
+
+func examplePrune(ctx context.Context) (err error) {
+	ctx, end := telemetry.Start(ctx, telemetry.SpanPrune)
+	defer telemetry.EndWith(end, &err)()
+	telemetry.Annotate(ctx, telemetry.PruneInfo{Deleted: 3})
+	return nil
+}
+
+// The recommended pattern: a named return and EndWith.
+func ExampleEndWith() {
+	_, _ = fmt.Println(examplePrune(context.Background()))
+	// Output: <nil>
+}

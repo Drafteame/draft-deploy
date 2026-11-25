@@ -489,12 +489,17 @@ requested by the orchestrator, not part of the original tree.
 func prune(ctx context.Context) (err error) {                   // named return
 	ctx, end := telemetry.Start(ctx, telemetry.SpanPrune)       // or StartStep / Phase / StartRun
 	defer telemetry.EndWith(end, &err)()                         // ends with the returned err; marks a panic
-	// ... work ...
+	telemetry.Annotate(ctx, telemetry.PruneInfo{Deleted: 3})     // typed attributes only
+	return nil
 }
-// inside: telemetry.Annotate(ctx, telemetry.PruneInfo{Deleted: n})  // typed attributes only
 ```
 
+This snippet is compiled and run as `ExampleEndWith` in `internal/recovery/telemetry/example_test.go`. Anti-pattern:
+`defer telemetry.EndWith(end, &err)` WITHOUT the final `()` compiles, defers only building the closure and never ends the
+span (a leaked span is never exported). `TestNoDeferEndWithWithoutCall` walks `internal/recovery/**` and fails on it.
+
 ```go
+// sketch of a test (real ones: internal/recovery/telemetry/*_test.go)
 rec, ctx := telemetrytest.NewRecorder(t)                         // own provider; t.Parallel() is safe
 ctx, endRun := telemetry.StartRun(ctx, telemetry.RunInfo{...}, "")
 // call the code under test with ctx

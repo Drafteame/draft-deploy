@@ -3,6 +3,10 @@ package telemetrytest_test
 import (
 	"context"
 	"errors"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
+	"strings"
 	"testing"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
@@ -119,5 +123,73 @@ func TestRecorderFailsWhenASpanIsNeverEnded(t *testing.T) {
 	ok.runCleanups()
 	if ok.failed {
 		t.Fatal("a test that ends its spans must pass")
+	}
+}
+
+// One test per place FindValue looks in: removing any check fails its test.
+func TestFindValueLooksInEveryPlace(t *testing.T) {
+	t.Parallel()
+	const f = "zq-forbidden-7731"
+	raw := func(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
+		return trace.SpanFromContext(ctx).TracerProvider().Tracer("raw").Start(ctx, name, opts...)
+	}
+	for _, tc := range []struct {
+		place string // text the hit must mention
+		emit  func(ctx context.Context)
+	}{
+		{"span name", func(ctx context.Context) { _, s := raw(ctx, "recovery."+f); s.End() }},
+		{"status", func(ctx context.Context) { _, s := raw(ctx, "a"); s.SetStatus(codes.Error, f); s.End() }},
+		{"link", func(ctx context.Context) {
+			l := trace.Link{SpanContext: trace.SpanContextFromContext(ctx), Attributes: []attribute.KeyValue{attribute.String("k", f)}}
+			_, s := raw(ctx, "a", trace.WithLinks(l))
+			s.End()
+		}},
+		{"attribute key", func(ctx context.Context) { _, s := raw(ctx, "a"); s.SetAttributes(attribute.String(f, "v")); s.End() }},
+		{"attribute k", func(ctx context.Context) {
+			_, s := raw(ctx, "a")
+			s.SetAttributes(attribute.String("k", "x"+f))
+			s.End()
+		}},
+		// Only the Emit branch matches: the int is not a string.
+		{"attribute k", func(ctx context.Context) {
+			_, s := raw(ctx, "a")
+			s.SetAttributes(attribute.Int64("k", 7731))
+			s.End()
+		}},
+		{"event name", func(ctx context.Context) { _, s := raw(ctx, "a"); s.AddEvent(f); s.End() }},
+		{"event", func(ctx context.Context) {
+			_, s := raw(ctx, "a")
+			s.AddEvent("e", trace.WithAttributes(attribute.String("k", f)))
+			s.End()
+		}},
+	} {
+		t.Run(tc.place, func(t *testing.T) {
+			t.Parallel()
+			rec, ctx := telemetrytest.NewRecorder(t)
+			tc.emit(ctx)
+			needle := f
+			if tc.place == "attribute k" && len(telemetrytest.FindValue(rec, f)) == 0 {
+				needle = "7731" // the Emit-only case
+			}
+			hits := telemetrytest.FindValue(rec, needle)
+			if len(hits) == 0 {
+				t.Fatalf("a forbidden value in %q was not found", tc.place)
+			}
+			if !strings.Contains(strings.Join(hits, "|"), tc.place) {
+				t.Fatalf("the hit must say where it is (%q): %v", tc.place, hits)
+			}
+		})
+	}
+}
+
+// The raw branch: a quote, which Emit escapes, only matches the raw value.
+func TestFindValueRawBranchForStrings(t *testing.T) {
+	t.Parallel()
+	rec, ctx := telemetrytest.NewRecorder(t)
+	_, s := trace.SpanFromContext(ctx).TracerProvider().Tracer("raw").Start(ctx, "a")
+	s.SetAttributes(attribute.StringSlice("k", []string{`a"b`}))
+	s.End()
+	if len(telemetrytest.FindValue(rec, `a"b`)) == 0 {
+		t.Fatal("raw list item not found")
 	}
 }

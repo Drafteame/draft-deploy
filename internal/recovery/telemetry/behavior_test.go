@@ -403,7 +403,7 @@ func TestStackIsTruncatedAndRunesAreNotSplit(t *testing.T) {
 	deep(80, func() { end(errors.New(strings.Repeat("日本", 700))) })
 	s := rec.One(t, telemetry.SpanPrune)
 	stack, msg := s.String("error.stack"), s.String("error.message")
-	if len(stack) != telemetry.MaxErrorStackBytes-0 && len(stack) > telemetry.MaxErrorStackBytes {
+	if len(stack) > telemetry.MaxErrorStackBytes {
 		t.Fatalf("stack = %d bytes", len(stack))
 	}
 	if len(stack) < 3000 || !strings.HasSuffix(stack, "[truncated]") {
@@ -523,4 +523,67 @@ func TestUpdateRunIsSafeAgainstConcurrentSteps(t *testing.T) {
 	}
 	wg.Wait()
 	endRun(nil)
+}
+
+func TestUpdateAndFinishRunTolerateANilContext(t *testing.T) {
+	t.Parallel()
+	//nolint:staticcheck // a nil context is the point of the test
+	telemetry.UpdateRun(nil, telemetry.RunInfo{LeaseEpoch: 1})                      //nolint:revive
+	telemetry.FinishRun(nil, telemetry.RunResult{Outcome: telemetry.OutcomeClosed}) //nolint:revive
+	telemetry.EndWith(nil, nil)()                                                   // nil end and nil error pointer
+}
+
+func TestAttributeStringLimitsAreExact(t *testing.T) {
+	t.Parallel()
+	rec, ctx := telemetrytest.NewRecorder(t)
+	exact, over := strings.Repeat("a", telemetry.MaxAttrStringBytes), strings.Repeat("a", telemetry.MaxAttrStringBytes+1)
+	_, e1 := telemetry.Start(ctx, telemetry.SpanObserveFunction, telemetry.FunctionName(exact))
+	e1(nil)
+	_, e2 := telemetry.Start(ctx, telemetry.SpanObserveFunction, telemetry.FunctionName(over))
+	e2(nil)
+	got := rec.Named(telemetry.SpanObserveFunction)
+	if v := got[0].String("function.name"); v != exact {
+		t.Fatalf("a value of exactly the limit must not be cut (len %d)", len(v))
+	}
+	if v := got[1].String("function.name"); len(v) > telemetry.MaxAttrStringBytes || !strings.HasSuffix(v, "[truncated]") {
+		t.Fatalf("a value over the limit must be cut and marked (len %d)", len(v))
+	}
+}
+
+func TestDriftListLimitsAreExact(t *testing.T) {
+	t.Parallel()
+	rec, ctx := telemetrytest.NewRecorder(t)
+	var exact []string
+	for i := range telemetry.MaxListItems {
+		exact = append(exact, strings.Repeat("x", 300)+string(rune('a'+i)))
+	}
+	_, end := telemetry.Start(ctx, telemetry.SpanPlan, telemetry.PlanInfo{DriftFunctions: exact})
+	end(nil)
+	v, _ := rec.One(t, telemetry.SpanPlan).Attr("plan.drift.functions")
+	got := v.AsStringSlice()
+	if len(got) != telemetry.MaxListItems {
+		t.Fatalf("exactly MaxListItems names must be kept as they are, got %d items (last %q)", len(got), got[len(got)-1])
+	}
+	for _, n := range got {
+		if len(n) > telemetry.MaxAttrStringBytes || strings.HasPrefix(n, "…+") {
+			t.Fatalf("item %q (len %d) must be truncated, with no …+N marker", n, len(n))
+		}
+	}
+}
+
+func TestErrorMessageLimitIsExact(t *testing.T) {
+	t.Parallel()
+	rec, ctx := telemetrytest.NewRecorder(t)
+	exact, over := strings.Repeat("m", telemetry.MaxErrorMessageBytes), strings.Repeat("m", telemetry.MaxErrorMessageBytes+1)
+	_, e1 := telemetry.Start(ctx, telemetry.SpanPrune)
+	e1(errors.New(exact))
+	_, e2 := telemetry.Start(ctx, telemetry.SpanClose)
+	e2(errors.New(over))
+	if m := rec.One(t, telemetry.SpanPrune).String("error.message"); m != exact {
+		t.Fatalf("a message of exactly 1024 bytes must not be cut (len %d)", len(m))
+	}
+	m := rec.One(t, telemetry.SpanClose).String("error.message")
+	if len(m) > telemetry.MaxErrorMessageBytes || !strings.HasSuffix(m, "[truncated]") {
+		t.Fatalf("a message of 1025 bytes must be cut and marked (len %d)", len(m))
+	}
 }

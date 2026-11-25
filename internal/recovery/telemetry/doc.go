@@ -29,6 +29,11 @@
 //	endIntent(err)                      // end(err) at the single place that returns
 //	telemetry.Annotate(ctx, telemetry.StepResult{Status: model.StepConfirmed, Attempts: n})
 //
+// Prefer a named return and `defer telemetry.EndWith(end, &err)()`: the span ends
+// with the error the function returns. Mind the final (): `defer
+// telemetry.EndWith(end, &err)` compiles but never ends the span; a repository
+// test rejects it.
+//
 // # Attribute or event
 //
 // An attribute is one value of a span (a total, a final state); an event is one

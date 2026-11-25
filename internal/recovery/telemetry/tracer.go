@@ -138,11 +138,11 @@ func StartRun(ctx context.Context, info RunInfo, previousTraceParent string) (rc
 // to recovery.run, and to every step started afterwards. Steps already started
 // keep what they copied. It does nothing outside a run.
 func UpdateRun(ctx context.Context, info RunInfo) {
+	defer func() { _ = recover() }() // first: a nil ctx must not panic either
 	st := runStateFrom(ctx)
 	if st == nil {
 		return
 	}
-	defer func() { _ = recover() }()
 	st.mu.Lock()
 	st.info.merge(info)
 	kv := collect([]Attributer{st.info})
@@ -153,11 +153,11 @@ func UpdateRun(ctx context.Context, info RunInfo) {
 // FinishRun writes deploy.outcome and the block reason on recovery.run. Call it
 // before ending the run.
 func FinishRun(ctx context.Context, res RunResult) {
+	defer func() { _ = recover() }()
 	st := runStateFrom(ctx)
 	if st == nil {
 		return
 	}
-	defer func() { _ = recover() }()
 	st.mu.Lock()
 	opID := st.info.OpID
 	st.mu.Unlock()
@@ -238,6 +238,11 @@ func Event(ctx context.Context, name EventName, parts ...Attributer) {
 //		...
 //	}
 //
+// ANTI-PATTERN: `defer telemetry.EndWith(end, &err)` without the final () compiles,
+// defers only the construction of the closure and never ends the span (it leaks
+// and is never exported). A repository test (TestNoDeferEndWithWithoutCall) fails
+// on it.
+//
 // The span ends with whatever err holds when the function returns, so no return
 // path can forget end(err). It also notices a panic (marks the span, ends it
 // and panics again with the same value). It must be deferred directly, as
@@ -245,6 +250,9 @@ func Event(ctx context.Context, name EventName, parts ...Attributer) {
 // the span ends without the panic mark.
 func EndWith(end func(error), errp *error) func() {
 	return func() {
+		if end == nil {
+			end = noopEnd
+		}
 		if r := recover(); r != nil {
 			end(panicError{r})
 			panic(r)
