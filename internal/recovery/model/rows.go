@@ -47,6 +47,13 @@ type Op struct {
 	AdoptActor       string      `dynamodbav:"adoptActor,omitempty"`
 	AdoptReason      string      `dynamodbav:"adoptReason,omitempty"`
 	ObservedRef      string      `dynamodbav:"observedRef,omitempty"` // ONBOARD: s3://.../observed-<op>.json
+	// Reauthorization of a package prepared against an old generation (L4,
+	// `reauthorize`). Separate from AdoptActor and AdoptReason on purpose: an op
+	// can carry an adopted drift AND a reauthorization, and each one is its own
+	// audit record (who, why, from which generation).
+	ReauthorizedBy             string `dynamodbav:"reauthorizedBy,omitempty"`
+	ReauthorizeReason          string `dynamodbav:"reauthorizeReason,omitempty"`
+	ReauthorizedFromGeneration int64  `dynamodbav:"reauthorizedFromGeneration,omitempty"`
 }
 
 // FunctionRow is the OP#<id>#FUNCTION#<fn> row: one function of one op.
