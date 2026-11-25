@@ -109,3 +109,80 @@ func TestNewSnapshotFieldsAreOmittedWhenEmpty(t *testing.T) {
 		}
 	}
 }
+
+// A row written before Revision existed must read as revision 0 and, because the
+// field is omitempty, a zero revision is not stored.
+func TestStepAndFunctionRevisionRoundTripAndOmit(t *testing.T) {
+	t.Parallel()
+	for name, row := range map[string]any{
+		"step":     Step{Revision: 3},
+		"function": FunctionRow{Revision: 3},
+	} {
+		av, err := attributevalue.MarshalMap(row)
+		if err != nil {
+			t.Fatalf("%s marshal: %v", name, err)
+		}
+		if _, ok := av["revision"]; !ok {
+			t.Fatalf("%s: revision 3 must be stored", name)
+		}
+	}
+	zeroStep, err := attributevalue.MarshalMap(Step{})
+	if err != nil {
+		t.Fatalf("marshal zero step: %v", err)
+	}
+	if _, ok := zeroStep["revision"]; ok {
+		t.Fatalf("zero revision must be omitted, got %v", zeroStep["revision"])
+	}
+	var back Step
+	if err := attributevalue.UnmarshalMap(zeroStep, &back); err != nil || back.Revision != 0 {
+		t.Fatalf("a row without revision must read as 0, got %d (%v)", back.Revision, err)
+	}
+}
+
+// Reauthorization is its own audit record: the fields are omitempty (an op that
+// was never reauthorized stores none of them) and they do not share attributes
+// with the adopt record.
+func TestOpReauthorizationFieldsAreSeparateFromAdopt(t *testing.T) {
+	t.Parallel()
+	zero, err := attributevalue.MarshalMap(Op{Kind: OpKindDeploy})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, k := range []string{"reauthorizedBy", "reauthorizeReason", "reauthorizedFromGeneration"} {
+		if _, ok := zero[k]; ok {
+			t.Fatalf("an op never reauthorized must not store %s", k)
+		}
+	}
+	av, err := attributevalue.MarshalMap(Op{AdoptActor: "a", AdoptReason: "drift", ReauthorizedBy: "b", ReauthorizeReason: "stale", ReauthorizedFromGeneration: 12})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var back Op
+	if err := attributevalue.UnmarshalMap(av, &back); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if back.AdoptActor != "a" || back.ReauthorizedBy != "b" || back.ReauthorizedFromGeneration != 12 {
+		t.Fatalf("the two audit records must coexist: %+v", back)
+	}
+}
+
+// traceParent is omitempty (an op without tracing stores nothing) and round-trips.
+func TestOpTraceParentIsOmittedWhenEmptyAndRoundTrips(t *testing.T) {
+	t.Parallel()
+	zero, err := attributevalue.MarshalMap(Op{Kind: OpKindDeploy})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if _, ok := zero["traceParent"]; ok {
+		t.Fatal("an op without a trace must not store traceParent")
+	}
+	const tp = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+	av, err := attributevalue.MarshalMap(Op{TraceParent: tp})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var back Op
+	if err := attributevalue.UnmarshalMap(av, &back); err != nil || back.TraceParent != tp {
+		t.Fatalf("round trip: %v %q", err, back.TraceParent)
+	}
+}

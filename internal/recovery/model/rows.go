@@ -10,14 +10,18 @@ type Key struct {
 // can start and who is deploying.
 type State struct {
 	Key
-	Availability      Availability `dynamodbav:"availability"`
-	Generation        int64        `dynamodbav:"generation"` // closed deploys; +1 per close
-	BaselineRef       string       `dynamodbav:"baselineRef,omitempty"`
-	ActiveOperationID string       `dynamodbav:"activeOperationId,omitempty"`
-	LeaseOwner        string       `dynamodbav:"leaseOwner,omitempty"`
-	LeaseEpoch        int64        `dynamodbav:"leaseEpoch"`               // fencing turn; +1 per acquire/takeover
-	LeaseExpiresAt    int64        `dynamodbav:"leaseExpiresAt,omitempty"` // epoch milliseconds (UTC); compared in conditions
-	LeaseRunID        string       `dynamodbav:"leaseRunId,omitempty"`     // "<github run>/<attempt>"
+	Availability Availability `dynamodbav:"availability"`
+	Generation   int64        `dynamodbav:"generation"` // closed deploys; +1 per close
+	BaselineRef  string       `dynamodbav:"baselineRef,omitempty"`
+	// BaselineSHA256 is the SHA-256 of the baseline document that BaselineRef
+	// points to. Whoever reads the baseline (drift, rollback, adopt) passes it to
+	// baseline.Get so a baseline that was altered or replaced is rejected.
+	BaselineSHA256    string `dynamodbav:"baselineSha256,omitempty"`
+	ActiveOperationID string `dynamodbav:"activeOperationId,omitempty"`
+	LeaseOwner        string `dynamodbav:"leaseOwner,omitempty"`
+	LeaseEpoch        int64  `dynamodbav:"leaseEpoch"`               // fencing turn; +1 per acquire/takeover
+	LeaseExpiresAt    int64  `dynamodbav:"leaseExpiresAt,omitempty"` // epoch milliseconds (UTC); compared in conditions
+	LeaseRunID        string `dynamodbav:"leaseRunId,omitempty"`     // "<github run>/<attempt>"
 }
 
 // Request is the REQUEST#<hash> row: makes a deploy request idempotent.
@@ -43,12 +47,27 @@ type Op struct {
 	AdoptActor       string      `dynamodbav:"adoptActor,omitempty"`
 	AdoptReason      string      `dynamodbav:"adoptReason,omitempty"`
 	ObservedRef      string      `dynamodbav:"observedRef,omitempty"` // ONBOARD: s3://.../observed-<op>.json
+	// Reauthorization of a package prepared against an old generation (L4,
+	// `reauthorize`). Separate from AdoptActor and AdoptReason on purpose: an op
+	// can carry an adopted drift AND a reauthorization, and each one is its own
+	// audit record (who, why, from which generation).
+	ReauthorizedBy             string `dynamodbav:"reauthorizedBy,omitempty"`
+	ReauthorizeReason          string `dynamodbav:"reauthorizeReason,omitempty"`
+	ReauthorizedFromGeneration int64  `dynamodbav:"reauthorizedFromGeneration,omitempty"`
+	// TraceParent is the W3C traceparent of the recovery.run span of the FIRST
+	// run of this operation. The first run stores it; every later run (resume,
+	// takeover, re-run) links its recovery.run span to it (O0, telemetry).
+	TraceParent string `dynamodbav:"traceParent,omitempty"`
 }
 
 // FunctionRow is the OP#<id>#FUNCTION#<fn> row: one function of one op.
 type FunctionRow struct {
 	Key
 	Classification Classification `dynamodbav:"classification"`
+	// Revision is the optimistic control of this row (a missing attribute is 0).
+	// The store increments it on every update; callers pass it back as the
+	// expected revision of the next update.
+	Revision int64 `dynamodbav:"revision,omitempty"`
 }
 
 // Step is the OP#<id>#STEP#<%012d> row: one AWS call, written twice (intent,
@@ -68,4 +87,8 @@ type Step struct {
 	ObservedRef string `dynamodbav:"observedRef,omitempty"`
 	Actor       string `dynamodbav:"actor,omitempty"`
 	Reason      string `dynamodbav:"reason,omitempty"`
+	// Revision is the optimistic control of this row (a missing attribute is 0).
+	// A step is written at least twice (intent, then result), so the second
+	// write needs the revision the first one left.
+	Revision int64 `dynamodbav:"revision,omitempty"`
 }
