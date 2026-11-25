@@ -45,6 +45,7 @@ func TestCloseSpanOnOwnReplay(t *testing.T) {
 	}
 	replay := spans[1]
 	replay.RequireAttr(t, "db.own_write", true)
+	replay.RequireAttr(t, "db.condition_failed", true) // DBInfo: lost race OR own write
 	if len(replay.EventsNamed(telemetry.EventOwnWriteRecognized)) != 1 {
 		t.Fatal("the replay must emit own_write_recognized once")
 	}

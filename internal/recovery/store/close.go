@@ -159,7 +159,7 @@ func (s *Store) Close(ctx context.Context, in CloseInput) (err error) {
 	telemetry.Annotate(ctx, telemetry.DBInfo{
 		OwnWrite:         info.OwnReplay,
 		TransactionItems: int64(info.Items),
-		ConditionFailed:  errors.As(err, &tce),
+		ConditionFailed:  errors.As(err, &tce) || info.OwnReplay, // lost race or own write (DBInfo)
 	})
 	return err
 }
