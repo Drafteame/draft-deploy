@@ -199,3 +199,24 @@ func TestBlockAndCancelAuditFieldsAreOptional(t *testing.T) {
 		t.Fatalf("old row: %+v %v", old, err)
 	}
 }
+
+// traceParent is omitempty (an op without tracing stores nothing) and round-trips.
+func TestOpTraceParentIsOmittedWhenEmptyAndRoundTrips(t *testing.T) {
+	t.Parallel()
+	zero, err := attributevalue.MarshalMap(Op{Kind: OpKindDeploy})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if _, ok := zero["traceParent"]; ok {
+		t.Fatal("an op without a trace must not store traceParent")
+	}
+	const tp = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+	av, err := attributevalue.MarshalMap(Op{TraceParent: tp})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var back Op
+	if err := attributevalue.UnmarshalMap(av, &back); err != nil || back.TraceParent != tp {
+		t.Fatalf("round trip: %v %q", err, back.TraceParent)
+	}
+}
