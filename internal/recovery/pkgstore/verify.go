@@ -27,6 +27,8 @@ const (
 	MaxManifestBytes = 1 << 20
 	// MaxFunctions is the largest number of functions a manifest may declare.
 	MaxFunctions = 256
+	// DefaultMaxZipBytes is the default cap on one ZIP (250 MiB).
+	DefaultMaxZipBytes int64 = 250 << 20
 )
 
 // Typed verification failures; test with errors.Is.
@@ -48,7 +50,20 @@ var (
 	// ErrVersionIDMissing: S3 returned no VersionId (bucket not versioned), so
 	// the verified bytes cannot be pinned for Lambda.
 	ErrVersionIDMissing = errors.New("object has no version id: bucket versioning required")
+	// ErrManifestIdentity: the manifest is for another account or region than
+	// the expected ones.
+	ErrManifestIdentity = errors.New("manifest account or region differs from expected")
+	// ErrZipTooLarge: a ZIP exceeds the size cap (see WithMaxZipBytes).
+	ErrZipTooLarge = errors.New("package zip exceeds size cap")
 )
+
+// VerifyOption tunes Verify.
+type VerifyOption func(*verifyConfig)
+
+type verifyConfig struct{ maxZip int64 }
+
+// WithMaxZipBytes sets the largest ZIP Verify accepts (default DefaultMaxZipBytes).
+func WithMaxZipBytes(n int64) VerifyOption { return func(c *verifyConfig) { c.maxZip = n } }
 
 var hashRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
@@ -71,14 +86,35 @@ type VerifiedPackage struct {
 }
 
 // Verify checks that packages/<service>/<stage>/<hash> is complete and
-// untampered: the manifest exists, its recomputed hash equals hash, and every
-// ZIP's sha256 (streamed, never held in memory) equals the manifest's.
+// untampered: the manifest exists, its identity (service, stage, account,
+// region, hash) matches, its recomputed hash equals hash, and every ZIP's
+// sha256 (streamed, never held in memory) equals the manifest's.
+//
+// account and region are the EXPECTED ones (G1 gets them from STS/config) and
+// must be non-empty: an empty value is an input error, never "skip the check".
 //
 // TOCTOU: each object's VersionId comes from the same GetObject that supplied
 // the hashed bytes, so VersionID names exactly the verified content. Deploy
 // code must pass it as S3ObjectVersion; reading by key alone would let a
 // later overwrite slip in. Verify only reads and never compiles anything.
-func (s *Store) Verify(ctx context.Context, service, stage, hash string) (*VerifiedPackage, error) {
+//
+// Error classification: a body that fails mid-read (network cut) returns the
+// read error untyped, never ErrZipTampered, so callers can retry. If the body
+// ends cleanly the sha256 decides, even when ContentLength disagrees. ZIPs
+// larger than the cap give ErrZipTooLarge (by ContentLength without reading,
+// or after reading cap+1 bytes).
+//
+// Note: without s3:ListBucket on the role, S3 answers AccessDenied instead of
+// NoSuchKey for absent keys, so an incomplete package shows up as an untyped
+// S3 error rather than ErrPackageIncomplete. That is still fail-closed.
+func (s *Store) Verify(ctx context.Context, service, stage, account, region, hash string, opts ...VerifyOption) (*VerifiedPackage, error) {
+	cfg := verifyConfig{maxZip: DefaultMaxZipBytes}
+	for _, o := range opts {
+		o(&cfg)
+	}
+	if account == "" || region == "" {
+		return nil, errors.New("expected account and region are required")
+	}
 	if err := validIdent("service", service); err != nil {
 		return nil, err
 	}
@@ -93,7 +129,7 @@ func (s *Store) Verify(ctx context.Context, service, stage, hash string) (*Verif
 	if err != nil {
 		return nil, err
 	}
-	if err := checkManifest(m, service, stage, hash); err != nil {
+	if err := checkManifest(m, service, stage, account, region, hash); err != nil {
 		return nil, err
 	}
 	prefix := Prefix(service, stage, hash)
@@ -103,7 +139,7 @@ func (s *Store) Verify(ctx context.Context, service, stage, hash string) (*Verif
 		if err := checkZipKey(prefix, fn.ZipKey); err != nil {
 			return nil, fmt.Errorf("function %q: %w", fk, err)
 		}
-		z, err := s.hashZip(ctx, fn.ZipKey)
+		z, err := s.hashZip(ctx, fn.ZipKey, cfg.maxZip)
 		if err != nil {
 			return nil, fmt.Errorf("function %q: %w", fk, err)
 		}
@@ -149,7 +185,7 @@ func (s *Store) readManifest(ctx context.Context, key string) (model.Manifest, s
 	return m, ver, nil
 }
 
-func checkManifest(m model.Manifest, service, stage, hash string) error {
+func checkManifest(m model.Manifest, service, stage, account, region, hash string) error {
 	if m.Version != model.ManifestVersion {
 		return fmt.Errorf("%w: %d", ErrManifestVersion, m.Version)
 	}
@@ -158,6 +194,9 @@ func checkManifest(m model.Manifest, service, stage, hash string) error {
 	}
 	if m.Service != service || m.Stage != stage || m.Hash != hash {
 		return fmt.Errorf("%w: manifest identity %s/%s/%s differs from prefix", ErrManifestTampered, m.Service, m.Stage, m.Hash)
+	}
+	if m.Account != account || m.Region != region {
+		return fmt.Errorf("%w: manifest %s/%s, expected %s/%s", ErrManifestIdentity, m.Account, m.Region, account, region)
 	}
 	got, err := ComputeHash(m)
 	if err != nil {
@@ -180,7 +219,7 @@ func checkZipKey(prefix, key string) error {
 	return nil
 }
 
-func (s *Store) hashZip(ctx context.Context, key string) (VerifiedZip, error) {
+func (s *Store) hashZip(ctx context.Context, key string, maxZip int64) (VerifiedZip, error) {
 	z := VerifiedZip{Key: key}
 	res, err := s.s3.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key)})
 	if err != nil {
@@ -190,13 +229,16 @@ func (s *Store) hashZip(ctx context.Context, key string) (VerifiedZip, error) {
 		return z, fmt.Errorf("reading zip %s: %w", key, err)
 	}
 	defer res.Body.Close()
+	if res.ContentLength != nil && *res.ContentLength > maxZip {
+		return z, fmt.Errorf("%w: %s is %d bytes (cap %d)", ErrZipTooLarge, key, *res.ContentLength, maxZip)
+	}
 	h := sha256.New()
-	n, err := io.Copy(h, ctxReader{ctx, res.Body})
+	n, err := io.Copy(h, io.LimitReader(ctxReader{ctx, res.Body}, maxZip+1))
 	if err != nil {
 		return z, fmt.Errorf("reading zip %s: %w", key, err)
 	}
-	if res.ContentLength != nil && *res.ContentLength != n {
-		return z, fmt.Errorf("%w: %s read %d bytes, expected %d", ErrZipTampered, key, n, *res.ContentLength)
+	if n > maxZip {
+		return z, fmt.Errorf("%w: %s exceeds %d bytes", ErrZipTooLarge, key, maxZip)
 	}
 	z.VersionID = aws.ToString(res.VersionId)
 	if z.VersionID == "" {

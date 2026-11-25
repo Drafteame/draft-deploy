@@ -25,15 +25,22 @@ import (
 // vfake is a versioned in-memory bucket: every put creates a new version and
 // reads return the current one with its VersionId and ContentLength.
 type vfake struct {
-	mu      sync.Mutex
-	objs    map[string][]byte
-	vers    map[string]string
-	n       int
-	getErr  func(key string) error
-	onGetFn func(key string)
+	mu     sync.Mutex
+	objs   map[string][]byte
+	vers   map[string]string
+	n      int
+	getErr func(key string) error
+	cl     map[string]int64 // ContentLength override
+	trunc  map[string]bool  // body fails midway with ErrUnexpectedEOF
 }
 
-func newVFake() *vfake { return &vfake{objs: map[string][]byte{}, vers: map[string]string{}} }
+func newVFake() *vfake {
+	return &vfake{objs: map[string][]byte{}, vers: map[string]string{}, cl: map[string]int64{}, trunc: map[string]bool{}}
+}
+
+type iotestErr struct{}
+
+func (iotestErr) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
 
 func (f *vfake) put(key string, data []byte) string {
 	f.mu.Lock()
@@ -74,7 +81,15 @@ func (f *vfake) GetObject(ctx context.Context, in *s3.GetObjectInput, _ ...func(
 	if !ok {
 		return nil, &smithy.GenericAPIError{Code: "NoSuchKey", Message: "missing"}
 	}
-	return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader(b)), VersionId: aws.String(v), ContentLength: aws.Int64(int64(len(b)))}, nil
+	n := int64(len(b))
+	if o, ok := f.cl[*in.Key]; ok {
+		n = o
+	}
+	var body io.Reader = bytes.NewReader(b)
+	if f.trunc[*in.Key] {
+		body = io.MultiReader(bytes.NewReader(b[:len(b)/2]), iotestErr{})
+	}
+	return &s3.GetObjectOutput{Body: io.NopCloser(body), VersionId: aws.String(v), ContentLength: aws.Int64(n)}, nil
 }
 
 func (f *vfake) HeadObject(context.Context, *s3.HeadObjectInput, ...func(*s3.Options)) (*s3.HeadObjectOutput, error) {
@@ -122,8 +137,8 @@ func finish(t *testing.T, f *vfake, m model.Manifest, zips map[string][]byte) *p
 	return &pkg{f: f, st: st, m: m, zips: zips}
 }
 
-func (p *pkg) verify(ctx context.Context) (*pkgstore.VerifiedPackage, error) {
-	return p.st.Verify(ctx, p.m.Service, p.m.Stage, p.m.Hash)
+func (p *pkg) verify(ctx context.Context, opts ...pkgstore.VerifyOption) (*pkgstore.VerifiedPackage, error) {
+	return p.st.Verify(ctx, p.m.Service, p.m.Stage, p.m.Account, p.m.Region, p.m.Hash, opts...)
 }
 
 func TestVerifyIntactPackageReturnsVersionIDs(t *testing.T) {
@@ -234,7 +249,7 @@ func TestVerifyRejectsZipKeyOutsidePrefix(t *testing.T) {
 			if fn.ZipKey != "" && name != "manifest" {
 				f.put(fn.ZipKey, zip)
 			}
-			_, err := pkgstore.New(f, "b").Verify(t.Context(), "svc", "dev", h)
+			_, err := pkgstore.New(f, "b").Verify(t.Context(), "svc", "dev", "1", "r", h)
 			if !errors.Is(err, pkgstore.ErrZipKeyOutsidePrefix) {
 				t.Fatalf("got %v", err)
 			}
@@ -286,7 +301,7 @@ func TestVerifyRejectsHugeManifest(t *testing.T) {
 func TestVerifyRejectsTooManyFunctions(t *testing.T) {
 	t.Parallel()
 	f := newVFake()
-	m := model.Manifest{Version: model.ManifestVersion, Service: "svc", Stage: "dev", Functions: map[string]model.ManifestFunction{}}
+	m := model.Manifest{Version: model.ManifestVersion, Service: "svc", Stage: "dev", Account: "1", Region: "r", Functions: map[string]model.ManifestFunction{}}
 	for i := range pkgstore.MaxFunctions + 1 {
 		m.Functions[fmt.Sprint("f", i)] = model.ManifestFunction{Name: "n", ZipSHA256: "x"}
 	}
@@ -294,7 +309,7 @@ func TestVerifyRejectsTooManyFunctions(t *testing.T) {
 	m.Hash = h
 	body, _ := json.Marshal(m)
 	f.put(pkgstore.ManifestKey("svc", "dev", h), body)
-	if _, err := pkgstore.New(f, "b").Verify(t.Context(), "svc", "dev", h); !errors.Is(err, pkgstore.ErrManifestTampered) {
+	if _, err := pkgstore.New(f, "b").Verify(t.Context(), "svc", "dev", "1", "r", h); !errors.Is(err, pkgstore.ErrManifestTampered) {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -314,7 +329,7 @@ func TestVerifyRejectsBadIdentifiers(t *testing.T) {
 	for _, c := range [][3]string{
 		{"svc/../x", "dev", p.m.Hash}, {"svc", "", p.m.Hash}, {"svc", "dev", "../" + p.m.Hash}, {"svc", "dev", "abc"},
 	} {
-		if _, err := p.st.Verify(t.Context(), c[0], c[1], c[2]); err == nil {
+		if _, err := p.st.Verify(t.Context(), c[0], c[1], "1", "r", c[2]); err == nil {
 			t.Fatalf("%v accepted", c)
 		}
 	}
@@ -342,23 +357,114 @@ func finishOther(t *testing.T, f *vfake) *pkg {
 
 func TestVerifyDoesNotCompile(t *testing.T) {
 	t.Parallel()
-	files, err := filepath.Glob("verify*.go")
-	if err != nil || len(files) == 0 {
-		t.Fatalf("no verify files: %v", err)
-	}
-	for _, name := range files {
-		if strings.HasSuffix(name, "_test.go") {
-			continue
+	seen := map[string]bool{}
+	var scan func(dir string)
+	scan = func(dir string) {
+		files, err := filepath.Glob(filepath.Join(dir, "*.go"))
+		if err != nil || len(files) == 0 {
+			t.Fatalf("no go files in %s: %v", dir, err)
 		}
-		f, err := parser.ParseFile(token.NewFileSet(), name, nil, parser.ImportsOnly)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, imp := range f.Imports {
-			p := strings.Trim(imp.Path.Value, `"`)
-			if strings.HasSuffix(p, "internal/pkg/build") || strings.Contains(p, "internal/pkg/build/") || p == "os/exec" {
-				t.Errorf("%s imports %s: verification must not compile or run tools", name, p)
+		for _, name := range files {
+			if strings.HasSuffix(name, "_test.go") {
+				continue
+			}
+			f, err := parser.ParseFile(token.NewFileSet(), name, nil, parser.ImportsOnly)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, imp := range f.Imports {
+				p := strings.Trim(imp.Path.Value, `"`)
+				if strings.HasSuffix(p, "internal/pkg/build") || strings.Contains(p, "internal/pkg/build/") || p == "os/exec" {
+					t.Errorf("%s imports %s: the package must not compile or run tools", name, p)
+				}
+				if strings.HasSuffix(p, "recovery/pkgstore/s3fake") && !seen["s3fake"] {
+					seen["s3fake"] = true
+					scan("s3fake")
+				}
 			}
 		}
+	}
+	scan(".")
+}
+
+func TestVerifyRejectsOtherAccountOrRegion(t *testing.T) {
+	t.Parallel()
+	p := newPkg(t)
+	for _, c := range [][2]string{{"2", "r"}, {"1", "other"}} {
+		_, err := p.st.Verify(t.Context(), "svc", "dev", c[0], c[1], p.m.Hash)
+		if !errors.Is(err, pkgstore.ErrManifestIdentity) {
+			t.Fatalf("%v: got %v", c, err)
+		}
+	}
+	for _, c := range [][2]string{{"", "r"}, {"1", ""}, {"", ""}} {
+		_, err := p.st.Verify(t.Context(), "svc", "dev", c[0], c[1], p.m.Hash)
+		if err == nil || errors.Is(err, pkgstore.ErrManifestIdentity) || errors.Is(err, pkgstore.ErrManifestTampered) {
+			t.Fatalf("%v: empty expectation must be an input error, got %v", c, err)
+		}
+	}
+}
+
+func TestVerifyZipSizeCap(t *testing.T) {
+	t.Parallel()
+	t.Run("over cap by ContentLength reads nothing", func(t *testing.T) {
+		t.Parallel()
+		p := newPkg(t)
+		for _, fn := range p.m.Functions {
+			p.f.cl[fn.ZipKey] = 1 << 40
+		}
+		p.f.trunc[p.m.Functions["a"].ZipKey] = true // would be a read error if body were read
+		if _, err := p.verify(t.Context(), pkgstore.WithMaxZipBytes(5)); !errors.Is(err, pkgstore.ErrZipTooLarge) {
+			t.Fatalf("got %v", err)
+		}
+	})
+	t.Run("over cap by read with lying ContentLength", func(t *testing.T) {
+		t.Parallel()
+		p := newPkg(t)
+		for _, fn := range p.m.Functions {
+			p.f.cl[fn.ZipKey] = 1
+		}
+		if _, err := p.verify(t.Context(), pkgstore.WithMaxZipBytes(4)); !errors.Is(err, pkgstore.ErrZipTooLarge) {
+			t.Fatalf("got %v", err)
+		}
+	})
+	t.Run("exactly at cap is accepted", func(t *testing.T) {
+		t.Parallel()
+		p := newPkg(t) // zips are 5 bytes
+		if _, err := p.verify(t.Context(), pkgstore.WithMaxZipBytes(5)); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestVerifyTruncatedBodyIsNotTampering(t *testing.T) {
+	t.Parallel()
+	p := newPkg(t)
+	p.f.trunc[p.m.Functions["a"].ZipKey] = true
+	_, err := p.verify(t.Context())
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("got %v", err)
+	}
+	if errors.Is(err, pkgstore.ErrZipTampered) || errors.Is(err, pkgstore.ErrZipMissing) {
+		t.Fatalf("transient read failure typed as package state: %v", err)
+	}
+}
+
+func TestVerifyShortBodyWithWrongShaIsTampered(t *testing.T) {
+	t.Parallel()
+	p := newPkg(t)
+	p.f.put(p.m.Functions["a"].ZipKey, []byte("zip")) // clean EOF, fewer bytes, wrong sha
+	if _, err := p.verify(t.Context()); !errors.Is(err, pkgstore.ErrZipTampered) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// A ContentLength header that disagrees with a body that ended cleanly is not
+// evidence by itself: the sha256 of the bytes read is authoritative.
+func TestVerifyInconsistentContentLengthWithCorrectShaPasses(t *testing.T) {
+	t.Parallel()
+	p := newPkg(t)
+	p.f.cl[p.m.Functions["a"].ZipKey] = 3
+	if _, err := p.verify(t.Context()); err != nil {
+		t.Fatal(err)
 	}
 }
