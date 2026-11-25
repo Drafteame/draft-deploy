@@ -1,0 +1,213 @@
+package telemetry
+
+import (
+	"context"
+	"sync"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/trace"
+)
+
+// tracerFor resolves the tracer for work that hangs from ctx.
+//
+// If ctx carries a recording span, its own TracerProvider is used: a test that
+// builds a provider (telemetrytest.NewRecorder) and puts a root span in ctx
+// captures everything below it without touching the global provider, so tests
+// can run in parallel. Otherwise the global provider is used, which in
+// production is the one #23 installs and without #23 is a no-op.
+//
+// A non-recording span is skipped on purpose: a remote parent extracted from
+// TRACEPARENT carries a valid span context but a no-op provider, and using it
+// would silence the real global provider.
+func tracerFor(ctx context.Context) trace.Tracer {
+	if sp := trace.SpanFromContext(ctx); sp.IsRecording() {
+		return sp.TracerProvider().Tracer(TracerName)
+	}
+	return otel.GetTracerProvider().Tracer(TracerName)
+}
+
+func startSpan(ctx context.Context, name SpanName, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
+	return tracerFor(ctx).Start(ctx, name.s, opts...)
+}
+
+// noopEnd is returned when nothing is recording: ending costs nothing.
+func noopEnd(error) {}
+
+// newEnd builds the end function of a span. It is safe to call twice (the
+// first call wins), safe to defer during a panic and safe with a canceled
+// context (it never uses one); it always ends the span.
+//
+// Deferred directly (defer end(nil)), it also notices a panic: it marks the
+// span as failed with the panic value, ends it and panics again with the same
+// value, so the program behaves as it would without telemetry.
+func newEnd(span trace.Span) func(error) {
+	if !span.IsRecording() {
+		return noopEnd
+	}
+	var once sync.Once
+	return func(err error) {
+		r := recover() // only effective when end itself is the deferred function
+		once.Do(func() {
+			defer func() { _ = recover() }() // telemetry never fails the caller
+			if r != nil {
+				SetError(span, panicError{r})
+			} else if err != nil {
+				SetError(span, err)
+			}
+			span.End()
+		})
+		if r != nil {
+			panic(r)
+		}
+	}
+}
+
+type panicError struct{ v any }
+
+func (p panicError) Error() string { return "panic: " + sprint(p.v) }
+
+// Start opens a span of the catalog under the span in ctx and returns the
+// context to pass to children and the function that ends it:
+//
+//	ctx, end := telemetry.Start(ctx, telemetry.SpanPlan)
+//	defer end(nil)            // or end(err) at the return that fails
+//
+// parts are catalog attributes (Attr or an Info struct). Use StartRun,
+// StartStep and Phase for run, step and phase spans.
+func Start(ctx context.Context, name SpanName, parts ...Attributer) (context.Context, func(error)) {
+	ctx, sp := startSpan(ctx, name)
+	if !sp.IsRecording() {
+		return ctx, noopEnd
+	}
+	sp.SetAttributes(collect(parts)...)
+	return ctx, newEnd(sp)
+}
+
+type runKey struct{}
+
+// runState is shared by every context below recovery.run, so the common
+// attributes can grow as the run learns them (lease epoch, closed generation).
+type runState struct {
+	mu   sync.Mutex
+	span trace.Span
+	info RunInfo
+}
+
+func runStateFrom(ctx context.Context) *runState {
+	st, _ := ctx.Value(runKey{}).(*runState)
+	return st
+}
+
+// StartRun opens recovery.run, the span of one run of an operation.
+//
+// previousTraceParent is Op.TraceParent, the traceparent of the FIRST run of
+// the operation (empty on that first run). When valid, the new run gets a span
+// link to it and is marked deploy.resumed=true. The first run stores
+// TraceParent(ctx) in Op.TraceParent; later runs never overwrite it.
+func StartRun(ctx context.Context, info RunInfo, previousTraceParent string) (context.Context, func(error)) {
+	var opts []trace.SpanStartOption
+	if link, ok := LinkFromTraceParent(previousTraceParent); ok {
+		opts = append(opts, trace.WithLinks(link))
+		info.Resumed = true
+	}
+	ctx, sp := startSpan(ctx, SpanRun, opts...)
+	if !sp.IsRecording() {
+		return ctx, noopEnd
+	}
+	sp.SetAttributes(collect([]Attributer{info})...)
+	ctx = context.WithValue(ctx, runKey{}, &runState{span: sp, info: info})
+	return ctx, newEnd(sp)
+}
+
+// UpdateRun adds what the run learned after it started (non-zero fields only)
+// to recovery.run, and to every step started afterwards. Steps already started
+// keep what they copied. It does nothing outside a run.
+func UpdateRun(ctx context.Context, info RunInfo) {
+	st := runStateFrom(ctx)
+	if st == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	st.mu.Lock()
+	st.info.merge(info)
+	kv := collect([]Attributer{st.info})
+	st.mu.Unlock()
+	st.span.SetAttributes(kv...)
+}
+
+// FinishRun writes deploy.outcome and the block reason on recovery.run. Call it
+// before ending the run.
+func FinishRun(ctx context.Context, res RunResult) {
+	st := runStateFrom(ctx)
+	if st == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	st.mu.Lock()
+	opID := st.info.OpID
+	st.mu.Unlock()
+	st.span.SetAttributes(collect([]Attributer{attrs(res.attrs(opID))})...)
+}
+
+type attrs []Attr
+
+func (a attrs) Attrs() []Attr { return a }
+
+// StartStep opens recovery.step, one per step, with the step identity and a
+// copy of the common attributes of the run in ctx.
+func StartStep(ctx context.Context, step StepInfo) (context.Context, func(error)) {
+	st := runStateFrom(ctx)
+	ctx, sp := startSpan(ctx, SpanStep)
+	if !sp.IsRecording() {
+		return ctx, noopEnd
+	}
+	kv := collect([]Attributer{step})
+	if st != nil {
+		st.mu.Lock()
+		info := st.info
+		st.mu.Unlock()
+		kv = append(kv, collect([]Attributer{info})...)
+	}
+	sp.SetAttributes(kv...)
+	return ctx, newEnd(sp)
+}
+
+// PhaseName is one of the four phases of a step.
+type PhaseName struct{ span SpanName }
+
+// Phases of recovery.step.
+var (
+	PhaseIntent  = PhaseName{SpanStepIntent}  // INTENT write in DynamoDB
+	PhaseWait    = PhaseName{SpanStepWait}    // polling until Lambda finishes updating
+	PhaseVerify  = PhaseName{SpanStepVerify}  // read AWS after UNKNOWN or on resume
+	PhaseConfirm = PhaseName{SpanStepConfirm} // CONFIRMED or FAILED write in DynamoDB
+)
+
+// Phase opens a phase span under the step in ctx.
+func Phase(ctx context.Context, p PhaseName, parts ...Attributer) (context.Context, func(error)) {
+	return Start(ctx, p.span, parts...)
+}
+
+// Annotate adds catalog attributes to the span in ctx (for example the
+// StepResult just before ending a step). It does nothing when no span is
+// recording.
+func Annotate(ctx context.Context, parts ...Attributer) {
+	sp := trace.SpanFromContext(ctx)
+	if !sp.IsRecording() {
+		return
+	}
+	defer func() { _ = recover() }()
+	sp.SetAttributes(collect(parts)...)
+}
+
+// Event records a catalog event on the span in ctx. Use an event for each
+// occurrence of something that repeats (every retry); keep the aggregate in an
+// attribute too.
+func Event(ctx context.Context, name EventName, parts ...Attributer) {
+	sp := trace.SpanFromContext(ctx)
+	if !sp.IsRecording() {
+		return
+	}
+	defer func() { _ = recover() }()
+	sp.AddEvent(name.s, trace.WithAttributes(collect(parts)...))
+}
