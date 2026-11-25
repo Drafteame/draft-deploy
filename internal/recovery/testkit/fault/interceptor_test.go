@@ -7,11 +7,14 @@ import (
 	"errors"
 	"net"
 	"os"
+	"sync"
 	"testing"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
@@ -44,6 +47,9 @@ func TestFailCallNWithThrottling(t *testing.T) {
 	if !errors.As(err, &api) || api.ErrorCode() != "ThrottlingException" {
 		t.Fatalf("call 2 err = %v, want ThrottlingException", err)
 	}
+	if !retry.NewStandard().IsErrorRetryable(err) {
+		t.Fatal("throttling must be retryable by the SDK standard retryer")
+	}
 	if exists(t, d, "2") {
 		t.Fatal("a throttled call must not be applied")
 	}
@@ -72,6 +78,13 @@ func TestFailCallNWith5xx(t *testing.T) {
 	var re *smithyhttp.ResponseError
 	if !errors.As(err, &re) || re.HTTPStatusCode() != 500 {
 		t.Fatalf("err = %v, want HTTP 500 response error", err)
+	}
+	var api smithy.APIError
+	if !errors.As(err, &api) || api.ErrorCode() != "InternalServerError" {
+		t.Fatalf("err = %v, want ErrorCode InternalServerError", err)
+	}
+	if !retry.NewStandard().IsErrorRetryable(err) {
+		t.Fatal("an injected 5xx must be retryable by the SDK standard retryer")
 	}
 	if exists(t, d, "1") {
 		t.Fatal("a 5xx injected before the call must not apply it")
@@ -164,4 +177,74 @@ func (stubLambda) GetAlias(context.Context, *lambda.GetAliasInput, ...func(*lamb
 
 func (stubLambda) UpdateAlias(context.Context, *lambda.UpdateAliasInput, ...func(*lambda.Options)) (*lambda.UpdateAliasOutput, error) {
 	return &lambda.UpdateAliasOutput{}, nil
+}
+
+func TestWrapperInterceptsTransactAndQuery(t *testing.T) {
+	t.Parallel()
+	d := NewDynamoDB(tbl)
+	inj := NewInjector(
+		Rule{Op: "TransactWriteItems", Call: 1, Kind: LostResponse},
+		Rule{Op: "Query", Call: 1, Kind: ServerError},
+	)
+	w := WrapDynamoDB(inj, d)
+
+	tx := &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{{Put: &types.Put{TableName: aws.String(tbl), Item: item("p", "OP#1")}}}}
+	if _, err := w.TransactWriteItems(bg(), tx); !errors.Is(err, ErrLostResponse) {
+		t.Fatalf("transact err = %v, want ErrLostResponse", err)
+	}
+	if !exists(t, d, "OP#1") {
+		t.Fatal("a lost transaction response must still apply the transaction")
+	}
+	q := &dynamodb.QueryInput{
+		TableName: aws.String(tbl), KeyConditionExpression: aws.String("PK = :pk"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{":pk": s("p")},
+	}
+	if _, err := w.Query(bg(), q); err == nil {
+		t.Fatal("first query should fail with 5xx")
+	}
+	out, err := w.Query(bg(), q)
+	if err != nil || len(out.Items) != 1 {
+		t.Fatalf("second query = %v, %v", out, err)
+	}
+}
+
+func TestLostResponseReportsTheRealErrorWhenTheCallFails(t *testing.T) {
+	t.Parallel()
+	d := NewDynamoDB(tbl)
+	w := WrapDynamoDB(NewInjector(Rule{Op: "PutItem", Call: 1, Kind: LostResponse}), d)
+	_, err := w.PutItem(bg(), &dynamodb.PutItemInput{TableName: aws.String("other"), Item: item("p", "a")})
+	var nf *types.ResourceNotFoundException
+	if !errors.As(err, &nf) || errors.Is(err, ErrLostResponse) {
+		t.Fatalf("err = %v, want the real ResourceNotFoundException", err)
+	}
+}
+
+func TestInjectorIsSafeForConcurrentUse(t *testing.T) {
+	t.Parallel()
+	d := NewDynamoDB(tbl)
+	const calls = 100
+	inj := NewInjector(Rule{Op: "PutItem", Call: 10, Times: 5, Kind: Throttle})
+	w := WrapDynamoDB(inj, d)
+	var mu sync.Mutex
+	failed := 0
+	var wg sync.WaitGroup
+	for i := range calls {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := w.PutItem(bg(), &dynamodb.PutItemInput{TableName: aws.String(tbl), Item: item("p", string(rune('A'+i%26))+string(rune('a'+i/26)))})
+			if err != nil {
+				mu.Lock()
+				failed++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if failed != 5 {
+		t.Fatalf("failed = %d, want exactly the 5 calls of the rule", failed)
+	}
+	if len(inj.Calls()) != calls {
+		t.Fatalf("recorded %d calls, want %d", len(inj.Calls()), calls)
+	}
 }

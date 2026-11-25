@@ -2,9 +2,12 @@ package fault
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
@@ -21,15 +24,26 @@ var _ awsapi.DynamoDB = (*DynamoDB)(nil)
 type DynamoDB struct {
 	table string
 
+	// Now is the clock used to expire ClientRequestTokens; tests replace it.
+	Now func() time.Time
+
 	mu     sync.Mutex
 	items  map[string]attrs // keyed by pk + "\x00" + sk
-	tokens map[string]bool  // ClientRequestTokens already applied
+	tokens map[string]token // ClientRequestTokens already applied
+}
+
+// tokenTTL is how long DynamoDB remembers a ClientRequestToken.
+const tokenTTL = 10 * time.Minute
+
+type token struct {
+	fingerprint string
+	at          time.Time
 }
 
 // NewDynamoDB returns an empty fake for the named table. Calls naming another
 // table fail with ResourceNotFoundException.
 func NewDynamoDB(table string) *DynamoDB {
-	return &DynamoDB{table: table, items: map[string]attrs{}, tokens: map[string]bool{}}
+	return &DynamoDB{table: table, items: map[string]attrs{}, tokens: map[string]token{}, Now: time.Now}
 }
 
 // Get returns a copy of the item with the given keys, for assertions in tests.
@@ -98,6 +112,9 @@ func (d *DynamoDB) run(w write) (outcome, error) {
 	if err := d.checkTable(w.table); err != nil {
 		return outcome{}, err
 	}
+	if err := checkPlaceholders(w.names, w.values, w.cond, w.update); err != nil {
+		return outcome{}, err
+	}
 	key := w.key
 	if w.kind == "put" {
 		key = w.item
@@ -107,6 +124,19 @@ func (d *DynamoDB) run(w write) (outcome, error) {
 		return outcome{}, err
 	}
 	old := d.items[k]
+	// An update expression is validated even when the condition fails, as DynamoDB does.
+	var next attrs
+	var uerr error
+	if w.kind == "update" {
+		base := &exprEnv{names: w.names, values: w.values, item: old}
+		if old == nil {
+			base.item = keyAttrs(key)
+		}
+		next, uerr = applyUpdate(w.update, base)
+		if uerr != nil && !errors.Is(uerr, errMissingSource) {
+			return outcome{}, uerr
+		}
+	}
 	env := &exprEnv{names: w.names, values: w.values, item: old}
 	ok, err := evalCondition(w.cond, env)
 	if err != nil {
@@ -117,20 +147,15 @@ func (d *DynamoDB) run(w write) (outcome, error) {
 		out.failed = true
 		return out, nil
 	}
+	if uerr != nil {
+		return outcome{}, uerr
+	}
 	switch w.kind {
 	case "put":
 		out.next, out.changes = cloneItem(w.item), true
 	case "delete":
 		out.changes = true
 	case "update":
-		base := &exprEnv{names: w.names, values: w.values, item: old}
-		if old == nil {
-			base.item = keyAttrs(key)
-		}
-		next, err := applyUpdate(w.update, base)
-		if err != nil {
-			return outcome{}, err
-		}
 		if nk, err := keyOf(next); err != nil || nk != k {
 			return outcome{}, validation("one or more parameter values were invalid: cannot update attribute PK or SK")
 		}
@@ -176,8 +201,38 @@ func allOld(r types.ReturnValuesOnConditionCheckFailure) bool {
 	return r == types.ReturnValuesOnConditionCheckFailureAllOld
 }
 
+func unsupportedLegacy(op string, expected bool, extra map[string]bool) error {
+	if expected {
+		return validation("%s: legacy parameters (Expected, ConditionalOperator) are not supported by the fake; use ConditionExpression", op)
+	}
+	for name, set := range extra {
+		if set {
+			return validation("%s: parameter %s is not supported by the fake", op, name)
+		}
+	}
+	return nil
+}
+
+func checkReturnValues(op string, rv types.ReturnValue, allowNew bool) error {
+	switch rv {
+	case "", types.ReturnValueNone, types.ReturnValueAllOld:
+		return nil
+	case types.ReturnValueAllNew:
+		if allowNew {
+			return nil
+		}
+	}
+	return validation("%s: ReturnValues %s is not supported by the fake", op, rv)
+}
+
 // PutItem implements awsapi.DynamoDB.
 func (d *DynamoDB) PutItem(_ context.Context, in *dynamodb.PutItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error) {
+	if err := unsupportedLegacy("PutItem", in.Expected != nil || in.ConditionalOperator != "", nil); err != nil {
+		return nil, err
+	}
+	if err := checkReturnValues("PutItem", in.ReturnValues, false); err != nil {
+		return nil, err
+	}
 	o, err := d.single(write{
 		kind: "put", table: in.TableName, item: in.Item, cond: aws.ToString(in.ConditionExpression),
 		names: in.ExpressionAttributeNames, values: in.ExpressionAttributeValues, retOld: allOld(in.ReturnValuesOnConditionCheckFailure),
@@ -194,6 +249,12 @@ func (d *DynamoDB) PutItem(_ context.Context, in *dynamodb.PutItemInput, _ ...fu
 
 // DeleteItem implements awsapi.DynamoDB.
 func (d *DynamoDB) DeleteItem(_ context.Context, in *dynamodb.DeleteItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.DeleteItemOutput, error) {
+	if err := unsupportedLegacy("DeleteItem", in.Expected != nil || in.ConditionalOperator != "", nil); err != nil {
+		return nil, err
+	}
+	if err := checkReturnValues("DeleteItem", in.ReturnValues, false); err != nil {
+		return nil, err
+	}
 	o, err := d.single(write{
 		kind: "delete", table: in.TableName, key: in.Key, cond: aws.ToString(in.ConditionExpression),
 		names: in.ExpressionAttributeNames, values: in.ExpressionAttributeValues, retOld: allOld(in.ReturnValuesOnConditionCheckFailure),
@@ -210,10 +271,11 @@ func (d *DynamoDB) DeleteItem(_ context.Context, in *dynamodb.DeleteItemInput, _
 
 // UpdateItem implements awsapi.DynamoDB. Missing items are created (upsert).
 func (d *DynamoDB) UpdateItem(_ context.Context, in *dynamodb.UpdateItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error) {
-	switch in.ReturnValues {
-	case "", types.ReturnValueNone, types.ReturnValueAllOld, types.ReturnValueAllNew:
-	default:
-		return nil, validation("ReturnValues %s is not supported by the fake", in.ReturnValues)
+	if err := unsupportedLegacy("UpdateItem", in.Expected != nil || in.ConditionalOperator != "", map[string]bool{"AttributeUpdates": in.AttributeUpdates != nil}); err != nil {
+		return nil, err
+	}
+	if err := checkReturnValues("UpdateItem", in.ReturnValues, true); err != nil {
+		return nil, err
 	}
 	o, err := d.single(write{
 		kind: "update", table: in.TableName, key: in.Key, update: aws.ToString(in.UpdateExpression), cond: aws.ToString(in.ConditionExpression),
@@ -237,6 +299,12 @@ func (d *DynamoDB) GetItem(_ context.Context, in *dynamodb.GetItemInput, _ ...fu
 	if err := d.checkTable(in.TableName); err != nil {
 		return nil, err
 	}
+	if err := unsupportedLegacy("GetItem", false, map[string]bool{"AttributesToGet": in.AttributesToGet != nil}); err != nil {
+		return nil, err
+	}
+	if err := checkPlaceholders(in.ExpressionAttributeNames, nil, aws.ToString(in.ProjectionExpression)); err != nil {
+		return nil, err
+	}
 	k, err := keyOf(in.Key)
 	if err != nil {
 		return nil, err
@@ -258,12 +326,20 @@ func project(it attrs, expr string, names map[string]string) (attrs, error) {
 	out := attrs{}
 	for _, part := range strings.Split(expr, ",") {
 		name := strings.TrimSpace(part)
-		if strings.HasPrefix(name, "#") {
-			real, ok := names[name]
+		switch {
+		case strings.HasPrefix(name, "#"):
+			resolved, ok := names[name]
 			if !ok {
 				return nil, validation("expression attribute name %s is not defined", name)
 			}
-			name = real
+			name = resolved
+		case strings.ContainsAny(name, ".["):
+			return nil, validation("nested ProjectionExpression paths are not supported by the fake: %s", name)
+		case isReserved(name):
+			return nil, validation("invalid ProjectionExpression: attribute name is a reserved keyword; reserved keyword: %s", name)
+		}
+		if strings.ContainsAny(name, ".[") {
+			return nil, validation("nested ProjectionExpression paths are not supported by the fake: %s", name)
 		}
 		if v, ok := it[name]; ok {
 			out[name] = cloneValue(v)
@@ -279,6 +355,23 @@ func (d *DynamoDB) Query(_ context.Context, in *dynamodb.QueryInput, _ ...func(*
 	}
 	if in.IndexName != nil {
 		return nil, validation("the fake has no secondary indexes")
+	}
+	if err := unsupportedLegacy("Query", in.ConditionalOperator != "", map[string]bool{"AttributesToGet": in.AttributesToGet != nil, "KeyConditions": in.KeyConditions != nil, "QueryFilter": in.QueryFilter != nil}); err != nil {
+		return nil, err
+	}
+	if in.Limit != nil && *in.Limit <= 0 {
+		return nil, validation("1 validation error detected: Value '%d' at 'limit' failed to satisfy constraint: Member must have value greater than or equal to 1", *in.Limit)
+	}
+	keyCond := aws.ToString(in.KeyConditionExpression)
+	filter := aws.ToString(in.FilterExpression)
+	if err := checkKeyCondition(keyCond, in.ExpressionAttributeNames); err != nil {
+		return nil, err
+	}
+	if refersToKey(filter, in.ExpressionAttributeNames) {
+		return nil, validation("filter expressions cannot contain key attributes (PK, SK)")
+	}
+	if err := checkPlaceholders(in.ExpressionAttributeNames, in.ExpressionAttributeValues, keyCond, filter, aws.ToString(in.ProjectionExpression)); err != nil {
+		return nil, err
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -368,8 +461,17 @@ func (d *DynamoDB) TransactWriteItems(_ context.Context, in *dynamodb.TransactWr
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if tok := aws.ToString(in.ClientRequestToken); tok != "" && d.tokens[tok] {
-		return &dynamodb.TransactWriteItemsOutput{}, nil
+	tok := aws.ToString(in.ClientRequestToken)
+	fp := fingerprint(writes)
+	now := d.Now()
+	if prev, ok := d.tokens[tok]; ok && tok != "" {
+		if now.Sub(prev.at) >= tokenTTL {
+			delete(d.tokens, tok) // expired: the token is new again
+		} else if prev.fingerprint != fp {
+			return nil, &types.IdempotentParameterMismatchException{Message: aws.String("The request uses the same client token as a previous, but different, request")}
+		} else {
+			return &dynamodb.TransactWriteItemsOutput{}, nil
+		}
 	}
 
 	outcomes := make([]outcome, len(writes))
@@ -410,8 +512,17 @@ func (d *DynamoDB) TransactWriteItems(_ context.Context, in *dynamodb.TransactWr
 	for _, o := range outcomes {
 		d.commit(o)
 	}
-	if tok := aws.ToString(in.ClientRequestToken); tok != "" {
-		d.tokens[tok] = true
+	if tok != "" {
+		d.tokens[tok] = token{fingerprint: fp, at: now}
 	}
 	return &dynamodb.TransactWriteItemsOutput{}, nil
+}
+
+func fingerprint(ws []write) string {
+	var b strings.Builder
+	for _, w := range ws {
+		b.WriteString(fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s|%s|%t;", w.kind, aws.ToString(w.table), canonItem(w.key), canonItem(w.item),
+			w.update, w.cond, canonNames(w.names), canonItem(w.values), w.retOld))
+	}
+	return b.String()
 }

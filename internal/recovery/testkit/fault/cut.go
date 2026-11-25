@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	_ "unsafe" // go:linkname, see Install
 
 	rfault "github.com/Drafteame/draft-deploy/internal/recovery/fault"
 )
@@ -19,21 +18,16 @@ const CutExitCode = 137
 // ErrCut is returned by a CutHook built without an onCut function.
 var ErrCut = errors.New("fault cut")
 
-// active is the unexported hook variable of internal/recovery/fault, reached
-// through go:linkname. K0 documents that only faultinject files may assign it,
-// but it lives in another package, so there is no other way to do it without a
-// K0 change (an Install function in a faultinject-tagged file of that package).
-// Nothing outside files with the faultinject tag can name it.
-//
-//go:linkname active github.com/Drafteame/draft-deploy/internal/recovery/fault.active
-var active rfault.Hook
+type noopHook struct{}
 
-// Install makes h the active hook of internal/recovery/fault and returns a
-// function that puts the previous one back.
+func (noopHook) Cut(string, rfault.Phase) error { return nil }
+
+// Install makes h the active hook of internal/recovery/fault (through
+// rfault.Install, which only exists with the faultinject tag) and returns a
+// function that puts the no-op hook back.
 func Install(h rfault.Hook) (restore func()) {
-	prev := active
-	active = h
-	return func() { active = prev }
+	rfault.Install(h)
+	return func() { rfault.Install(noopHook{}) }
 }
 
 // ParseCut parses "<step>:<phase>".

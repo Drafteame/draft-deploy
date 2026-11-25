@@ -36,11 +36,48 @@
 //   - Query with KeyConditionExpression, FilterExpression, ScanIndexForward,
 //     Limit and ExclusiveStartKey; GetItem and Query accept ConsistentRead.
 //
-// Differences from the real service that tests must know about: reads are always
-// strongly consistent (ConsistentRead is accepted and ignored), the table has a
-// string hash key PK and string range key SK, there are no secondary indexes, and
-// unsupported expression features (DELETE clause, attribute paths with list
-// indexes, attribute_type) return a ValidationException instead of being ignored.
-// If the store ever needs something outside this slice, the right move is to run
-// the same tests against DynamoDB Local, not to grow the fake without bound.
+// # Validation the fake does like DynamoDB
+//
+//   - Reserved words (status, name, size, owner, ...) used without a #placeholder
+//     are rejected with ValidationException, in conditions, updates and projections.
+//     The list is the published DynamoDB one; check it against the AWS docs if a
+//     new attribute name is suspect.
+//   - Placeholders must be defined, and every ExpressionAttributeNames and
+//     ExpressionAttributeValues entry must be used by an expression of the same
+//     call (per member in a transaction).
+//   - An update expression is validated (syntax, reserved words, overlapping
+//     paths, writing PK/SK) even when its condition fails.
+//   - Query needs an equality on PK and at most one SK clause; Limit must be >= 1;
+//     a filter cannot name key attributes.
+//   - A repeated ClientRequestToken with different parameters fails with
+//     IdempotentParameterMismatchException. Tokens expire after 10 minutes; tests
+//     move DynamoDB.Now (no sleeping).
+//   - Sets compare as sets (order and duplicates ignored); contains works on
+//     sets; BETWEEN with low > high and size() on numbers, booleans or null fail.
+//
+// # Known differences from the real service
+//
+//   - Reads are always strongly consistent (ConsistentRead is accepted and ignored).
+//   - No 1 MB page limit and no 400 KB item limit; only Limit paginates.
+//   - LastEvaluatedKey is set only when items remain after the page; the real
+//     service can also return one when a page ends exactly at the limit.
+//   - No throttling, capacity accounting, TTL, streams or secondary indexes; one
+//     table with string keys PK and SK.
+//   - Not supported (ValidationException, never ignored): Expected,
+//     ConditionalOperator, AttributesToGet, KeyConditions, QueryFilter,
+//     AttributeUpdates, the DELETE update clause, list-index paths, nested
+//     ProjectionExpression paths, attribute_type and other functions, ReturnValues
+//     other than NONE/ALL_OLD (Put, Delete) and NONE/ALL_OLD/ALL_NEW (Update),
+//     ADD on sets.
+//   - Duplicate members inside a set value are tolerated on input instead of rejected.
+//   - Error messages are not byte-identical to AWS; error types and codes are.
+//
+// If the store needs something outside this slice, run the same tests against
+// DynamoDB Local rather than growing the fake without bound.
+//
+// # Faultinject gotcha for CI
+//
+// Do not export DRAFT_DEPLOY_FAULT_CUT for a whole job that runs tests with
+// -tags faultinject: the init of this package would kill every test binary of
+// the job at the cut. Set it only on the one child process that must be cut.
 package fault

@@ -2,6 +2,7 @@ package fault
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -107,7 +108,8 @@ func TestUpdateIfNotExistsRemoveAndAdd(t *testing.T) {
 	out, err := d.UpdateItem(t.Context(), &dynamodb.UpdateItemInput{
 		TableName:                 aws.String(tbl),
 		Key:                       key("p", "STATE"),
-		UpdateExpression:          aws.String("SET owner = if_not_exists(owner, :o) REMOVE gone ADD epoch :one"),
+		UpdateExpression:          aws.String("SET #o = if_not_exists(#o, :o) REMOVE gone ADD epoch :one"),
+		ExpressionAttributeNames:  map[string]string{"#o": "owner"},
 		ExpressionAttributeValues: map[string]types.AttributeValue{":o": s("exec-1"), ":one": n("1")},
 		ReturnValues:              types.ReturnValueAllNew,
 	})
@@ -128,7 +130,8 @@ func TestDeleteConditionAndGet(t *testing.T) {
 	mustPut(t, d, item("p", "a", "owner", "x"))
 	_, err := d.DeleteItem(t.Context(), &dynamodb.DeleteItemInput{
 		TableName: aws.String(tbl), Key: key("p", "a"),
-		ConditionExpression:       aws.String("owner = :o"),
+		ConditionExpression:       aws.String("#o = :o"),
+		ExpressionAttributeNames:  map[string]string{"#o": "owner"},
 		ExpressionAttributeValues: map[string]types.AttributeValue{":o": s("y")},
 	})
 	var cc *types.ConditionalCheckFailedException
@@ -153,7 +156,8 @@ func TestTransactWriteIsAllOrNothing(t *testing.T) {
 		{Put: &types.Put{TableName: aws.String(tbl), Item: item("p", "OP#1")}},
 		{Put: &types.Put{
 			TableName: aws.String(tbl), Item: item("p", "STATE", "owner", "b"),
-			ConditionExpression:                 aws.String("owner = :o"),
+			ConditionExpression:                 aws.String("#o = :o"),
+			ExpressionAttributeNames:            map[string]string{"#o": "owner"},
 			ExpressionAttributeValues:           map[string]types.AttributeValue{":o": s("zzz")},
 			ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
 		}},
@@ -176,8 +180,9 @@ func TestTransactWriteIsAllOrNothing(t *testing.T) {
 		{Put: &types.Put{TableName: aws.String(tbl), Item: item("p", "OP#1")}},
 		{Update: &types.Update{
 			TableName: aws.String(tbl), Key: key("p", "STATE"),
-			UpdateExpression:          aws.String("SET owner = :n"),
-			ConditionExpression:       aws.String("owner = :o"),
+			UpdateExpression:          aws.String("SET #o = :n"),
+			ConditionExpression:       aws.String("#o = :o"),
+			ExpressionAttributeNames:  map[string]string{"#o": "owner"},
 			ExpressionAttributeValues: map[string]types.AttributeValue{":o": s("a"), ":n": s("b")},
 		}},
 		{ConditionCheck: &types.ConditionCheck{
@@ -193,8 +198,9 @@ func TestTransactWriteIsAllOrNothing(t *testing.T) {
 		{Put: &types.Put{TableName: aws.String(tbl), Item: item("p", "OP#1")}},
 		{Update: &types.Update{
 			TableName: aws.String(tbl), Key: key("p", "STATE"),
-			UpdateExpression:          aws.String("SET owner = :n"),
-			ConditionExpression:       aws.String("owner = :o"),
+			UpdateExpression:          aws.String("SET #o = :n"),
+			ConditionExpression:       aws.String("#o = :o"),
+			ExpressionAttributeNames:  map[string]string{"#o": "owner"},
 			ExpressionAttributeValues: map[string]types.AttributeValue{":o": s("a"), ":n": s("b")},
 		}},
 	}})
@@ -262,10 +268,10 @@ func TestQueryOrderPrefixPaginationAndFilter(t *testing.T) {
 	f, err := d.Query(t.Context(), &dynamodb.QueryInput{
 		TableName:                 aws.String(tbl),
 		KeyConditionExpression:    aws.String("PK = :pk"),
-		FilterExpression:          aws.String("SK = :sk"),
-		ExpressionAttributeValues: map[string]types.AttributeValue{":pk": s("p"), ":sk": s("OP#1")},
+		FilterExpression:          aws.String("kind = :sk"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{":pk": s("p"), ":sk": s("Y")},
 	})
-	if err != nil || len(f.Items) != 1 {
+	if err != nil || len(f.Items) != 0 {
 		t.Fatalf("filter = %v, %v", f, err)
 	}
 }
@@ -277,7 +283,7 @@ func TestUnsupportedAndInvalidInputsAreRejected(t *testing.T) {
 		t.Fatal("unknown table must fail")
 	}
 	if _, err := d.PutItem(t.Context(), &dynamodb.PutItemInput{TableName: aws.String(tbl), Item: map[string]types.AttributeValue{"PK": s("p")}}); err == nil {
-		t.Fatal("missing SK must fail")
+		t.Fatal("nothing SK must fail")
 	}
 	if _, err := d.PutItem(t.Context(), &dynamodb.PutItemInput{
 		TableName: aws.String(tbl), Item: item("p", "a"), ConditionExpression: aws.String("attribute_type(x, :t)"),
@@ -298,27 +304,27 @@ func TestConditionOperators(t *testing.T) {
 	it := item("p", "STATE", "owner", "a")
 	it["exp"] = n("100")
 	mustPut(t, d, it)
-	vals := map[string]types.AttributeValue{":now": n("50"), ":late": n("150"), ":a": s("a"), ":b": s("b")}
+	all := map[string]types.AttributeValue{":now": n("50"), ":late": n("150"), ":a": s("a"), ":b": s("b"), ":one": n("1")}
 	cases := map[string]bool{
-		"exp > :now AND owner = :a":                      true,
-		"exp < :now OR owner = :b":                       false,
-		"NOT (owner = :b)":                               true,
-		"exp BETWEEN :now AND :late":                     true,
-		"owner IN (:a, :b)":                              true,
-		"owner <> :a":                                    false,
-		"missing <> :a":                                  true,
-		"attribute_exists(owner) AND size(owner) = :one": true,
-		"contains(owner, :a)":                            true,
-		"attribute_not_exists(missing)":                  true,
-		"(exp >= :now AND exp <= :late) AND owner = :a":  true,
+		"exp > :now AND #o = :a":                     true,
+		"exp < :now OR #o = :b":                      false,
+		"NOT (#o = :b)":                              true,
+		"exp BETWEEN :now AND :late":                 true,
+		"#o IN (:a, :b)":                             true,
+		"#o <> :a":                                   false,
+		"nothing <> :a":                              true,
+		"attribute_exists(#o) AND size(#o) = :one":   true,
+		"contains(#o, :a)":                           true,
+		"attribute_not_exists(nothing)":              true,
+		"(exp >= :now AND exp <= :late) AND #o = :a": true,
 	}
-	vals[":one"] = n("1")
 	for expr, want := range cases {
 		_, err := d.UpdateItem(t.Context(), &dynamodb.UpdateItemInput{
 			TableName: aws.String(tbl), Key: key("p", "STATE"),
-			UpdateExpression:          aws.String("SET touched = :a"),
+			UpdateExpression:          aws.String("SET touched = :one"),
 			ConditionExpression:       aws.String(expr),
-			ExpressionAttributeValues: vals,
+			ExpressionAttributeNames:  usedNames(expr),
+			ExpressionAttributeValues: usedValues(expr, all),
 		})
 		var cc *types.ConditionalCheckFailedException
 		switch {
@@ -328,4 +334,23 @@ func TestConditionOperators(t *testing.T) {
 			t.Errorf("%q: want condition failure, got %v", expr, err)
 		}
 	}
+}
+
+func usedNames(expr string) map[string]string {
+	if strings.Contains(expr, "#o") {
+		return map[string]string{"#o": "owner"}
+	}
+	return nil
+}
+
+// usedValues keeps ":one" (used by the update expression) and the placeholders
+// the condition mentions.
+func usedValues(expr string, all map[string]types.AttributeValue) map[string]types.AttributeValue {
+	out := map[string]types.AttributeValue{":one": all[":one"]}
+	for k, v := range all {
+		if strings.Contains(expr, k+")") || strings.Contains(expr, k+" ") || strings.HasSuffix(expr, k) || strings.Contains(expr, k+",") {
+			out[k] = v
+		}
+	}
+	return out
 }

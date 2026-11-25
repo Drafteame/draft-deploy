@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/big"
 	"reflect"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -13,6 +14,10 @@ import (
 )
 
 type attrs = map[string]types.AttributeValue
+
+// errMissingSource marks an update that reads an attribute the item lacks. It
+// only matters if the condition passes, so callers evaluate the condition first.
+var errMissingSource = validation("the provided expression refers to an attribute that does not exist in the item")
 
 func validation(format string, a ...any) error {
 	return &smithy.GenericAPIError{Code: "ValidationException", Message: fmt.Sprintf(format, a...), Fault: smithy.FaultClient}
@@ -59,9 +64,22 @@ func tokenize(src string) ([]string, error) {
 }
 
 type parser struct {
-	toks []string
-	pos  int
-	env  *exprEnv
+	toks    []string
+	pos     int
+	env     *exprEnv
+	touched [][]string // paths written by an update expression
+}
+
+// touch records a written path and rejects overlaps (equal, or one a prefix of the other).
+func (p *parser) touch(path []string) error {
+	for _, t := range p.touched {
+		n := min(len(t), len(path))
+		if slices.Equal(t[:n], path[:n]) {
+			return validation("invalid UpdateExpression: two document paths overlap with each other: %v and %v", t, path)
+		}
+	}
+	p.touched = append(p.touched, path)
+	return nil
 }
 
 func newParser(src string, env *exprEnv) (*parser, error) {
@@ -198,6 +216,9 @@ func (p *parser) primary() (bool, error) {
 		if !lok || !look || !hiok {
 			return false, nil
 		}
+		if c, ok := compare(lo, hi); ok && c > 0 {
+			return false, validation("invalid ConditionExpression: BETWEEN lower bound is greater than upper bound")
+		}
 		c1, ok1 := compare(left, lo)
 		c2, ok2 := compare(left, hi)
 		return ok1 && ok2 && c1 >= 0 && c2 <= 0, nil
@@ -297,6 +318,9 @@ func strFunc(name string, a, b types.AttributeValue) bool {
 		return strings.Contains(as.Value, bs.Value)
 	}
 	if name == "contains" {
+		if k, ok := elementKey(a, b); ok {
+			return slices.Contains(setKeys(a), k)
+		}
 		if l, ok := a.(*types.AttributeValueMemberL); ok {
 			for _, e := range l.Value {
 				if equal(e, b) {
@@ -317,11 +341,13 @@ func (p *parser) path() ([]string, error) {
 			return nil, validation("expected attribute name, found %q", t)
 		}
 		if strings.HasPrefix(t, "#") {
-			real, ok := p.env.names[t]
+			resolved, ok := p.env.names[t]
 			if !ok {
 				return nil, validation("expression attribute name %s is not defined", t)
 			}
-			t = real
+			t = resolved
+		} else if isReserved(t) {
+			return nil, validation("invalid expression: attribute name is a reserved keyword; reserved keyword: %s", t)
 		}
 		out = append(out, t)
 		if p.peek() == "[" {
@@ -357,6 +383,10 @@ func (p *parser) operand() (types.AttributeValue, bool, error) {
 		v, ok := lookup(p.env.item, path)
 		if !ok {
 			return nil, false, nil
+		}
+		switch v.(type) {
+		case *types.AttributeValueMemberN, *types.AttributeValueMemberBOOL, *types.AttributeValueMemberNULL:
+			return nil, false, validation("invalid ConditionExpression: the function is not defined for operand type of %s", path[len(path)-1])
 		}
 		return &types.AttributeValueMemberN{Value: fmt.Sprint(size(v))}, true, nil
 	case p.pos+1 < len(p.toks) && p.toks[p.pos+1] == "(":
@@ -421,9 +451,39 @@ func rat(v types.AttributeValue) (*big.Rat, bool) {
 }
 
 func equal(a, b types.AttributeValue) bool {
-	if ra, ok := rat(a); ok {
+	switch x := a.(type) {
+	case *types.AttributeValueMemberN:
+		ra, _ := rat(x)
 		rb, ok := rat(b)
-		return ok && ra.Cmp(rb) == 0
+		return ok && ra != nil && ra.Cmp(rb) == 0
+	case *types.AttributeValueMemberSS, *types.AttributeValueMemberNS, *types.AttributeValueMemberBS:
+		if fmt.Sprintf("%T", a) != fmt.Sprintf("%T", b) {
+			return false
+		}
+		return reflect.DeepEqual(setKeys(a), setKeys(b))
+	case *types.AttributeValueMemberL:
+		y, ok := b.(*types.AttributeValueMemberL)
+		if !ok || len(x.Value) != len(y.Value) {
+			return false
+		}
+		for i := range x.Value {
+			if !equal(x.Value[i], y.Value[i]) {
+				return false
+			}
+		}
+		return true
+	case *types.AttributeValueMemberM:
+		y, ok := b.(*types.AttributeValueMemberM)
+		if !ok || len(x.Value) != len(y.Value) {
+			return false
+		}
+		for k, v := range x.Value {
+			w, ok := y.Value[k]
+			if !ok || !equal(v, w) {
+				return false
+			}
+		}
+		return true
 	}
 	return reflect.DeepEqual(a, b)
 }
@@ -461,6 +521,12 @@ func cloneValue(v types.AttributeValue) types.AttributeValue {
 		return &types.AttributeValueMemberL{Value: l}
 	case *types.AttributeValueMemberB:
 		return &types.AttributeValueMemberB{Value: bytes.Clone(x.Value)}
+	case *types.AttributeValueMemberBS:
+		bs := make([][]byte, len(x.Value))
+		for i, b := range x.Value {
+			bs[i] = bytes.Clone(b)
+		}
+		return &types.AttributeValueMemberBS{Value: bs}
 	case *types.AttributeValueMemberSS:
 		return &types.AttributeValueMemberSS{Value: append([]string(nil), x.Value...)}
 	case *types.AttributeValueMemberNS:
@@ -513,6 +579,9 @@ func (p *parser) updateAction(clause string, out attrs) error {
 		if err != nil {
 			return err
 		}
+		if err := p.touch(path); err != nil {
+			return err
+		}
 		if err := p.expect("="); err != nil {
 			return err
 		}
@@ -526,6 +595,9 @@ func (p *parser) updateAction(clause string, out attrs) error {
 		if err != nil {
 			return err
 		}
+		if err := p.touch(path); err != nil {
+			return err
+		}
 		m, ok := parentMap(out, path)
 		if ok {
 			delete(m, path[len(path)-1])
@@ -534,6 +606,9 @@ func (p *parser) updateAction(clause string, out attrs) error {
 	case "ADD":
 		path, err := p.path()
 		if err != nil {
+			return err
+		}
+		if err := p.touch(path); err != nil {
 			return err
 		}
 		v, ok, err := p.operand()
@@ -644,7 +719,7 @@ func (p *parser) setTerm() (types.AttributeValue, error) {
 		return nil, err
 	}
 	if !ok {
-		return nil, validation("the provided expression refers to an attribute that does not exist in the item")
+		return nil, errMissingSource
 	}
 	return v, nil
 }
