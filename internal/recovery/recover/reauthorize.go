@@ -122,7 +122,7 @@ func Reauthorize(ctx context.Context, st ReauthorizeStore, in ReauthorizeInput) 
 	}
 
 	if op.ReauthorizedBy != "" {
-		return ReauthorizeResult{}, fmt.Errorf("%w: by %q from generation %d", ErrAuthorizationRecorded, op.ReauthorizedBy, op.ReauthorizedFromGeneration)
+		return ReauthorizeResult{}, fmt.Errorf("%w: by %q from generation %d; to use a newer base, cancel this op and run a new deploy", ErrAuthorizationRecorded, op.ReauthorizedBy, op.ReauthorizedFromGeneration)
 	}
 	actor := strings.TrimSpace(in.Actor)
 	reason := strings.TrimSpace(in.Reason)
