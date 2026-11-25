@@ -24,3 +24,11 @@ func TestBucketDoesNotNeedStateTable(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestStateTableFlagWinsOverEnv(t *testing.T) {
+	t.Parallel()
+	env := func(string) string { return "env-tbl" }
+	if stateTable(" f ", env) != "f" || stateTable("", env) != "env-tbl" || stateTable("", func(string) string { return "" }) != "" {
+		t.Fatal("unexpected resolution")
+	}
+}

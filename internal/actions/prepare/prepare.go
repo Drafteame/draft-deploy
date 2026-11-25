@@ -1,6 +1,7 @@
 // Package prepare builds every function of a service and uploads the result
 // to S3 as a content-addressed package (ZIPs plus manifest.json). It never
-// touches Lambda and never uses DynamoDB.
+// touches Lambda. DynamoDB is used only for one read-only GetItem of the STATE
+// row, and only when a state table is configured (BaseGeneration, see L4).
 package prepare
 
 import (
@@ -15,6 +16,10 @@ import (
 	"sync"
 	"time"
 
+	awssdk "github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	ddbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 
 	"github.com/Drafteame/draft-deploy/internal/actions/deploy"
@@ -37,6 +42,9 @@ type Options struct {
 	Profile     string
 	// Bucket is the package bucket (--package-bucket / DRAFT_DEPLOY_PACKAGE_BUCKET).
 	Bucket string
+	// StateTable, when set, makes prepare read STATE.generation (read-only
+	// GetItem) into Manifest.BaseGeneration. Empty: field stays nil.
+	StateTable string
 	// ReleaseID is the optional CI release that originated the package. It is
 	// recorded in the manifest but does not change the package hash.
 	ReleaseID string
@@ -52,7 +60,9 @@ type Deps struct {
 	Account    string
 	Region     string
 	S3         awsapi.S3
-	Build      BuildFunc
+	// DynamoDB is only used (read-only) when Options.StateTable is set.
+	DynamoDB awsapi.DynamoDB
+	Build    BuildFunc
 	// SourceOf returns the source dir of a function key.
 	SourceOf func(serviceDir, funcKey string) (string, error)
 	// Sleep replaces the real wait between S3 write retries (tests only).
@@ -90,7 +100,9 @@ func WithBuildFlags(fn func() error) error {
 
 // Result is what prepare produced. Manifest is the manifest built by this run.
 // ReleaseID is not part of the hash, so if the package already existed the
-// manifest stored in S3 keeps the ReleaseID of the first prepare.
+// manifest stored in S3 keeps the ReleaseID and BaseGeneration of the first
+// prepare. A later deploy of that package then sees an older base generation
+// and is rejected as stale (safe) until reauthorized or the code changes.
 type Result struct {
 	Manifest    model.Manifest
 	ManifestKey string
@@ -123,12 +135,16 @@ func Exec(ctx context.Context, opts Options) (*Result, error) {
 	if err := build.AppConfig(ctx, serviceDir, opts.Stage, account); err != nil {
 		return nil, fmt.Errorf("building app config: %w", err)
 	}
+	var ddb awsapi.DynamoDB
+	if opts.StateTable != "" {
+		ddb = dynamodb.NewFromConfig(cfg)
+	}
 	var res *Result
 	err = WithBuildFlags(func() error {
 		var runErr error
 		res, runErr = Run(ctx, opts, Deps{
 			Service: svc, ServiceDir: serviceDir, Account: account, Region: cfg.Region,
-			S3: s3.NewFromConfig(cfg), Build: defaultBuild, SourceOf: config.FindSourceDir,
+			S3: s3.NewFromConfig(cfg), DynamoDB: ddb, Build: defaultBuild, SourceOf: config.FindSourceDir,
 		})
 		return runErr
 	})
@@ -162,6 +178,18 @@ func Run(ctx context.Context, opts Options, d Deps) (*Result, error) {
 		}
 	}
 
+	var baseGen *int64
+	if opts.StateTable != "" {
+		if d.DynamoDB == nil {
+			return nil, errors.New("state table set but no DynamoDB client")
+		}
+		g, err := readGeneration(ctx, d.DynamoDB, opts.StateTable, model.PartitionKey(d.Account, d.Region, svc.Name, svc.Stage))
+		if err != nil {
+			return nil, err
+		}
+		baseGen = &g
+	}
+
 	zips := make(map[string][]byte, len(keys))
 	m := model.Manifest{
 		Version:   model.ManifestVersion,
@@ -170,7 +198,9 @@ func Run(ctx context.Context, opts Options, d Deps) (*Result, error) {
 		Account:   d.Account,
 		Region:    d.Region,
 		ReleaseID: opts.ReleaseID,
-		Functions: make(map[string]model.ManifestFunction, len(keys)),
+		// Not part of the hash (see pkgstore.ComputeHash).
+		BaseGeneration: baseGen,
+		Functions:      make(map[string]model.ManifestFunction, len(keys)),
 	}
 
 	type built struct {
@@ -334,4 +364,29 @@ func sortedCopy(in []string) []string {
 	out := slices.Clone(in)
 	slices.Sort(out)
 	return out
+}
+
+// readGeneration reads STATE.generation with one consistent, read-only
+// GetItem. A missing STATE row (service never deployed in recoverable mode)
+// is generation 0.
+func readGeneration(ctx context.Context, c awsapi.DynamoDB, table, pk string) (int64, error) {
+	out, err := c.GetItem(ctx, &dynamodb.GetItemInput{
+		TableName: awssdk.String(table),
+		Key: map[string]ddbtypes.AttributeValue{
+			"PK": &ddbtypes.AttributeValueMemberS{Value: pk},
+			"SK": &ddbtypes.AttributeValueMemberS{Value: model.SKState},
+		},
+		ConsistentRead: awssdk.Bool(true),
+	})
+	if err != nil {
+		return 0, fmt.Errorf("reading state generation from table %q: %w", table, err)
+	}
+	if len(out.Item) == 0 {
+		return 0, nil
+	}
+	var st model.State
+	if err := attributevalue.UnmarshalMap(out.Item, &st); err != nil {
+		return 0, fmt.Errorf("decoding state row: %w", err)
+	}
+	return st.Generation, nil
 }
