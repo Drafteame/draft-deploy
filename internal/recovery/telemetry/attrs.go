@@ -1,0 +1,497 @@
+package telemetry
+
+import (
+	"fmt"
+	"sort"
+
+	"go.opentelemetry.io/otel/attribute"
+
+	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+)
+
+// Attr is one attribute of the catalog. Its zero value is empty and ignored.
+// The only way to build one is a typed constructor of this package, so a span
+// can only carry catalog attributes: there is deliberately no generic
+// "set attributes from a map" API. Do not add one.
+type Attr struct {
+	kv attribute.KeyValue
+	ok bool
+}
+
+// Attributer is anything that turns into catalog attributes: an Attr or one of
+// the Info structs. Start, Annotate and Event accept any mix of them.
+type Attributer interface{ Attrs() []Attr }
+
+// Attrs implements Attributer.
+func (a Attr) Attrs() []Attr {
+	if !a.ok {
+		return nil
+	}
+	return []Attr{a}
+}
+
+// collect never panics: a nil typed pointer, or an Attributer whose Attrs
+// panics, contributes nothing and the other parts still count.
+func collect(parts []Attributer) []attribute.KeyValue {
+	var out []attribute.KeyValue
+	for _, p := range parts {
+		out = append(out, safeAttrs(p)...)
+	}
+	return out
+}
+
+func safeAttrs(p Attributer) (kvs []attribute.KeyValue) {
+	defer func() {
+		if recover() != nil {
+			kvs = nil
+		}
+	}()
+	if p == nil {
+		return nil
+	}
+	for _, a := range p.Attrs() {
+		if a.ok {
+			kvs = append(kvs, a.kv)
+		}
+	}
+	return kvs
+}
+
+// MaxAttrStringBytes bounds every string attribute value (error.message and
+// error.stack have their own limits, see SetError).
+const MaxAttrStringBytes = 256
+
+func str(k attribute.Key, v string) Attr {
+	return Attr{k.String(truncate(v, MaxAttrStringBytes)), true}
+}
+func rawStr(k attribute.Key, v string) Attr { return Attr{k.String(v), true} }
+func num(k attribute.Key, v int64) Attr     { return Attr{k.Int64(v), true} }
+func flag(k attribute.Key, v bool) Attr     { return Attr{k.Bool(v), true} }
+func flt(k attribute.Key, v float64) Attr   { return Attr{k.Float64(v), true} }
+
+type builder []Attr
+
+func (b *builder) str(k attribute.Key, v string) {
+	if v != "" {
+		*b = append(*b, str(k, v))
+	}
+}
+
+func (b *builder) num(k attribute.Key, v int64) {
+	if v != 0 {
+		*b = append(*b, num(k, v))
+	}
+}
+
+func (b *builder) add(a Attr) { *b = append(*b, a) }
+
+// Command is the CLI command a recovery.run executes (deploy.command).
+type Command string
+
+// Commands that open a recovery.run.
+const (
+	CommandDeploy      Command = "deploy"
+	CommandResume      Command = "resume"
+	CommandRollback    Command = "rollback"
+	CommandTakeover    Command = "takeover"
+	CommandAdopt       Command = "adopt"
+	CommandReauthorize Command = "reauthorize"
+	CommandCancel      Command = "cancel"
+)
+
+// Outcome is deploy.outcome, the final result of a run.
+type Outcome string
+
+// Run outcomes.
+const (
+	OutcomeClosed     Outcome = "closed"
+	OutcomeBlocked    Outcome = "blocked"
+	OutcomeRolledBack Outcome = "rolled_back"
+	OutcomeFailed     Outcome = "failed"
+	OutcomeBusy       Outcome = "busy"
+)
+
+// RunInfo holds the common attributes of an operation. StartRun writes them on
+// recovery.run and every recovery.step copies them, so a step can be filtered
+// without going up to its run. Zero values mean "not known yet" and are
+// omitted, except Resumed, which is always written by StartRun (false is a
+// useful filter value); UpdateRun fills in what became known later, such as
+// the lease epoch after acquiring it.
+type RunInfo struct {
+	Command          Command
+	Service, Stage   string
+	OpID             string
+	OpKind           model.OpKind
+	Direction        model.Direction
+	RequestHash      string
+	ReleaseID        string
+	BaseGeneration   int64
+	ClosedGeneration int64
+	LeaseEpoch       int64
+	RunAttempt       int64
+	Resumed          bool
+	FunctionsCount   int64
+	StepsCount       int64
+}
+
+// Attrs implements Attributer.
+func (r RunInfo) Attrs() []Attr {
+	var b builder
+	b.str(AttrDeployCommand, string(r.Command))
+	b.str(AttrDeployService, r.Service)
+	b.str(AttrDeployStage, r.Stage)
+	b.str(AttrDeployOpID, r.OpID)
+	b.str(AttrDeployOpKind, string(r.OpKind))
+	b.str(AttrDeployOpDirection, string(r.Direction))
+	b.str(AttrDeployRequestHash, r.RequestHash)
+	b.str(AttrDeployReleaseID, r.ReleaseID)
+	b.num(AttrDeployGenerationBase, r.BaseGeneration)
+	b.num(AttrDeployGenerationDone, r.ClosedGeneration)
+	b.num(AttrDeployLeaseEpoch, r.LeaseEpoch)
+	b.num(AttrDeployRunAttempt, r.RunAttempt)
+	b.add(flag(AttrDeployResumed, r.Resumed))
+	b.num(AttrDeployFunctionsCount, r.FunctionsCount)
+	b.num(AttrDeployStepsCount, r.StepsCount)
+	return b
+}
+
+// merge copies the non-zero fields of o over r.
+func (r *RunInfo) merge(o RunInfo) {
+	if o.Command != "" {
+		r.Command = o.Command
+	}
+	setStr(&r.Service, o.Service)
+	setStr(&r.Stage, o.Stage)
+	setStr(&r.OpID, o.OpID)
+	if o.OpKind != "" {
+		r.OpKind = o.OpKind
+	}
+	if o.Direction != "" {
+		r.Direction = o.Direction
+	}
+	setStr(&r.RequestHash, o.RequestHash)
+	setStr(&r.ReleaseID, o.ReleaseID)
+	setNum(&r.BaseGeneration, o.BaseGeneration)
+	setNum(&r.ClosedGeneration, o.ClosedGeneration)
+	setNum(&r.LeaseEpoch, o.LeaseEpoch)
+	setNum(&r.RunAttempt, o.RunAttempt)
+	setNum(&r.FunctionsCount, o.FunctionsCount)
+	setNum(&r.StepsCount, o.StepsCount)
+	r.Resumed = r.Resumed || o.Resumed
+}
+
+func setStr(dst *string, v string) {
+	if v != "" {
+		*dst = v
+	}
+}
+
+func setNum(dst *int64, v int64) {
+	if v != 0 {
+		*dst = v
+	}
+}
+
+// RunResult is the outcome of a run (FinishRun). BlockStep is the sequence
+// number of the step that blocked the operation, 0 when none.
+type RunResult struct {
+	Outcome     Outcome
+	BlockReason model.BlockReason
+	BlockStep   int64
+}
+
+func (r RunResult) attrs(opID string) []Attr {
+	var b builder
+	b.str(AttrDeployOutcome, string(r.Outcome))
+	b.str(AttrDeployBlockReason, string(r.BlockReason))
+	if r.BlockStep > 0 {
+		b.add(str(AttrDeployBlockStep, fmt.Sprintf("%s#STEP#%012d", opID, r.BlockStep)))
+	}
+	return b
+}
+
+// StepInfo identifies one step: what recovery.step is about.
+type StepInfo struct {
+	Seq      int64
+	Kind     model.StepKind
+	Function string
+}
+
+// Attrs implements Attributer.
+func (s StepInfo) Attrs() []Attr {
+	var b builder
+	b.add(num(AttrStepSeq, s.Seq))
+	b.str(AttrStepKind, string(s.Kind))
+	b.str(AttrStepFunction, s.Function)
+	return b
+}
+
+// StepResult is what a step cost and how it ended. Status, Attempts, the retry
+// and throttling counters and AlreadyApplied are always written (zero is a
+// meaningful value to query); the wait fields only when the step waited.
+type StepResult struct {
+	Status         model.StepStatus
+	Attempts       int64
+	RetryCount     int64
+	RetryBackoffMS int64 // total time spent in backoff
+	ThrottledCount int64
+	AlreadyApplied bool // verify found the change done: the step did not call AWS
+	WaitMS         int64
+	WaitPolls      int64
+}
+
+// Attrs implements Attributer.
+func (s StepResult) Attrs() []Attr {
+	var b builder
+	b.str(AttrStepStatus, string(s.Status))
+	b.add(num(AttrStepAttempts, s.Attempts))
+	b.add(num(AttrStepRetryCount, s.RetryCount))
+	b.add(num(AttrStepRetryBackoffMS, s.RetryBackoffMS))
+	b.add(num(AttrStepThrottled, s.ThrottledCount))
+	b.add(flag(AttrStepAlreadyApplied, s.AlreadyApplied))
+	if s.WaitMS > 0 || s.WaitPolls > 0 {
+		b.add(num(AttrStepWaitMS, s.WaitMS))
+		b.add(num(AttrStepWaitPolls, s.WaitPolls))
+	}
+	return b
+}
+
+// Typed attributes of the lambda.* group. Use only those the step touches.
+
+// LambdaRevisionBefore is the RevisionId the step saw before acting (X7).
+func LambdaRevisionBefore(id string) Attr { return str(AttrLambdaRevisionBefore, id) }
+
+// LambdaRevisionAfter is the RevisionId after the step.
+func LambdaRevisionAfter(id string) Attr { return str(AttrLambdaRevisionAfter, id) }
+
+// LambdaVersion is the published version number.
+func LambdaVersion(v string) Attr { return str(AttrLambdaVersion, v) }
+
+// LambdaCodeSHA256 is the code hash (a digest, never code).
+func LambdaCodeSHA256(sha string) Attr { return str(AttrLambdaCodeSHA256, sha) }
+
+// LambdaCodeSizeBytes is the size of the code package.
+func LambdaCodeSizeBytes(n int64) Attr { return num(AttrLambdaCodeSizeBytes, n) }
+
+// LambdaMemoryMB is the memory the step sets.
+func LambdaMemoryMB(n int64) Attr { return num(AttrLambdaMemoryMB, n) }
+
+// LambdaTimeoutS is the timeout the step sets.
+func LambdaTimeoutS(n int64) Attr { return num(AttrLambdaTimeoutS, n) }
+
+// LambdaProvisionedRequested is the provisioned concurrency the step requests.
+func LambdaProvisionedRequested(n int64) Attr { return num(AttrLambdaProvisionedWant, n) }
+
+// LambdaReservedRequested is the reserved concurrency the step requests.
+func LambdaReservedRequested(n int64) Attr { return num(AttrLambdaReservedWant, n) }
+
+// FunctionName names the function of a recovery.observe.function span.
+func FunctionName(fn string) Attr { return str(AttrFunctionName, fn) }
+
+// ObservedFunctions is the number of functions recovery.observe read.
+func ObservedFunctions(n int64) Attr { return num(AttrObserveFunctions, n) }
+
+// Attempt is the attempt number of a retry event (1 is the first retry).
+func Attempt(n int64) Attr { return num(AttrAttempt, n) }
+
+// BackoffMS is the backoff before the next attempt, in milliseconds.
+func BackoffMS(ms int64) Attr { return num(AttrBackoffMS, ms) }
+
+// ErrorClass writes error.class. A value outside the closed enum is written as
+// "unknown".
+func ErrorClass(class string) Attr {
+	if !IsClass(class) {
+		class = ClassUnknown
+	}
+	return str(AttrErrorClass, class)
+}
+
+// ErrorClassOf classifies err (see ClassifyError) and writes error.class.
+func ErrorClassOf(err error) Attr { return ErrorClass(ClassifyError(err)) }
+
+// DBInfo describes one DynamoDB write (intent, confirm, close).
+type DBInfo struct {
+	ConditionFailed  bool // the condition failed (a lost race or an own write)
+	OwnWrite         bool // rule 4: the failed condition was our own earlier write
+	TransactionItems int64
+}
+
+// Attrs implements Attributer.
+func (d DBInfo) Attrs() []Attr {
+	var b builder
+	b.add(flag(AttrDBConditionFailed, d.ConditionFailed))
+	b.add(flag(AttrDBOwnWrite, d.OwnWrite))
+	if d.TransactionItems > 0 {
+		b.add(num(AttrDBTransactionItems, d.TransactionItems))
+	}
+	return b
+}
+
+// LeaseOutcome is lease.outcome.
+type LeaseOutcome string
+
+// Lease outcomes: the first three belong to recovery.lease.acquire, the last
+// two to recovery.lease.renew.
+const (
+	LeaseAcquired              LeaseOutcome = "acquired"
+	LeaseBusy                  LeaseOutcome = "busy"
+	LeaseStaleTakeoverRequired LeaseOutcome = "stale_takeover_required"
+	LeaseRenewed               LeaseOutcome = "renewed"
+	LeaseLost                  LeaseOutcome = "lost"
+)
+
+// LeaseInfo describes a lease acquire or renew.
+type LeaseInfo struct {
+	Outcome     LeaseOutcome
+	RemainingMS int64  // on renew: time left on the lease
+	HolderRunID string // on busy: the run that holds it
+	Epoch       int64
+}
+
+// Attrs implements Attributer.
+func (l LeaseInfo) Attrs() []Attr {
+	var b builder
+	b.str(AttrLeaseOutcome, string(l.Outcome))
+	if l.Outcome == LeaseRenewed || l.RemainingMS > 0 {
+		b.add(num(AttrLeaseRemainingMS, l.RemainingMS))
+	}
+	b.str(AttrLeaseHolderRunID, l.HolderRunID)
+	b.num(AttrDeployLeaseEpoch, l.Epoch)
+	return b
+}
+
+// MaxListItems bounds a list attribute (plan.drift.functions).
+const MaxListItems = 20
+
+// PlanInfo is what recovery.plan decided. Every count is written, zeros
+// included. DriftFunctions is sorted and bounded to MaxListItems names; when
+// there are more, the last item reads "…+N".
+type PlanInfo struct {
+	New, ChangedCode, ChangedConfig int64
+	RuntimeOnly, Unchanged, Delete  int64
+	DriftDetected                   bool
+	DriftFunctions                  []string
+	IAMRemovals                     int64
+}
+
+// Attrs implements Attributer.
+func (p PlanInfo) Attrs() []Attr {
+	var b builder
+	b.add(num(AttrPlanFunctionsNew, p.New))
+	b.add(num(AttrPlanFunctionsChangedCode, p.ChangedCode))
+	b.add(num(AttrPlanFunctionsChangedConfig, p.ChangedConfig))
+	b.add(num(AttrPlanFunctionsRuntimeOnly, p.RuntimeOnly))
+	b.add(num(AttrPlanFunctionsUnchanged, p.Unchanged))
+	b.add(num(AttrPlanFunctionsDelete, p.Delete))
+	b.add(flag(AttrPlanDriftDetected, p.DriftDetected))
+	if len(p.DriftFunctions) > 0 {
+		b.add(Attr{AttrPlanDriftFunctions.StringSlice(boundedList(p.DriftFunctions)), true})
+	}
+	b.add(num(AttrPlanIAMRemovals, p.IAMRemovals))
+	return b
+}
+
+func boundedList(in []string) []string {
+	names := make([]string, len(in))
+	for i, n := range in {
+		names[i] = truncate(n, MaxAttrStringBytes)
+	}
+	sort.Strings(names)
+	if len(names) <= MaxListItems {
+		return names
+	}
+	more := len(names) - MaxListItems
+	return append(names[:MaxListItems], fmt.Sprintf("…+%d", more))
+}
+
+// TrafficClass is validation.traffic_class.
+type TrafficClass string
+
+// Traffic classes.
+const (
+	TrafficLow         TrafficClass = "low"
+	TrafficWithTraffic TrafficClass = "with_traffic"
+)
+
+// Decision is validation.decision.
+type Decision string
+
+// Validation decisions.
+const (
+	DecisionPromote  Decision = "promote"
+	DecisionRollback Decision = "rollback"
+)
+
+// ValidationInfo is what recovery.validate measured and decided. ErrorRate and
+// Threshold are written only for TrafficWithTraffic; the healthcheck fields
+// only when a healthcheck ran (HealthcheckStatus != 0).
+type ValidationInfo struct {
+	TrafficClass         TrafficClass
+	Invocations          int64
+	WindowS              int64
+	ErrorRate            float64
+	Threshold            float64
+	HealthcheckStatus    int64
+	HealthcheckLatencyMS int64
+	CloudWatchError      bool // CloudWatch could not be read (the decision fell back)
+	Decision             Decision
+}
+
+// Attrs implements Attributer.
+func (v ValidationInfo) Attrs() []Attr {
+	var b builder
+	b.str(AttrValidationTrafficClass, string(v.TrafficClass))
+	b.add(num(AttrValidationInvocations, v.Invocations))
+	b.add(num(AttrValidationWindowS, v.WindowS))
+	if v.TrafficClass == TrafficWithTraffic {
+		b.add(flt(AttrValidationErrorRate, v.ErrorRate))
+		b.add(flt(AttrValidationThreshold, v.Threshold))
+	}
+	if v.HealthcheckStatus != 0 {
+		b.add(num(AttrValidationHealthcheckStatus, v.HealthcheckStatus))
+		b.add(num(AttrValidationHealthcheckLatency, v.HealthcheckLatencyMS))
+	}
+	b.add(flag(AttrValidationCloudWatchError, v.CloudWatchError))
+	b.str(AttrValidationDecision, string(v.Decision))
+	return b
+}
+
+// PackageInfo describes a package of recovery.package.fetch.
+type PackageInfo struct {
+	Hash  string
+	Bytes int64
+	Files int64
+}
+
+// Attrs implements Attributer.
+func (p PackageInfo) Attrs() []Attr {
+	var b builder
+	b.str(AttrPackageHash, p.Hash)
+	b.add(num(AttrPackageBytes, p.Bytes))
+	b.add(num(AttrPackageFiles, p.Files))
+	return b
+}
+
+// PruneInfo is what recovery.prune did.
+type PruneInfo struct {
+	Deleted, KeptBaseline, KeptOpenOp int64
+}
+
+// Attrs implements Attributer.
+func (p PruneInfo) Attrs() []Attr {
+	return []Attr{num(AttrPruneDeleted, p.Deleted), num(AttrPruneKeptBaseline, p.KeptBaseline), num(AttrPruneKeptOpenOp, p.KeptOpenOp)}
+}
+
+// BaselineInfo describes a recovery.baseline.put or .get.
+type BaselineInfo struct {
+	SHA256 string
+	Bytes  int64
+}
+
+// Attrs implements Attributer.
+func (p BaselineInfo) Attrs() []Attr {
+	var b builder
+	b.str(AttrBaselineSHA256, p.SHA256)
+	b.add(num(AttrBaselineBytes, p.Bytes))
+	return b
+}
