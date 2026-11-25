@@ -8,8 +8,11 @@ import (
 	"go/token"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
@@ -81,6 +84,7 @@ func TestRerunLinksToTheFirstRun(t *testing.T) {
 	if len(runs[2].Links) != 0 {
 		t.Fatal("a malformed traceparent must not produce a link")
 	}
+	runs[2].RequireAttr(t, "deploy.resumed", false)
 	if _, ok := telemetry.LinkFromTraceParent(firstTP); !ok {
 		t.Fatal("valid traceparent rejected")
 	}
@@ -174,13 +178,8 @@ func TestEndWorksWithACanceledContext(t *testing.T) {
 	end(cctx.Err())
 
 	s := rec.One(t, telemetry.SpanValidate)
-	s.RequireAttr(t, "error.class", "canceled")
-	if s.StatusCode == codes.Error {
-		t.Fatal("a canceled context must not mark the span as a failure")
-	}
-	if s.String("error.message") == "" {
-		t.Fatal("the cancel is still recorded in error.message")
-	}
+	// Like any other error (PLAN): it must show in Datadog's Errors tab.
+	s.RequireError(t, telemetry.ClassCanceled)
 }
 
 func TestDeferredEndSurvivesAPanic(t *testing.T) {
@@ -246,9 +245,10 @@ func TestPlanDriftListIsBounded(t *testing.T) {
 	t.Parallel()
 	rec, ctx := telemetrytest.NewRecorder(t)
 	var names []string
-	for i := 0; i < 25; i++ {
+	for i := 24; i >= 0; i-- { // descending: the helper must sort
 		names = append(names, "fn-"+string(rune('a'+i)))
 	}
+	names[0] = "fn-z"
 	_, end := telemetry.Start(ctx, telemetry.SpanPlan, telemetry.PlanInfo{DriftDetected: true, DriftFunctions: names})
 	end(nil)
 	v, ok := rec.One(t, telemetry.SpanPlan).Attr("plan.drift.functions")
@@ -258,6 +258,12 @@ func TestPlanDriftListIsBounded(t *testing.T) {
 	got := v.AsStringSlice()
 	if len(got) != telemetry.MaxListItems+1 || got[len(got)-1] != "…+5" {
 		t.Fatalf("list = %v", got)
+	}
+	if !sort.StringsAreSorted(got[:len(got)-1]) || got[0] != "fn-a" {
+		t.Fatalf("list must be sorted: %v", got)
+	}
+	if names[0] != "fn-z" {
+		t.Fatal("the caller's slice must not be reordered")
 	}
 }
 
@@ -368,4 +374,153 @@ func TestNoHelperAcceptsFreeStringNames(t *testing.T) {
 	if checked < 20 {
 		t.Fatalf("only %d exported functions checked: is the test reading the package?", checked)
 	}
+}
+
+func TestLogFieldsUseDatadogDecimalIDs(t *testing.T) {
+	t.Parallel()
+	tid, _ := trace.TraceIDFromHex("0af7651916cd43dd8448eb211c80319c")
+	sid, _ := trace.SpanIDFromHex("b7ad6b7169203331")
+	ctx := trace.ContextWithSpanContext(context.Background(), trace.NewSpanContext(trace.SpanContextConfig{TraceID: tid, SpanID: sid, TraceFlags: trace.FlagsSampled}))
+	got := telemetry.LogFields(ctx)
+	want := []any{
+		"trace_id", "0af7651916cd43dd8448eb211c80319c", "span_id", "b7ad6b7169203331",
+		"dd.trace_id", "9532127138774266268", "dd.span_id", "13235353014750950193",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("fields = %v", got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("field %d = %v, want %v", i, got[i], want[i])
+		}
+	}
+}
+
+func TestStackIsTruncatedAndRunesAreNotSplit(t *testing.T) {
+	t.Parallel()
+	rec, ctx := telemetrytest.NewRecorder(t)
+	_, end := telemetry.Start(ctx, telemetry.SpanPrune)
+	deep(80, func() { end(errors.New(strings.Repeat("日本", 700))) })
+	s := rec.One(t, telemetry.SpanPrune)
+	stack, msg := s.String("error.stack"), s.String("error.message")
+	if len(stack) != telemetry.MaxErrorStackBytes-0 && len(stack) > telemetry.MaxErrorStackBytes {
+		t.Fatalf("stack = %d bytes", len(stack))
+	}
+	if len(stack) < 3000 || !strings.HasSuffix(stack, "[truncated]") {
+		t.Fatalf("a deep stack must be cut and marked (len %d)", len(stack))
+	}
+	if !utf8.ValidString(stack) || !utf8.ValidString(msg) || len(msg) > telemetry.MaxErrorMessageBytes {
+		t.Fatalf("truncation must keep valid UTF-8 within the limits (msg %d bytes)", len(msg))
+	}
+}
+
+func deep(n int, f func()) {
+	if n == 0 {
+		f()
+		return
+	}
+	deep(n-1, f)
+}
+
+func TestStringAttributesAreBounded(t *testing.T) {
+	t.Parallel()
+	rec, ctx := telemetrytest.NewRecorder(t)
+	_, end := telemetry.Start(ctx, telemetry.SpanPlan, telemetry.FunctionName(strings.Repeat("é", 1000)))
+	end(nil)
+	if n := len(rec.One(t, telemetry.SpanPlan).String("function.name")); n > telemetry.MaxAttrStringBytes {
+		t.Fatalf("attribute not bounded: %d", n)
+	}
+}
+
+type panicAttrs struct{}
+
+func (panicAttrs) Attrs() []telemetry.Attr { panic("attrs exploded") }
+
+func TestHelpersSurviveNilAndPanickingAttributers(t *testing.T) {
+	t.Parallel()
+	rec, ctx := telemetrytest.NewRecorder(t)
+	var nilPlan *telemetry.PlanInfo
+	var nilLease *telemetry.LeaseInfo
+	bad := []telemetry.Attributer{nilPlan, nilLease, panicAttrs{}, nil}
+
+	c1, end1 := telemetry.Start(ctx, telemetry.SpanPlan, append(bad, telemetry.FunctionName("ok"))...)
+	telemetry.Annotate(c1, bad...)
+	telemetry.Event(c1, telemetry.EventRetry, bad...)
+	c2, end2 := telemetry.Phase(c1, telemetry.PhaseWait, bad...)
+	telemetry.Annotate(c2, bad...)
+	end2(nil)
+	end1(nil)
+	rctx, endRun := telemetry.StartRun(ctx, telemetry.RunInfo{}, "")
+	_, endStep := telemetry.StartStep(rctx, telemetry.StepInfo{})
+	endStep(nil)
+	endRun(nil)
+
+	// Every span ended (the recorder also checks it at cleanup), and the good
+	// attribute next to the bad ones was kept.
+	rec.One(t, telemetry.SpanPlan).RequireAttr(t, "function.name", "ok")
+	rec.One(t, telemetry.SpanStepWait)
+	if len(rec.Spans()) != 4 {
+		t.Fatalf("spans = %d", len(rec.Spans()))
+	}
+}
+
+func TestEndWithUsesTheNamedErrorAndPanics(t *testing.T) {
+	t.Parallel()
+	rec, ctx := telemetrytest.NewRecorder(t)
+	failing := func() (err error) {
+		_, end := telemetry.Start(ctx, telemetry.SpanPrune)
+		defer telemetry.EndWith(end, &err)()
+		return errors.New("late failure")
+	}
+	if err := failing(); err == nil {
+		t.Fatal("the error must still be returned")
+	}
+	rec.One(t, telemetry.SpanPrune).RequireError(t, telemetry.ClassUnknown)
+
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		var err error
+		_, end := telemetry.Start(ctx, telemetry.SpanClose)
+		defer telemetry.EndWith(end, &err)()
+		panic("boom")
+	}()
+	if recovered != "boom" {
+		t.Fatalf("recovered = %v", recovered)
+	}
+	rec.One(t, telemetry.SpanClose).RequireError(t, telemetry.ClassUnknown)
+}
+
+func TestStepAlreadyAppliedIsRecorded(t *testing.T) {
+	t.Parallel()
+	rec, ctx := telemetrytest.NewRecorder(t)
+	sctx, end := telemetry.StartStep(ctx, telemetry.StepInfo{Seq: 1, Kind: model.StepUpdateCode})
+	telemetry.Annotate(sctx, telemetry.StepResult{Status: model.StepConfirmed, AlreadyApplied: true})
+	end(nil)
+	_, end2 := telemetry.StartStep(ctx, telemetry.StepInfo{Seq: 2, Kind: model.StepUpdateCode})
+	end2(nil)
+	steps := rec.Named(telemetry.SpanStep)
+	steps[0].RequireAttr(t, "step.already_applied", true)
+	steps[1].RequireNoAttr(t, "step.already_applied") // not annotated: no claim either way
+}
+
+func TestUpdateRunIsSafeAgainstConcurrentSteps(t *testing.T) {
+	t.Parallel()
+	_, ctx := telemetrytest.NewRecorder(t)
+	ctx, endRun := telemetry.StartRun(ctx, commonRun(), "")
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			telemetry.UpdateRun(ctx, telemetry.RunInfo{LeaseEpoch: int64(i + 1), FunctionsCount: int64(i + 1)})
+		}()
+		go func() {
+			defer wg.Done()
+			_, end := telemetry.StartStep(ctx, telemetry.StepInfo{Seq: int64(i + 1), Kind: model.StepUpdateCode})
+			end(nil)
+		}()
+	}
+	wg.Wait()
+	endRun(nil)
 }

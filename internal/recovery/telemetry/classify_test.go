@@ -74,6 +74,8 @@ func classifyCases() []classifyCase {
 		{"ddb conditional", &ddbtypes.ConditionalCheckFailedException{}, telemetry.ClassConditionalFailed},
 		{"txn conditional", txn("None", "ConditionalCheckFailed"), telemetry.ClassConditionalFailed},
 		{"txn conflict", txn("None", "TransactionConflict"), telemetry.ClassConflict},
+		{"txn conditional beats conflict", txn("TransactionConflict", "ConditionalCheckFailed"), telemetry.ClassConditionalFailed},
+		{"txn conflict beats throttle", txn("ThrottlingError", "TransactionConflict"), telemetry.ClassConflict},
 		{"txn throttled", txn("ThrottlingError"), telemetry.ClassThrottle},
 		{"txn validation", txn("ValidationError"), telemetry.ClassValidation},
 		{"txn without reasons", txn(), telemetry.ClassUnknown},

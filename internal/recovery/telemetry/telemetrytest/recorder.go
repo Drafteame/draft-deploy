@@ -303,7 +303,16 @@ func FindValue(r *Recorder, forbidden ...string) []string {
 	attrs := func(where string, m map[string]attribute.Value) {
 		for k, v := range m {
 			check(where+" attribute key "+k, k)
-			check(where+" attribute "+k, v.Emit())
+			check(where+" attribute "+k, v.Emit()) // JSON-escaped for lists
+			// The raw values too: Emit escapes quotes, backslashes and newlines.
+			switch v.Type() {
+			case attribute.STRING:
+				check(where+" attribute "+k, v.AsString())
+			case attribute.STRINGSLICE:
+				for _, item := range v.AsStringSlice() {
+					check(where+" attribute "+k, item)
+				}
+			}
 		}
 	}
 	for _, s := range r.Spans() {
@@ -316,7 +325,7 @@ func FindValue(r *Recorder, forbidden ...string) []string {
 		}
 		for _, l := range s.Links {
 			for _, kv := range l.Attributes {
-				check("span "+s.Name+" link "+string(kv.Key), kv.Value.Emit())
+				attrs("span "+s.Name+" link", map[string]attribute.Value{string(kv.Key): kv.Value})
 			}
 		}
 	}

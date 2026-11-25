@@ -30,25 +30,44 @@ func (a Attr) Attrs() []Attr {
 	return []Attr{a}
 }
 
+// collect never panics: a nil typed pointer, or an Attributer whose Attrs
+// panics, contributes nothing and the other parts still count.
 func collect(parts []Attributer) []attribute.KeyValue {
 	var out []attribute.KeyValue
 	for _, p := range parts {
-		if p == nil {
-			continue
-		}
-		for _, a := range p.Attrs() {
-			if a.ok {
-				out = append(out, a.kv)
-			}
-		}
+		out = append(out, safeAttrs(p)...)
 	}
 	return out
 }
 
-func str(k attribute.Key, v string) Attr  { return Attr{k.String(v), true} }
-func num(k attribute.Key, v int64) Attr   { return Attr{k.Int64(v), true} }
-func flag(k attribute.Key, v bool) Attr   { return Attr{k.Bool(v), true} }
-func flt(k attribute.Key, v float64) Attr { return Attr{k.Float64(v), true} }
+func safeAttrs(p Attributer) (kvs []attribute.KeyValue) {
+	defer func() {
+		if recover() != nil {
+			kvs = nil
+		}
+	}()
+	if p == nil {
+		return nil
+	}
+	for _, a := range p.Attrs() {
+		if a.ok {
+			kvs = append(kvs, a.kv)
+		}
+	}
+	return kvs
+}
+
+// MaxAttrStringBytes bounds every string attribute value (error.message and
+// error.stack have their own limits, see SetError).
+const MaxAttrStringBytes = 256
+
+func str(k attribute.Key, v string) Attr {
+	return Attr{k.String(truncate(v, MaxAttrStringBytes)), true}
+}
+func rawStr(k attribute.Key, v string) Attr { return Attr{k.String(v), true} }
+func num(k attribute.Key, v int64) Attr     { return Attr{k.Int64(v), true} }
+func flag(k attribute.Key, v bool) Attr     { return Attr{k.Bool(v), true} }
+func flt(k attribute.Key, v float64) Attr   { return Attr{k.Float64(v), true} }
 
 type builder []Attr
 
@@ -373,7 +392,10 @@ func (p PlanInfo) Attrs() []Attr {
 }
 
 func boundedList(in []string) []string {
-	names := append([]string(nil), in...)
+	names := make([]string, len(in))
+	for i, n := range in {
+		names[i] = truncate(n, MaxAttrStringBytes)
+	}
 	sort.Strings(names)
 	if len(names) <= MaxListItems {
 		return names

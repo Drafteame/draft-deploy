@@ -338,7 +338,7 @@ decision of a task.
 
 1. Only the global OpenTelemetry API. The recovery code never configures a provider or exporter (PR #23 does). Without
    #23 every helper is a no-op and nothing changes. `go.mod` uses the same `go.opentelemetry.io/otel*` versions as #23
-   (otel, trace, sdk v1.47.0; sdk/metric, log, auto/sdk, logr, uuid, x/sys as in its go.mod), so its merge does not conflict.
+   (otel, trace, sdk v1.47.0; otel/metric, otel/log, auto/sdk, logr, uuid, x/sys as in its go.mod). Expected: a textual conflict with #23 in go.mod/go.sum on the aws-sdk-go-v2 and smithy-go versions; the higher version wins, so its merge does not conflict.
 2. Telemetry never changes the result of a deploy: helpers return no error and never panic (internal `recover`).
 3. Names are fixed, variable data is always an attribute. `SpanName`, `EventName` and `PhaseName` are struct types: no
    helper can be called with a free string. Attributes are built only by typed constructors and `*Info` structs
@@ -357,10 +357,13 @@ decision of a task.
    and `error.class`. Never `RecordError` (Datadog does not show the exception event in Errors); a test asserts there is
    no `exception` event. Deliberate differences from api: the status description is the class, not the message (the text
    lives only in `error.message`); the first error of a span wins (a later one does not replace message, type or
-   stack); a canceled context is recorded (`error.class=canceled`, `error.message`) WITHOUT status Error and without a
-   stack: a user cancel or SIGINT is not a failed deploy by itself, and must not feed Datadog's error rate. Whoever
-   decides the deploy failed (G1) does it through the outcome and the `blocked` event, not through this.
+   stack). A canceled context is recorded like any other error: status Error, `error.class=canceled`, `error.message` and
+   `error.stack`, on the span where it is detected, so a deploy cut by SIGTERM or a runner timeout shows in Datadog's
+   Errors tab (PLAN: status Error for every class). The result of the deploy is separate: G1 sets `deploy.outcome`
+   (`failed`, `blocked`, `canceled`...) on `recovery.run` itself; a span error does not decide it.
    Log an error once, at the edge, adding `telemetry.LogFields(ctx)`.
+   String attribute values are bounded to 256 bytes (`MaxAttrStringBytes`, rune-safe, marked `…[truncated]`); this does not
+   apply to `error.message` (1 KiB) and `error.stack` (4 KiB).
 7. `error.class` is the closed enum `throttle`, `timeout`, `server_5xx`, `conditional_failed`, `lost_response`,
    `validation`, `permission`, `not_found`, `conflict`, `canceled`, `unknown` (`telemetry.Class*`, `telemetry.IsClass`).
    `ClassifyError(nil)` returns `""`. Order: canceled; registered classifiers and lost-response sentinels; DynamoDB
@@ -369,13 +372,23 @@ decision of a task.
    (`context.DeadlineExceeded`, `os.ErrDeadlineExceeded`, `net.Error.Timeout()`); `unknown`.
    Packages that telemetry cannot import teach it their errors without a cycle: `telemetry.RegisterClassifier(func(error)
    (class string, ok bool))` and `telemetry.RegisterLostResponse(sentinels...)` (errors.Is), called from an `init`.
-   S1 must register its sentinels (a lost race, a lost lease, an own-write conflict) as `conditional_failed`; B2's
-   `ErrLostResponse` lives behind a build tag and is NOT imported: the real code registers whatever sentinel it uses for an
-   ambiguous result (a timeout after sending) with `RegisterLostResponse`.
+   The registration of the store's sentinels belongs to S1 AND S2 together: S1 registers its own (a lost race, an
+   own-write conflict) as `conditional_failed`; S2 registers `ErrLeaseLost` (it lives in S2) with its class. B2's
+   `ErrLostResponse` lives behind a build tag and is NOT imported. `lost_response` stays `unknown` unless someone calls
+   `RegisterLostResponse` with the sentinel of an ambiguous result (a timeout after sending): that is S1's job too, and it
+   must be done for the class to ever appear.
 8. `end` hygiene: every `Start*`/`Phase` returns `end func(error)` that is idempotent (the first call wins), always ends the
-   span, never uses a context (safe when the context is canceled), and when deferred directly (`defer end(nil)`) it
-   notices a panic: it marks the span failed, ends it and panics again with the same value. `end(nil)` leaves the status
-   Unset (OK in Datadog). Without a recording span `end` is a shared no-op (zero allocations).
+   span, never uses a context (safe when the context is canceled), and when deferred DIRECTLY (`defer end(nil)`) it
+   notices a panic: it marks the span failed, ends it and panics again with the same value. The form
+   `defer func() { end(nil) }()` loses the panic mark (recover cannot see it) but still ends the span.
+   Recommended pattern, with a named return: `defer telemetry.EndWith(end, &err)()`: the span ends with the error the
+   function returns, so no return path can forget it, and it also marks a panic. `end(nil)` leaves the status Unset (OK in
+   Datadog). Without a recording span `end` is a shared no-op (zero allocations).
+   `end(err)` only sets the error attributes and status: it does NOT set `step.status=FAILED`; the caller annotates
+   `StepResult` (`Annotate`) before ending. Forgetting `end(err)` (ending with `end(nil)` on a failure path) leaves the span
+   OK, which is why `EndWith` is recommended.
+   Helpers never panic: a nil typed pointer or a panicking `Attributer` contributes no attributes, and the span is still
+   created and ended.
    Rule for the recorder: a span started in a test and never ended fails the test at cleanup.
 9. All AWS clients of the recoverable mode come from the SAME `aws.Config` returned by `internal/pkg/aws.LoadConfig`, so
    they inherit the otelaws spans of #23, the retryer and the HTTP client. `recovery.NewClientFactory(cfg)` is the
@@ -454,7 +467,7 @@ attributes (`step.retry.count`) for queries; every occurrence is also an event s
 | `retry` | `attempt`, `backoff_ms`, `error.class` | X1, on `recovery.step` (one per retry) |
 | `throttled` | `attempt`, `error.class` | X1, on `recovery.step` |
 | `lease.renew_failed` | `error.class` | S2, on `recovery.lease.renew` |
-| `lease.lost` | `deploy.lease.epoch` | S2 (the renewer), on `recovery.lease.renew`; G1 on `recovery.run` if the engine reports it |
+| `lease.lost` | `deploy.lease.epoch` | S2 only (the renewer), on `recovery.lease.renew`; G1 does not emit it |
 | `takeover` | `lease.holder.run_id`, `deploy.lease.epoch` | R3, on `recovery.takeover` |
 | `drift.detected` | `plan.drift.functions` | G1, on `recovery.plan` |
 | `blocked` | `deploy.block.reason`, `deploy.block.step` | G1, on `recovery.run`, where it writes the block |
@@ -473,11 +486,12 @@ requested by the orchestrator, not part of the original tree.
 ### How to instrument (5 lines) and how to test
 
 ```go
-ctx, end := telemetry.Start(ctx, telemetry.SpanPrune)          // or StartStep / Phase / StartRun
-defer end(nil)                                                   // idempotent; a later end(err) wins before it
-// ... work; at the single place that fails:
-end(err)                                                         // SetError + error.class
-telemetry.Annotate(ctx, telemetry.PruneInfo{Deleted: n})        // typed attributes only
+func prune(ctx context.Context) (err error) {                   // named return
+	ctx, end := telemetry.Start(ctx, telemetry.SpanPrune)       // or StartStep / Phase / StartRun
+	defer telemetry.EndWith(end, &err)()                         // ends with the returned err; marks a panic
+	// ... work ...
+}
+// inside: telemetry.Annotate(ctx, telemetry.PruneInfo{Deleted: n})  // typed attributes only
 ```
 
 ```go
@@ -508,8 +522,16 @@ Every task from here on tests name, parent, mandatory attributes and `SetError` 
 ### Request for S1 (contract request, not implemented here)
 
 Today an own write recognized by rule 4 returns nil and cannot be told apart from a plain success, and the number of items of a
-transaction is not visible. S1 should expose it: `type WriteInfo struct { OwnReplay bool; ConditionFailed bool; Items int }`
-returned by `DoInfo(ctx, ...)` and `TransactInfo(ctx, ...)` variants (the plain `Do`/`Transact` keep their signature and call
-them). The owner of the span (X1 for intent/confirm, S5 for close) then calls
-`telemetry.Annotate(ctx, telemetry.DBInfo{ConditionFailed: i.ConditionFailed, OwnWrite: i.OwnReplay, TransactionItems: int64(i.Items)})`
+transaction is not visible. S1 should expose it: `type WriteInfo struct { OwnReplay bool; Items int }` returned by
+`DoInfo(ctx, ...)` and `TransactInfo(ctx, ...)` variants, and the same `...Info` variants for the lease operations that write
+(`Lease.Transact`/`TransactState`, `Renew`, `Release`); the plain methods keep their signature and call them.
+`ConditionFailed` is not in `WriteInfo`: it is redundant (the caller sees `conditional_failed` from `ClassifyError` on the
+error, or `OwnReplay`). The owner of the span (X1 for intent/confirm, S5 for close, S2 for lease) then calls
+`telemetry.Annotate(ctx, telemetry.DBInfo{ConditionFailed: failed, OwnWrite: i.OwnReplay, TransactionItems: int64(i.Items)})`
 and S1 emits the `own_write_recognized` event itself. S1 also registers its sentinels with `telemetry.RegisterClassifier`.
+
+### Known limits (documented decisions)
+
+- Zero means unknown in `RunInfo`: `deploy.generation.base` and `deploy.lease.epoch` are omitted when 0. Generation and epoch
+  start at 1, so a real value is never 0 and the omission is unambiguous; no pointers were used to keep the API simple.
+- `AssertNoValue` matches substrings (also each item of a list, raw and JSON-escaped): use long sentinels.

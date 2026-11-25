@@ -50,9 +50,10 @@ func truncate(s string, limit int) string {
 // Differences, on purpose: the message and the stack are truncated; the status
 // description is the error class, not the message, so the error text lives only
 // in error.message; the first error of a span wins (a later one does not
-// replace the message, type or stack); and a canceled context
-// (error.class=canceled) is recorded WITHOUT status Error, because a user
-// cancel or a SIGINT is not a failure of the deploy by itself.
+// replace the message, type or stack). A canceled context is recorded like any
+// other error (status Error, error.class=canceled, message and stack), so a
+// deploy cut by SIGTERM or a runner timeout shows in Datadog's Errors tab; the
+// deploy result is G1's deploy.outcome, set separately.
 //
 // The error text is the only value that may carry data of AWS: never copy it
 // to another attribute.
@@ -66,15 +67,11 @@ func SetError(span trace.Span, err error) {
 	}
 	class := ClassifyError(err)
 	kv := collect([]Attributer{
-		str(AttrErrorMessage, truncate(err.Error(), MaxErrorMessageBytes)),
+		rawStr(AttrErrorMessage, truncate(err.Error(), MaxErrorMessageBytes)),
 		str(AttrErrorType, fmt.Sprintf("%T", err)),
 		ErrorClass(class),
 	})
-	if class == ClassCanceled {
-		span.SetAttributes(kv...)
-		return
-	}
-	span.SetAttributes(append(kv, str(AttrErrorStack, truncate(captureStack(), MaxErrorStackBytes)).kv)...)
+	span.SetAttributes(append(kv, rawStr(AttrErrorStack, truncate(captureStack(), MaxErrorStackBytes)).kv)...)
 	span.SetStatus(codes.Error, class)
 }
 

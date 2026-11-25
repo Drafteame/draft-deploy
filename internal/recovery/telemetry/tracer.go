@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -74,13 +75,23 @@ func (p panicError) Error() string { return "panic: " + sprint(p.v) }
 //
 // parts are catalog attributes (Attr or an Info struct). Use StartRun,
 // StartStep and Phase for run, step and phase spans.
-func Start(ctx context.Context, name SpanName, parts ...Attributer) (context.Context, func(error)) {
-	ctx, sp := startSpan(ctx, name)
+func Start(ctx context.Context, name SpanName, parts ...Attributer) (rctx context.Context, rend func(error)) {
+	rctx, rend = ctx, noopEnd
+	defer func() { _ = recover() }() // telemetry never fails the caller
+	c, sp := startSpan(ctx, name)
+	rctx = c
 	if !sp.IsRecording() {
-		return ctx, noopEnd
+		return rctx, noopEnd
 	}
-	sp.SetAttributes(collect(parts)...)
-	return ctx, newEnd(sp)
+	rend = newEnd(sp) // the span can always be ended from here on
+	safeSet(sp, collect(parts))
+	return rctx, rend
+}
+
+// safeSet sets attributes and never panics.
+func safeSet(sp trace.Span, kv []attribute.KeyValue) {
+	defer func() { _ = recover() }()
+	sp.SetAttributes(kv...)
 }
 
 type runKey struct{}
@@ -104,19 +115,23 @@ func runStateFrom(ctx context.Context) *runState {
 // the operation (empty on that first run). When valid, the new run gets a span
 // link to it and is marked deploy.resumed=true. The first run stores
 // TraceParent(ctx) in Op.TraceParent; later runs never overwrite it.
-func StartRun(ctx context.Context, info RunInfo, previousTraceParent string) (context.Context, func(error)) {
+func StartRun(ctx context.Context, info RunInfo, previousTraceParent string) (rctx context.Context, rend func(error)) {
+	rctx, rend = ctx, noopEnd
+	defer func() { _ = recover() }()
 	var opts []trace.SpanStartOption
 	if link, ok := LinkFromTraceParent(previousTraceParent); ok {
 		opts = append(opts, trace.WithLinks(link))
 		info.Resumed = true
 	}
-	ctx, sp := startSpan(ctx, SpanRun, opts...)
+	c, sp := startSpan(ctx, SpanRun, opts...)
+	rctx = c
 	if !sp.IsRecording() {
-		return ctx, noopEnd
+		return rctx, noopEnd
 	}
-	sp.SetAttributes(collect([]Attributer{info})...)
-	ctx = context.WithValue(ctx, runKey{}, &runState{span: sp, info: info})
-	return ctx, newEnd(sp)
+	rend = newEnd(sp)
+	safeSet(sp, collect([]Attributer{info}))
+	rctx = context.WithValue(c, runKey{}, &runState{span: sp, info: info})
+	return rctx, rend
 }
 
 // UpdateRun adds what the run learned after it started (non-zero fields only)
@@ -155,12 +170,15 @@ func (a attrs) Attrs() []Attr { return a }
 
 // StartStep opens recovery.step, one per step, with the step identity and a
 // copy of the common attributes of the run in ctx.
-func StartStep(ctx context.Context, step StepInfo) (context.Context, func(error)) {
+func StartStep(ctx context.Context, step StepInfo) (rctx context.Context, rend func(error)) {
+	rctx, rend = ctx, noopEnd
+	defer func() { _ = recover() }()
 	st := runStateFrom(ctx)
-	ctx, sp := startSpan(ctx, SpanStep)
+	rctx, sp := startSpan(ctx, SpanStep)
 	if !sp.IsRecording() {
-		return ctx, noopEnd
+		return rctx, noopEnd
 	}
+	rend = newEnd(sp)
 	kv := collect([]Attributer{step})
 	if st != nil {
 		st.mu.Lock()
@@ -168,8 +186,8 @@ func StartStep(ctx context.Context, step StepInfo) (context.Context, func(error)
 		st.mu.Unlock()
 		kv = append(kv, collect([]Attributer{info})...)
 	}
-	sp.SetAttributes(kv...)
-	return ctx, newEnd(sp)
+	safeSet(sp, kv)
+	return rctx, rend
 }
 
 // PhaseName is one of the four phases of a step.
@@ -210,4 +228,31 @@ func Event(ctx context.Context, name EventName, parts ...Attributer) {
 	}
 	defer func() { _ = recover() }()
 	sp.AddEvent(name.s, trace.WithAttributes(collect(parts)...))
+}
+
+// EndWith adapts end to a named error return, the recommended pattern:
+//
+//	func (e *Engine) run(ctx context.Context) (err error) {
+//		ctx, end := telemetry.StartStep(ctx, info)
+//		defer telemetry.EndWith(end, &err)()
+//		...
+//	}
+//
+// The span ends with whatever err holds when the function returns, so no return
+// path can forget end(err). It also notices a panic (marks the span, ends it
+// and panics again with the same value). It must be deferred directly, as
+// shown: wrapped in another deferred closure, recover cannot see the panic and
+// the span ends without the panic mark.
+func EndWith(end func(error), errp *error) func() {
+	return func() {
+		if r := recover(); r != nil {
+			end(panicError{r})
+			panic(r)
+		}
+		var err error
+		if errp != nil {
+			err = *errp
+		}
+		end(err)
+	}
 }
