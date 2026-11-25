@@ -1,0 +1,349 @@
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+)
+
+// The lease (SPEC #guarda, CONTRACTS "Lease"). S2 delivers the primitives and
+// the write guard; the renewal goroutine (a context and a ticker every
+// RenewEvery) belongs to G1, and asking GitHub whether the previous run ended
+// belongs to R2. Nothing here talks to GitHub or to AWS other than DynamoDB.
+const (
+	// LeaseDuration is how long a lease lasts when nobody renews it.
+	LeaseDuration = 5 * time.Minute
+	// RenewEvery is how often the holder renews.
+	RenewEvery = time.Minute
+	// StopWritingUnder: with LESS than this left (strictly less: at exactly
+	// 30 s the process may still write) the process stops writing. It is the
+	// margin for clock differences between the holder and a taker-over.
+	StopWritingUnder = 30 * time.Second
+)
+
+// Lease errors; distinguish them with errors.Is.
+var (
+	// ErrLeaseTooShort: fewer than StopWritingUnder left; stop writing and renew.
+	ErrLeaseTooShort = errors.New("store: lease has less than 30s left")
+	// ErrLeaseExpired: the lease expired (or was released) as far as this
+	// process knows. Renew can still bring it back if nobody took it over.
+	ErrLeaseExpired = errors.New("store: lease expired")
+	// ErrLeaseLost: DynamoDB said somebody else holds the lease (a takeover
+	// moved the epoch). Final: the process must stop; Guard fails from now on.
+	ErrLeaseLost = errors.New("store: lease lost to another owner")
+)
+
+// Attribute names used by the lease writes (dynamodbav names of model.State).
+const (
+	attrAvailability   = "availability"
+	attrGeneration     = "generation"
+	attrActiveOp       = "activeOperationId"
+	attrLeaseExpiresAt = "leaseExpiresAt"
+	attrLeaseRunID     = "leaseRunId"
+)
+
+// Owner is the identity of one process in the lease. Two processes with the
+// same Name are indistinguishable to the store (S1 doc: own-write criterion), so
+// Name embeds a per-process execution id: build it with NewOwner.
+type Owner struct {
+	// Name is STATE.leaseOwner: "<runID>/<attempt>/<execID>".
+	Name string
+	// RunID is STATE.leaseRunId: "<runID>/<attempt>", what takeover asks GitHub about.
+	RunID string
+}
+
+// NewOwner builds the unique owner of a process: runID and attempt are the
+// GitHub job run and attempt (both >= 1), execID identifies this execution
+// (NewExecID); the same run and attempt in two processes still differ.
+func NewOwner(runID int64, attempt int, execID string) (Owner, error) {
+	if runID < 1 || attempt < 1 {
+		return Owner{}, fmt.Errorf("%w: run id and attempt must be >= 1, got %d/%d", ErrInvalidInput, runID, attempt)
+	}
+	if strings.TrimSpace(execID) == "" {
+		return Owner{}, fmt.Errorf("%w: owner needs an execution id", ErrInvalidInput)
+	}
+	runRef := fmt.Sprintf("%d/%d", runID, attempt)
+	return Owner{Name: runRef + "/" + execID, RunID: runRef}, nil
+}
+
+// NewExecID returns a random execution id (128 bits, hex) for NewOwner.
+func NewExecID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(fmt.Sprintf("store: no randomness for an execution id: %v", err)) // crypto/rand does not fail on supported platforms
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func (o Owner) valid() error {
+	if o.Name == "" || o.RunID == "" {
+		return fmt.Errorf("%w: owner needs a name and a run id (use NewOwner)", ErrInvalidInput)
+	}
+	return nil
+}
+
+// Lease is a held lease: the identity (owner, epoch) every write by this process
+// must carry, and the expiry this process knows. A Lease is safe for concurrent
+// use (G1's renewal goroutine and the step engine share it). Do not copy it.
+type Lease struct {
+	// PK, Owner, RunID and Epoch never change for one Lease; a takeover makes a new one.
+	PK    string
+	Owner string
+	RunID string
+	Epoch int64
+
+	s         *Store
+	mu        sync.Mutex
+	expiresAt int64 // epoch ms, as last confirmed by DynamoDB
+	lost      bool
+}
+
+func newLease(s *Store, pk string, o Owner, epoch, expiresAt int64) *Lease {
+	return &Lease{PK: pk, Owner: o.Name, RunID: o.RunID, Epoch: epoch, s: s, expiresAt: expiresAt}
+}
+
+// Fence is the identity for UpdateState: Fence{Owner, Epoch}.
+func (l *Lease) Fence() Fence { return Fence{Owner: l.Owner, Epoch: l.Epoch} }
+
+// ExpiresAt is the expiry (epoch ms) this process last confirmed.
+func (l *Lease) ExpiresAt() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.expiresAt
+}
+
+func (l *Lease) stateKey() model.Key { return model.Key{PK: l.PK, SK: model.SKState} }
+
+// Guard is the write guard (rule 5: nothing touches AWS without a valid lease).
+// X1 calls it BEFORE every AWS write. It uses the store's clock.
+func (l *Lease) Guard() error { return l.GuardAt(l.s.Now()) }
+
+// GuardAt is Guard at a given time. It returns ErrLeaseLost if DynamoDB already
+// told this process it lost the lease, ErrLeaseExpired when no time is left (or
+// the lease was released), ErrLeaseTooShort when less than StopWritingUnder is
+// left, and nil otherwise. It never calls DynamoDB.
+func (l *Lease) GuardAt(now time.Time) error {
+	l.mu.Lock()
+	lost, exp := l.lost, l.expiresAt
+	l.mu.Unlock()
+	if lost {
+		return fmt.Errorf("%w (owner %s, epoch %d)", ErrLeaseLost, l.Owner, l.Epoch)
+	}
+	left := time.Duration(exp-now.UnixMilli()) * time.Millisecond
+	switch {
+	case left <= 0:
+		return fmt.Errorf("%w: expired %s ago", ErrLeaseExpired, -left)
+	case left < StopWritingUnder:
+		return fmt.Errorf("%w: %s left, the minimum to write is %s", ErrLeaseTooShort, left, StopWritingUnder)
+	}
+	return nil
+}
+
+func (l *Lease) markLost() {
+	l.mu.Lock()
+	l.lost = true
+	l.mu.Unlock()
+}
+
+func (l *Lease) setExpiry(ms int64) {
+	l.mu.Lock()
+	if ms > l.expiresAt || ms == 0 {
+		l.expiresAt = ms
+	}
+	l.mu.Unlock()
+}
+
+// Renew extends the lease to now + LeaseDuration. The write is fenced with this
+// lease's own owner and epoch and only Sets the computed expiry: the identity is
+// kept, so it never Incrs (S1 rule). If a takeover got in first the fence fails
+// and the result is ErrConditionFailed wrapped with ErrLeaseLost (CH-04.4): the
+// caller must stop. A transient error leaves the lease as it was; call again
+// (a renewal has no side effect to repeat: a lost response is harmless).
+//
+// Renew is allowed when the local expiry has passed but nobody took the lease:
+// the fence is what decides, and a takeover racing with it resolves in DynamoDB.
+func (l *Lease) Renew(ctx context.Context) error {
+	l.mu.Lock()
+	lost := l.lost
+	l.mu.Unlock()
+	if lost {
+		return fmt.Errorf("%w: cannot renew", ErrLeaseLost)
+	}
+	exp := l.s.NowMillis() + LeaseDuration.Milliseconds()
+	err := l.s.Do(ctx, UpdateState(l.PK, l.Fence(), []Change{Set(attrLeaseExpiresAt, exp)}))
+	if err != nil {
+		return l.lostIfRefused(err)
+	}
+	l.setExpiry(exp)
+	return nil
+}
+
+// lostIfRefused marks the lease lost when the error is a verdict of the fence.
+func (l *Lease) lostIfRefused(err error) error {
+	if errors.Is(err, ErrConditionFailed) || errors.Is(err, ErrTransactionCanceled) {
+		l.markLost()
+		return fmt.Errorf("%w: %w", ErrLeaseLost, err)
+	}
+	return err
+}
+
+// ReleaseWrite is the release as a Write (to join a transaction, for example the
+// close of S5, rule 2): fenced with this lease, it removes leaseOwner,
+// leaseExpiresAt, leaseRunId and activeOperationId, sets availability =
+// AVAILABLE and keeps leaseEpoch. extra changes (generation = base+1, baselineRef)
+// are added to the same write; they must not repeat those attributes. After a
+// transaction that contains it succeeds, drop the Lease (it holds nothing now).
+func (l *Lease) ReleaseWrite(extra ...Change) Write {
+	changes := append([]Change{
+		Remove(attrLeaseOwner),
+		Remove(attrLeaseExpiresAt),
+		Remove(attrLeaseRunID),
+		Remove(attrActiveOp),
+		Set(attrAvailability, model.AvailabilityAvailable),
+	}, extra...)
+	return UpdateState(l.PK, l.Fence(), changes)
+}
+
+// Release frees the service (ReleaseWrite alone). The lease is unusable after.
+func (l *Lease) Release(ctx context.Context) error {
+	if err := l.s.Do(ctx, l.ReleaseWrite()); err != nil {
+		return l.lostIfRefused(err)
+	}
+	l.setExpiry(0)
+	return nil
+}
+
+// FenceCheck is a Check on STATE that holds only while this lease is the current
+// one (leaseOwner and leaseEpoch both equal). It is how a write to OP, FUNCTION
+// or STEP carries the epoch: those rows are fenced by joining the transaction
+// that writes them (race rule 2), because a write guarded only by the epoch the
+// row itself records (Step.leaseEpoch) would not stop a replaced process
+// updating a step it wrote earlier. FenceCheck is valid only inside Transact.
+func (l *Lease) FenceCheck() Write {
+	return Check(l.stateKey(), And(Eq(attrLeaseOwner, l.Owner), Eq(attrLeaseEpoch, l.Epoch)))
+}
+
+// Fenced returns the writes preceded by FenceCheck, ready for Store.Transact.
+// Do not include a write to STATE (UpdateState has its own fence, and a
+// transaction cannot touch an item twice).
+func (l *Lease) Fenced(ws ...Write) []Write {
+	return append([]Write{l.FenceCheck()}, ws...)
+}
+
+// Transact is the way a lease holder writes OP, FUNCTION, STEP and REQUEST rows:
+// it runs Guard (a process with less than 30 s left stops writing), then the
+// writes in one transaction under FenceCheck. If the fence fails the lease is
+// marked lost and the error wraps ErrLeaseLost and ErrTransactionCanceled.
+func (l *Lease) Transact(ctx context.Context, ws ...Write) error {
+	if err := l.Guard(); err != nil {
+		return err
+	}
+	err := l.s.Transact(ctx, l.Fenced(ws...)...)
+	var tce *TransactionCanceledError
+	if errors.As(err, &tce) && len(tce.Reasons) > 0 && tce.Reasons[0].ConditionFailed() {
+		return l.lostIfRefused(err) // the fence (index 0) failed
+	}
+	return err
+}
+
+// CurrentState extracts the STATE row from an ErrConditionFailed or
+// ErrTransactionCanceled returned by an acquire, takeover or renewal: it names
+// the run that holds the service ("busy by deploy X").
+func CurrentState(err error) (model.State, bool) {
+	var st model.State
+	var cf *ConditionFailedError
+	if errors.As(err, &cf) && cf.Key.SK == model.SKState {
+		return st, cf.Decode(&st) == nil
+	}
+	var tce *TransactionCanceledError
+	if errors.As(err, &tce) {
+		for _, r := range tce.Reasons {
+			if r.Key.SK == model.SKState && r.Item != nil {
+				return st, r.Decode(&st) == nil
+			}
+		}
+	}
+	return model.State{}, false
+}
+
+// AcquireWrite builds the write that takes the lease from the STATE you read
+// (seen). Conditions: availability = AVAILABLE and generation = baseGeneration
+// (CH-04.1: only one of two simultaneous deploys gets in; CH-04.2: a deploy that
+// closed since the plan was built makes it fail), plus the fence of seen. Changes:
+// the owner is new, so leaseEpoch uses Incr (allowed only because the identity
+// changes); Set leaseOwner, availability = BUSY, leaseExpiresAt = now + 5 min,
+// leaseRunId and activeOperationId (operationID may be empty).
+//
+// Join it with Create(op), Create(request) in one Transact (rule 2). The returned
+// Lease is valid only if that write was applied; its expiry is computed now.
+// On a lost race the error is ErrConditionFailed / ErrTransactionCanceled; read
+// the winner's row with CurrentState.
+func (s *Store) AcquireWrite(seen model.State, owner Owner, baseGeneration int64, operationID string) (Write, *Lease, error) {
+	if err := owner.valid(); err != nil {
+		return Write{}, nil, err
+	}
+	if seen.PK == "" || seen.SK != model.SKState {
+		return Write{}, nil, fmt.Errorf("%w: AcquireWrite needs the STATE row that was read", ErrInvalidInput)
+	}
+	if seen.LeaseOwner == owner.Name {
+		return Write{}, nil, fmt.Errorf("%w: owner %s already holds the lease", ErrInvalidInput, owner.Name)
+	}
+	exp := s.NowMillis() + LeaseDuration.Milliseconds()
+	w := UpdateState(seen.PK, Fence{Owner: seen.LeaseOwner, Epoch: seen.LeaseEpoch}, []Change{
+		Set(attrLeaseOwner, owner.Name),
+		Incr(attrLeaseEpoch, 1),
+		Set(attrAvailability, model.AvailabilityBusy),
+		Set(attrLeaseExpiresAt, exp),
+		Set(attrLeaseRunID, owner.RunID),
+		Set(attrActiveOp, operationID),
+	}, Eq(attrAvailability, model.AvailabilityAvailable), Eq(attrGeneration, baseGeneration))
+	return w, newLease(s, seen.PK, owner, seen.LeaseEpoch+1, exp), nil
+}
+
+// maxAcquireTries bounds the re-read loop of Acquire.
+const maxAcquireTries = 3
+
+// Acquire reads STATE (consistently) and runs AcquireWrite alone. If the write
+// loses only because another deploy acquired and released in between (the row is
+// AVAILABLE again at the same generation) it re-reads and tries again, at most
+// maxAcquireTries times; any other loss is returned as is. If the row already
+// says this very owner holds the lease for this operation (an earlier attempt
+// whose answer was lost), it returns that lease: owners are unique per process,
+// so it cannot be someone else's.
+func (s *Store) Acquire(ctx context.Context, pk string, owner Owner, baseGeneration int64, operationID string) (*Lease, error) {
+	if err := owner.valid(); err != nil {
+		return nil, err
+	}
+	var lastErr error
+	for range maxAcquireTries {
+		seen, err := s.GetState(ctx, pk)
+		if err != nil {
+			return nil, err
+		}
+		if seen.LeaseOwner == owner.Name && seen.LeaseRunID == owner.RunID &&
+			seen.Availability == model.AvailabilityBusy && seen.Generation == baseGeneration && seen.ActiveOperationID == operationID {
+			return newLease(s, pk, owner, seen.LeaseEpoch, seen.LeaseExpiresAt), nil
+		}
+		w, l, err := s.AcquireWrite(seen, owner, baseGeneration, operationID)
+		if err != nil {
+			return nil, err
+		}
+		if err = s.Do(ctx, w); err == nil {
+			return l, nil
+		}
+		lastErr = err
+		cur, ok := CurrentState(err)
+		if !errors.Is(err, ErrConditionFailed) || !ok ||
+			cur.Availability != model.AvailabilityAvailable || cur.Generation != baseGeneration {
+			return nil, err
+		}
+	}
+	return nil, lastErr
+}
