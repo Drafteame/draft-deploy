@@ -18,6 +18,11 @@ var (
 
 // StalePackageError says the plan was built against generation Base and STATE
 // is now at Current > Base. errors.Is(err, ErrStalePackage) is true.
+//
+// Running prepare again for the same package does NOT refresh the base: the
+// manifest in S3 is never overwritten (same code and config, same hash). The
+// ways out are `reauthorize`, or changing the code or config so prepare produces
+// a new package (new hash, new manifest, current generation).
 type StalePackageError struct {
 	Base    int64 // OP.baseGeneration
 	Current int64 // STATE.generation
@@ -25,7 +30,7 @@ type StalePackageError struct {
 
 // Error implements error.
 func (e *StalePackageError) Error() string {
-	return fmt.Sprintf("planner: stale package: prepared against generation %d but the service is at generation %d (another deploy closed since); nothing was changed in AWS; run `reauthorize` if you really want this package (the plan is then recomputed against the current state, not reused as is)", e.Base, e.Current)
+	return fmt.Sprintf("planner: stale package: prepared against generation %d but the service is at generation %d (another deploy closed since); nothing was changed in AWS; run `reauthorize` if you really want this package, or change the code to prepare a new one (preparing the same package again does not refresh its base generation) (the plan is then recomputed against the current state, not reused as is)", e.Base, e.Current)
 }
 
 // Is implements errors.Is.
@@ -40,10 +45,14 @@ func (e *StalePackageError) Is(target error) bool { return target == ErrStalePac
 //   - base > current, or any value < 0: ErrGenerationIntegrity; state cannot go
 //     backwards, so something is wrong and reauthorize must not paper over it.
 //
-// Where base comes from: prepare (P1) does not use DynamoDB, so the manifest
-// carries no generation. The base is fixed when the OP/request is created
-// (S3/G1 read STATE.generation then) and lives in OP.baseGeneration. A package
-// prepared before another deploy is therefore detected when the OP is resumed
+// Where base comes from: prepare (P1), when it has a state table, reads
+// STATE.generation with a read-only GetItem and stores it in
+// Manifest.BaseGeneration (CONTRACTS rd/k0-contract-7); a new OP takes it as its
+// OP.baseGeneration (see ManifestBase and CheckManifestGeneration). A package
+// prepared before another deploy closed is rejected when the OP is created. When
+// the manifest has no value (nil: prepare had no table or an older executor) the
+// OP takes the generation current at its start, the earlier behavior: such a
+// package cannot be recognised as stale at creation, only when an OP is resumed
 // by a re-run (CH-01.4) with BaseGeneration < STATE.generation. At reserve time
 // the write itself also requires generation = baseGeneration (CH-04.2, store
 // condition); this function is the early, pure check that runs before any AWS call.

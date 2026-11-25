@@ -597,6 +597,22 @@ func TestReauthorizeSpanErrorClass(t *testing.T) {
 	}
 	spans[1].RequireError(t, telemetry.ClassValidation)
 	spans[2].RequireError(t, telemetry.ClassConflict)
+	// The refused second reauthorization still says which base the op carries.
+	spans[2].RequireAttr(t, "deploy.generation.base", int64(13))
+	spans[2].RequireAttr(t, "deploy.command", "reauthorize")
+}
+
+// TestReauthorizeSpanIntegrityIsUnknown: base > current is not a conflict.
+func TestReauthorizeSpanIntegrityIsUnknown(t *testing.T) {
+	t.Parallel()
+	rec, ctx := telemetrytest.NewRecorder(t)
+	f := newFixture(t, 12, 14)
+	if _, err := Reauthorize(ctx, f.st, input()); !errors.Is(err, planner.ErrGenerationIntegrity) {
+		t.Fatalf("err = %v", err)
+	}
+	sp := rec.One(t, telemetry.SpanReauthorize)
+	sp.RequireError(t, telemetry.ClassUnknown)
+	sp.RequireAttr(t, "deploy.generation.base", int64(14))
 }
 
 // TestReauthorizeSpanHasNoActorNorReason: free text never reaches the trace.

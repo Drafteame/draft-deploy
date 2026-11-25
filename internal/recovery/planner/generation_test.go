@@ -70,7 +70,7 @@ func TestGenerationCheckOpUsesOpBaseAndStateGeneration(t *testing.T) {
 func TestStalePackageMessageWarnsAboutReplan(t *testing.T) {
 	t.Parallel()
 	msg := CheckGeneration(12, 13).Error()
-	for _, want := range []string{"generation 12", "generation 13", "nothing was changed in AWS", "reauthorize", "recomputed"} {
+	for _, want := range []string{"generation 12", "generation 13", "nothing was changed in AWS", "reauthorize", "recomputed", "does not refresh"} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("message %q lacks %q", msg, want)
 		}
