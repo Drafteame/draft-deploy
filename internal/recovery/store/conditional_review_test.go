@@ -342,3 +342,84 @@ func TestIncrIsRefusedWhenTheLeaseIdentityIsKept(t *testing.T) {
 		t.Fatalf("state = %+v", st)
 	}
 }
+
+func closeState(baseline string, gen int64) Write {
+	return UpdateState(testPK, Fence{Owner: "exec-1", Epoch: 4}, []Change{
+		Remove("leaseOwner"), Set("availability", model.AvailabilityAvailable),
+		Set("generation", gen), Set("baselineRef", baseline),
+	})
+}
+
+// Probe C: a release/close leaves owner empty and keeps the epoch, an identity
+// that names nobody. Another closer with the same fence got in first with other
+// values: the retry must not be reported as ours.
+func TestCloseByAnotherWriterWithTheSameFenceIsNotOurs(t *testing.T) {
+	t.Parallel()
+	s, _, _ := newTestStore(t)
+	seedBusy(t, s)
+	mustDo(t, s, closeState("other-sha", 13))
+	if err := s.Do(t.Context(), closeState("our-sha", 13)); !errors.Is(err, ErrConditionFailed) {
+		t.Fatalf("err = %v, want ErrConditionFailed", err)
+	}
+	if st := mustGetState(t, s); st.BaselineRef != "other-sha" {
+		t.Fatalf("state = %+v", st)
+	}
+}
+
+// Probe D2: STATE was released without closing (generation unchanged) and the OP
+// was closed by someone else with identical values: our close transaction is not ours.
+func TestReleaseWithoutCloseIsNotOurCloseTransaction(t *testing.T) {
+	t.Parallel()
+	s, _, _ := newTestStore(t)
+	seedBusy(t, s)
+	mustDo(t, s, UpdateState(testPK, Fence{Owner: "exec-1", Epoch: 4},
+		[]Change{Remove("leaseOwner"), Set("availability", model.AvailabilityAvailable)}))
+	opClose := UpdateRow(opKey("op-X"), 1, []Change{Set("status", model.OpSucceeded)})
+	mustDo(t, s, opClose)
+	err := s.Transact(t.Context(), closeState("our-sha", 13), opClose)
+	if !errors.Is(err, ErrTransactionCanceled) {
+		t.Fatalf("err = %v, want ErrTransactionCanceled", err)
+	}
+	if st := mustGetState(t, s); st.Generation != 12 {
+		t.Fatalf("generation = %d, want 12", st.Generation)
+	}
+}
+
+// Acquire, takeover, release and close still recognise their own write after a
+// lost response (the Write is the same on retry, so leaseExpiresAt is the same).
+func TestIdentityChangingStateWritesAreOwnAfterALostResponse(t *testing.T) {
+	t.Parallel()
+	cases := map[string]struct {
+		seed  model.State
+		write Write
+	}{
+		"acquire": {
+			model.State{Key: model.Key{PK: testPK, SK: model.SKState}, Availability: model.AvailabilityAvailable, LeaseEpoch: 3},
+			UpdateState(testPK, Fence{Owner: "", Epoch: 3}, []Change{Set("leaseOwner", "exec-2"), Incr("leaseEpoch", 1), Set("leaseExpiresAt", int64(999)), Set("leaseRunId", "4821/1")}),
+		},
+		"takeover": {
+			testState("exec-1", 4),
+			UpdateState(testPK, Fence{Owner: "exec-1", Epoch: 4}, []Change{Set("leaseOwner", "exec-2"), Incr("leaseEpoch", 1), Set("leaseExpiresAt", int64(999))}),
+		},
+		"release": {
+			testState("exec-1", 4),
+			UpdateState(testPK, Fence{Owner: "exec-1", Epoch: 4}, []Change{Remove("leaseOwner"), Remove("leaseExpiresAt"), Set("availability", model.AvailabilityAvailable)}),
+		},
+		"close": {testState("exec-1", 4), closeState("sha", 13)},
+	}
+	for name, tc := range cases {
+		for _, sdkRetry := range []bool{false, true} {
+			s, lost := newLostStore(t, sdkRetry)
+			mustDo(t, s, Create(tc.seed))
+			lost.arm()
+			err := s.Do(t.Context(), tc.write)
+			if !sdkRetry {
+				assertAmbiguous(t, err)
+				err = s.Do(t.Context(), tc.write)
+			}
+			if err != nil {
+				t.Fatalf("%s (sdkRetry=%v): %v, want nil", name, sdkRetry, err)
+			}
+		}
+	}
+}
