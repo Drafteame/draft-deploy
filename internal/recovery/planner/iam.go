@@ -111,6 +111,9 @@ func (e *IAMRemovalError) Error() string {
 func (e *IAMRemovalError) Is(target error) bool { return target == ErrIAMRemoval }
 
 // IAMRemovalOnlyError reports what an --allow-iam-removal deploy tried besides removing.
+//
+// Removed carries full ARNs and conditions: do NOT forward it to telemetry;
+// send only RemovalCount().
 type IAMRemovalOnlyError struct {
 	Removed         []IAMPair // permissions the deploy was trying to remove (sorted)
 	Added           []IAMPair

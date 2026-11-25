@@ -2,6 +2,7 @@ package planner
 
 import (
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -361,5 +362,35 @@ func TestIAMRemovalOnlyErrorCarriesRemovals(t *testing.T) {
 	}
 	if oerr.RemovalCount() != 1 || len(oerr.Removed) != 1 || oerr.Removed[0].Action != "s3:putobject" {
 		t.Fatalf("removed = %+v", oerr.Removed)
+	}
+}
+
+func TestIAMRemovalOnlyErrorRemovedExactAndSorted(t *testing.T) {
+	t.Parallel()
+	// Removals given out of order, plus a new Deny (reclassified as a removal).
+	cur := iamDoc(
+		iamAllow("s3:PutObject", "z"),
+		iamAllow("s3:GetObject", "m"),
+		iamAllow("s3:DeleteObject", "a"),
+		iamAllow("sqs:SendMessage", "q"),
+	)
+	deny := map[string]any{"Effect": "Deny", "Action": "sqs:SendMessage", "Resource": "q"}
+	want := iamDoc(iamAllow("sqs:SendMessage", "q"), deny)
+	_, err := iamCheck(t, cur, want, func(in *IAMRuleInput) { in.AllowRemoval, in.Reason, in.HasCodeChange = true, "x", true })
+	var oerr *IAMRemovalOnlyError
+	if !errors.As(err, &oerr) {
+		t.Fatalf("got %v", err)
+	}
+	wantRemoved := []IAMPair{
+		{Effect: "Allow", Action: "s3:deleteobject", Resource: "a"},
+		{Effect: "Allow", Action: "s3:getobject", Resource: "m"},
+		{Effect: "Allow", Action: "s3:putobject", Resource: "z"},
+		{Effect: "Deny", Action: "sqs:sendmessage", Resource: "q"},
+	}
+	if !reflect.DeepEqual(oerr.Removed, wantRemoved) {
+		t.Fatalf("Removed = %+v, want %+v", oerr.Removed, wantRemoved)
+	}
+	if oerr.RemovalCount() != 4 {
+		t.Fatalf("RemovalCount = %d", oerr.RemovalCount())
 	}
 }
