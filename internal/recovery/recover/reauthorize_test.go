@@ -14,6 +14,8 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/planner"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry/telemetrytest"
 	"github.com/Drafteame/draft-deploy/internal/recovery/testkit/fault"
 )
 
@@ -528,4 +530,85 @@ func TestReauthorizeTrimsReasonAndActor(t *testing.T) {
 	if got.ReauthorizedBy != "nico" || got.ReauthorizeReason != "why not" {
 		t.Fatalf("stored %q / %q, want trimmed", got.ReauthorizedBy, got.ReauthorizeReason)
 	}
+}
+
+// TestStalePackagePreparedBeforeAnotherDeployThenReauthorize: the package was
+// prepared against N (manifest), another deploy raised the service to N+1; the
+// op created with the manifest base is rejected with StalePackageError and
+// passes after reauthorize. A second reauthorize is ErrAuthorizationRecorded.
+func TestStalePackagePreparedBeforeAnotherDeployThenReauthorize(t *testing.T) {
+	t.Parallel()
+	n := int64(12)
+	manifest := model.Manifest{BaseGeneration: &n}
+	f := newFixture(t, 13, 0) // another deploy already raised STATE to 13
+	base, _ := planner.ManifestBase(manifest, 13)
+	f.do(t, store.UpdateRow(model.Key{PK: testPK, SK: model.OpSK(testOpID)}, 1,
+		[]store.Change{store.Set("baseGeneration", base)}))
+
+	op := f.op(t)
+	state, _ := f.st.GetState(t.Context(), testPK)
+	if err := planner.CheckOpGeneration(op, state); !errors.Is(err, planner.ErrStalePackage) {
+		t.Fatalf("err = %v, want StalePackageError", err)
+	}
+	if _, err := Reauthorize(t.Context(), f.st, input()); err != nil {
+		t.Fatal(err)
+	}
+	op = f.op(t)
+	if err := planner.CheckOpGeneration(op, state); err != nil {
+		t.Fatalf("after reauthorize: %v", err)
+	}
+	f.do(t, store.UpdateState(testPK, store.Fence{}, []store.Change{store.Set("generation", int64(14))}))
+	if _, err := Reauthorize(t.Context(), f.st, input()); !errors.Is(err, ErrAuthorizationRecorded) {
+		t.Fatalf("second reauthorize: %v, want ErrAuthorizationRecorded", err)
+	}
+}
+
+func TestReauthorizeSpan(t *testing.T) {
+	t.Parallel()
+	rec, ctx := telemetrytest.NewRecorder(t)
+	f := newFixture(t, 13, 12)
+	if _, err := Reauthorize(ctx, f.st, input()); err != nil {
+		t.Fatal(err)
+	}
+	sp := rec.One(t, telemetry.SpanReauthorize)
+	sp.RequireAttr(t, "deploy.command", "reauthorize")
+	sp.RequireAttr(t, "deploy.op.id", testOpID)
+	sp.RequireAttr(t, "deploy.generation.base", int64(13))
+}
+
+func TestReauthorizeSpanErrorClass(t *testing.T) {
+	t.Parallel()
+	rec, ctx := telemetrytest.NewRecorder(t)
+	f := newFixture(t, 13, 12)
+	if _, err := Reauthorize(ctx, f.st, input()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Reauthorize(ctx, f.st, ReauthorizeInput{PK: testPK, OpID: testOpID, Actor: "a", Reason: " "}); err == nil {
+		t.Fatal("blank reason accepted")
+	}
+	f.do(t, store.UpdateState(testPK, store.Fence{}, []store.Change{store.Set("generation", int64(14))}))
+	_, err := Reauthorize(ctx, f.st, input())
+	if !errors.Is(err, ErrAuthorizationRecorded) {
+		t.Fatal(err)
+	}
+	spans := rec.Named(telemetry.SpanReauthorize)
+	if len(spans) != 3 {
+		t.Fatalf("%d spans, want 3", len(spans))
+	}
+	spans[1].RequireError(t, telemetry.ClassValidation)
+	spans[2].RequireError(t, telemetry.ClassConflict)
+}
+
+// TestReauthorizeSpanHasNoActorNorReason: free text never reaches the trace.
+func TestReauthorizeSpanHasNoActorNorReason(t *testing.T) {
+	t.Parallel()
+	rec, ctx := telemetrytest.NewRecorder(t)
+	f := newFixture(t, 13, 12)
+	in := input()
+	in.Actor = "SECRET-ACTOR-9f3a"
+	in.Reason = "SECRET-REASON-77c1"
+	if _, err := Reauthorize(ctx, f.st, in); err != nil {
+		t.Fatal(err)
+	}
+	telemetrytest.AssertNoValue(t, rec, "SECRET-ACTOR-9f3a", "SECRET-REASON-77c1")
 }

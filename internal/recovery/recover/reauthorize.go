@@ -9,10 +9,14 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/planner"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
 // Reauthorize errors. All work with errors.Is.
 var (
+	// ErrReauthorizeInput: missing or blank actor, reason, op or partition
+	// (also store.ErrInvalidInput). Class validation in traces.
+	ErrReauthorizeInput = errors.New("recover: invalid reauthorize input")
 	// ErrLeaseMismatch: the caller's fence is not the lease in STATE.
 	ErrLeaseMismatch = errors.New("recover: lease does not match STATE")
 	// ErrNotReauthorizable: only a PENDING, FORWARD DEPLOY (nothing applied in
@@ -84,6 +88,16 @@ type ReauthorizeResult struct {
 //     ErrReauthorizeConflict (errors.Is also store.ErrTransactionCanceled).
 //     Of two concurrent reauthorize, one wins; the other sees the new revision.
 //
+// Telemetry: span recovery.reauthorize (common attributes of the op and the new
+// base generation; error classified by error.class). Actor and reason are NOT
+// span attributes: the closed catalog has no key for them and they are free text
+// (they live in the OP row, the audit record).
+//
+// A second reauthorization of the same op is confirmed behavior. Today `cancel`
+// only cancels ops that did not touch AWS and is disabled until a lease primitive
+// exists, so the only path to a newer base is that cancel (once enabled) plus a
+// new deploy; meanwhile the op stays PENDING with its first reauthorization.
+//
 // Second reauthorization: refused with ErrAuthorizationRecorded, whose message
 // and doc give the path (cancel the op and deploy again). Resume must replan a
 // reauthorized op: planner.NeedsReplan(op).
@@ -92,7 +106,13 @@ type ReauthorizeResult struct {
 // from adoptActor/adoptReason, which are never touched: an op with an adopt
 // already recorded can be reauthorized and keeps both. An op that already has a
 // reauthorization record is refused (ErrAuthorizationRecorded), not overwritten.
-func Reauthorize(ctx context.Context, st ReauthorizeStore, in ReauthorizeInput) (ReauthorizeResult, error) {
+func Reauthorize(ctx context.Context, st ReauthorizeStore, in ReauthorizeInput) (res ReauthorizeResult, err error) {
+	ctx, end := telemetry.Start(ctx, telemetry.SpanReauthorize)
+	defer telemetry.EndWith(end, &err)()
+	return reauthorize(ctx, st, in)
+}
+
+func reauthorize(ctx context.Context, st ReauthorizeStore, in ReauthorizeInput) (ReauthorizeResult, error) {
 	if err := validateReauthorize(in); err != nil {
 		return ReauthorizeResult{}, err
 	}
@@ -112,6 +132,10 @@ func Reauthorize(ctx context.Context, st ReauthorizeStore, in ReauthorizeInput) 
 		return ReauthorizeResult{}, fmt.Errorf("%w: %s %s %s (only a PENDING FORWARD DEPLOY, nothing applied in AWS yet)",
 			ErrNotReauthorizable, op.Kind, op.Direction, op.Status)
 	}
+	telemetry.Annotate(ctx, telemetry.RunInfo{
+		Command: telemetry.CommandReauthorize, OpID: in.OpID, OpKind: op.Kind, Direction: op.Direction,
+		BaseGeneration: op.BaseGeneration,
+	})
 	res := ReauthorizeResult{PreviousBase: op.BaseGeneration, NewBase: state.Generation}
 	switch err := planner.CheckOpGeneration(op, state); {
 	case err == nil:
@@ -122,7 +146,7 @@ func Reauthorize(ctx context.Context, st ReauthorizeStore, in ReauthorizeInput) 
 	}
 
 	if op.ReauthorizedBy != "" {
-		return ReauthorizeResult{}, fmt.Errorf("%w: by %q from generation %d; to use a newer base, cancel this op and run a new deploy", ErrAuthorizationRecorded, op.ReauthorizedBy, op.ReauthorizedFromGeneration)
+		return ReauthorizeResult{}, fmt.Errorf("%w: by %q from generation %d; to use a newer base, cancel this op and run a new deploy (cancel is disabled until the lease primitive exists)", ErrAuthorizationRecorded, op.ReauthorizedBy, op.ReauthorizedFromGeneration)
 	}
 	actor := strings.TrimSpace(in.Actor)
 	reason := strings.TrimSpace(in.Reason)
@@ -149,19 +173,35 @@ func Reauthorize(ctx context.Context, st ReauthorizeStore, in ReauthorizeInput) 
 		return ReauthorizeResult{}, fmt.Errorf("reauthorize: %w", err)
 	}
 	res.Changed = true
+	telemetry.Annotate(ctx, telemetry.RunInfo{BaseGeneration: res.NewBase})
 	return res, nil
 }
 
 func validateReauthorize(in ReauthorizeInput) error {
 	switch {
 	case strings.TrimSpace(in.PK) == "":
-		return fmt.Errorf("%w: reauthorize needs the service partition", store.ErrInvalidInput)
+		return fmt.Errorf("%w: %w: reauthorize needs the service partition", ErrReauthorizeInput, store.ErrInvalidInput)
 	case strings.TrimSpace(in.OpID) == "":
-		return fmt.Errorf("%w: reauthorize needs the op id", store.ErrInvalidInput)
+		return fmt.Errorf("%w: %w: reauthorize needs the op id", ErrReauthorizeInput, store.ErrInvalidInput)
 	case strings.TrimSpace(in.Actor) == "":
-		return fmt.Errorf("%w: reauthorize needs who authorizes (actor)", store.ErrInvalidInput)
+		return fmt.Errorf("%w: %w: reauthorize needs who authorizes (actor)", ErrReauthorizeInput, store.ErrInvalidInput)
 	case strings.TrimSpace(in.Reason) == "":
-		return fmt.Errorf("%w: reauthorize needs a reason; a package is not reauthorized without one", store.ErrInvalidInput)
+		return fmt.Errorf("%w: %w: reauthorize needs a reason; a package is not reauthorized without one", ErrReauthorizeInput, store.ErrInvalidInput)
 	}
 	return nil
+}
+
+// Reauthorize outcomes that are a race or a refusal of the current state, not a
+// failure of the system: class conflict.
+func init() {
+	telemetry.RegisterClassifier(func(err error) (string, bool) {
+		if errors.Is(err, ErrReauthorizeInput) {
+			return telemetry.ClassValidation, true
+		}
+		if errors.Is(err, ErrReauthorizeConflict) || errors.Is(err, ErrAuthorizationRecorded) ||
+			errors.Is(err, ErrLeaseMismatch) || errors.Is(err, ErrNotReauthorizable) {
+			return telemetry.ClassConflict, true
+		}
+		return "", false
+	})
 }

@@ -71,3 +71,27 @@ func CheckOpGeneration(op model.Op, state model.State) error {
 // re-bases the generation; it never recomputes the plan. Resume (R-task) calls
 // this before executing.
 func NeedsReplan(op model.Op) bool { return op.ReauthorizedBy != "" }
+
+// ManifestBase is the baseGeneration a NEW op takes (G1/L4, CONTRACTS
+// rd/k0-contract-7). prepare (P1) writes Manifest.BaseGeneration (the
+// STATE.generation it read) when it had a state table; the op takes that value.
+// When the manifest has no value (nil: prepare had no table, or an older
+// executor) the op takes current, the generation at its start: the package
+// cannot be recognised as stale (documented limitation, the old behavior).
+// fromManifest says which of the two happened.
+func ManifestBase(m model.Manifest, current int64) (base int64, fromManifest bool) {
+	if m.BaseGeneration == nil {
+		return current, false
+	}
+	return *m.BaseGeneration, true
+}
+
+// CheckManifestGeneration returns the base a new op takes and applies
+// CheckGeneration to it against the current STATE.generation: a package
+// prepared against N while the service is at N+1 gives *StalePackageError (G1
+// creates the op with that base and stops; reauthorize re-bases it). Manifest
+// without the field: base == current, always passes.
+func CheckManifestGeneration(m model.Manifest, current int64) (int64, error) {
+	base, _ := ManifestBase(m, current)
+	return base, CheckGeneration(base, current)
+}

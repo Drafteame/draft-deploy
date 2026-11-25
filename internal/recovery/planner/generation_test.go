@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
 func TestStalePackageIsRejected(t *testing.T) {
@@ -83,5 +84,48 @@ func TestGenerationNeedsReplanWhenReauthorized(t *testing.T) {
 	}
 	if !NeedsReplan(model.Op{ReauthorizedBy: "nico", ReauthorizedFromGeneration: 12}) {
 		t.Fatal("a reauthorized op must be replanned")
+	}
+}
+
+func i64(v int64) *int64 { return &v }
+
+// TestStalePackagePreparedBeforeAnotherDeploy: prepare read generation N, another
+// deploy raised the service to N+1: the package is rejected when the op is created.
+func TestStalePackagePreparedBeforeAnotherDeploy(t *testing.T) {
+	t.Parallel()
+	m := model.Manifest{BaseGeneration: i64(12)}
+	if base, err := CheckManifestGeneration(m, 12); err != nil || base != 12 {
+		t.Fatalf("same generation: base=%d err=%v", base, err)
+	}
+	base, err := CheckManifestGeneration(m, 13)
+	var stale *StalePackageError
+	if !errors.As(err, &stale) || stale.Base != 12 || stale.Current != 13 || base != 12 {
+		t.Fatalf("base=%d err=%v, want StalePackageError{12, 13} and base 12", base, err)
+	}
+}
+
+// TestManifestWithoutBaseGenerationKeepsCurrentBehavior: nil takes the
+// generation current at the start of the op and cannot be stale.
+func TestManifestWithoutBaseGenerationKeepsCurrentBehavior(t *testing.T) {
+	t.Parallel()
+	base, from := ManifestBase(model.Manifest{}, 13)
+	if base != 13 || from {
+		t.Fatalf("base=%d fromManifest=%v, want 13 false", base, from)
+	}
+	if b, err := CheckManifestGeneration(model.Manifest{}, 13); err != nil || b != 13 {
+		t.Fatalf("base=%d err=%v", b, err)
+	}
+	if base, from := ManifestBase(model.Manifest{BaseGeneration: i64(0)}, 13); base != 0 || !from {
+		t.Fatalf("an explicit 0 (prepare saw no STATE) is a value: base=%d from=%v", base, from)
+	}
+}
+
+func TestStalePackageIsClassifiedAsConflict(t *testing.T) {
+	t.Parallel()
+	if got := telemetry.ClassifyError(CheckGeneration(12, 13)); got != telemetry.ClassConflict {
+		t.Fatalf("class = %q, want conflict", got)
+	}
+	if got := telemetry.ClassifyError(CheckGeneration(14, 13)); got == telemetry.ClassConflict {
+		t.Fatalf("an integrity error must not be a conflict")
 	}
 }
