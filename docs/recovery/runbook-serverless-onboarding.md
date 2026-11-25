@@ -32,7 +32,7 @@ Legend:
 - **READ** = read only, safe to repeat.
 - **MUTATES** = changes AWS or the service. Run it with care, one at a time, only after the checks above it passed.
 
-Copy the `bash -euo pipefail <<'"'"'EOF'"'"'` blocks from the rendered Markdown (or strip the list indentation): the closing
+Copy the `bash -euo pipefail <<'EOF'` blocks from the rendered Markdown (or strip the list indentation): the closing
 `EOF` must start at column 0 or the heredoc never ends.
 
 The example is `platform-test` in `dev`. Replace the variables for any other service.
@@ -305,7 +305,7 @@ region and account and the call fails if they do not match.
      || { echo "ABORT: template empty or unreadable"; exit 1; }
    bad=$(printf '%s' "$tpl" | jq -r '.Resources | to_entries[] | select(.value.DeletionPolicy != "Retain") | "\(.key) \(.value.Type)"')
    [ -z "$bad" ] || { echo "ABORT, no Retain:"; echo "$bad"; exit 1; }
-   read -r -p "type $STACK to delete it: " answer
+   read -r -p "type $STACK to delete it: " answer </dev/tty
    [ "$answer" = "$STACK" ] || { echo "ABORT: not confirmed"; exit 1; }
    aws cloudformation delete-stack --region "$REGION" --stack-name "$STACK_ID"
    echo "delete-stack requested"
@@ -458,7 +458,7 @@ Three questions: the stack is gone, every retained resource still exists, and no
      fa=$(aws lambda get-event-source-mapping --region "$REGION" --uuid "$uuid" --query 'FunctionArn' --output text)
      echo "mapping $uuid -> $fa"
      case "$fa" in *":function:$FN") ;; *) echo "skip: not the unqualified mapping of $FN"; continue;; esac
-     read -r -p "delete mapping $uuid ($fa)? type yes: " ans
+     read -r -p "delete mapping $uuid ($fa)? type yes: " ans </dev/tty
      [ "$ans" = "yes" ] || { echo "ABORT: not confirmed"; exit 1; }
      aws lambda delete-event-source-mapping --region "$REGION" --uuid "$uuid"
    done
