@@ -125,12 +125,13 @@ func Onboard(ctx context.Context, d OnboardDeps, in OnboardInput) (res OnboardRe
 		return OnboardResult{}, err
 	}
 
+	var db telemetry.DBInfo // db.* of the whole onboarding, see writeRetry
 	// 1. STATE reserved.
 	w, reservation, err := d.Store.ReserveOnboardWrite(in.PK, in.Owner, in.RunID)
 	if err != nil {
 		return OnboardResult{}, err
 	}
-	if err := writeRetry(ctx, func() (store.WriteInfo, error) { return d.Store.DoInfo(ctx, w) }); err != nil {
+	if err := writeRetry(ctx, &db, func() (store.WriteInfo, error) { return d.Store.DoInfo(ctx, w) }); err != nil {
 		var cf *store.ConditionFailedError
 		if errors.As(err, &cf) {
 			busy := &OnboardBusyError{}
@@ -162,7 +163,7 @@ func Onboard(ctx context.Context, d OnboardDeps, in OnboardInput) (res OnboardRe
 
 	// 4. OP#op-0 and STATE released, in one transaction.
 	ws := store.FinishOnboardWrites(in.PK, reservation, ref.URI, ref.SHA256, ref.URI)
-	if err := writeRetry(ctx, func() (store.WriteInfo, error) { return d.Store.TransactInfo(ctx, ws...) }); err != nil {
+	if err := writeRetry(ctx, &db, func() (store.WriteInfo, error) { return d.Store.TransactInfo(ctx, ws...) }); err != nil {
 		return OnboardResult{}, fmt.Errorf("onboard: close onboarding: %w", err)
 	}
 	return OnboardResult{Onboarded: true, Generation: store.OnboardGeneration, Baseline: ref}, nil
@@ -210,7 +211,12 @@ func (in OnboardInput) checkNoStack(ctx context.Context, d OnboardDeps) error {
 // writeRetry runs a write and retries it when the result is unknown (the
 // own-write check of the store resolves an applied one), then annotates the
 // span with what the last attempt did.
-func writeRetry(ctx context.Context, do func() (store.WriteInfo, error)) error {
+//
+// The span has one set of db.* attributes for the whole onboarding, so the
+// attempts are combined in acc: condition_failed and own_write are ORed and the
+// transaction items are summed. An own write of the reservation is not lost when
+// the closing transaction runs.
+func writeRetry(ctx context.Context, acc *telemetry.DBInfo, do func() (store.WriteInfo, error)) error {
 	var (
 		info store.WriteInfo
 		err  error
@@ -222,11 +228,10 @@ func writeRetry(ctx context.Context, do func() (store.WriteInfo, error)) error {
 		}
 	}
 	failed := errors.Is(err, store.ErrConditionFailed) || errors.Is(err, store.ErrTransactionCanceled)
-	telemetry.Annotate(ctx, telemetry.DBInfo{
-		ConditionFailed:  failed || info.OwnReplay,
-		OwnWrite:         info.OwnReplay,
-		TransactionItems: int64(info.Items),
-	})
+	acc.ConditionFailed = acc.ConditionFailed || failed || info.OwnReplay
+	acc.OwnWrite = acc.OwnWrite || info.OwnReplay
+	acc.TransactionItems += int64(info.Items)
+	telemetry.Annotate(ctx, *acc)
 	return err
 }
 
@@ -255,6 +260,10 @@ func ensureLive(ctx context.Context, l awsapi.Lambda, name, aliasName string) er
 	// Guarded by the revision and the code hash read just now: if someone
 	// changes the function in between, AWS refuses instead of publishing what
 	// we did not read.
+	// AWS publishes WITHOUT the guard when either value is empty: fail closed.
+	if aws.ToString(fn.Configuration.RevisionId) == "" || aws.ToString(fn.Configuration.CodeSha256) == "" {
+		return fmt.Errorf("onboard %s: get function returned no RevisionId or CodeSha256; refusing to publish a version without a guard", name)
+	}
 	pub, err := l.PublishVersion(ctx, &lambda.PublishVersionInput{
 		FunctionName: aws.String(name),
 		RevisionId:   fn.Configuration.RevisionId,

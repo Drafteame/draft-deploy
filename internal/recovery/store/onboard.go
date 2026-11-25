@@ -95,7 +95,7 @@ func FinishOnboardWrites(pk string, res OnboardReservation, baselineRef, baselin
 			Remove("activeOperationId"),
 			Remove("leaseOwner"),
 			Remove("leaseRunId"),
-			Set("leaseExpiresAt", int64(0)),
+			Remove("leaseExpiresAt"),
 		}, Eq("availability", model.AvailabilityBusy), Eq("activeOperationId", OnboardOpID), Eq("generation", int64(0))),
 		Create(op),
 	}

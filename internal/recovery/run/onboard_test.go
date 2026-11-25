@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	cfntypes "github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 	"go.opentelemetry.io/otel/codes"
@@ -129,6 +131,8 @@ func (g *gateCFN) DescribeStacks(ctx context.Context, in *cloudformation.Describ
 	case <-g.open:
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	case <-time.After(10 * time.Second):
+		return nil, errors.New("gateCFN: the other first deploy never reached the stack check (barrier timeout)")
 	}
 	return g.CloudFormation.DescribeStacks(ctx, in, opts...)
 }
@@ -199,6 +203,9 @@ func (e *onbEnv) requireOnboarded(t *testing.T) {
 	}
 }
 
+// R4 (rollback) does not exist yet. This test only checks the content of
+// baseline 1 (read with the hash STATE holds) plus a manual restoration of the
+// live alias (or deletion of new functions). It does not restore configuration.
 func TestFirstDeployRollbackReturnsToServerlessState(t *testing.T) {
 	t.Parallel()
 	for name, existing := range map[string]bool{"service already on AWS": true, "brand new service": false} {
@@ -314,6 +321,9 @@ func (e *onbEnv) deploy(t *testing.T, fn, code string) {
 	}
 }
 
+// The name is the one the PLAN gives S6. M1 has a test with the same name in
+// package run_test (stackcheck_test.go); this one is in package run, so both
+// compile and `-run` runs both. Do not rename: the ficha asks for this name.
 func TestOnboardRefusesWhenStackExists(t *testing.T) {
 	t.Parallel()
 	for name, setup := range map[string]func(e *onbEnv){
@@ -456,7 +466,7 @@ func TestOnboardTelemetry(t *testing.T) {
 	}
 	s.RequireAttr(t, "db.condition_failed", false)
 	s.RequireAttr(t, "db.own_write", false)
-	s.RequireAttr(t, "db.transaction.items", 2)
+	s.RequireAttr(t, "db.transaction.items", 3) // reservation (1) + closing transaction (2)
 	telemetrytest.AssertNoValue(t, rec, onbSecret, "exec-1")
 }
 
@@ -544,4 +554,88 @@ type onbFailCFN struct{ awsapi.CloudFormation }
 
 func (onbFailCFN) DescribeStacks(context.Context, *cloudformation.DescribeStacksInput, ...func(*cloudformation.Options)) (*cloudformation.DescribeStacksOutput, error) {
 	return nil, errors.New("boom")
+}
+
+// Both guards of PublishVersion must be present: with an empty one AWS would
+// publish without it.
+func TestOnboardFailsClosedWithoutPublishGuard(t *testing.T) {
+	t.Parallel()
+	for name, strip := range map[string]func(*lambda.GetFunctionOutput){
+		"no revision id": func(o *lambda.GetFunctionOutput) { o.Configuration.RevisionId = nil },
+		"no code sha":    func(o *lambda.GetFunctionOutput) { o.Configuration.CodeSha256 = aws.String("") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newOnbEnv(t, "fn-a")
+			l := &onbStripLambda{Lambda: e.lam, strip: strip}
+			d := e.deps()
+			d.Lambda = l
+			_, err := Onboard(t.Context(), d, e.input("exec-1"))
+			if err == nil {
+				t.Fatal("want an error")
+			}
+			if got := e.lam.CallCount("PublishVersion"); got != 0 {
+				t.Fatalf("PublishVersion calls = %d, want 0", got)
+			}
+			if got := e.lam.CallCount("CreateAlias"); got != 0 {
+				t.Fatalf("CreateAlias calls = %d, want 0", got)
+			}
+		})
+	}
+}
+
+// onbStripLambda edits the GetFunction answer.
+type onbStripLambda struct {
+	awsapi.Lambda
+	strip func(*lambda.GetFunctionOutput)
+}
+
+func (l *onbStripLambda) GetFunction(ctx context.Context, in *lambda.GetFunctionInput, opts ...func(*lambda.Options)) (*lambda.GetFunctionOutput, error) {
+	out, err := l.Lambda.GetFunction(ctx, in, opts...)
+	if err == nil {
+		cp := *out
+		c := *out.Configuration
+		cp.Configuration = &c
+		l.strip(&cp)
+		return &cp, nil
+	}
+	return out, err
+}
+
+// The reservation is an own write (lost response, applied) and the closing
+// transaction is a plain one: db.own_write from the reservation must survive and
+// the items add up (1 + 2).
+func TestOnboardDBAttributesAreCombined(t *testing.T) {
+	t.Parallel()
+	rec, ctx := telemetrytest.NewRecorder(t)
+	e := newOnbEnv(t, "fn-a")
+	// Apply the reservation's Create but report an unknown result once.
+	ddb := &onbLoseFirstPut{DynamoDB: e.ddb}
+	st, err := store.New(ddb, onbTable, store.WithClock(func() time.Time { return onbNow }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := e.deps()
+	d.Store = st
+	if _, err := Onboard(ctx, d, e.input("exec-1")); err != nil {
+		t.Fatal(err)
+	}
+	s := rec.One(t, telemetry.SpanOnboard)
+	s.RequireAttr(t, "db.own_write", true)
+	s.RequireAttr(t, "db.condition_failed", true)
+	s.RequireAttr(t, "db.transaction.items", 3)
+}
+
+// onbLoseFirstPut applies the first PutItem and answers with a timeout.
+type onbLoseFirstPut struct {
+	*fakeddb.DynamoDB
+	done atomic.Bool
+}
+
+func (o *onbLoseFirstPut) PutItem(ctx context.Context, in *dynamodb.PutItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error) {
+	out, err := o.DynamoDB.PutItem(ctx, in, opts...)
+	if err == nil && o.done.CompareAndSwap(false, true) {
+		return nil, context.DeadlineExceeded
+	}
+	return out, err
 }
