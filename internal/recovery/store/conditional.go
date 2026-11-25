@@ -295,11 +295,22 @@ func Check(key model.Key, cond Cond) Write {
 // applied by this same write (own write, see the constructors), *ConditionFailedError
 // (errors.Is ErrConditionFailed) when the condition fails and the row is not ours,
 // ErrInvalidInput for a write that could not be built, and the DynamoDB error,
-// wrapped, for anything transient. Do never retries.
+// wrapped, for anything transient (also errors.Is ErrResultUnknown when the call
+// may have been applied: a timeout or a 5xx). Do never retries.
 func (s *Store) Do(ctx context.Context, w Write) error {
+	_, err := s.DoInfo(ctx, w)
+	return err
+}
+
+// DoInfo is Do plus what the write did, for the caller to annotate its own span
+// (telemetry.DBInfo); the store emits no span of its own. When a lost response
+// is recognised as an own write it also records the own_write_recognized event
+// on the span in ctx.
+func (s *Store) DoInfo(ctx context.Context, w Write) (WriteInfo, error) {
 	if w.err != nil {
-		return w.err
+		return WriteInfo{}, w.err
 	}
+	info := WriteInfo{Items: 1}
 	var err error
 	switch w.kind {
 	case writeCreate:
@@ -322,21 +333,23 @@ func (s *Store) Do(ctx context.Context, w Write) error {
 			ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
 		})
 	case writeCheck:
-		return fmt.Errorf("%w: Check only works inside Transact", ErrInvalidInput)
+		return WriteInfo{}, fmt.Errorf("%w: Check only works inside Transact", ErrInvalidInput)
 	default:
-		return fmt.Errorf("%w: zero Write", ErrInvalidInput)
+		return WriteInfo{}, fmt.Errorf("%w: zero Write", ErrInvalidInput)
 	}
 	if err == nil {
-		return nil
+		return info, nil
 	}
 	var ccf *types.ConditionalCheckFailedException
 	if errors.As(err, &ccf) {
 		if w.own != nil && w.own(ccf.Item) {
-			return nil
+			info.OwnReplay = true
+			recordOwnWrite(ctx)
+			return info, nil
 		}
-		return &ConditionFailedError{Key: w.key, Current: ccf.Item}
+		return info, &ConditionFailedError{Key: w.key, Current: ccf.Item}
 	}
-	return fmt.Errorf("store: write %s %s: %w", w.key.PK, w.key.SK, err)
+	return info, wrapWriteError(fmt.Sprintf("store: write %s %s", w.key.PK, w.key.SK), err)
 }
 
 // Transact runs the writes as one TransactWriteItems: all of them apply or none
@@ -369,35 +382,46 @@ func (s *Store) Do(ctx context.Context, w Write) error {
 // result is the wrapped, untyped DynamoDB error: a retryable reason is never
 // reported as a lost race.
 func (s *Store) Transact(ctx context.Context, ws ...Write) error {
+	_, err := s.TransactInfo(ctx, ws...)
+	return err
+}
+
+// TransactInfo is Transact plus what it did (Items = number of writes, OwnReplay
+// when the transaction was recognised as a replay of our own), for the caller to
+// annotate its span. Items is set once the transaction passed validation, also
+// when DynamoDB then fails it. A recognised replay records the
+// own_write_recognized event on the span in ctx.
+func (s *Store) TransactInfo(ctx context.Context, ws ...Write) (WriteInfo, error) {
 	if len(ws) == 0 {
-		return fmt.Errorf("%w: a transaction needs at least one write", ErrInvalidInput)
+		return WriteInfo{}, fmt.Errorf("%w: a transaction needs at least one write", ErrInvalidInput)
 	}
 	if len(ws) > MaxTransactItems {
-		return fmt.Errorf("%w: a transaction takes at most %d writes, got %d", ErrInvalidInput, MaxTransactItems, len(ws))
+		return WriteInfo{}, fmt.Errorf("%w: a transaction takes at most %d writes, got %d", ErrInvalidInput, MaxTransactItems, len(ws))
 	}
 	items := make([]types.TransactWriteItem, len(ws))
 	seen := map[model.Key]int{}
 	for i, w := range ws {
 		if w.err != nil {
-			return fmt.Errorf("write %d: %w", i, w.err)
+			return WriteInfo{}, fmt.Errorf("write %d: %w", i, w.err)
 		}
 		if prev, dup := seen[w.key]; dup {
-			return fmt.Errorf("%w: writes %d and %d both target %s %s", ErrInvalidInput, prev, i, w.key.PK, w.key.SK)
+			return WriteInfo{}, fmt.Errorf("%w: writes %d and %d both target %s %s", ErrInvalidInput, prev, i, w.key.PK, w.key.SK)
 		}
 		seen[w.key] = i
 		ti, err := s.transactItem(w)
 		if err != nil {
-			return fmt.Errorf("write %d: %w", i, err)
+			return WriteInfo{}, fmt.Errorf("write %d: %w", i, err)
 		}
 		items[i] = ti
 	}
+	info := WriteInfo{Items: len(ws)}
 	_, err := s.db.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: items})
 	if err == nil {
-		return nil
+		return info, nil
 	}
 	var tce *types.TransactionCanceledException
 	if !errors.As(err, &tce) || len(tce.CancellationReasons) != len(ws) {
-		return fmt.Errorf("store: transact %d writes: %w", len(ws), err)
+		return info, wrapWriteError(fmt.Sprintf("store: transact %d writes", len(ws)), err)
 	}
 	reasons := make([]OpReason, len(ws))
 	anyCondition := false
@@ -410,21 +434,25 @@ func (s *Store) Transact(ctx context.Context, ws ...Write) error {
 		if code != codeNone && code != codeConditionalCheckFailed {
 			// Throttling, a transaction conflict, a validation error: not a
 			// verdict on the data, whatever the other reasons say. Retry.
-			return fmt.Errorf("store: transact %d writes: %w", len(ws), err)
+			return info, &retryableCancelError{op: fmt.Sprintf("store: transact %d writes", len(ws)), err: err, class: cancelClass(tce.CancellationReasons)}
 		}
 		anyCondition = anyCondition || reasons[i].ConditionFailed()
 	}
 	if !anyCondition {
-		return fmt.Errorf("store: transact %d writes: %w", len(ws), err)
+		return info, wrapWriteError(fmt.Sprintf("store: transact %d writes", len(ws)), err)
 	}
 	own, rerr := s.replayOfOurs(ctx, ws, reasons)
 	if rerr != nil {
-		return fmt.Errorf("store: transact %d writes (checking for our own replay): %w", len(ws), rerr)
+		// The transaction is known to be canceled and not applied; only the
+		// check failed. Retryable, and never a lost response.
+		return info, &wrappedError{op: fmt.Sprintf("store: transact %d writes (checking for our own replay)", len(ws)), err: rerr}
 	}
 	if own {
-		return nil
+		info.OwnReplay = true
+		recordOwnWrite(ctx)
+		return info, nil
 	}
-	return &TransactionCanceledError{Reasons: reasons, Cause: err}
+	return info, &TransactionCanceledError{Reasons: reasons, Cause: err}
 }
 
 // replayOfOurs applies the own-write criterion to a canceled transaction. An
