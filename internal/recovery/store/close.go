@@ -142,7 +142,9 @@ func CloseWrites(in CloseInput) ([]Write, error) {
 // (old epoch), a row has another revision, or another process closed;
 // *CloseTooLargeError; ErrInvalidInput; or a wrapped transient error to retry.
 // The call is the span recovery.close (db.* attributes; own_write_recognized
-// when the retry is recognised as ours). One case is not a replay: if our close was applied and then someone acquired
+// when the retry is recognised as ours).
+//
+// One case is not a replay: if our close was applied and then someone acquired
 // the lease again, a retry sees a newer epoch and fails. The caller then reads
 // the OP (status final, closedGeneration = base+1) to know it was closed.
 func (s *Store) Close(ctx context.Context, in CloseInput) (err error) {
