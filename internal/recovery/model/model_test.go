@@ -109,3 +109,32 @@ func TestNewSnapshotFieldsAreOmittedWhenEmpty(t *testing.T) {
 		}
 	}
 }
+
+// A row written before Revision existed must read as revision 0 and, because the
+// field is omitempty, a zero revision is not stored.
+func TestStepAndFunctionRevisionRoundTripAndOmit(t *testing.T) {
+	t.Parallel()
+	for name, row := range map[string]any{
+		"step":     Step{Revision: 3},
+		"function": FunctionRow{Revision: 3},
+	} {
+		av, err := attributevalue.MarshalMap(row)
+		if err != nil {
+			t.Fatalf("%s marshal: %v", name, err)
+		}
+		if _, ok := av["revision"]; !ok {
+			t.Fatalf("%s: revision 3 must be stored", name)
+		}
+	}
+	zeroStep, err := attributevalue.MarshalMap(Step{})
+	if err != nil {
+		t.Fatalf("marshal zero step: %v", err)
+	}
+	if _, ok := zeroStep["revision"]; ok {
+		t.Fatalf("zero revision must be omitted, got %v", zeroStep["revision"])
+	}
+	var back Step
+	if err := attributevalue.UnmarshalMap(zeroStep, &back); err != nil || back.Revision != 0 {
+		t.Fatalf("a row without revision must read as 0, got %d (%v)", back.Revision, err)
+	}
+}

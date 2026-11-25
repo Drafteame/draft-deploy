@@ -49,6 +49,10 @@ type Op struct {
 type FunctionRow struct {
 	Key
 	Classification Classification `dynamodbav:"classification"`
+	// Revision is the optimistic control of this row (a missing attribute is 0).
+	// The store increments it on every update; callers pass it back as the
+	// expected revision of the next update.
+	Revision int64 `dynamodbav:"revision,omitempty"`
 }
 
 // Step is the OP#<id>#STEP#<%012d> row: one AWS call, written twice (intent,
@@ -68,4 +72,8 @@ type Step struct {
 	ObservedRef string `dynamodbav:"observedRef,omitempty"`
 	Actor       string `dynamodbav:"actor,omitempty"`
 	Reason      string `dynamodbav:"reason,omitempty"`
+	// Revision is the optimistic control of this row (a missing attribute is 0).
+	// A step is written at least twice (intent, then result), so the second
+	// write needs the revision the first one left.
+	Revision int64 `dynamodbav:"revision,omitempty"`
 }

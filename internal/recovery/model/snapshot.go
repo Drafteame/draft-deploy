@@ -22,19 +22,19 @@ type FunctionSnapshot struct {
 	// middle of an update must not read as stable (L2, L3, X2).
 	State            string `json:"state,omitempty"`
 	LastUpdateStatus string `json:"lastUpdateStatus,omitempty"`
-	CodeSHA256   string             `json:"codeSha256,omitempty"` // $LATEST
+	CodeSHA256       string `json:"codeSha256,omitempty"` // $LATEST
 	// PublishedCodeSHA256 is the code hash of the version the alias points to,
 	// for drift detection (L3) and for verifying a publish (X2, X3).
 	PublishedCodeSHA256 string `json:"publishedCodeSha256,omitempty"`
 	// Fields that live outside the version.
-	ReservedConcurrency    *int32            `json:"reservedConcurrency,omitempty"`
-	ProvisionedConcurrency *int32            `json:"provisionedConcurrency,omitempty"`
+	ReservedConcurrency    *int32 `json:"reservedConcurrency,omitempty"`
+	ProvisionedConcurrency *int32 `json:"provisionedConcurrency,omitempty"`
 	// ProvisionedStatus is IN_PROGRESS, READY or FAILED (empty when there is no
 	// provisioned concurrency); ProvisionedReason carries AWS's StatusReason.
-	ProvisionedStatus string `json:"provisionedStatus,omitempty"`
-	ProvisionedReason string `json:"provisionedReason,omitempty"`
-	AsyncInvoke            map[string]string `json:"asyncInvoke,omitempty"`
-	Tags                   map[string]string `json:"tags,omitempty"`
+	ProvisionedStatus string            `json:"provisionedStatus,omitempty"`
+	ProvisionedReason string            `json:"provisionedReason,omitempty"`
+	AsyncInvoke       map[string]string `json:"asyncInvoke,omitempty"`
+	Tags              map[string]string `json:"tags,omitempty"`
 }
 
 // PublishedConfig holds the fields that travel inside a published version, so
