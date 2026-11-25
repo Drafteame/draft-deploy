@@ -37,7 +37,9 @@
 //     STATE: leaseOwner and leaseEpoch of the returned row equal what this write
 //     set; OP, FUNCTION and STEP: revision equals the one this write set (and,
 //     to tell a lost response from a lost race, the attributes it set have its
-//     values); Create: the returned row is the row it tried to write.
+//     values); Create: the returned row is the row it tried to write. In a
+//     transaction every operation must be recognised the same way (an operation
+//     that passed is judged by a consistent read of its row).
 //  5. Nothing touches AWS before holding the lease: not enforced here (S2 and
 //     G1); this package never talks to AWS other than DynamoDB.
 //
@@ -49,12 +51,32 @@
 // reserved-word list (status, result, name, owner, type, value, token, hash,
 // region, role, state, action, ...).
 //
+// # Rules for callers
+//
+//   - Counters (blockedStep, closedGeneration, generation, ...) are written with
+//     Set and the computed value. UpdateRow needs at least one Set and refuses
+//     Incr (two writers on one revision that only Incr or only Remove would both
+//     be reported as own writes and an increment would be lost). Incr is allowed
+//     in UpdateState, where the fence admits one writer; it needs a delta >= 1,
+//     and leaseEpoch cannot be removed.
+//   - A STATE write that keeps the lease identity (renew, block, close without
+//     releasing) is recognised as an own write only if it has a Set: the row must
+//     keep the fence's owner and epoch and hold the Set values.
+//   - Accepted limits of the own-write criterion: two processes with the same
+//     leaseOwner string are indistinguishable (S2 builds a unique owner from
+//     runID/attempt plus an execution id); two writers that set exactly the same
+//     values on the same revision both succeed, and the revision goes up once.
+//   - "A STEP is never modified once closed" is enforced by X1/S5 with an extra
+//     condition (for example Eq("status", INTENT)); the store does not know it.
+//
 // # Errors
 //
 // ErrNotFound, ErrConditionFailed (*ConditionFailedError, with the current row),
 // ErrTransactionCanceled (*TransactionCanceledError, with a reason per operation)
 // and ErrInvalidInput work with errors.Is and errors.As. Throttling, 5xx and
-// timeouts are returned wrapped, untyped, for the caller to retry; the primitives
+// timeouts, and a transaction canceled for any reason other than a failed condition
+// (TransactionConflict, ThrottlingError, ...), even next to one, are returned
+// wrapped, untyped, for the caller to retry; the primitives
 // never retry and never sleep (the SDK retries before the error reaches here; the
 // policy above that is the step engine's, X1).
 //

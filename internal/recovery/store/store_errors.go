@@ -68,7 +68,10 @@ func (e *ConditionFailedError) Decode(out any) error {
 }
 
 // DynamoDB cancellation codes the store looks at.
-const codeConditionalCheckFailed = "ConditionalCheckFailed"
+const (
+	codeConditionalCheckFailed = "ConditionalCheckFailed"
+	codeNone                   = "None"
+)
 
 // OpReason is why one operation of a transaction did not apply.
 type OpReason struct {

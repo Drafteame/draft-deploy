@@ -205,7 +205,8 @@ func Set(attr string, v any) Change { return Change{op: opSet, attr: attr, v: v}
 // Remove deletes attr.
 func Remove(attr string) Change { return Change{op: opRemove, attr: attr} }
 
-// Incr adds n to a numeric attr (an absent attr counts as 0). A caller that
+// Incr adds n (>= 1) to a numeric attr (an absent attr counts as 0). Only
+// UpdateState takes it (UpdateRow refuses it). A caller that
 // needs to confirm an own write should prefer Set with the computed value: Incr
 // attributes cannot be verified when a lost response is detected.
 func Incr(attr string, n int64) Change { return Change{op: opIncr, attr: attr, n: n} }
@@ -253,6 +254,9 @@ func compileChanges(b *builder, k rowKind, changes []Change, bumpRevision bool) 
 			removes = append(removes, b.name(ch.attr))
 			c.remove[ch.attr] = true
 		case opIncr:
+			if ch.n < 1 {
+				return fmt.Errorf("%w: Incr(%q) needs a delta >= 1, got %d (counters only move forward)", ErrInvalidInput, ch.attr, ch.n)
+			}
 			sets = append(sets, incrClause(b, ch.attr, ch.n))
 			c.incr[ch.attr] = ch.n
 		default:
