@@ -54,24 +54,47 @@ const (
 var ErrClassifyInput = errors.New("classify: invalid input")
 
 // ErrClassifyUnstable is returned (wrapped in *ClassifyUnstableError) when an
-// observed function is in the middle of an update. The caller waits and
-// observes again, or blocks.
+// observed function is in the middle of an update or failed one. Use
+// ErrClassifyPending and ErrClassifyFailed to tell the two ways out apart.
 var ErrClassifyUnstable = errors.New("classify: unstable observation")
+
+// ErrClassifyPending: every unstable function is Pending or has an update
+// InProgress. The caller waits (bounded, with backoff), observes again and calls
+// Classify again; if the budget runs out it blocks the operation.
+var ErrClassifyPending = errors.New("classify: observation pending, retry")
+
+// ErrClassifyFailed: some function has State Failed, LastUpdateStatus Failed or
+// a state this build does not know. Waiting does not help: the caller blocks.
+var ErrClassifyFailed = errors.New("classify: function in failed or unknown state")
 
 // ClassifyUnstable describes one function whose observation is not stable.
 type ClassifyUnstable struct {
 	Key              string
 	State            string
 	LastUpdateStatus string
+	// Failed is true when waiting will not fix it (see ErrClassifyFailed).
+	Failed bool
 }
 
 // ClassifyUnstableError lists every unstable function, sorted by key.
-// Stable means State == "Active" and LastUpdateStatus is "Successful" (or
-// empty, which Lambda leaves for a function never updated). InProgress and
-// Failed updates, and any other State (Pending, Inactive, Failed), are not
-// stable. The check covers every observed function that exists, including one
-// about to be deleted. No plan is produced.
+// Stable means State is Active or Inactive (a VPC function is reactivated by
+// the update itself) and LastUpdateStatus is Successful or empty (Lambda leaves
+// it empty for a function never updated). Pending and InProgress are
+// retryable; Failed (either field) and any unknown value are not. Only a
+// function that is in the manifest and exists is checked: a function about to
+// be deleted needs no stability. No plan is produced.
 type ClassifyUnstableError struct{ Functions []ClassifyUnstable }
+
+// Retryable reports whether waiting and observing again can help: true only if
+// no function is Failed.
+func (e *ClassifyUnstableError) Retryable() bool {
+	for _, f := range e.Functions {
+		if f.Failed {
+			return false
+		}
+	}
+	return true
+}
 
 func (e *ClassifyUnstableError) Error() string {
 	parts := make([]string, len(e.Functions))
@@ -81,8 +104,19 @@ func (e *ClassifyUnstableError) Error() string {
 	return "classify: observation not stable: " + strings.Join(parts, ", ")
 }
 
-// Is makes errors.Is(err, ErrClassifyUnstable) work.
-func (e *ClassifyUnstableError) Is(target error) bool { return target == ErrClassifyUnstable }
+// Is matches ErrClassifyUnstable always, ErrClassifyPending when Retryable and
+// ErrClassifyFailed otherwise.
+func (e *ClassifyUnstableError) Is(target error) bool {
+	switch target {
+	case ErrClassifyUnstable:
+		return true
+	case ErrClassifyPending:
+		return e.Retryable()
+	case ErrClassifyFailed:
+		return !e.Retryable()
+	}
+	return false
+}
 
 // ClassifyInput is what Classify needs. Manifest.Functions[k].Config must
 // already have its ssm: references resolved by the caller (CONTRACTS,
@@ -98,8 +132,11 @@ type ClassifyFunction struct {
 	Key   string
 	Name  string
 	Class model.Classification
-	// CodeChanged: desired ZipSHA256 differs from PublishedCodeSHA256.
-	CodeChanged bool
+	// CodeChanged: desired ZipSHA256 differs from PublishedCodeSHA256, or the
+	// architecture changed (ArchitectureChanged). Lambda changes the
+	// architecture only through UpdateFunctionCode, so it plans UPDATE_CODE.
+	CodeChanged         bool
+	ArchitectureChanged bool
 	// ConfigFields: changed published-config fields, in a fixed order.
 	ConfigFields []string
 	// OutOfVersionFields: changed fields that need no new version.
@@ -126,14 +163,54 @@ type ClassifyResult struct {
 	Steps     []ClassifyStep
 }
 
-// Classify is pure: no AWS, no environment. See classifyPlan for the order.
+// Classify is pure: no AWS, no environment. It classifies every function and
+// builds the plan (see classifyPlan for the order). It returns only NOOP,
+// CODE_ONLY, CONFIG_ONLY, CODE_AND_CONFIG, CREATE and DELETE: DRIFT is computed
+// by L3, and UNSUPPORTED_CHANGE is reserved for changes the MVP cannot do (none
+// is defined today), so L2 never returns either.
+//
+// Manifest key -> Snapshot field (a field that is absent or PRESERVE is not
+// compared; REMOVE compares against "empty"; only concurrency and tags REMOVE
+// or SET-empty are expected from prepare, the rest are never removed, as main):
+//
+//	alias                   not compared (the alias step manages it)
+//	architectures           Published.Architectures (see below); architecture is the fallback
+//	runtime                 Published.Runtime
+//	role                    Published.Role (name, path or ARN)
+//	timeout                 Published.TimeoutSec
+//	memorySize              Published.MemoryMB
+//	environment             Published.Env (resolved by the caller; "ssm:" left -> ErrClassifyInput)
+//	layers                  Published.Layers (order matters)
+//	vpcSubnetIds            Published.VPCSubnetIDs (set)
+//	vpcSecurityGroupIds     Published.VPCSecurityGroupIDs (set)
+//	concurrency             ReservedConcurrency (out of version)
+//	provisionedConcurrency  ProvisionedConcurrency (out of version)
+//	destinations            AsyncInvoke["onSuccess"/"onFailure"] (out of version)
+//	tags                    Tags, "aws:" tags ignored (out of version)
+//	events                  not compared (SYNC_TRIGGERS covers it)
+//	logRetentionDays        NOT COMPARED: it lives in the log group, which the
+//	                        Snapshot does not hold. MVP limitation (NEEDS_NICO).
+//	handler, snapStart, asyncInvoke
+//	                        compared when present, but prepare does not emit them: inactive.
+//
+// Architecture: empty or anything but "x86_64" is arm64 (as the deployer). A
+// change is a CODE change (UPDATE_CODE), because Lambda changes the
+// architecture only with UpdateFunctionCode: CODE_ONLY, or CODE_AND_CONFIG if
+// other published config also changes.
+//
+// A function that exists in the Snapshot and not in the manifest becomes DELETE
+// only if its name starts with "<service>-<stage>-"; otherwise (or without
+// Service and Stage) it returns ErrClassifyInput.
 func Classify(in ClassifyInput) (ClassifyResult, error) {
 	var res ClassifyResult
 	var unstable []ClassifyUnstable
 	for _, key := range slices.Sorted(maps.Keys(in.Snapshot.Functions)) {
 		o := in.Snapshot.Functions[key]
-		if o.Exists && !classifyStable(o) {
-			unstable = append(unstable, ClassifyUnstable{Key: key, State: o.State, LastUpdateStatus: o.LastUpdateStatus})
+		if _, desired := in.Manifest.Functions[key]; !desired || !o.Exists {
+			continue
+		}
+		if u, bad := classifyUnstable(key, o); bad {
+			unstable = append(unstable, u)
 		}
 	}
 	if len(unstable) > 0 {
@@ -149,11 +226,15 @@ func Classify(in ClassifyInput) (ClassifyResult, error) {
 			keys[k] = struct{}{}
 		}
 	}
+	prefix := in.Manifest.Service + "-" + in.Manifest.Stage + "-"
 	for _, key := range slices.Sorted(maps.Keys(keys)) {
 		d, desired := in.Manifest.Functions[key]
 		o, observed := in.Snapshot.Functions[key]
 		switch {
 		case !desired:
+			if in.Manifest.Service == "" || in.Manifest.Stage == "" || !strings.HasPrefix(o.Name, prefix) {
+				return ClassifyResult{}, fmt.Errorf("%w: refusing to delete %q (%q): not a function of %s", ErrClassifyInput, key, o.Name, strings.TrimSuffix(prefix, "-"))
+			}
 			res.Functions = append(res.Functions, ClassifyFunction{Key: key, Name: o.Name, Class: model.ClassDelete})
 		case !observed:
 			return ClassifyResult{}, fmt.Errorf("%w: function %q has no observation", ErrClassifyInput, key)
@@ -176,8 +257,24 @@ func Classify(in ClassifyInput) (ClassifyResult, error) {
 	return res, nil
 }
 
-func classifyStable(o model.FunctionSnapshot) bool {
-	return o.State == "Active" && (o.LastUpdateStatus == "" || o.LastUpdateStatus == "Successful")
+func classifyUnstable(key string, o model.FunctionSnapshot) (ClassifyUnstable, bool) {
+	u := ClassifyUnstable{Key: key, State: o.State, LastUpdateStatus: o.LastUpdateStatus}
+	bad := false
+	switch o.State {
+	case "Active", "Inactive":
+	case "Pending":
+		bad = true
+	default: // Failed or unknown
+		bad, u.Failed = true, true
+	}
+	switch o.LastUpdateStatus {
+	case "", "Successful":
+	case "InProgress":
+		bad = true
+	default:
+		bad, u.Failed = true, true
+	}
+	return u, bad
 }
 
 func classifyExisting(key string, d model.ManifestFunction, o model.FunctionSnapshot) (ClassifyFunction, error) {
@@ -188,6 +285,10 @@ func classifyExisting(key string, d model.ManifestFunction, o model.FunctionSnap
 	var err error
 	if f.ConfigFields, err = classifyPublished(d, o.Published); err != nil {
 		return f, err
+	}
+	if i := slices.Index(f.ConfigFields, ClassifyKeyArchitectures); i >= 0 {
+		f.ConfigFields = slices.Delete(f.ConfigFields, i, i+1)
+		f.ArchitectureChanged, f.CodeChanged = true, true
 	}
 	if f.OutOfVersionFields, err = classifyOutOfVersion(d, o); err != nil {
 		return f, err
@@ -218,19 +319,28 @@ func classifyExisting(key string, d model.ManifestFunction, o model.FunctionSnap
 //  6. every DELETE_FUNCTION, by key: never before VALIDATE_SERVICE
 //
 // Global steps are always present, even if every function is NOOP: IAM, HTTP
-// API and triggers are compared with AWS when the step runs. A function that
-// publishes a version also gets PREFLIGHT before UPDATE_ALIAS, and an existing
-// one VALIDATE_STAGE after it. Code and published config together need ONE
-// version: UPDATE_CODE, UPDATE_PUBLISHED_CONFIG, PUBLISH_VERSION. Fields
-// outside the version come after the alias, in a fixed order.
+// API and triggers are compared with AWS when the step runs.
+//
+// Per function with a new version: [CREATE_FUNCTION | UPDATE_CODE,
+// UPDATE_PUBLISHED_CONFIG], reserved concurrency, async invoke and tags (as
+// main does, before the version), PUBLISH_VERSION, PREFLIGHT, UPDATE_ALIAS,
+// provisioned concurrency (it lives on the alias, and the validation waits for
+// it to be ready), and, for an existing function, VALIDATE_STAGE. Code and
+// published config together need ONE version.
+//
+// A function that only changes out-of-version fields publishes nothing and does
+// not touch the alias: its field steps, in the order reserved, async, tags,
+// provisioned; and VALIDATE_STAGE only if provisioned changed (to wait for it).
 func classifyPlan(fns []ClassifyFunction) []ClassifyStep {
 	var steps []ClassifyStep
 	add := func(kind model.StepKind, fn, field string) {
 		steps = append(steps, ClassifyStep{Number: int64(len(steps) + 1), Kind: kind, Function: fn, Field: field})
 	}
-	outOfVersion := func(f ClassifyFunction) {
+	fields := func(f ClassifyFunction, provisioned bool) {
 		for _, field := range f.OutOfVersionFields {
-			add(model.StepUpdateUnpublishedField, f.Key, field)
+			if (field == ClassifyFieldProvisioned) == provisioned {
+				add(model.StepUpdateUnpublishedField, f.Key, field)
+			}
 		}
 	}
 	add(model.StepEnsureIAM, "", "")
@@ -239,10 +349,11 @@ func classifyPlan(fns []ClassifyFunction) []ClassifyStep {
 			continue
 		}
 		add(model.StepCreateFunction, f.Key, "")
+		fields(f, false)
 		add(model.StepPublishVersion, f.Key, "")
 		add(model.StepPreflight, f.Key, "")
 		add(model.StepUpdateAlias, f.Key, "")
-		outOfVersion(f)
+		fields(f, true)
 	}
 	for _, f := range fns {
 		switch f.Class {
@@ -250,19 +361,26 @@ func classifyPlan(fns []ClassifyFunction) []ClassifyStep {
 		default:
 			continue
 		}
-		if !f.OutOfVersionOnly {
-			if f.CodeChanged {
-				add(model.StepUpdateCode, f.Key, "")
+		if f.OutOfVersionOnly {
+			fields(f, false)
+			fields(f, true)
+			if slices.Contains(f.OutOfVersionFields, ClassifyFieldProvisioned) {
+				add(model.StepValidateStage, f.Key, "")
 			}
-			if len(f.ConfigFields) > 0 {
-				add(model.StepUpdatePublishedConfig, f.Key, "")
-			}
-			add(model.StepPublishVersion, f.Key, "")
-			add(model.StepPreflight, f.Key, "")
-			add(model.StepUpdateAlias, f.Key, "")
-			add(model.StepValidateStage, f.Key, "")
+			continue
 		}
-		outOfVersion(f)
+		if f.CodeChanged {
+			add(model.StepUpdateCode, f.Key, "")
+		}
+		if len(f.ConfigFields) > 0 {
+			add(model.StepUpdatePublishedConfig, f.Key, "")
+		}
+		fields(f, false)
+		add(model.StepPublishVersion, f.Key, "")
+		add(model.StepPreflight, f.Key, "")
+		add(model.StepUpdateAlias, f.Key, "")
+		fields(f, true)
+		add(model.StepValidateStage, f.Key, "")
 	}
 	add(model.StepReconcileHTTPAPI, "", "")
 	add(model.StepSyncTriggers, "", "")
@@ -384,8 +502,9 @@ func classifySameMap(a, b map[string]string) bool {
 }
 
 // classifyPublished lists the published-config fields that differ, in a fixed
-// order. Normalizations: SnapStart "" == "None"; architecture empty (and
-// absent) is x86_64, Lambda's default; layers keep their order; subnets and
+// order. Normalizations: SnapStart "" == "None"; architecture empty is arm64 like
+// the deployer (a change is reported as ClassifyKeyArchitectures, which the
+// caller turns into a code change); layers keep their order; subnets and
 // security groups compare as sets; nil and empty collections are equal; a
 // desired role may be a name or a path instead of an ARN (it matches an ARN
 // ending in "/<role>").
@@ -453,6 +572,16 @@ func classifyPublished(d model.ManifestFunction, o model.PublishedConfig) ([]str
 			if err != nil {
 				return fmt.Errorf("field %q: %w", ClassifyKeyEnv, err)
 			}
+			var unresolved []string
+			for k, val := range want {
+				if strings.HasPrefix(val, "ssm:") {
+					unresolved = append(unresolved, k)
+				}
+			}
+			if len(unresolved) > 0 {
+				slices.Sort(unresolved)
+				return fmt.Errorf("%w: environment variable(s) %s still hold an unresolved ssm: reference", ErrClassifyInput, strings.Join(unresolved, ", "))
+			}
 			mark(ClassifyKeyEnv, !classifySameMap(want, o.Env))
 			return nil
 		},
@@ -479,11 +608,13 @@ func classifyPublished(d model.ManifestFunction, o model.PublishedConfig) ([]str
 }
 
 func classifyArchitectures(d model.ManifestFunction, o model.PublishedConfig, mark func(string, bool)) error {
+	// Same rule as the deployer (archFromString): only the exact "x86_64" is
+	// x86_64; empty or anything else is arm64.
 	norm := func(a []string) string {
-		if len(a) == 0 || a[0] == "" {
+		if len(a) > 0 && a[0] == "x86_64" {
 			return "x86_64"
 		}
-		return a[0]
+		return "arm64"
 	}
 	v, ok, err := classifyValue(d.Config, ClassifyKeyArchitectures)
 	if err != nil {

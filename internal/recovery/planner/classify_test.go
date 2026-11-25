@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
@@ -74,10 +75,27 @@ func classifyDesired(code string, mut func(map[string]model.ManifestField)) mode
 }
 
 // classifyOne classifies a single function "a".
+func classifyManifest(fns map[string]model.ManifestFunction) model.Manifest {
+	return model.Manifest{Service: "svc", Stage: "dev", Functions: fns}
+}
+
+func classifyWantFields(t *testing.T, res ClassifyResult, fn string, want []string) {
+	t.Helper()
+	var got []string
+	for _, s := range res.Steps {
+		if s.Function == fn && s.Kind == model.StepUpdateUnpublishedField {
+			got = append(got, s.Field)
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("fields = %v, want %v", got, want)
+	}
+}
+
 func classifyOne(t *testing.T, d model.ManifestFunction, o model.FunctionSnapshot) ClassifyResult {
 	t.Helper()
 	res, err := Classify(ClassifyInput{
-		Manifest: model.Manifest{Functions: map[string]model.ManifestFunction{"a": d}},
+		Manifest: classifyManifest(map[string]model.ManifestFunction{"a": d}),
 		Snapshot: model.Snapshot{Functions: map[string]model.FunctionSnapshot{"a": o}},
 	})
 	if err != nil {
@@ -121,10 +139,12 @@ func TestClassifyNewFunction(t *testing.T) {
 		t.Fatalf("class = %s", c)
 	}
 	classifyWantKinds(t, classifyKinds(res, "a"), []model.StepKind{
-		model.StepCreateFunction, model.StepPublishVersion, model.StepPreflight, model.StepUpdateAlias,
-		model.StepUpdateUnpublishedField, model.StepUpdateUnpublishedField,
-		model.StepUpdateUnpublishedField, model.StepUpdateUnpublishedField,
+		model.StepCreateFunction,
+		model.StepUpdateUnpublishedField, model.StepUpdateUnpublishedField, model.StepUpdateUnpublishedField, // reserved, async, tags
+		model.StepPublishVersion, model.StepPreflight, model.StepUpdateAlias,
+		model.StepUpdateUnpublishedField, // provisioned, after the alias
 	})
+	classifyWantFields(t, res, "a", []string{ClassifyFieldReserved, ClassifyFieldAsync, ClassifyFieldTags, ClassifyFieldProvisioned})
 }
 
 func TestClassifyCodeChange(t *testing.T) {
@@ -155,7 +175,6 @@ func TestClassifyPublishedConfigFieldsEachChangeConfig(t *testing.T) {
 		"env key":     func(c map[string]model.ManifestField) { c["environment"] = classifySet(map[string]string{"A": "1"}) },
 		"snapstart":   func(c map[string]model.ManifestField) { c["snapStart"] = classifySet("PublishedVersions") },
 		"role":        func(c map[string]model.ManifestField) { c["role"] = classifySet("arn:aws:iam::1:role/other") },
-		"arch":        func(c map[string]model.ManifestField) { c["architectures"] = classifySet([]string{"x86_64"}) },
 		"vpc subnets": func(c map[string]model.ManifestField) { c["vpcSubnetIds"] = classifySet([]string{"s-1", "s-3"}) },
 		"vpc sgs":     func(c map[string]model.ManifestField) { c["vpcSecurityGroupIds"] = classifySet([]string{"g-1"}) },
 		"env removed": func(c map[string]model.ManifestField) {
@@ -187,13 +206,23 @@ func TestClassifyEquivalentConfigIsNoop(t *testing.T) {
 		"subnets other order":           {mut: func(c map[string]model.ManifestField) { c["vpcSubnetIds"] = classifySet([]string{"s-2", "s-1"}) }},
 		"sgs other order":               {mut: func(c map[string]model.ManifestField) { c["vpcSecurityGroupIds"] = classifySet([]string{"g-2", "g-1"}) }},
 		"tags as map, aws tags ignored": {mut: func(c map[string]model.ManifestField) { c["tags"] = classifySet(map[string]any{"t": "v"}) }},
-		"default architecture": {
+		"default architecture is arm64": {
 			mut: func(c map[string]model.ManifestField) { c["architectures"] = classifySet([]string{}) },
-			obs: func(o *model.FunctionSnapshot) { o.Published.Architectures = []string{"x86_64"} },
 		},
-		"architecture empty observed": {
-			mut: func(c map[string]model.ManifestField) { c["architectures"] = classifySet([]string{"x86_64"}) },
-			obs: func(o *model.FunctionSnapshot) { o.Published.Architectures = nil },
+		"architecture empty, no architectures": {
+			mut: func(c map[string]model.ManifestField) {
+				delete(c, "architectures")
+				c["architecture"] = classifySet("")
+			},
+		},
+		"logRetentionDays is ignored": {
+			mut: func(c map[string]model.ManifestField) { c["logRetentionDays"] = classifySet(999) },
+		},
+		"events and alias are ignored": {
+			mut: func(c map[string]model.ManifestField) {
+				c["events"] = classifySet([]any{map[string]any{"x": 1}})
+				c["alias"] = classifySet("other")
+			},
 		},
 		"env nil vs empty": {
 			mut: func(c map[string]model.ManifestField) { c["environment"] = classifySet(map[string]string{}) },
@@ -252,9 +281,14 @@ func TestClassifyOutOfVersionOnly(t *testing.T) {
 			if f.Class != model.ClassConfigOnly || !f.OutOfVersionOnly {
 				t.Fatalf("class = %s outOfVersionOnly=%v", f.Class, f.OutOfVersionOnly)
 			}
-			classifyWantKinds(t, classifyKinds(res, "a"), []model.StepKind{model.StepUpdateUnpublishedField})
+			want := []model.StepKind{model.StepUpdateUnpublishedField}
+			if tc.field == ClassifyFieldProvisioned {
+				// Only the provisioned change is validated: the check waits for it to be ready.
+				want = append(want, model.StepValidateStage)
+			}
+			classifyWantKinds(t, classifyKinds(res, "a"), want)
 			for _, s := range res.Steps {
-				if s.Function == "a" && s.Field != tc.field {
+				if s.Function == "a" && s.Kind == model.StepUpdateUnpublishedField && s.Field != tc.field {
 					t.Fatalf("field = %q, want %q", s.Field, tc.field)
 				}
 			}
@@ -273,8 +307,8 @@ func TestClassifyCodeAndConfigNeedsOneVersion(t *testing.T) {
 		t.Fatalf("class = %s", c)
 	}
 	classifyWantKinds(t, classifyKinds(res, "a"), []model.StepKind{
-		model.StepUpdateCode, model.StepUpdatePublishedConfig, model.StepPublishVersion, model.StepPreflight,
-		model.StepUpdateAlias, model.StepValidateStage, model.StepUpdateUnpublishedField,
+		model.StepUpdateCode, model.StepUpdatePublishedConfig, model.StepUpdateUnpublishedField,
+		model.StepPublishVersion, model.StepPreflight, model.StepUpdateAlias, model.StepValidateStage,
 	})
 	n := 0
 	for _, k := range classifyKinds(res, "a") {
@@ -303,7 +337,7 @@ func TestClassifyNoChange(t *testing.T) {
 func TestClassifyDelete(t *testing.T) {
 	t.Parallel()
 	res, err := Classify(ClassifyInput{
-		Manifest: model.Manifest{},
+		Manifest: classifyManifest(nil),
 		Snapshot: model.Snapshot{Functions: map[string]model.FunctionSnapshot{"old": {Name: "svc-dev-old", Exists: true, State: "Active", LastUpdateStatus: "Successful"}}},
 	})
 	if err != nil {
@@ -318,7 +352,7 @@ func TestClassifyDelete(t *testing.T) {
 func TestClassifyAbsentAndNotDesiredIsNotDeleted(t *testing.T) {
 	t.Parallel()
 	res, err := Classify(ClassifyInput{
-		Manifest: model.Manifest{},
+		Manifest: classifyManifest(nil),
 		Snapshot: model.Snapshot{Functions: map[string]model.FunctionSnapshot{"gone": {Name: "svc-dev-gone"}}},
 	})
 	if err != nil {
@@ -337,12 +371,12 @@ func TestClassifyAbsentAndNotDesiredIsNotDeleted(t *testing.T) {
 func TestClassifyMixedPlanOrder(t *testing.T) {
 	t.Parallel()
 	res, err := Classify(ClassifyInput{
-		Manifest: model.Manifest{Functions: map[string]model.ManifestFunction{
+		Manifest: classifyManifest(map[string]model.ManifestFunction{
 			"a": classifyDesired("code-1", func(c map[string]model.ManifestField) { c["tags"] = classifySet(map[string]string{"t": "x"}) }),
 			"b": classifyDesired("code-2", nil),
 			"n": classifyDesired("code-1", nil),
 			"z": classifyDesired("code-9", nil),
-		}},
+		}),
 		Snapshot: model.Snapshot{Functions: map[string]model.FunctionSnapshot{
 			"a":     classifyBaseObserved(),
 			"b":     classifyBaseObserved(),
@@ -402,41 +436,103 @@ func TestClassifyMixedPlanOrder(t *testing.T) {
 
 func TestClassifyUnstableObservation(t *testing.T) {
 	t.Parallel()
-	cases := map[string]func(*model.FunctionSnapshot){
-		"update in progress": func(o *model.FunctionSnapshot) { o.LastUpdateStatus = "InProgress" },
-		"update failed":      func(o *model.FunctionSnapshot) { o.LastUpdateStatus = "Failed" },
-		"state pending":      func(o *model.FunctionSnapshot) { o.State = "Pending" },
-		"state failed":       func(o *model.FunctionSnapshot) { o.State = "Failed" },
-		"state inactive":     func(o *model.FunctionSnapshot) { o.State = "Inactive" },
-		"state empty":        func(o *model.FunctionSnapshot) { o.State = "" },
+	cases := map[string]struct {
+		mut       func(*model.FunctionSnapshot)
+		retryable bool
+	}{
+		"update in progress": {func(o *model.FunctionSnapshot) { o.LastUpdateStatus = "InProgress" }, true},
+		"state pending":      {func(o *model.FunctionSnapshot) { o.State = "Pending" }, true},
+		"update failed":      {func(o *model.FunctionSnapshot) { o.LastUpdateStatus = "Failed" }, false},
+		"state failed":       {func(o *model.FunctionSnapshot) { o.State = "Failed" }, false},
+		"state empty":        {func(o *model.FunctionSnapshot) { o.State = "" }, false},
+		"state unknown":      {func(o *model.FunctionSnapshot) { o.State = "Deactivating" }, false},
 	}
-	for name, mut := range cases {
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			o := classifyBaseObserved()
-			mut(&o)
+			tc.mut(&o)
 			_, err := Classify(ClassifyInput{
-				Manifest: model.Manifest{Functions: map[string]model.ManifestFunction{"a": classifyDesired("code-1", nil)}},
+				Manifest: classifyManifest(map[string]model.ManifestFunction{"a": classifyDesired("code-1", nil)}),
 				Snapshot: model.Snapshot{Functions: map[string]model.FunctionSnapshot{"a": o}},
 			})
 			if !errors.Is(err, ErrClassifyUnstable) {
 				t.Fatalf("err = %v, want ErrClassifyUnstable", err)
 			}
+			if errors.Is(err, ErrClassifyPending) != tc.retryable || errors.Is(err, ErrClassifyFailed) == tc.retryable {
+				t.Fatalf("pending=%v failed=%v, want retryable=%v", errors.Is(err, ErrClassifyPending), errors.Is(err, ErrClassifyFailed), tc.retryable)
+			}
 			var ue *ClassifyUnstableError
-			if !errors.As(err, &ue) || len(ue.Functions) != 1 || ue.Functions[0].Key != "a" {
+			if !errors.As(err, &ue) || len(ue.Functions) != 1 || ue.Functions[0].Key != "a" || ue.Retryable() != tc.retryable {
 				t.Fatalf("typed error = %+v", ue)
 			}
 		})
 	}
 }
 
-func TestClassifyUnstableDeleteCandidate(t *testing.T) {
+func TestClassifyPendingAndFailedTogetherIsNotRetryable(t *testing.T) {
 	t.Parallel()
+	p, f := classifyBaseObserved(), classifyBaseObserved()
+	p.State, f.LastUpdateStatus = "Pending", "Failed"
 	_, err := Classify(ClassifyInput{
-		Snapshot: model.Snapshot{Functions: map[string]model.FunctionSnapshot{"old": {Name: "x", Exists: true, State: "Pending"}}},
+		Manifest: classifyManifest(map[string]model.ManifestFunction{"a": classifyDesired("code-1", nil), "b": classifyDesired("code-1", nil)}),
+		Snapshot: model.Snapshot{Functions: map[string]model.FunctionSnapshot{"a": p, "b": f}},
 	})
-	if !errors.Is(err, ErrClassifyUnstable) {
+	var ue *ClassifyUnstableError
+	if !errors.As(err, &ue) || len(ue.Functions) != 2 || ue.Retryable() || !errors.Is(err, ErrClassifyFailed) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestClassifyInactiveIsStable(t *testing.T) {
+	t.Parallel()
+	o := classifyBaseObserved()
+	o.State = "Inactive"
+	res := classifyOne(t, classifyDesired("code-2", nil), o)
+	if c := classifyClass(t, res, "a"); c != model.ClassCodeOnly {
+		t.Fatalf("class = %s", c)
+	}
+}
+
+func TestClassifyDeleteCandidateNeedsNoStability(t *testing.T) {
+	t.Parallel()
+	for _, o := range []model.FunctionSnapshot{
+		{Name: "svc-dev-old", Exists: true, State: "Pending"},
+		{Name: "svc-dev-old", Exists: true, State: "Failed", LastUpdateStatus: "Failed"},
+	} {
+		res, err := Classify(ClassifyInput{
+			Manifest: classifyManifest(nil),
+			Snapshot: model.Snapshot{Functions: map[string]model.FunctionSnapshot{"old": o}},
+		})
+		if err != nil {
+			t.Fatalf("err = %v", err)
+		}
+		if classifyClass(t, res, "old") != model.ClassDelete {
+			t.Fatalf("not deleted: %+v", res.Functions)
+		}
+	}
+}
+
+func TestClassifyRefusesToDeleteForeignFunctions(t *testing.T) {
+	t.Parallel()
+	cases := map[string]struct {
+		m    model.Manifest
+		name string
+	}{
+		"other service": {classifyManifest(nil), "other-dev-fn"},
+		"no service":    {model.Manifest{}, "svc-dev-old"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, err := Classify(ClassifyInput{
+				Manifest: tc.m,
+				Snapshot: model.Snapshot{Functions: map[string]model.FunctionSnapshot{"x": {Name: tc.name, Exists: true, State: "Active"}}},
+			})
+			if !errors.Is(err, ErrClassifyInput) || !strings.Contains(err.Error(), tc.name) {
+				t.Fatalf("err = %v", err)
+			}
+		})
 	}
 }
 
@@ -449,9 +545,9 @@ func TestClassifyDeterministicWhateverTheInputOrder(t *testing.T) {
 			m[k] = classifyDesired("code-2", nil)
 			s[k] = classifyBaseObserved()
 		}
-		s["old2"] = model.FunctionSnapshot{Name: "o2", Exists: true, State: "Active"}
-		s["old1"] = model.FunctionSnapshot{Name: "o1", Exists: true, State: "Active"}
-		res, err := Classify(ClassifyInput{Manifest: model.Manifest{Functions: m}, Snapshot: model.Snapshot{Functions: s}})
+		s["old2"] = model.FunctionSnapshot{Name: "svc-dev-o2", Exists: true, State: "Active"}
+		s["old1"] = model.FunctionSnapshot{Name: "svc-dev-o1", Exists: true, State: "Active"}
+		res, err := Classify(ClassifyInput{Manifest: classifyManifest(m), Snapshot: model.Snapshot{Functions: s}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -530,10 +626,235 @@ func TestClassifyRejectsBadInput(t *testing.T) {
 		c["environment"] = model.ManifestField{Action: model.FieldSet, Ref: "ssm:/x:3"}
 	})
 	_, err = Classify(ClassifyInput{
-		Manifest: model.Manifest{Functions: map[string]model.ManifestFunction{"a": d}},
+		Manifest: classifyManifest(map[string]model.ManifestFunction{"a": d}),
 		Snapshot: model.Snapshot{Functions: map[string]model.FunctionSnapshot{"a": classifyBaseObserved()}},
 	})
 	if !errors.Is(err, ErrClassifyInput) {
 		t.Fatalf("unresolved ref: err = %v", err)
+	}
+}
+
+func TestClassifyArchitectureChangeIsACodeChange(t *testing.T) {
+	t.Parallel()
+	// Same zip, other architecture: Lambda changes it only with UpdateFunctionCode.
+	res := classifyOne(t, classifyDesired("code-1", func(c map[string]model.ManifestField) {
+		c["architectures"] = classifySet([]string{"x86_64"})
+	}), classifyBaseObserved())
+	f := res.Functions[0]
+	if f.Class != model.ClassCodeOnly || !f.CodeChanged || !f.ArchitectureChanged || len(f.ConfigFields) != 0 {
+		t.Fatalf("%+v", f)
+	}
+	classifyWantKinds(t, classifyKinds(res, "a"), []model.StepKind{
+		model.StepUpdateCode, model.StepPublishVersion, model.StepPreflight, model.StepUpdateAlias, model.StepValidateStage,
+	})
+	// Plus another published field: CODE_AND_CONFIG, still one version.
+	res = classifyOne(t, classifyDesired("code-1", func(c map[string]model.ManifestField) {
+		c["architectures"] = classifySet([]string{"x86_64"})
+		c["timeout"] = classifySet(5)
+	}), classifyBaseObserved())
+	if c := classifyClass(t, res, "a"); c != model.ClassCodeAndConfig {
+		t.Fatalf("class = %s", c)
+	}
+}
+
+func TestClassifyArchitectureFallbackKey(t *testing.T) {
+	t.Parallel()
+	for arch, wantChange := range map[string]bool{"": false, "arm64": false, "x86_64": true, "whatever": false} {
+		res := classifyOne(t, classifyDesired("code-1", func(c map[string]model.ManifestField) {
+			delete(c, "architectures")
+			c["architecture"] = classifySet(arch)
+		}), classifyBaseObserved())
+		if got := res.Functions[0].ArchitectureChanged; got != wantChange {
+			t.Fatalf("architecture %q: changed = %v, want %v", arch, got, wantChange)
+		}
+	}
+}
+
+func TestClassifyRemoveOfConcurrency(t *testing.T) {
+	t.Parallel()
+	remove := model.ManifestField{Action: model.FieldRemove}
+	cases := map[string]struct {
+		key, field string
+		observed   func(*model.FunctionSnapshot)
+		change     bool
+	}{
+		"reserved with value":       {"concurrency", ClassifyFieldReserved, func(*model.FunctionSnapshot) {}, true},
+		"reserved without value":    {"concurrency", ClassifyFieldReserved, func(o *model.FunctionSnapshot) { o.ReservedConcurrency = nil }, false},
+		"provisioned with value":    {"provisionedConcurrency", ClassifyFieldProvisioned, func(*model.FunctionSnapshot) {}, true},
+		"provisioned without value": {"provisionedConcurrency", ClassifyFieldProvisioned, func(o *model.FunctionSnapshot) { o.ProvisionedConcurrency = nil }, false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			o := classifyBaseObserved()
+			tc.observed(&o)
+			res := classifyOne(t, classifyDesired("code-1", func(c map[string]model.ManifestField) { c[tc.key] = remove }), o)
+			if !tc.change {
+				if c := classifyClass(t, res, "a"); c != model.ClassNoop {
+					t.Fatalf("class = %s", c)
+				}
+				return
+			}
+			f := res.Functions[0]
+			if f.Class != model.ClassConfigOnly || !f.OutOfVersionOnly {
+				t.Fatalf("%+v", f)
+			}
+			classifyWantFields(t, res, "a", []string{tc.field})
+		})
+	}
+}
+
+func TestClassifyAbsentKeysArePreserved(t *testing.T) {
+	t.Parallel()
+	// main never removes layers, VPC or destinations: absent means untouched,
+	// even if AWS has them.
+	for _, key := range []string{"layers", "vpcSubnetIds", "vpcSecurityGroupIds", "destinations", "concurrency", "provisionedConcurrency", "tags"} {
+		o := classifyBaseObserved()
+		o.AsyncInvoke = map[string]string{"onFailure": "arn:q"}
+		res := classifyOne(t, classifyDesired("code-1", func(c map[string]model.ManifestField) {
+			delete(c, key)
+			delete(c, "asyncInvoke")
+		}), o)
+		if c := classifyClass(t, res, "a"); c != model.ClassNoop {
+			t.Fatalf("absent %s: class = %s", key, c)
+		}
+	}
+}
+
+func TestClassifyTags(t *testing.T) {
+	t.Parallel()
+	cases := map[string]map[string]string{
+		"added":        {"t": "v", "n": "1"},
+		"removed":      {},
+		"changed":      {"t": "other"},
+		"empty set":    nil,
+		"replaced key": {"x": "v"},
+	}
+	for name, want := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			res := classifyOne(t, classifyDesired("code-1", func(c map[string]model.ManifestField) { c["tags"] = classifySet(want) }), classifyBaseObserved())
+			f := res.Functions[0]
+			if f.Class != model.ClassConfigOnly || !f.OutOfVersionOnly {
+				t.Fatalf("%+v", f)
+			}
+			classifyWantFields(t, res, "a", []string{ClassifyFieldTags})
+		})
+	}
+	t.Run("aws tags only observed, empty desired", func(t *testing.T) {
+		t.Parallel()
+		o := classifyBaseObserved()
+		o.Tags = map[string]string{"aws:x": "y"}
+		res := classifyOne(t, classifyDesired("code-1", func(c map[string]model.ManifestField) { c["tags"] = classifySet(map[string]string{}) }), o)
+		if c := classifyClass(t, res, "a"); c != model.ClassNoop {
+			t.Fatalf("class = %s", c)
+		}
+	})
+}
+
+// classifyPrepareKeys is the list of keys written by manifestConfig in prepare
+// (P1, internal/actions/prepare/prepare.go), with what Classify does with each:
+// "compared" changes the plan, "ignored" never does. If P1 adds, renames or
+// removes a key this table must be updated with it; a key that P1 emits and
+// is not here is a silent gap (that is the point of this test).
+var classifyPrepareKeys = []struct {
+	key    string
+	policy string
+	value  any // a value that differs from classifyBaseObserved
+}{
+	{"alias", "ignored", "other"},
+	{"architecture", "ignored", "x86_64"}, // fallback: only read when architectures is absent
+	{"architectures", "compared", []string{"x86_64"}},
+	{"runtime", "compared", "go1.x"},
+	{"role", "compared", "arn:aws:iam::1:role/other"},
+	{"timeout", "compared", 1},
+	{"memorySize", "compared", 1},
+	{"logRetentionDays", "ignored", 1}, // MVP limitation: lives in the log group
+	{"environment", "compared", map[string]string{"Z": "1"}},
+	{"layers", "compared", []string{"arn:other"}},
+	{"vpcSubnetIds", "compared", []string{"s-9"}},
+	{"vpcSecurityGroupIds", "compared", []string{"g-9"}},
+	{"concurrency", "compared", 99},
+	{"provisionedConcurrency", "compared", 99},
+	{"destinations", "compared", map[string]string{"onFailure": "arn:other"}},
+	{"tags", "compared", map[string]string{"z": "1"}},
+	{"events", "ignored", []any{"x"}},
+}
+
+func TestClassifyPolicyForKeysPrepareEmits(t *testing.T) {
+	t.Parallel()
+	for _, k := range classifyPrepareKeys {
+		t.Run(k.key, func(t *testing.T) {
+			t.Parallel()
+			res := classifyOne(t, classifyDesired("code-1", func(c map[string]model.ManifestField) {
+				c[k.key] = classifySet(k.value)
+				if k.key == "architecture" {
+					c["architectures"] = classifySet([]string{"arm64"})
+				}
+			}), classifyBaseObserved())
+			changed := res.Functions[0].Class != model.ClassNoop
+			if changed != (k.policy == "compared") {
+				t.Fatalf("key %s policy %s but class = %s", k.key, k.policy, res.Functions[0].Class)
+			}
+		})
+	}
+}
+
+func TestClassifyUnresolvedSSMInEnvironment(t *testing.T) {
+	t.Parallel()
+	d := classifyDesired("code-1", func(c map[string]model.ManifestField) {
+		c["environment"] = classifySet(map[string]string{"DB_PASS": "ssm:/secret/value", "OK": "1"})
+	})
+	_, err := Classify(ClassifyInput{
+		Manifest: classifyManifest(map[string]model.ManifestFunction{"a": d}),
+		Snapshot: model.Snapshot{Functions: map[string]model.FunctionSnapshot{"a": classifyBaseObserved()}},
+	})
+	if !errors.Is(err, ErrClassifyInput) || !strings.Contains(err.Error(), "DB_PASS") || strings.Contains(err.Error(), "secret/value") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestClassifyNeverReturnsDriftOrUnsupported(t *testing.T) {
+	t.Parallel()
+	// DRIFT is computed by L3; UNSUPPORTED_CHANGE is reserved (none defined yet).
+	res, err := Classify(ClassifyInput{
+		Manifest: classifyManifest(map[string]model.ManifestFunction{
+			"a": classifyDesired("code-2", func(c map[string]model.ManifestField) { c["timeout"] = classifySet(1) }),
+			"b": classifyDesired("code-1", nil),
+			"c": classifyDesired("code-1", nil),
+		}),
+		Snapshot: model.Snapshot{Functions: map[string]model.FunctionSnapshot{
+			"a": classifyBaseObserved(), "b": classifyBaseObserved(), "c": {Name: "svc-dev-c"},
+			"d": {Name: "svc-dev-d", Exists: true, State: "Active"},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range res.Functions {
+		if f.Class == model.ClassDrift || f.Class == model.ClassUnsupportedChange {
+			t.Fatalf("%s classified %s", f.Key, f.Class)
+		}
+	}
+}
+
+func TestClassifyProvisionedOrderWithNewVersion(t *testing.T) {
+	t.Parallel()
+	res := classifyOne(t, classifyDesired("code-2", func(c map[string]model.ManifestField) {
+		c["provisionedConcurrency"] = classifySet(7)
+		c["concurrency"] = classifySet(11)
+	}), classifyBaseObserved())
+	var seq []string
+	for _, s := range res.Steps {
+		if s.Function == "a" {
+			seq = append(seq, string(s.Kind)+":"+s.Field)
+		}
+	}
+	want := []string{
+		"UPDATE_CODE:", "UPDATE_UNPUBLISHED_FIELD:reservedConcurrency", "PUBLISH_VERSION:", "PREFLIGHT:",
+		"UPDATE_ALIAS:", "UPDATE_UNPUBLISHED_FIELD:provisionedConcurrency", "VALIDATE_STAGE:",
+	}
+	if !slices.Equal(seq, want) {
+		t.Fatalf("seq = %v\nwant %v", seq, want)
 	}
 }
