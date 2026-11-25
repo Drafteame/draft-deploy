@@ -8,6 +8,7 @@ import (
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
 // Errors of `cancel`. Test them with errors.Is / errors.As.
@@ -26,6 +27,23 @@ var (
 	// cancel did not apply. Run status and decide again.
 	ErrCancelConflict = errors.New("the service changed while cancelling")
 )
+
+func init() {
+	// Teach the telemetry error classes about the sentinels of cancel.
+	telemetry.RegisterClassifier(func(err error) (string, bool) {
+		switch {
+		case errors.Is(err, ErrCancelInput):
+			return telemetry.ClassValidation, true
+		case errors.Is(err, ErrNothingToCancel):
+			return telemetry.ClassNotFound, true
+		case errors.Is(err, ErrCancelConflict):
+			return telemetry.ClassConditionalFailed, true
+		case errors.Is(err, ErrCancelBusy), errors.Is(err, ErrCannotCancel):
+			return telemetry.ClassConflict, true
+		}
+		return "", false
+	})
+}
 
 // CancelTouchedStep is a step that may have called AWS.
 type CancelTouchedStep struct {
@@ -90,6 +108,11 @@ func (e *CancelBusyError) Is(target error) bool { return target == ErrCancelBusy
 // blocked service nobody runs. Release gives the turn back without touching
 // anything else and is called only when cancel gives up after acquiring.
 //
+// Signature note: S2's real lease has its own signatures (it takes and returns
+// its own types, not this triple of strings and a store.Fence). G1/S2 satisfy
+// this interface through a small adapter; when the primitives below exist, the
+// adapter is the only code that changes.
+//
 // KNOWN GAP: S2's lease does NOT satisfy this interface today. S2's Acquire
 // requires availability AVAILABLE, and S2's Release removes activeOperationId
 // and sets AVAILABLE; calling that Release after cancel gives up would free a
@@ -148,7 +171,52 @@ func cancelReadOnly(k model.StepKind) bool { return k == model.StepPreflight }
 // Cancel closes the open operation of the service as CANCELLED and frees the
 // service, only if no step may have touched AWS. The OP and STATE change in one
 // transaction under the fence; the generation does not move (nothing deployed).
-func (c *Canceller) Cancel(ctx context.Context, req CancelRequest) (CancelResult, error) {
+//
+// Telemetry: it opens recovery.run (deploy.command=cancel, linked to the first
+// run of the operation through Op.TraceParent) and, inside it, recovery.cancel.
+// Neither carries the reason or the actor: the closed catalog has no attribute
+// for them and a free text could hold personal data.
+func (c *Canceller) Cancel(ctx context.Context, req CancelRequest) (res CancelResult, err error) {
+	ctx, endRun := telemetry.StartRun(ctx, telemetry.RunInfo{
+		Command: telemetry.CommandCancel, Service: req.Service, Stage: req.Stage,
+	}, c.previousTraceParent(ctx, req))
+	defer telemetry.EndWith(endRun, &err)()
+	ctx, endCancel := telemetry.Start(ctx, telemetry.SpanCancel)
+	defer telemetry.EndWith(endCancel, &err)()
+	defer func() { cancelFinishRun(ctx, err) }()
+
+	return c.cancel(ctx, req)
+}
+
+// previousTraceParent reads Op.TraceParent of the open operation, best effort:
+// any failure gives "" (no link) and the real reads below report their errors.
+func (c *Canceller) previousTraceParent(ctx context.Context, req CancelRequest) string {
+	pk := model.PartitionKey(req.Account, req.Region, req.Service, req.Stage)
+	st, err := c.store.GetState(ctx, pk)
+	if err != nil || st.ActiveOperationID == "" {
+		return ""
+	}
+	op, err := c.store.GetOp(ctx, pk, st.ActiveOperationID)
+	if err != nil {
+		return ""
+	}
+	return op.TraceParent
+}
+
+// cancelFinishRun writes deploy.outcome on recovery.run for the cases the
+// catalog can express: busy and failed. A successful cancel leaves it unset
+// (there is no "canceled" outcome in the catalog).
+func cancelFinishRun(ctx context.Context, err error) {
+	switch {
+	case err == nil:
+	case errors.Is(err, ErrCancelBusy):
+		telemetry.FinishRun(ctx, telemetry.RunResult{Outcome: telemetry.OutcomeBusy})
+	default:
+		telemetry.FinishRun(ctx, telemetry.RunResult{Outcome: telemetry.OutcomeFailed})
+	}
+}
+
+func (c *Canceller) cancel(ctx context.Context, req CancelRequest) (CancelResult, error) {
 	if strings.TrimSpace(req.Reason) == "" {
 		return CancelResult{}, fmt.Errorf("%w: --reason is required", ErrCancelInput)
 	}
@@ -170,10 +238,17 @@ func (c *Canceller) Cancel(ctx context.Context, req CancelRequest) (CancelResult
 	fence, err := c.lease.Acquire(ctx, pk, req.Owner, req.RunID)
 	if err != nil {
 		if errors.Is(err, store.ErrConditionFailed) || errors.Is(err, store.ErrTransactionCanceled) {
-			return CancelResult{}, c.busy(ctx, pk, req, pre)
+			busy := c.busy(ctx, pk, req, pre)
+			var b *CancelBusyError
+			if errors.As(busy, &b) {
+				telemetry.Annotate(ctx, telemetry.LeaseInfo{Outcome: telemetry.LeaseBusy, HolderRunID: b.RunID})
+			}
+			return CancelResult{}, busy
 		}
 		return CancelResult{}, fmt.Errorf("acquiring the reservation of %s/%s: %w", req.Service, req.Stage, err)
 	}
+	telemetry.Annotate(ctx, telemetry.LeaseInfo{Outcome: telemetry.LeaseAcquired, Epoch: fence.Epoch})
+	telemetry.UpdateRun(ctx, telemetry.RunInfo{LeaseEpoch: fence.Epoch})
 	res, err := c.cancelHeld(ctx, pk, req, fence)
 	if err != nil {
 		if relErr := c.lease.Release(ctx, pk, fence); relErr != nil && !errors.Is(relErr, store.ErrConditionFailed) {
@@ -211,6 +286,9 @@ func (c *Canceller) cancelHeld(ctx context.Context, pk string, req CancelRequest
 	if err != nil {
 		return CancelResult{}, fmt.Errorf("reading operation %s: %w", opID, err)
 	}
+	telemetry.UpdateRun(ctx, telemetry.RunInfo{
+		OpID: opID, OpKind: op.Kind, Direction: op.Direction, BaseGeneration: op.BaseGeneration,
+	})
 	if op.Status.IsFinal() {
 		return CancelResult{}, fmt.Errorf("%w: operation %s is already %s", ErrNothingToCancel, opID, op.Status)
 	}
@@ -246,6 +324,10 @@ func (c *Canceller) cancelHeld(ctx context.Context, pk string, req CancelRequest
 			store.Remove("leaseExpiresAt"),
 		}, store.Eq("activeOperationId", opID), store.Eq("generation", state.Generation)),
 	)
+	telemetry.Annotate(ctx, telemetry.DBInfo{
+		TransactionItems: 2,
+		ConditionFailed:  errors.Is(err, store.ErrTransactionCanceled) || errors.Is(err, store.ErrConditionFailed),
+	})
 	if err != nil {
 		if errors.Is(err, store.ErrTransactionCanceled) || errors.Is(err, store.ErrConditionFailed) {
 			return CancelResult{}, fmt.Errorf("%w: operation %s of %s/%s: %w", ErrCancelConflict, opID, req.Service, req.Stage, err)

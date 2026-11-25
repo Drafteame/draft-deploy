@@ -272,3 +272,25 @@ func TestRunStatusBlockedExitsNonZeroWithUnreadable(t *testing.T) {
 		t.Fatalf("the readable rows must still be printed: %s", out.String())
 	}
 }
+
+func TestStatusBlockedCarriesTraceID(t *testing.T) {
+	t.Parallel()
+	e := newStatusEnv(t)
+	pk := statusTestPK("orders", "prod")
+	op := statusTestOp(pk, "op-orders", model.OpBlocked)
+	op.BlockReason = model.BlockDrift
+	op.TraceParent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	e.put(statusTestState(pk, model.AvailabilityBlocked, "op-orders"), op)
+	putBlocked(e, "plain", "dev", model.BlockDrift, 1)
+	got, err := statusReader(e).Blocked(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Blocked[0].TraceID != "4bf92f3577b34da6a3ce929d0e0e4736" || got.Blocked[1].TraceID != "" {
+		t.Fatalf("got %+v", got.Blocked)
+	}
+	var out bytes.Buffer
+	if err := got.WriteJSON(&out); err != nil || strings.Count(out.String(), "traceId") != 1 {
+		t.Fatalf("traceId must appear only where known: %s", out.String())
+	}
+}

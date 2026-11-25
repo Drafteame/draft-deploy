@@ -334,3 +334,35 @@ func TestStatusJSONIsValidJSON(t *testing.T) {
 		t.Fatalf("err=%v m=%v", err, m)
 	}
 }
+
+func TestStatusShowsTraceIDOfTheFirstRun(t *testing.T) {
+	t.Parallel()
+	e := newStatusEnv(t)
+	pk := statusTestPK("orders", "prod")
+	op := statusTestOp(pk, "op1", model.OpRunning)
+	op.TraceParent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	e.put(statusTestState(pk, model.AvailabilityBusy, "op1"), op)
+
+	got, err := statusReader(e).Service(t.Context(), statusReq("orders", "prod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "4bf92f3577b34da6a3ce929d0e0e4736"
+	if got.Operation == nil || got.Operation.TraceID != want {
+		t.Fatalf("op %+v", got.Operation)
+	}
+	var out bytes.Buffer
+	if err := got.WriteText(&out, statusTestNow); err != nil || !strings.Contains(out.String(), "Trace:        "+want) {
+		t.Fatalf("err=%v %s", err, out.String())
+	}
+	out.Reset()
+	if err := got.WriteJSON(&out); err != nil || !strings.Contains(out.String(), `"traceId": "`+want+`"`) {
+		t.Fatalf("err=%v %s", err, out.String())
+	}
+	// Without a traceparent (or a malformed one) the field is absent.
+	op2 := statusTestOp(statusTestPK("b", "dev"), "op2", model.OpBlocked)
+	op2.TraceParent = "garbage"
+	if got := statusTraceID(op2.TraceParent); got != "" {
+		t.Fatalf("got %q", got)
+	}
+}

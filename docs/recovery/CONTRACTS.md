@@ -540,3 +540,16 @@ and S1 emits the `own_write_recognized` event itself. S1 also registers its sent
 - Zero means unknown in `RunInfo`: `deploy.generation.base` and `deploy.lease.epoch` are omitted when 0. Generation and epoch
   start at 1, so a real value is never 0 and the omission is unambiguous; no pointers were used to keep the API simple.
 - `AssertNoValue` matches substrings (also each item of a list, raw and JSON-escaped): use long sentinels.
+
+## R6: `status` and `cancel` output and telemetry (rd/r6-status-cancel)
+
+- `status --json` and `status --blocked --json` stay at `schemaVersion` 1. Added, optional and additive: `operation.traceId` (status) and
+  `blocked[].traceId` (`--blocked`), the trace id of the FIRST run of the operation, taken from `Op.TraceParent`; omitted when the
+  operation was recorded without tracing. `status --blocked --json` also gained `unreadable` (always an array of `{pk, error}`);
+  the exit code is != 0 when it is not empty. Readers must ignore unknown fields. The text output prints `Trace:` when known.
+- `cancel` opens `recovery.run` (`deploy.command=cancel`, linked to `Op.TraceParent`) and `recovery.cancel` inside it, with the
+  common attributes, `lease.outcome` (`acquired` or `busy`, `lease.holder.run_id`), `db.transaction.items` and
+  `db.condition_failed`. It does not record the actor or the reason: the closed catalog has no attribute for them and free text
+  could hold personal data. On success `deploy.outcome` is left unset (the catalog has no `canceled` outcome); busy and failed are
+  written. Sentinels are registered as classes: `ErrCancelInput` validation, `ErrNothingToCancel` not_found, `ErrCancelConflict`
+  conditional_failed, `ErrCancelBusy` and `ErrCannotCancel` conflict.

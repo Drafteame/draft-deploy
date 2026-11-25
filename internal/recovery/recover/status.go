@@ -12,6 +12,7 @@ import (
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
 // StatusSchemaVersion is the version of the JSON written by `status --json` and
@@ -70,6 +71,19 @@ type StatusOperation struct {
 	Direction      model.Direction `json:"direction"`
 	BaseGeneration int64           `json:"baseGeneration"`
 	PackageRef     string          `json:"packageRef,omitempty"`
+	// TraceID is the trace id of the FIRST run of the operation (from
+	// Op.TraceParent), to open it in Datadog. Optional: absent when the
+	// operation was recorded without tracing.
+	TraceID string `json:"traceId,omitempty"`
+}
+
+// statusTraceID returns the trace id inside a stored W3C traceparent, or "".
+func statusTraceID(traceParent string) string {
+	link, ok := telemetry.LinkFromTraceParent(traceParent)
+	if !ok {
+		return ""
+	}
+	return link.SpanContext.TraceID().String()
 }
 
 // StatusStep is one recorded step of the active operation.
@@ -104,7 +118,7 @@ type StatusBlock struct {
 //	availability  string  AVAILABLE | BUSY | BLOCKED ("" when not registered)
 //	generation    int     closed deploys of the service
 //	lease         object|null   owner, runId, epoch, expiresAtMs, expired
-//	operation     object|null   id, kind, status, phase, direction, baseGeneration, packageRef
+//	operation     object|null   id, kind, status, phase, direction, baseGeneration, packageRef, traceId (optional)
 //	block         object|null   reason, message, blockedStep, step, suggestedCommand
 //	steps         array   number, kind, status, desired, result, in order
 //	warnings      array   only present when something looked inconsistent
@@ -174,6 +188,7 @@ func (r *StatusReader) Service(ctx context.Context, req StatusRequest) (ServiceS
 	out.Operation = &StatusOperation{
 		ID: state.ActiveOperationID, Kind: op.Kind, Status: op.Status, Phase: op.Phase,
 		Direction: op.Direction, BaseGeneration: op.BaseGeneration, PackageRef: op.PackageRef,
+		TraceID: statusTraceID(op.TraceParent),
 	}
 	out.Block = statusBlockOf(state, &op, out.Steps, req)
 	return out, nil
@@ -239,6 +254,9 @@ func (s ServiceStatus) WriteText(w io.Writer, now time.Time) error {
 	}
 	if o := s.Operation; o != nil {
 		fmt.Fprintf(&b, "Operation:    %s %s, %s, direction %s, phase %s\n", o.ID, o.Kind, o.Status, o.Direction, statusOr(string(o.Phase), "-"))
+		if o.TraceID != "" {
+			fmt.Fprintf(&b, "Trace:        %s\n", o.TraceID)
+		}
 	} else {
 		b.WriteString("Operation:    none\n")
 	}

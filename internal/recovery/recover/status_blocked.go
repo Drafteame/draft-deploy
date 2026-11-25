@@ -32,6 +32,9 @@ type BlockedService struct {
 	Account     string `json:"account"`
 	Region      string `json:"region"`
 	OperationID string `json:"operationId"`
+	// TraceID is the trace id of the first run of the operation (optional,
+	// omitted when the operation was recorded without tracing).
+	TraceID string `json:"traceId,omitempty"`
 	// Reason is the model.BlockReason code ("" when the operation is missing).
 	Reason  model.BlockReason `json:"reason"`
 	Message string            `json:"message"`
@@ -59,6 +62,7 @@ type BlockedService struct {
 //	      "account": "123456789012",       // string
 //	      "region": "us-east-1",           // string
 //	      "operationId": "01J...",         // string, "" when unknown
+//	      "traceId": "4bf92f35...",        // optional: trace id of the first run, omitted when none
 //	      "reason": "AWS_RESULT_UNKNOWN",  // model.BlockReason code, "" when unknown
 //	      "message": "an AWS call ...",    // the reason in words
 //	      "step": 2,                       // blocked step number, 0 when unknown
@@ -118,7 +122,7 @@ func (r *StatusReader) Blocked(ctx context.Context) (BlockedReport, error) {
 		}
 		rep.Blocked = append(rep.Blocked, svc)
 	}
-	sort.Slice(rep.Unreadable, func(i, j int) bool { return rep.Unreadable[i].PK < rep.Unreadable[j].PK })
+	sort.SliceStable(rep.Unreadable, func(i, j int) bool { return rep.Unreadable[i].PK < rep.Unreadable[j].PK })
 	rep.Count = len(rep.Blocked)
 	return rep, nil
 }
@@ -173,6 +177,7 @@ func (r *StatusReader) blockedService(ctx context.Context, st model.State) (Bloc
 		case err == nil:
 			svc.Reason = op.BlockReason
 			svc.Step = op.BlockedStep
+			svc.TraceID = statusTraceID(op.TraceParent)
 		case !errors.Is(err, store.ErrNotFound):
 			return BlockedService{}, fmt.Errorf("reading operation %s of %s: %w", st.ActiveOperationID, st.PK, err)
 		}
