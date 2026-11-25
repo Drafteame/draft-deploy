@@ -1,0 +1,862 @@
+package fakes
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"reflect"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	"github.com/aws/aws-sdk-go-v2/service/lambda/types"
+)
+
+// ErrResponseLost is returned by a Lambda call whose change was applied but
+// whose response never reached the caller (see Lambda.LoseResponse).
+var ErrResponseLost = errors.New("fakes: response lost after the change was applied")
+
+const (
+	latestQualifier = "$LATEST"
+	fakeRegion      = "us-east-1"
+	fakeAccount     = "123456789012"
+)
+
+// FunctionARN returns the ARN the fake gives to a function.
+func FunctionARN(name string) string {
+	return fmt.Sprintf("arn:aws:lambda:%s:%s:function:%s", fakeRegion, fakeAccount, name)
+}
+
+type version struct {
+	cfg types.FunctionConfiguration
+}
+
+type alias struct {
+	name        string
+	description string
+	version     string
+	weights     map[string]float64
+	revisionID  string
+}
+
+type function struct {
+	latest       types.FunctionConfiguration
+	dirty        bool // $LATEST changed since the last published version
+	versions     []*version
+	aliases      map[string]*alias
+	reserved     *int32
+	provisioned  map[string]int32
+	eventInvoke  map[string]lambda.PutFunctionEventInvokeConfigInput
+	eventInvokeT map[string]time.Time
+	tags         map[string]string
+}
+
+// Lambda is an in-memory fake of awsapi.Lambda. It models RevisionId (changes
+// on every modification of code, configuration or versions, and of an alias;
+// rejected when it does not match), immutable published versions, aliases with
+// weighted routing, reserved and provisioned concurrency, asynchronous
+// invocation config and tags. It can also lose a response after applying the
+// change (LoseResponse) or reject a call without applying it (RejectNext).
+type Lambda struct {
+	mu     sync.Mutex
+	clock  func() time.Time
+	rev    int64
+	funcs  map[string]*function
+	calls  map[string]int
+	lose   map[string]int
+	reject map[string][]error
+}
+
+// NewLambda returns an empty fake. A nil clock uses time.Now.
+func NewLambda(clock func() time.Time) *Lambda {
+	if clock == nil {
+		clock = time.Now
+	}
+	return &Lambda{
+		clock:  clock,
+		funcs:  map[string]*function{},
+		calls:  map[string]int{},
+		lose:   map[string]int{},
+		reject: map[string][]error{},
+	}
+}
+
+// LoseResponse makes the next n calls of method (for example
+// "UpdateFunctionConfiguration") apply their change and then return
+// ErrResponseLost with no output.
+func (l *Lambda) LoseResponse(method string, n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lose[method] += n
+}
+
+// RejectNext makes the next call of method fail with err without applying
+// anything (throttling, a rejected request).
+func (l *Lambda) RejectNext(method string, err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.reject[method] = append(l.reject[method], err)
+}
+
+// CallCount returns how many times method was called, including rejected ones.
+func (l *Lambda) CallCount(method string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.calls[method]
+}
+
+// RouteInvocation returns the version an invocation of the alias would reach
+// given roll in [0,1). A roll below the additional-version weight goes to that
+// version; the rest goes to the alias primary version.
+func (l *Lambda) RouteInvocation(fnName, aliasName string, roll float64) (string, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	f, err := l.fn(fnName)
+	if err != nil {
+		return "", err
+	}
+	a, ok := f.aliases[aliasName]
+	if !ok {
+		return "", notFound("Alias not found: " + aliasName)
+	}
+	keys := make([]string, 0, len(a.weights))
+	for v := range a.weights {
+		keys = append(keys, v)
+	}
+	sort.Strings(keys)
+	acc := 0.0
+	for _, v := range keys {
+		acc += a.weights[v]
+		if roll < acc {
+			return v, nil
+		}
+	}
+	return a.version, nil
+}
+
+func notFound(msg string) error { return &types.ResourceNotFoundException{Message: aws.String(msg)} }
+
+func (l *Lambda) nextRev() string {
+	l.rev++
+	return fmt.Sprintf("00000000-0000-4000-8000-%012d", l.rev)
+}
+
+func (l *Lambda) now() string { return l.clock().UTC().Format("2006-01-02T15:04:05.000+0000") }
+
+func (l *Lambda) fn(name string) (*function, error) {
+	f, ok := l.funcs[baseName(name)]
+	if !ok {
+		return nil, notFound("Function not found: " + FunctionARN(baseName(name)))
+	}
+	return f, nil
+}
+
+// baseName accepts a plain name or a full function ARN.
+func baseName(name string) string {
+	if strings.HasPrefix(name, "arn:") {
+		parts := strings.Split(name, ":")
+		if len(parts) >= 7 {
+			return parts[6]
+		}
+	}
+	return name
+}
+
+// begin records the call and reports an injected rejection. It must be called
+// with l.mu held.
+func (l *Lambda) begin(method string) error {
+	l.calls[method]++
+	if q := l.reject[method]; len(q) > 0 {
+		l.reject[method] = q[1:]
+		return q[0]
+	}
+	return nil
+}
+
+// finish drops a successful output when the response is meant to be lost.
+func finish[T any](l *Lambda, method string, out *T, err error) (*T, error) {
+	if err == nil && l.lose[method] > 0 {
+		l.lose[method]--
+		return nil, ErrResponseLost
+	}
+	return out, err
+}
+
+// mutate runs a writer under the lock with call accounting and fault hooks.
+func mutate[T any](l *Lambda, method string, apply func() (*T, error)) (*T, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err := l.begin(method); err != nil {
+		return nil, err
+	}
+	out, err := apply()
+	return finish(l, method, out, err)
+}
+
+// read runs a reader under the lock with call accounting and fault hooks.
+func read[T any](l *Lambda, method string, get func() (*T, error)) (*T, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err := l.begin(method); err != nil {
+		return nil, err
+	}
+	return get()
+}
+
+func checkRevision(have string, want *string) error {
+	if want != nil && *want != have {
+		return &types.PreconditionFailedException{Message: aws.String(
+			"The Revision Id provided does not match the latest Revision Id. Call the GetFunction/GetAlias API to retrieve the latest Revision Id")}
+	}
+	return nil
+}
+
+func (f *function) touch(l *Lambda) {
+	f.latest.RevisionId = aws.String(l.nextRev())
+	f.latest.LastModified = aws.String(l.now())
+	f.dirty = true
+}
+
+func (f *function) version(q string) (*types.FunctionConfiguration, bool) {
+	for _, v := range f.versions {
+		if aws.ToString(v.cfg.Version) == q {
+			c := v.cfg
+			return &c, true
+		}
+	}
+	return nil, false
+}
+
+// resolve maps a qualifier (empty, $LATEST, a version number or an alias name)
+// to a configuration copy.
+func (f *function) resolve(q string) (*types.FunctionConfiguration, error) {
+	if q == "" || q == latestQualifier {
+		c := f.latest
+		return &c, nil
+	}
+	if a, ok := f.aliases[q]; ok {
+		q = a.version
+	}
+	if c, ok := f.version(q); ok {
+		return c, nil
+	}
+	return nil, notFound("Function not found: " + aws.ToString(f.latest.FunctionArn) + ":" + q)
+}
+
+// publish snapshots $LATEST as a new version, or returns the last version when
+// nothing changed since it was published (as Lambda does).
+func (f *function) publish(l *Lambda, desc *string) *types.FunctionConfiguration {
+	if !f.dirty && len(f.versions) > 0 {
+		c := f.versions[len(f.versions)-1].cfg
+		return &c
+	}
+	n := len(f.versions) + 1
+	if len(f.versions) > 0 {
+		last, _ := strconv.Atoi(aws.ToString(f.versions[len(f.versions)-1].cfg.Version))
+		n = last + 1
+	}
+	c := f.latest
+	c.Version = aws.String(strconv.Itoa(n))
+	c.FunctionArn = aws.String(FunctionARN(aws.ToString(f.latest.FunctionName)) + ":" + strconv.Itoa(n))
+	c.RevisionId = aws.String(l.nextRev())
+	if desc != nil {
+		c.Description = desc
+	}
+	f.versions = append(f.versions, &version{cfg: c})
+	f.latest.RevisionId = aws.String(l.nextRev())
+	f.dirty = false
+	out := c
+	return &out
+}
+
+func codeSha(zip []byte, bucket, key, ver *string, image *string) string {
+	switch {
+	case zip != nil:
+		return fmt.Sprintf("zip:%x", sumString(string(zip)))
+	case bucket != nil:
+		return fmt.Sprintf("s3:%s/%s@%s", aws.ToString(bucket), aws.ToString(key), aws.ToString(ver))
+	case image != nil:
+		return "image:" + *image
+	}
+	return ""
+}
+
+func sumString(s string) uint64 {
+	var h uint64 = 14695981039346656037
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= 1099511628211
+	}
+	return h
+}
+
+// CreateFunction implements awsapi.LambdaWriter.
+func (l *Lambda) CreateFunction(_ context.Context, in *lambda.CreateFunctionInput, _ ...func(*lambda.Options)) (*lambda.CreateFunctionOutput, error) {
+	return mutate(l, "CreateFunction", func() (*lambda.CreateFunctionOutput, error) {
+		name := aws.ToString(in.FunctionName)
+		if _, ok := l.funcs[name]; ok {
+			return nil, &types.ResourceConflictException{Message: aws.String("Function already exist: " + name)}
+		}
+		cfg := types.FunctionConfiguration{
+			FunctionName:  aws.String(name),
+			FunctionArn:   aws.String(FunctionARN(name)),
+			Version:       aws.String(latestQualifier),
+			Runtime:       in.Runtime,
+			Handler:       in.Handler,
+			Role:          in.Role,
+			Description:   in.Description,
+			MemorySize:    in.MemorySize,
+			Timeout:       in.Timeout,
+			Architectures: in.Architectures,
+			PackageType:   in.PackageType,
+			State:         types.StateActive,
+			RevisionId:    aws.String(l.nextRev()),
+			LastModified:  aws.String(l.now()),
+		}
+		if in.Code != nil {
+			cfg.CodeSha256 = aws.String(codeSha(in.Code.ZipFile, in.Code.S3Bucket, in.Code.S3Key, in.Code.S3ObjectVersion, in.Code.ImageUri))
+		}
+		if in.Environment != nil {
+			cfg.Environment = &types.EnvironmentResponse{Variables: in.Environment.Variables}
+		}
+		for _, a := range in.Layers {
+			cfg.Layers = append(cfg.Layers, types.Layer{Arn: aws.String(a)})
+		}
+		f := &function{
+			latest:       cfg,
+			dirty:        true,
+			aliases:      map[string]*alias{},
+			provisioned:  map[string]int32{},
+			eventInvoke:  map[string]lambda.PutFunctionEventInvokeConfigInput{},
+			eventInvokeT: map[string]time.Time{},
+			tags:         copyTags(in.Tags),
+		}
+		l.funcs[name] = f
+		out := copyFields(&lambda.CreateFunctionOutput{}, f.latest)
+		if in.Publish {
+			v := f.publish(l, nil)
+			out = copyFields(&lambda.CreateFunctionOutput{}, *v)
+		}
+		return out, nil
+	})
+}
+
+func copyTags(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+// copyFields copies every exported field of src into the field of dst with the
+// same name and type. The SDK output structs of calls that return a function
+// configuration or an alias share their fields but are distinct types.
+func copyFields[D any, S any](dst *D, src S) *D {
+	d := reflect.ValueOf(dst).Elem()
+	s := reflect.ValueOf(src)
+	for i := range s.NumField() {
+		name := s.Type().Field(i).Name
+		if f := d.FieldByName(name); f.IsValid() && f.CanSet() && f.Type() == s.Field(i).Type() {
+			f.Set(s.Field(i))
+		}
+	}
+	return dst
+}
+
+// DeleteFunction implements awsapi.LambdaWriter. With a version qualifier it
+// deletes only that version, and refuses while an alias points to it.
+func (l *Lambda) DeleteFunction(_ context.Context, in *lambda.DeleteFunctionInput, _ ...func(*lambda.Options)) (*lambda.DeleteFunctionOutput, error) {
+	return mutate(l, "DeleteFunction", func() (*lambda.DeleteFunctionOutput, error) {
+		f, err := l.fn(aws.ToString(in.FunctionName))
+		if err != nil {
+			return nil, err
+		}
+		q := aws.ToString(in.Qualifier)
+		if q == "" {
+			delete(l.funcs, baseName(aws.ToString(in.FunctionName)))
+			return &lambda.DeleteFunctionOutput{}, nil
+		}
+		for i, v := range f.versions {
+			if aws.ToString(v.cfg.Version) != q {
+				continue
+			}
+			for _, a := range f.aliases {
+				if a.version == q || a.weights[q] > 0 {
+					return nil, &types.ResourceConflictException{Message: aws.String("Version " + q + " is used by alias " + a.name)}
+				}
+			}
+			f.versions = append(f.versions[:i], f.versions[i+1:]...)
+			return &lambda.DeleteFunctionOutput{}, nil
+		}
+		return nil, notFound("Function version not found: " + q)
+	})
+}
+
+// UpdateFunctionCode implements awsapi.LambdaWriter.
+func (l *Lambda) UpdateFunctionCode(_ context.Context, in *lambda.UpdateFunctionCodeInput, _ ...func(*lambda.Options)) (*lambda.UpdateFunctionCodeOutput, error) {
+	return mutate(l, "UpdateFunctionCode", func() (*lambda.UpdateFunctionCodeOutput, error) {
+		f, err := l.fn(aws.ToString(in.FunctionName))
+		if err != nil {
+			return nil, err
+		}
+		if err := checkRevision(aws.ToString(f.latest.RevisionId), in.RevisionId); err != nil {
+			return nil, err
+		}
+		f.latest.CodeSha256 = aws.String(codeSha(in.ZipFile, in.S3Bucket, in.S3Key, in.S3ObjectVersion, in.ImageUri))
+		f.touch(l)
+		cfg := f.latest
+		if in.Publish {
+			cfg = *f.publish(l, nil)
+		}
+		out := copyFields(&lambda.UpdateFunctionCodeOutput{}, cfg)
+		return out, nil
+	})
+}
+
+// UpdateFunctionConfiguration implements awsapi.LambdaWriter. Only the fields
+// that are set in the input change.
+func (l *Lambda) UpdateFunctionConfiguration(_ context.Context, in *lambda.UpdateFunctionConfigurationInput, _ ...func(*lambda.Options)) (*lambda.UpdateFunctionConfigurationOutput, error) {
+	return mutate(l, "UpdateFunctionConfiguration", func() (*lambda.UpdateFunctionConfigurationOutput, error) {
+		f, err := l.fn(aws.ToString(in.FunctionName))
+		if err != nil {
+			return nil, err
+		}
+		if err := checkRevision(aws.ToString(f.latest.RevisionId), in.RevisionId); err != nil {
+			return nil, err
+		}
+		c := &f.latest
+		if in.Description != nil {
+			c.Description = in.Description
+		}
+		if in.Handler != nil {
+			c.Handler = in.Handler
+		}
+		if in.MemorySize != nil {
+			c.MemorySize = in.MemorySize
+		}
+		if in.Timeout != nil {
+			c.Timeout = in.Timeout
+		}
+		if in.Role != nil {
+			c.Role = in.Role
+		}
+		if in.Runtime != "" {
+			c.Runtime = in.Runtime
+		}
+		if in.KMSKeyArn != nil {
+			c.KMSKeyArn = in.KMSKeyArn
+		}
+		if in.Environment != nil {
+			c.Environment = &types.EnvironmentResponse{Variables: in.Environment.Variables}
+		}
+		if in.Layers != nil {
+			c.Layers = nil
+			for _, a := range in.Layers {
+				c.Layers = append(c.Layers, types.Layer{Arn: aws.String(a)})
+			}
+		}
+		if in.SnapStart != nil {
+			c.SnapStart = &types.SnapStartResponse{ApplyOn: in.SnapStart.ApplyOn}
+		}
+		if in.TracingConfig != nil {
+			c.TracingConfig = &types.TracingConfigResponse{Mode: in.TracingConfig.Mode}
+		}
+		if in.EphemeralStorage != nil {
+			c.EphemeralStorage = in.EphemeralStorage
+		}
+		f.touch(l)
+		out := copyFields(&lambda.UpdateFunctionConfigurationOutput{}, f.latest)
+		return out, nil
+	})
+}
+
+// PublishVersion implements awsapi.LambdaWriter.
+func (l *Lambda) PublishVersion(_ context.Context, in *lambda.PublishVersionInput, _ ...func(*lambda.Options)) (*lambda.PublishVersionOutput, error) {
+	return mutate(l, "PublishVersion", func() (*lambda.PublishVersionOutput, error) {
+		f, err := l.fn(aws.ToString(in.FunctionName))
+		if err != nil {
+			return nil, err
+		}
+		if err := checkRevision(aws.ToString(f.latest.RevisionId), in.RevisionId); err != nil {
+			return nil, err
+		}
+		out := copyFields(&lambda.PublishVersionOutput{}, *f.publish(l, in.Description))
+		return out, nil
+	})
+}
+
+func (f *function) checkWeights(w map[string]float64) error {
+	for v := range w {
+		if _, ok := f.version(v); !ok {
+			return notFound("Function version not found: " + v)
+		}
+	}
+	return nil
+}
+
+func aliasOutput(f *function, a *alias) lambda.GetAliasOutput {
+	out := lambda.GetAliasOutput{
+		AliasArn:        aws.String(aws.ToString(f.latest.FunctionArn) + ":" + a.name),
+		Name:            aws.String(a.name),
+		Description:     aws.String(a.description),
+		FunctionVersion: aws.String(a.version),
+		RevisionId:      aws.String(a.revisionID),
+	}
+	if len(a.weights) > 0 {
+		w := make(map[string]float64, len(a.weights))
+		for k, v := range a.weights {
+			w[k] = v
+		}
+		out.RoutingConfig = &types.AliasRoutingConfiguration{AdditionalVersionWeights: w}
+	}
+	return out
+}
+
+// CreateAlias implements awsapi.LambdaWriter.
+func (l *Lambda) CreateAlias(_ context.Context, in *lambda.CreateAliasInput, _ ...func(*lambda.Options)) (*lambda.CreateAliasOutput, error) {
+	return mutate(l, "CreateAlias", func() (*lambda.CreateAliasOutput, error) {
+		f, err := l.fn(aws.ToString(in.FunctionName))
+		if err != nil {
+			return nil, err
+		}
+		name := aws.ToString(in.Name)
+		if _, ok := f.aliases[name]; ok {
+			return nil, &types.ResourceConflictException{Message: aws.String("Alias already exists: " + name)}
+		}
+		ver := aws.ToString(in.FunctionVersion)
+		if ver != latestQualifier {
+			if _, ok := f.version(ver); !ok {
+				return nil, notFound("Function version not found: " + ver)
+			}
+		}
+		a := &alias{name: name, description: aws.ToString(in.Description), version: ver, revisionID: l.nextRev()}
+		if in.RoutingConfig != nil {
+			if err := f.checkWeights(in.RoutingConfig.AdditionalVersionWeights); err != nil {
+				return nil, err
+			}
+			a.weights = in.RoutingConfig.AdditionalVersionWeights
+		}
+		f.aliases[name] = a
+		return copyFields(&lambda.CreateAliasOutput{}, aliasOutput(f, a)), nil
+	})
+}
+
+// UpdateAlias implements awsapi.LambdaWriter. A non-nil, empty RoutingConfig
+// clears the routing; a nil one leaves it alone.
+func (l *Lambda) UpdateAlias(_ context.Context, in *lambda.UpdateAliasInput, _ ...func(*lambda.Options)) (*lambda.UpdateAliasOutput, error) {
+	return mutate(l, "UpdateAlias", func() (*lambda.UpdateAliasOutput, error) {
+		f, err := l.fn(aws.ToString(in.FunctionName))
+		if err != nil {
+			return nil, err
+		}
+		a, ok := f.aliases[aws.ToString(in.Name)]
+		if !ok {
+			return nil, notFound("Alias not found: " + aws.ToString(in.Name))
+		}
+		if err := checkRevision(a.revisionID, in.RevisionId); err != nil {
+			return nil, err
+		}
+		if in.FunctionVersion != nil {
+			if _, ok := f.version(*in.FunctionVersion); !ok && *in.FunctionVersion != latestQualifier {
+				return nil, notFound("Function version not found: " + *in.FunctionVersion)
+			}
+		}
+		if in.RoutingConfig != nil {
+			if err := f.checkWeights(in.RoutingConfig.AdditionalVersionWeights); err != nil {
+				return nil, err
+			}
+		}
+		if in.FunctionVersion != nil {
+			a.version = *in.FunctionVersion
+		}
+		if in.Description != nil {
+			a.description = *in.Description
+		}
+		if in.RoutingConfig != nil {
+			a.weights = in.RoutingConfig.AdditionalVersionWeights
+		}
+		a.revisionID = l.nextRev()
+		return copyFields(&lambda.UpdateAliasOutput{}, aliasOutput(f, a)), nil
+	})
+}
+
+// PutFunctionConcurrency implements awsapi.LambdaWriter.
+func (l *Lambda) PutFunctionConcurrency(_ context.Context, in *lambda.PutFunctionConcurrencyInput, _ ...func(*lambda.Options)) (*lambda.PutFunctionConcurrencyOutput, error) {
+	return mutate(l, "PutFunctionConcurrency", func() (*lambda.PutFunctionConcurrencyOutput, error) {
+		f, err := l.fn(aws.ToString(in.FunctionName))
+		if err != nil {
+			return nil, err
+		}
+		f.reserved = in.ReservedConcurrentExecutions
+		return &lambda.PutFunctionConcurrencyOutput{ReservedConcurrentExecutions: in.ReservedConcurrentExecutions}, nil
+	})
+}
+
+// DeleteFunctionConcurrency implements awsapi.LambdaWriter.
+func (l *Lambda) DeleteFunctionConcurrency(_ context.Context, in *lambda.DeleteFunctionConcurrencyInput, _ ...func(*lambda.Options)) (*lambda.DeleteFunctionConcurrencyOutput, error) {
+	return mutate(l, "DeleteFunctionConcurrency", func() (*lambda.DeleteFunctionConcurrencyOutput, error) {
+		f, err := l.fn(aws.ToString(in.FunctionName))
+		if err != nil {
+			return nil, err
+		}
+		f.reserved = nil
+		return &lambda.DeleteFunctionConcurrencyOutput{}, nil
+	})
+}
+
+// provisionedTarget validates that the qualifier is a published version or an
+// alias, the only targets Lambda accepts for provisioned concurrency.
+func (f *function) provisionedTarget(q *string) (string, error) {
+	qq := aws.ToString(q)
+	if qq == "" || qq == latestQualifier {
+		return "", &types.InvalidParameterValueException{Message: aws.String("Provisioned concurrency needs a published version or an alias qualifier")}
+	}
+	if _, err := f.resolve(qq); err != nil {
+		return "", err
+	}
+	return qq, nil
+}
+
+// PutProvisionedConcurrencyConfig implements awsapi.LambdaWriter.
+func (l *Lambda) PutProvisionedConcurrencyConfig(_ context.Context, in *lambda.PutProvisionedConcurrencyConfigInput, _ ...func(*lambda.Options)) (*lambda.PutProvisionedConcurrencyConfigOutput, error) {
+	return mutate(l, "PutProvisionedConcurrencyConfig", func() (*lambda.PutProvisionedConcurrencyConfigOutput, error) {
+		f, err := l.fn(aws.ToString(in.FunctionName))
+		if err != nil {
+			return nil, err
+		}
+		q, err := f.provisionedTarget(in.Qualifier)
+		if err != nil {
+			return nil, err
+		}
+		n := aws.ToInt32(in.ProvisionedConcurrentExecutions)
+		f.provisioned[q] = n
+		return &lambda.PutProvisionedConcurrencyConfigOutput{
+			RequestedProvisionedConcurrentExecutions: aws.Int32(n),
+			AllocatedProvisionedConcurrentExecutions: aws.Int32(n),
+			AvailableProvisionedConcurrentExecutions: aws.Int32(n),
+			Status:                                   types.ProvisionedConcurrencyStatusEnumReady,
+			LastModified:                             aws.String(l.now()),
+		}, nil
+	})
+}
+
+// DeleteProvisionedConcurrencyConfig implements awsapi.LambdaWriter.
+func (l *Lambda) DeleteProvisionedConcurrencyConfig(_ context.Context, in *lambda.DeleteProvisionedConcurrencyConfigInput, _ ...func(*lambda.Options)) (*lambda.DeleteProvisionedConcurrencyConfigOutput, error) {
+	return mutate(l, "DeleteProvisionedConcurrencyConfig", func() (*lambda.DeleteProvisionedConcurrencyConfigOutput, error) {
+		f, err := l.fn(aws.ToString(in.FunctionName))
+		if err != nil {
+			return nil, err
+		}
+		q, err := f.provisionedTarget(in.Qualifier)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := f.provisioned[q]; !ok {
+			return nil, &types.ProvisionedConcurrencyConfigNotFoundException{Message: aws.String("No provisioned concurrency config for " + q)}
+		}
+		delete(f.provisioned, q)
+		return &lambda.DeleteProvisionedConcurrencyConfigOutput{}, nil
+	})
+}
+
+// PutFunctionEventInvokeConfig implements awsapi.LambdaWriter (asynchronous invocation).
+func (l *Lambda) PutFunctionEventInvokeConfig(_ context.Context, in *lambda.PutFunctionEventInvokeConfigInput, _ ...func(*lambda.Options)) (*lambda.PutFunctionEventInvokeConfigOutput, error) {
+	return mutate(l, "PutFunctionEventInvokeConfig", func() (*lambda.PutFunctionEventInvokeConfigOutput, error) {
+		f, err := l.fn(aws.ToString(in.FunctionName))
+		if err != nil {
+			return nil, err
+		}
+		q := qualifierOrLatest(in.Qualifier)
+		if _, err := f.resolve(q); err != nil {
+			return nil, err
+		}
+		f.eventInvoke[q] = *in
+		now := l.clock()
+		f.eventInvokeT[q] = now
+		return &lambda.PutFunctionEventInvokeConfigOutput{
+			FunctionArn:              f.latest.FunctionArn,
+			DestinationConfig:        in.DestinationConfig,
+			MaximumEventAgeInSeconds: in.MaximumEventAgeInSeconds,
+			MaximumRetryAttempts:     in.MaximumRetryAttempts,
+			LastModified:             &now,
+		}, nil
+	})
+}
+
+// DeleteFunctionEventInvokeConfig implements awsapi.LambdaWriter.
+func (l *Lambda) DeleteFunctionEventInvokeConfig(_ context.Context, in *lambda.DeleteFunctionEventInvokeConfigInput, _ ...func(*lambda.Options)) (*lambda.DeleteFunctionEventInvokeConfigOutput, error) {
+	return mutate(l, "DeleteFunctionEventInvokeConfig", func() (*lambda.DeleteFunctionEventInvokeConfigOutput, error) {
+		f, err := l.fn(aws.ToString(in.FunctionName))
+		if err != nil {
+			return nil, err
+		}
+		q := qualifierOrLatest(in.Qualifier)
+		if _, ok := f.eventInvoke[q]; !ok {
+			return nil, notFound("The function " + aws.ToString(f.latest.FunctionArn) + " doesn't have an EventInvokeConfig")
+		}
+		delete(f.eventInvoke, q)
+		delete(f.eventInvokeT, q)
+		return &lambda.DeleteFunctionEventInvokeConfigOutput{}, nil
+	})
+}
+
+func qualifierOrLatest(q *string) string {
+	if q == nil || *q == "" {
+		return latestQualifier
+	}
+	return *q
+}
+
+// TagResource implements awsapi.LambdaWriter.
+func (l *Lambda) TagResource(_ context.Context, in *lambda.TagResourceInput, _ ...func(*lambda.Options)) (*lambda.TagResourceOutput, error) {
+	return mutate(l, "TagResource", func() (*lambda.TagResourceOutput, error) {
+		f, err := l.fn(aws.ToString(in.Resource))
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range in.Tags {
+			f.tags[k] = v
+		}
+		return &lambda.TagResourceOutput{}, nil
+	})
+}
+
+// UntagResource implements awsapi.LambdaWriter.
+func (l *Lambda) UntagResource(_ context.Context, in *lambda.UntagResourceInput, _ ...func(*lambda.Options)) (*lambda.UntagResourceOutput, error) {
+	return mutate(l, "UntagResource", func() (*lambda.UntagResourceOutput, error) {
+		f, err := l.fn(aws.ToString(in.Resource))
+		if err != nil {
+			return nil, err
+		}
+		for _, k := range in.TagKeys {
+			delete(f.tags, k)
+		}
+		return &lambda.UntagResourceOutput{}, nil
+	})
+}
+
+// GetFunction implements awsapi.LambdaReader.
+func (l *Lambda) GetFunction(_ context.Context, in *lambda.GetFunctionInput, _ ...func(*lambda.Options)) (*lambda.GetFunctionOutput, error) {
+	return read(l, "GetFunction", func() (*lambda.GetFunctionOutput, error) {
+		f, err := l.fn(aws.ToString(in.FunctionName))
+		if err != nil {
+			return nil, err
+		}
+		c, err := f.resolve(aws.ToString(in.Qualifier))
+		if err != nil {
+			return nil, err
+		}
+		out := &lambda.GetFunctionOutput{Configuration: c, Tags: copyTags(f.tags)}
+		if f.reserved != nil {
+			out.Concurrency = &types.Concurrency{ReservedConcurrentExecutions: f.reserved}
+		}
+		return out, nil
+	})
+}
+
+// GetAlias implements awsapi.LambdaReader.
+func (l *Lambda) GetAlias(_ context.Context, in *lambda.GetAliasInput, _ ...func(*lambda.Options)) (*lambda.GetAliasOutput, error) {
+	return read(l, "GetAlias", func() (*lambda.GetAliasOutput, error) {
+		f, err := l.fn(aws.ToString(in.FunctionName))
+		if err != nil {
+			return nil, err
+		}
+		a, ok := f.aliases[aws.ToString(in.Name)]
+		if !ok {
+			return nil, notFound("Cannot find alias arn: " + aws.ToString(in.Name))
+		}
+		out := aliasOutput(f, a)
+		return &out, nil
+	})
+}
+
+// ListVersionsByFunction implements awsapi.LambdaReader. $LATEST comes first.
+// There is no paging: every version is returned at once.
+func (l *Lambda) ListVersionsByFunction(_ context.Context, in *lambda.ListVersionsByFunctionInput, _ ...func(*lambda.Options)) (*lambda.ListVersionsByFunctionOutput, error) {
+	return read(l, "ListVersionsByFunction", func() (*lambda.ListVersionsByFunctionOutput, error) {
+		f, err := l.fn(aws.ToString(in.FunctionName))
+		if err != nil {
+			return nil, err
+		}
+		out := &lambda.ListVersionsByFunctionOutput{Versions: []types.FunctionConfiguration{f.latest}}
+		for _, v := range f.versions {
+			out.Versions = append(out.Versions, v.cfg)
+		}
+		return out, nil
+	})
+}
+
+// GetFunctionConcurrency implements awsapi.LambdaReader. With no reserved
+// concurrency the output carries a nil value, as the real API does.
+func (l *Lambda) GetFunctionConcurrency(_ context.Context, in *lambda.GetFunctionConcurrencyInput, _ ...func(*lambda.Options)) (*lambda.GetFunctionConcurrencyOutput, error) {
+	return read(l, "GetFunctionConcurrency", func() (*lambda.GetFunctionConcurrencyOutput, error) {
+		f, err := l.fn(aws.ToString(in.FunctionName))
+		if err != nil {
+			return nil, err
+		}
+		return &lambda.GetFunctionConcurrencyOutput{ReservedConcurrentExecutions: f.reserved}, nil
+	})
+}
+
+// GetProvisionedConcurrencyConfig implements awsapi.LambdaReader.
+func (l *Lambda) GetProvisionedConcurrencyConfig(_ context.Context, in *lambda.GetProvisionedConcurrencyConfigInput, _ ...func(*lambda.Options)) (*lambda.GetProvisionedConcurrencyConfigOutput, error) {
+	return read(l, "GetProvisionedConcurrencyConfig", func() (*lambda.GetProvisionedConcurrencyConfigOutput, error) {
+		f, err := l.fn(aws.ToString(in.FunctionName))
+		if err != nil {
+			return nil, err
+		}
+		q, err := f.provisionedTarget(in.Qualifier)
+		if err != nil {
+			return nil, err
+		}
+		n, ok := f.provisioned[q]
+		if !ok {
+			return nil, &types.ProvisionedConcurrencyConfigNotFoundException{Message: aws.String("No provisioned concurrency config for " + q)}
+		}
+		return &lambda.GetProvisionedConcurrencyConfigOutput{
+			RequestedProvisionedConcurrentExecutions: aws.Int32(n),
+			AllocatedProvisionedConcurrentExecutions: aws.Int32(n),
+			AvailableProvisionedConcurrentExecutions: aws.Int32(n),
+			Status:                                   types.ProvisionedConcurrencyStatusEnumReady,
+		}, nil
+	})
+}
+
+// GetFunctionEventInvokeConfig implements awsapi.LambdaReader.
+func (l *Lambda) GetFunctionEventInvokeConfig(_ context.Context, in *lambda.GetFunctionEventInvokeConfigInput, _ ...func(*lambda.Options)) (*lambda.GetFunctionEventInvokeConfigOutput, error) {
+	return read(l, "GetFunctionEventInvokeConfig", func() (*lambda.GetFunctionEventInvokeConfigOutput, error) {
+		f, err := l.fn(aws.ToString(in.FunctionName))
+		if err != nil {
+			return nil, err
+		}
+		q := qualifierOrLatest(in.Qualifier)
+		c, ok := f.eventInvoke[q]
+		if !ok {
+			return nil, notFound("The function " + aws.ToString(f.latest.FunctionArn) + " doesn't have an EventInvokeConfig")
+		}
+		t := f.eventInvokeT[q]
+		return &lambda.GetFunctionEventInvokeConfigOutput{
+			FunctionArn:              f.latest.FunctionArn,
+			DestinationConfig:        c.DestinationConfig,
+			MaximumEventAgeInSeconds: c.MaximumEventAgeInSeconds,
+			MaximumRetryAttempts:     c.MaximumRetryAttempts,
+			LastModified:             &t,
+		}, nil
+	})
+}
+
+// ListTags implements awsapi.LambdaReader.
+func (l *Lambda) ListTags(_ context.Context, in *lambda.ListTagsInput, _ ...func(*lambda.Options)) (*lambda.ListTagsOutput, error) {
+	return read(l, "ListTags", func() (*lambda.ListTagsOutput, error) {
+		f, err := l.fn(aws.ToString(in.Resource))
+		if err != nil {
+			return nil, err
+		}
+		return &lambda.ListTagsOutput{Tags: copyTags(f.tags)}, nil
+	})
+}
