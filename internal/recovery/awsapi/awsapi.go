@@ -61,6 +61,14 @@ type LambdaWriter interface {
 	UntagResource(ctx context.Context, in *lambda.UntagResourceInput, opts ...func(*lambda.Options)) (*lambda.UntagResourceOutput, error)
 }
 
+// LambdaInvoker is the invocation surface used by the VALIDATE_STAGE and
+// VALIDATE_SERVICE healthchecks, which invoke the new version before it gets
+// traffic. It is deliberately NOT part of Lambda, so existing fakes keep
+// satisfying Lambda; code that needs it asks for it explicitly.
+type LambdaInvoker interface {
+	Invoke(ctx context.Context, in *lambda.InvokeInput, opts ...func(*lambda.Options)) (*lambda.InvokeOutput, error)
+}
+
 // Lambda is the full Lambda surface of the recoverable mode.
 type Lambda interface {
 	LambdaReader
