@@ -157,3 +157,34 @@ func TestObserveWithoutProviderIsUnchanged(t *testing.T) {
 		t.Fatalf("got %+v, %v", snap, err)
 	}
 }
+
+func TestObserveSpanVanishedFunctionIsNotFound(t *testing.T) {
+	t.Parallel()
+	rec, ctx := telemetrytest.NewRecorder(t)
+	l, _ := liveFn(t, "fn")
+	h := &hook{Lambda: l}
+	h.getAlias = func(*lambda.GetAliasOutput, error) (*lambda.GetAliasOutput, error) {
+		deleteFn(t, l, "fn")
+		return l.GetAlias(t.Context(), &lambda.GetAliasInput{FunctionName: aws.String("fn"), Name: aws.String(aliasLive)})
+	}
+	if _, err := observe.Observe(ctx, h, aliasLive, []observe.Target{{Key: "fn", Name: "fn"}}); !errors.Is(err, observe.ErrFunctionVanished) {
+		t.Fatalf("got %v", err)
+	}
+	rec.One(t, telemetry.SpanObserve).RequireError(t, telemetry.ClassNotFound)
+	rec.One(t, telemetry.SpanObserveFunction).RequireError(t, telemetry.ClassNotFound)
+}
+
+func TestObserveSpanAliasVersionNotListedIsConflict(t *testing.T) {
+	t.Parallel()
+	rec, ctx := telemetrytest.NewRecorder(t)
+	l, _ := liveFn(t, "fn")
+	h := &hook{Lambda: l}
+	h.listVersions = func(out *lambda.ListVersionsByFunctionOutput, err error) (*lambda.ListVersionsByFunctionOutput, error) {
+		return truncateLast(out), err
+	}
+	if _, err := observe.Observe(ctx, h, aliasLive, []observe.Target{{Key: "fn", Name: "fn"}}); !errors.Is(err, observe.ErrAliasVersionNotListed) {
+		t.Fatalf("got %v", err)
+	}
+	rec.One(t, telemetry.SpanObserve).RequireError(t, telemetry.ClassConflict)
+	rec.One(t, telemetry.SpanObserveFunction).RequireError(t, telemetry.ClassConflict)
+}

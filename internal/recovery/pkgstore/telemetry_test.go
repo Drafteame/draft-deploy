@@ -133,3 +133,45 @@ func TestVerifyWithoutProviderIsUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestVerifySpanZipMissingIsNotFound(t *testing.T) {
+	t.Parallel()
+	rec, ctx := telemetrytest.NewRecorder(t)
+	p := newPkg(t)
+	p.f.del(p.m.Functions["a"].ZipKey)
+	if _, err := p.verify(ctx); !errors.Is(err, pkgstore.ErrZipMissing) {
+		t.Fatalf("got %v", err)
+	}
+	rec.One(t, telemetry.SpanPackageFetch).RequireError(t, telemetry.ClassNotFound)
+}
+
+func TestVerifySpanUnversionedBucketIsValidation(t *testing.T) {
+	t.Parallel()
+	rec, ctx := telemetrytest.NewRecorder(t)
+	p := newPkg(t)
+	p.f.vers[p.m.Functions["a"].ZipKey] = ""
+	if _, err := p.verify(ctx); !errors.Is(err, pkgstore.ErrVersionIDMissing) {
+		t.Fatalf("got %v", err)
+	}
+	rec.One(t, telemetry.SpanPackageFetch).RequireError(t, telemetry.ClassValidation)
+}
+
+func TestVerifySpanOtherAccountIsValidation(t *testing.T) {
+	t.Parallel()
+	rec, ctx := telemetrytest.NewRecorder(t)
+	p := newPkg(t)
+	if _, err := p.st.Verify(ctx, "svc", "dev", "2", "r", p.m.Hash); !errors.Is(err, pkgstore.ErrManifestIdentity) {
+		t.Fatalf("got %v", err)
+	}
+	rec.One(t, telemetry.SpanPackageFetch).RequireError(t, telemetry.ClassValidation)
+}
+
+func TestVerifySpanZipTooLargeIsValidation(t *testing.T) {
+	t.Parallel()
+	rec, ctx := telemetrytest.NewRecorder(t)
+	p := newPkg(t)
+	if _, err := p.verify(ctx, pkgstore.WithMaxZipBytes(1)); !errors.Is(err, pkgstore.ErrZipTooLarge) {
+		t.Fatalf("got %v", err)
+	}
+	rec.One(t, telemetry.SpanPackageFetch).RequireError(t, telemetry.ClassValidation)
+}

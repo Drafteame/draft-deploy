@@ -4,7 +4,9 @@ import (
 	"context"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/smithy-go"
+	"go.opentelemetry.io/otel/codes"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry/telemetrytest"
@@ -117,5 +119,28 @@ func TestPruneWithoutProviderIsUnchanged(t *testing.T) {
 	res := Prune(t.Context(), f, f, []Function{obs(Function{Name: "fn"})})
 	if len(res) != 1 || len(res[0].Deleted) != 3 {
 		t.Fatalf("got %+v", res)
+	}
+}
+
+type panicLister struct{}
+
+func (panicLister) ListVersionsByFunction(context.Context, *lambda.ListVersionsByFunctionInput, ...func(*lambda.Options)) (*lambda.ListVersionsByFunctionOutput, error) {
+	panic("boom-sentinel")
+}
+
+func TestPruneSpanMarksPanicAndRepanics(t *testing.T) {
+	t.Parallel()
+	rec, ctx := telemetrytest.NewRecorder(t)
+	func() {
+		defer func() {
+			if r := recover(); r != "boom-sentinel" {
+				t.Fatalf("recovered %v, want the original panic value", r)
+			}
+		}()
+		Prune(ctx, panicLister{}, &fakeLambda{}, []Function{obs(Function{Name: "fn"})})
+	}()
+	sp := rec.One(t, telemetry.SpanPrune)
+	if sp.StatusCode != codes.Error {
+		t.Fatalf("status %v, want Error", sp.StatusCode)
 	}
 }

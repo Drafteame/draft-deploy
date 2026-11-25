@@ -77,6 +77,11 @@ func DriftTraceInfo(rep DriftReport) telemetry.PlanInfo {
 // IAMTraceInfo reports plan.iam.removals: the permissions the deploy removes,
 // both when they were authorized (d.Removed) and when CheckIAMRule rejected
 // them (*IAMRemovalError), so a blocked plan still shows what it tried.
+//
+// Limit: *IAMRemovalOnlyError (an --allow-iam-removal deploy that also adds or
+// changes things) does not carry the removals, so plan.iam.removals is 0 for it.
+// Reporting them needs a contract change in L5 (Removed on that error), which
+// is requested, not done here.
 func IAMTraceInfo(d IAMDecision, err error) telemetry.PlanInfo {
 	n := len(d.Removed)
 	var re *IAMRemovalError
@@ -108,17 +113,4 @@ func MergeTraceInfo(parts ...telemetry.PlanInfo) telemetry.PlanInfo {
 		out.DriftFunctions = slices.Sorted(maps.Keys(drift))
 	}
 	return out
-}
-
-// The planner errors that describe a bad input or a rejected rule teach
-// telemetry their error.class (G1 puts them on recovery.plan).
-func init() {
-	telemetry.RegisterClassifier(func(err error) (string, bool) {
-		switch {
-		case errors.Is(err, ErrClassifyInput), errors.Is(err, ErrIAMRemoval),
-			errors.Is(err, ErrIAMReasonRequired), errors.Is(err, ErrIAMRemovalOnly):
-			return telemetry.ClassValidation, true
-		}
-		return "", false
-	})
 }

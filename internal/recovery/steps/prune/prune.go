@@ -218,7 +218,7 @@ func (r Result) Summary() string {
 func Prune(ctx context.Context, l Lister, d Deleter, fns []Function) []Result {
 	var spanErr error
 	ctx, end := telemetry.Start(ctx, telemetry.SpanPrune)
-	defer func() { end(spanErr) }()
+	defer telemetry.EndWith(end, &spanErr)()
 	results := make([]Result, 0, len(fns))
 	for _, fn := range fns {
 		results = append(results, pruneOne(ctx, l, d, fn))
@@ -258,16 +258,6 @@ func firstFailure(results []Result) error {
 		}
 	}
 	return nil
-}
-
-// The typed errors of this package teach telemetry their error.class.
-func init() {
-	telemetry.RegisterClassifier(func(err error) (string, bool) {
-		if errors.Is(err, ErrInputsNotObserved) || errors.Is(err, ErrInvalidInput) {
-			return telemetry.ClassValidation, true
-		}
-		return "", false
-	})
 }
 
 func pruneOne(ctx context.Context, l Lister, d Deleter, fn Function) Result {

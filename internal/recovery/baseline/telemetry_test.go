@@ -170,3 +170,13 @@ func TestBaselineSpansNestUnderTheRun(t *testing.T) {
 		t.Fatalf("tree:\n%s\nwant:\n%s", got, want)
 	}
 }
+
+func TestGetSpanUnknownFormatIsValidation(t *testing.T) {
+	t.Parallel()
+	rec, ctx := telemetrytest.NewRecorder(t)
+	fake := newFakeS3()
+	putRaw(t, fake, Key("svc", "dev", 1), []byte(`{"version":99}`))
+	_, err := NewS3(fake, testBucket).Get(ctx, "svc", "dev", 1, "")
+	isErr(t, err, ErrIncompatible)
+	rec.One(t, telemetry.SpanBaselineGet).RequireError(t, telemetry.ClassValidation)
+}
