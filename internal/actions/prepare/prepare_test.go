@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/Drafteame/draft-deploy/internal/actions/prepare"
 	"github.com/Drafteame/draft-deploy/internal/config"
+	"github.com/Drafteame/draft-deploy/internal/recovery/pkgstore"
 	"github.com/Drafteame/draft-deploy/internal/recovery/pkgstore/s3fake"
 )
 
@@ -229,5 +231,53 @@ func TestPrepareManifestMissingWhenUploadStopsHalfway(t *testing.T) {
 		if strings.HasSuffix(k, "manifest.json") {
 			t.Fatalf("manifest must not exist: %s", k)
 		}
+	}
+}
+
+func TestPrepareRejectsBadFunctionKeyBeforeBuilding(t *testing.T) {
+	t.Parallel()
+	svc := testService()
+	svc.Functions["bad/key"] = config.FunctionConfig{}
+	s3c := s3fake.New()
+	build, calls := builder(map[string]string{"bootstrap": "x"})
+	d := deps(s3c, build)
+	d.Service = svc
+	if _, err := prepare.Run(t.Context(), prepare.Options{Bucket: "b"}, d); !errors.Is(err, pkgstore.ErrBadFunctionKey) {
+		t.Fatalf("err = %v", err)
+	}
+	if calls.Load() != 0 || s3c.Len() != 0 {
+		t.Fatalf("builds=%d objects=%d", calls.Load(), s3c.Len())
+	}
+}
+
+func TestPrepareManifestHasArchitectureAndSortedVPC(t *testing.T) {
+	t.Parallel()
+	svc := testService()
+	svc.Architecture = "x86_64"
+	svc.VPC = &config.VPCConfig{SubnetIDs: []string{"s2", "s1"}, SecurityGroupIDs: []string{"g2", "g1"}}
+	build, _ := builder(map[string]string{"bootstrap": "x"})
+	d := deps(s3fake.New(), build)
+	d.Service = svc
+	res, err := prepare.Run(t.Context(), prepare.Options{Bucket: "b"}, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := res.Manifest.Functions["api"].Config
+	if got := fmt.Sprint(cfg["architectures"].Value); got != "[x86_64]" {
+		t.Fatalf("architectures = %s", got)
+	}
+	if fmt.Sprint(cfg["vpcSubnetIds"].Value) != "[s1 s2]" || fmt.Sprint(cfg["vpcSecurityGroupIds"].Value) != "[g1 g2]" {
+		t.Fatalf("vpc = %v %v", cfg["vpcSubnetIds"].Value, cfg["vpcSecurityGroupIds"].Value)
+	}
+	// Service without VPC: no vpc fields; unknown arch defaults to arm64 like deploy.
+	d.Service = testService()
+	d.Service.Architecture = ""
+	res, err = prepare.Run(t.Context(), prepare.Options{Bucket: "b"}, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg = res.Manifest.Functions["api"].Config
+	if _, ok := cfg["vpcSubnetIds"]; ok || fmt.Sprint(cfg["architectures"].Value) != "[arm64]" {
+		t.Fatalf("cfg = %v", cfg)
 	}
 }

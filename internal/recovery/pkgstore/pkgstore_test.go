@@ -235,3 +235,79 @@ func TestUploadManifestMissingIfLastPutFails(t *testing.T) {
 		t.Fatalf("objects=%d", f.Len())
 	}
 }
+
+func TestComputeHashGoldenWithoutNewFields(t *testing.T) {
+	t.Parallel()
+	// Pinned value: a manifest without architectures/vpc fields must keep
+	// hashing exactly as before they existed.
+	h, err := pkgstore.ComputeHash(manifest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "990ccb55b8d2879ee28ec17caa86b7869cf3a61f0e2f56babf7626922e375912"
+	if h != want {
+		t.Fatalf("hash = %s", h)
+	}
+}
+
+func TestComputeHashChangesWithArchitectureAndVPC(t *testing.T) {
+	t.Parallel()
+	base, _ := pkgstore.ComputeHash(manifest())
+	with := func(field string, v any) string {
+		m := manifest()
+		fn := m.Functions["a"]
+		fn.Config = map[string]model.ManifestField{field: {Action: model.FieldSet, Value: v}}
+		m.Functions["a"] = fn
+		h, _ := pkgstore.ComputeHash(m)
+		return h
+	}
+	arm, x86 := with("architectures", []string{"arm64"}), with("architectures", []string{"x86_64"})
+	vpc1, vpc2 := with("vpcSubnetIds", []string{"s1"}), with("vpcSubnetIds", []string{"s2"})
+	seen := map[string]bool{base: true}
+	for _, h := range []string{arm, x86, vpc1, vpc2} {
+		if seen[h] {
+			t.Fatal("hash must change with architecture or VPC")
+		}
+		seen[h] = true
+	}
+}
+
+func TestCheckFunctionKey(t *testing.T) {
+	t.Parallel()
+	for _, k := range []string{"api", "my-fn_1.v2", "A9"} {
+		if err := pkgstore.CheckFunctionKey(k); err != nil {
+			t.Errorf("%q rejected: %v", k, err)
+		}
+	}
+	for _, k := range []string{"", "a/b", "../x", ".hidden", "a b", "a\nb", "-x", "ñ"} {
+		if err := pkgstore.CheckFunctionKey(k); !errors.Is(err, pkgstore.ErrBadFunctionKey) {
+			t.Errorf("%q accepted: %v", k, err)
+		}
+	}
+}
+
+func TestUploadRejectsBadKeysBeforeAnyPut(t *testing.T) {
+	t.Parallel()
+	f := s3fake.New()
+	m, zips := uploadable()
+	m.Functions["a/b"] = model.ManifestFunction{Name: "x", ZipKey: pkgstore.Prefix("s", "dev", "h") + "/a/b.zip"}
+	zips["a/b"] = []byte("x")
+	if _, err := pkgstore.New(f, "b").Upload(t.Context(), m, zips); !errors.Is(err, pkgstore.ErrBadFunctionKey) {
+		t.Fatalf("err = %v", err)
+	}
+	if f.Puts() != 0 {
+		t.Fatalf("puts = %d", f.Puts())
+	}
+}
+
+func TestUploadRejectsZipKeyOutsidePrefix(t *testing.T) {
+	t.Parallel()
+	f := s3fake.New()
+	m, zips := uploadable()
+	fn := m.Functions["a"]
+	fn.ZipKey = "elsewhere/a.zip"
+	m.Functions["a"] = fn
+	if _, err := pkgstore.New(f, "b").Upload(t.Context(), m, zips); err == nil || f.Puts() != 0 {
+		t.Fatalf("err=%v puts=%d", err, f.Puts())
+	}
+}

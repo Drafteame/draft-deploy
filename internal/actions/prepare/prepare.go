@@ -156,6 +156,12 @@ func Run(ctx context.Context, opts Options, d Deps) (*Result, error) {
 		return nil, errors.New("service has no functions")
 	}
 
+	for _, key := range keys {
+		if err := pkgstore.CheckFunctionKey(key); err != nil {
+			return nil, err
+		}
+	}
+
 	zips := make(map[string][]byte, len(keys))
 	m := model.Manifest{
 		Version:   model.ManifestVersion,
@@ -247,6 +253,7 @@ func manifestConfig(r config.ResolvedFunction) map[string]model.ManifestField {
 	cfg := map[string]model.ManifestField{
 		"alias":            set(r.Alias),
 		"architecture":     set(r.Architecture),
+		"architectures":    set([]string{normalizedArch(r.Architecture)}),
 		"runtime":          set(r.Runtime),
 		"role":             set(r.Role),
 		"timeout":          set(r.Timeout),
@@ -258,7 +265,12 @@ func manifestConfig(r config.ResolvedFunction) map[string]model.ManifestField {
 		cfg["layers"] = set(r.Layers)
 	}
 	if r.VPC != nil {
-		cfg["vpc"] = set(r.VPC)
+		if len(r.VPC.SubnetIDs) > 0 {
+			cfg["vpcSubnetIds"] = set(sortedCopy(r.VPC.SubnetIDs))
+		}
+		if len(r.VPC.SecurityGroupIDs) > 0 {
+			cfg["vpcSecurityGroupIds"] = set(sortedCopy(r.VPC.SecurityGroupIDs))
+		}
 	}
 	if r.Concurrency != nil {
 		cfg["concurrency"] = set(*r.Concurrency)
@@ -273,4 +285,19 @@ func manifestConfig(r config.ResolvedFunction) map[string]model.ManifestField {
 		cfg["events"] = set(r.Events)
 	}
 	return cfg
+}
+
+// normalizedArch maps the service architecture like deploy does: x86_64 stays,
+// anything else (including empty) is arm64.
+func normalizedArch(a string) string {
+	if a == "x86_64" {
+		return "x86_64"
+	}
+	return "arm64"
+}
+
+func sortedCopy(in []string) []string {
+	out := slices.Clone(in)
+	slices.Sort(out)
+	return out
 }

@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"maps"
 	"path"
+	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -91,6 +93,14 @@ func (s *Store) URI(key string) string { return "s3://" + s.bucket + "/" + key }
 // existed the stored manifest keeps the ReleaseID of the first writer, not the
 // one passed here.
 func (s *Store) Upload(ctx context.Context, m model.Manifest, zips map[string][]byte) (string, error) {
+	for fn, mf := range m.Functions {
+		if err := CheckFunctionKey(fn); err != nil {
+			return "", err
+		}
+		if err := checkZipKey(Prefix(m.Service, m.Stage, m.Hash), mf.ZipKey); err != nil {
+			return "", err
+		}
+	}
 	for _, fn := range slices.Sorted(maps.Keys(m.Functions)) {
 		data, ok := zips[fn]
 		if !ok {
@@ -145,4 +155,30 @@ func errorCode(err error) string {
 		return ae.ErrorCode()
 	}
 	return ""
+}
+
+// ErrBadFunctionKey is returned for a function key that cannot be part of a
+// single-level ZIP object name.
+var ErrBadFunctionKey = errors.New("invalid function key")
+
+var functionKeyRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+// CheckFunctionKey rejects function keys that would not give a valid
+// <prefix>/<key>.zip object (no "/", no empty name, no odd characters). Verify
+// of a package requires the same single-level shape.
+func CheckFunctionKey(key string) error {
+	if !functionKeyRE.MatchString(key) {
+		return fmt.Errorf("%w: %q (use letters, digits, '.', '_' or '-', starting with a letter or digit)", ErrBadFunctionKey, key)
+	}
+	return nil
+}
+
+// checkZipKey requires key to be exactly <prefix>/<name>.zip, one level deep.
+func checkZipKey(prefix, key string) error {
+	rest, ok := strings.CutPrefix(key, prefix+"/")
+	if !ok || rest == "" || path.Clean(key) != key || strings.Contains(rest, "/") ||
+		!strings.HasSuffix(rest, ".zip") || rest == ".zip" {
+		return fmt.Errorf("%w: zip key %q must be %s/<name>.zip", ErrBadFunctionKey, key, prefix)
+	}
+	return nil
 }
