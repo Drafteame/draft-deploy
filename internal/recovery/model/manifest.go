@@ -13,6 +13,13 @@ type Manifest struct {
 	Functions map[string]ManifestFunction `json:"functions"`
 	// Hash identifies the package: same code and config give the same hash.
 	Hash string `json:"hash"`
+	// BaseGeneration is STATE.generation read by prepare (read-only GetItem)
+	// when --state-table is set. A new OP takes it as its baseGeneration, so a
+	// package prepared before another deploy is rejected (StalePackageError)
+	// unless reauthorized. nil = prepare had no table or an older executor:
+	// the OP takes the generation current at its start. It is NOT part of
+	// Hash: the same code and config keep the same hash.
+	BaseGeneration *int64 `json:"baseGeneration,omitempty"`
 }
 
 // ManifestFunction is the desired state of one function.
