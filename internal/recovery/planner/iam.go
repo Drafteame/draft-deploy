@@ -112,10 +112,15 @@ func (e *IAMRemovalError) Is(target error) bool { return target == ErrIAMRemoval
 
 // IAMRemovalOnlyError reports what an --allow-iam-removal deploy tried besides removing.
 type IAMRemovalOnlyError struct {
+	Removed         []IAMPair // permissions the deploy was trying to remove (sorted)
 	Added           []IAMPair
 	HasCodeChange   bool
 	HasConfigChange bool
 }
+
+// RemovalCount is the number of permissions the rejected deploy tried to
+// remove, for the plan's iam.removals count.
+func (e *IAMRemovalOnlyError) RemovalCount() int { return len(e.Removed) }
 
 func (e *IAMRemovalOnlyError) Error() string {
 	var parts []string
@@ -173,7 +178,7 @@ func CheckIAMRule(in IAMRuleInput) (IAMDecision, error) {
 		return IAMDecision{}, ErrIAMReasonRequired
 	}
 	if in.HasCodeChange || in.HasConfigChange || len(d.Added) > 0 {
-		return IAMDecision{}, &IAMRemovalOnlyError{Added: d.Added, HasCodeChange: in.HasCodeChange, HasConfigChange: in.HasConfigChange}
+		return IAMDecision{}, &IAMRemovalOnlyError{Removed: d.Removed, Added: d.Added, HasCodeChange: in.HasCodeChange, HasConfigChange: in.HasConfigChange}
 	}
 	d.RemovalAuthorized = len(d.Removed) > 0
 	return d, nil

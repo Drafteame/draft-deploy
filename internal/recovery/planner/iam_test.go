@@ -349,3 +349,17 @@ func TestIAMPairString(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestIAMRemovalOnlyErrorCarriesRemovals(t *testing.T) {
+	t.Parallel()
+	cur := iamDoc(iamAllow("s3:GetObject", "a"), iamAllow("s3:PutObject", "a"))
+	want := iamDoc(iamAllow("s3:GetObject", "a"))
+	_, err := iamCheck(t, cur, want, func(in *IAMRuleInput) { in.AllowRemoval, in.Reason, in.HasCodeChange = true, "x", true })
+	var oerr *IAMRemovalOnlyError
+	if !errors.As(err, &oerr) {
+		t.Fatalf("got %v", err)
+	}
+	if oerr.RemovalCount() != 1 || len(oerr.Removed) != 1 || oerr.Removed[0].Action != "s3:putobject" {
+		t.Fatalf("removed = %+v", oerr.Removed)
+	}
+}
