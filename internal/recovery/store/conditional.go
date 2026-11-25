@@ -1,0 +1,409 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"reflect"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+
+	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+)
+
+// MaxTransactItems is the DynamoDB limit of operations in one TransactWriteItems.
+const MaxTransactItems = 100
+
+type writeKind int
+
+const (
+	writeCreate writeKind = iota + 1
+	writeUpdate
+	writeCheck
+)
+
+// Write is one conditional operation on one row. Build it with Create,
+// UpdateRow, UpdateState or Check, then run it alone with Store.Do or with other
+// writes, all or nothing, with Store.Transact. A Write is a plain value: it can
+// be built once and run again (a retry after a transient error).
+//
+// Every Write carries its condition: there is no unconditional write in this
+// package (race rule 1). A Write that cannot be built (unknown attribute, bad
+// key) carries its ErrInvalidInput and fails when run, so constructors can be
+// passed straight to Do and Transact.
+type Write struct {
+	kind  writeKind
+	key   model.Key
+	item  item // create
+	expr  string
+	cond  string
+	names map[string]string
+	vals  map[string]types.AttributeValue
+	// own reports whether the row DynamoDB returned after a failed condition is
+	// the result of this same write (race rule 4). nil means a failure is never
+	// ours.
+	own func(cur item) bool
+	// replaySafe is true for a mutating write that, when replayed after it was
+	// applied, still passes its condition (a STATE update that keeps the lease
+	// identity). In a replayed transaction such a write reports "None".
+	replaySafe bool
+	err        error
+}
+
+func invalidWrite(err error) Write { return Write{err: err} }
+
+// Create writes a new row only if no row with that key exists
+// (attribute_not_exists(PK)). The row's SK must match its type (STATE,
+// REQUEST#<hash>, OP#<id>, OP#<id>#FUNCTION#<fn>, OP#<id>#STEP#<n>).
+//
+// Own write: a Create that fails because the row exists succeeds idempotently
+// when the existing row is exactly the row this call tried to write (a lost
+// response of a Create that was applied). Anything else is ErrConditionFailed
+// with the current row, which is how the loser of a race (two REQUEST#<hash>
+// creations, two OP creations) learns who won.
+func Create[R Row](row R) Write {
+	key, _, err := keyOfRow(row)
+	if err != nil {
+		return invalidWrite(err)
+	}
+	it, err := marshalRow(row)
+	if err != nil {
+		return invalidWrite(err)
+	}
+	b := newBuilder()
+	cond := fmt.Sprintf("attribute_not_exists(%s)", b.name(attrPK))
+	return Write{
+		kind: writeCreate, key: key, item: it,
+		cond: cond, names: b.exprNames(), vals: b.exprValues(),
+		own: func(cur item) bool { return cur != nil && reflect.DeepEqual(cur, it) },
+	}
+}
+
+// UpdateRow updates an OP, FUNCTION or STEP row under optimistic control: it
+// applies only if the row exists and its revision is expected (a missing
+// revision counts as 0 on FUNCTION and STEP rows), and it increments revision by
+// one in the same write. extra conditions are ANDed (for example "status is
+// still INTENT").
+//
+// Own write: on a failed condition, the write is ours when the returned row has
+// revision == expected+1 AND every attribute this write sets has the value it
+// set (and every attribute it removes is absent). Checking the values as well as
+// the revision is what separates a lost response from losing a race: the loser
+// of two writes that read the same revision also sees expected+1, but with the
+// winner's values. Attributes changed with Incr cannot be compared, so the
+// revision alone vouches for them.
+//
+// Otherwise the error is ErrConditionFailed with the current row (nil Current,
+// also ErrNotFound, if the row does not exist; nothing is created).
+func UpdateRow(key model.Key, expected int64, changes []Change, extra ...Cond) Write {
+	kind, err := checkKey(key)
+	if err != nil {
+		return invalidWrite(err)
+	}
+	if kind != kindOp && kind != kindFunction && kind != kindStep {
+		return invalidWrite(fmt.Errorf("%w: UpdateRow is for OP, FUNCTION and STEP rows, not %s (use UpdateState for STATE; REQUEST rows are immutable)", ErrInvalidInput, kind))
+	}
+	if len(changes) == 0 {
+		return invalidWrite(fmt.Errorf("%w: an update needs at least one change", ErrInvalidInput))
+	}
+	if expected < 0 {
+		return invalidWrite(fmt.Errorf("%w: negative revision %d", ErrInvalidInput, expected))
+	}
+	b := newBuilder()
+	exists := fmt.Sprintf("attribute_exists(%s)", b.name(attrPK))
+	rev, err := Eq(attrRevision, expected).render(b, kind)
+	if err != nil {
+		return invalidWrite(err)
+	}
+	cond, err := renderAll(b, kind, []string{exists, "(" + rev + ")"}, extra)
+	if err != nil {
+		return invalidWrite(err)
+	}
+	c, err := compileChanges(b, kind, changes, true)
+	if err != nil {
+		return invalidWrite(err)
+	}
+	next := expected + 1
+	return Write{
+		kind: writeUpdate, key: key, expr: c.expr,
+		cond: cond, names: b.exprNames(), vals: b.exprValues(),
+		own: func(cur item) bool {
+			if cur == nil || intAttr(cur, attrRevision) != next {
+				return false
+			}
+			for a, av := range c.set {
+				if !reflect.DeepEqual(cur[a], av) {
+					return false
+				}
+			}
+			for a := range c.remove {
+				if _, ok := cur[a]; ok {
+					return false
+				}
+			}
+			return true
+		},
+	}
+}
+
+// Fence is the lease identity a STATE write must still match: the owner and the
+// epoch the caller believes are current. An empty Owner means "no owner" (the
+// attribute is absent), which is how a free STATE looks before an acquire.
+type Fence struct {
+	Owner string
+	Epoch int64
+}
+
+// UpdateState updates the STATE row of the service under fencing (race rule 1
+// and the leaseEpoch protection): it applies only if the row exists and its
+// leaseOwner and leaseEpoch are exactly fence (plus any extra conditions, for
+// example availability or generation). A replaced process writes with an old
+// fence and is rejected, whatever the expiry time says.
+//
+// To acquire or take over, pass the current identity as fence and Set the new
+// leaseOwner and leaseEpoch (or Incr leaseEpoch); to renew, fence with your own
+// identity and Set leaseExpiresAt; to release, Remove leaseOwner.
+//
+// Own write: when the changes alter the lease identity, a failed condition is our
+// own write if the returned row has the leaseOwner and leaseEpoch this write
+// set (a lost response of an acquire that was applied). When the changes keep
+// the identity (a renewal), there is nothing to tell the write apart and a
+// failure is always ErrConditionFailed with the current row; a replay of such a
+// write passes its condition again, so it is idempotent anyway.
+func UpdateState(pk string, fence Fence, changes []Change, extra ...Cond) Write {
+	key := model.Key{PK: pk, SK: model.SKState}
+	if _, err := checkKey(key); err != nil {
+		return invalidWrite(err)
+	}
+	if fence.Epoch < 0 {
+		return invalidWrite(fmt.Errorf("%w: negative fence epoch %d", ErrInvalidInput, fence.Epoch))
+	}
+	b := newBuilder()
+	exists := fmt.Sprintf("attribute_exists(%s)", b.name(attrPK))
+	conds := append([]Cond{Eq(attrLeaseOwner, fence.Owner), Eq(attrLeaseEpoch, fence.Epoch)}, extra...)
+	cond, err := renderAll(b, kindState, []string{exists}, conds)
+	if err != nil {
+		return invalidWrite(err)
+	}
+	c, err := compileChanges(b, kindState, changes, false)
+	if err != nil {
+		return invalidWrite(err)
+	}
+	next := intendedIdentity(fence, c)
+	w := Write{kind: writeUpdate, key: key, expr: c.expr, cond: cond, names: b.exprNames(), vals: b.exprValues()}
+	if next == fence {
+		w.replaySafe = true
+		return w
+	}
+	w.own = func(cur item) bool {
+		return cur != nil && strAttr(cur, attrLeaseOwner) == next.Owner && intAttr(cur, attrLeaseEpoch) == next.Epoch
+	}
+	return w
+}
+
+// intendedIdentity is the lease identity the row has after the changes apply.
+func intendedIdentity(f Fence, c compiled) Fence {
+	next := f
+	if c.remove[attrLeaseOwner] {
+		next.Owner = ""
+	} else if av, ok := c.set[attrLeaseOwner]; ok {
+		next.Owner = strAttr(item{attrLeaseOwner: av}, attrLeaseOwner)
+	}
+	if av, ok := c.set[attrLeaseEpoch]; ok {
+		next.Epoch = intAttr(item{attrLeaseEpoch: av}, attrLeaseEpoch)
+	} else if n, ok := c.incr[attrLeaseEpoch]; ok {
+		next.Epoch = f.Epoch + n
+	}
+	return next
+}
+
+// Check asserts a condition on a row without changing it. It is only valid
+// inside Transact (DynamoDB ConditionCheck): use it to make a transaction depend
+// on a row it does not write (for example STATE.generation while writing an OP).
+// Unlike the writes it does not require the row to exist: use Exists to ask for it.
+func Check(key model.Key, cond Cond) Write {
+	kind, err := checkKey(key)
+	if err != nil {
+		return invalidWrite(err)
+	}
+	if cond.render == nil {
+		return invalidWrite(fmt.Errorf("%w: zero Cond", ErrInvalidInput))
+	}
+	b := newBuilder()
+	s, err := cond.render(b, kind)
+	if err != nil {
+		return invalidWrite(err)
+	}
+	return Write{kind: writeCheck, key: key, cond: s, names: b.exprNames(), vals: b.exprValues()}
+}
+
+// Do runs one write. It returns nil when the write was applied or was already
+// applied by this same write (own write, see the constructors), *ConditionFailedError
+// (errors.Is ErrConditionFailed) when the condition fails and the row is not ours,
+// ErrInvalidInput for a write that could not be built, and the DynamoDB error,
+// wrapped, for anything transient. Do never retries.
+func (s *Store) Do(ctx context.Context, w Write) error {
+	if w.err != nil {
+		return w.err
+	}
+	var err error
+	switch w.kind {
+	case writeCreate:
+		_, err = s.db.PutItem(ctx, &dynamodb.PutItemInput{
+			TableName:                           aws.String(s.table),
+			Item:                                w.item,
+			ConditionExpression:                 aws.String(w.cond),
+			ExpressionAttributeNames:            w.names,
+			ExpressionAttributeValues:           w.vals,
+			ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
+		})
+	case writeUpdate:
+		_, err = s.db.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+			TableName:                           aws.String(s.table),
+			Key:                                 keyItem(w.key),
+			UpdateExpression:                    aws.String(w.expr),
+			ConditionExpression:                 aws.String(w.cond),
+			ExpressionAttributeNames:            w.names,
+			ExpressionAttributeValues:           w.vals,
+			ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
+		})
+	case writeCheck:
+		return fmt.Errorf("%w: Check only works inside Transact", ErrInvalidInput)
+	default:
+		return fmt.Errorf("%w: zero Write", ErrInvalidInput)
+	}
+	if err == nil {
+		return nil
+	}
+	var ccf *types.ConditionalCheckFailedException
+	if errors.As(err, &ccf) {
+		if w.own != nil && w.own(ccf.Item) {
+			return nil
+		}
+		return &ConditionFailedError{Key: w.key, Current: ccf.Item}
+	}
+	return fmt.Errorf("store: write %s %s: %w", w.key.PK, w.key.SK, err)
+}
+
+// Transact runs the writes as one TransactWriteItems: all of them apply or none
+// does (race rule 2: a change to STATE together with another row is one
+// transaction). It refuses, with ErrInvalidInput and before calling DynamoDB, an
+// empty list, more than MaxTransactItems writes, two writes on the same item and
+// any write that could not be built.
+//
+// Result:
+//   - nil: the transaction was applied, or it is a replay of one that was already
+//     applied (own write, see below).
+//   - *TransactionCanceledError (errors.Is ErrTransactionCanceled): a condition
+//     failed; nothing was written. Reasons has the code and, for failed
+//     conditions, the current row of every operation.
+//   - any other error: transient or a DynamoDB rejection, wrapped; nothing is
+//     known to have been written (a lost response is the ambiguous case, and the
+//     caller's retry resolves it through the own-write check).
+//
+// Own write of a transaction: it is a replay of ours when every mutating
+// operation failed its condition with a row that is the result of that same
+// operation (the per-write criterion), or passed because it keeps the lease
+// identity (UpdateState without an identity change), at least one being
+// positively ours, and every Check passed. A transaction is all-or-nothing, so
+// that picture can only be the aftermath of our own applied transaction.
+func (s *Store) Transact(ctx context.Context, ws ...Write) error {
+	if len(ws) == 0 {
+		return fmt.Errorf("%w: a transaction needs at least one write", ErrInvalidInput)
+	}
+	if len(ws) > MaxTransactItems {
+		return fmt.Errorf("%w: a transaction takes at most %d writes, got %d", ErrInvalidInput, MaxTransactItems, len(ws))
+	}
+	items := make([]types.TransactWriteItem, len(ws))
+	seen := map[model.Key]int{}
+	for i, w := range ws {
+		if w.err != nil {
+			return fmt.Errorf("write %d: %w", i, w.err)
+		}
+		if prev, dup := seen[w.key]; dup {
+			return fmt.Errorf("%w: writes %d and %d both target %s %s", ErrInvalidInput, prev, i, w.key.PK, w.key.SK)
+		}
+		seen[w.key] = i
+		ti, err := s.transactItem(w)
+		if err != nil {
+			return fmt.Errorf("write %d: %w", i, err)
+		}
+		items[i] = ti
+	}
+	_, err := s.db.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: items})
+	if err == nil {
+		return nil
+	}
+	var tce *types.TransactionCanceledException
+	if !errors.As(err, &tce) || len(tce.CancellationReasons) != len(ws) {
+		return fmt.Errorf("store: transact %d writes: %w", len(ws), err)
+	}
+	reasons := make([]OpReason, len(ws))
+	anyCondition := false
+	for i, r := range tce.CancellationReasons {
+		reasons[i] = OpReason{Index: i, Key: ws[i].key, Code: aws.ToString(r.Code), Message: aws.ToString(r.Message), Item: r.Item}
+		anyCondition = anyCondition || reasons[i].ConditionFailed()
+	}
+	if !anyCondition {
+		// Throttling, a transaction conflict or a validation error: not a verdict
+		// on the data, so not typed as state.
+		return fmt.Errorf("store: transact %d writes: %w", len(ws), err)
+	}
+	if replayOfOurs(ws, reasons) {
+		return nil
+	}
+	return &TransactionCanceledError{Reasons: reasons, Cause: err}
+}
+
+// replayOfOurs applies the own-write criterion to a canceled transaction.
+func replayOfOurs(ws []Write, reasons []OpReason) bool {
+	positive := false
+	for i, w := range ws {
+		r := reasons[i]
+		switch {
+		case w.kind == writeCheck:
+			if r.ConditionFailed() {
+				return false
+			}
+		case r.ConditionFailed():
+			if w.own == nil || !w.own(r.Item) {
+				return false
+			}
+			positive = true
+		case r.Code == "None" && w.replaySafe:
+			// Still passes after being applied: nothing to tell.
+		default:
+			return false
+		}
+	}
+	return positive
+}
+
+// transactItem renders one write as a TransactWriteItem.
+func (s *Store) transactItem(w Write) (types.TransactWriteItem, error) {
+	table := aws.String(s.table)
+	allOld := types.ReturnValuesOnConditionCheckFailureAllOld
+	switch w.kind {
+	case writeCreate:
+		return types.TransactWriteItem{Put: &types.Put{
+			TableName: table, Item: w.item,
+			ConditionExpression: aws.String(w.cond), ExpressionAttributeNames: w.names, ExpressionAttributeValues: w.vals,
+			ReturnValuesOnConditionCheckFailure: allOld,
+		}}, nil
+	case writeUpdate:
+		return types.TransactWriteItem{Update: &types.Update{
+			TableName: table, Key: keyItem(w.key), UpdateExpression: aws.String(w.expr),
+			ConditionExpression: aws.String(w.cond), ExpressionAttributeNames: w.names, ExpressionAttributeValues: w.vals,
+			ReturnValuesOnConditionCheckFailure: allOld,
+		}}, nil
+	case writeCheck:
+		return types.TransactWriteItem{ConditionCheck: &types.ConditionCheck{
+			TableName: table, Key: keyItem(w.key),
+			ConditionExpression: aws.String(w.cond), ExpressionAttributeNames: w.names, ExpressionAttributeValues: w.vals,
+			ReturnValuesOnConditionCheckFailure: allOld,
+		}}, nil
+	}
+	return types.TransactWriteItem{}, fmt.Errorf("%w: zero Write", ErrInvalidInput)
+}
