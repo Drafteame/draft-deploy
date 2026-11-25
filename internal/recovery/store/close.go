@@ -1,0 +1,199 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
+	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+)
+
+// ErrCloseTooLarge: the close needs more operations than one DynamoDB
+// transaction takes (MaxTransactItems). The concrete error is *CloseTooLargeError.
+//
+// The way out, deliberately not implemented here (G1 does it if a service ever
+// needs it): close in two phases. Phase 1 writes the FUNCTION rows in
+// transactions of their own while the lease is still held (they are conditional
+// on revision, so a replay is recognised) and phase 2 is the close below with
+// no FUNCTION rows. Phase 2 stays the single atomic step that makes the deploy
+// "the last good state"; phase 1 never changes STATE. FUNCTION rows are optional
+// at close (the SPEC's close writes only STATE and OP), so most services never
+// need this.
+var ErrCloseTooLarge = errors.New("store: close does not fit in one transaction")
+
+// CloseTooLargeError carries the number of operations the close needs.
+type CloseTooLargeError struct {
+	Operations int // STATE + OP + one per FUNCTION row
+	Max        int // MaxTransactItems
+}
+
+// Error implements error.
+func (e *CloseTooLargeError) Error() string {
+	return fmt.Sprintf("store: close needs %d operations in one transaction, the limit is %d (close the FUNCTION rows in a first phase)", e.Operations, e.Max)
+}
+
+// Is makes errors.Is match ErrCloseTooLarge.
+func (e *CloseTooLargeError) Is(target error) bool { return target == ErrCloseTooLarge }
+
+// CloseFunction is a FUNCTION row of the op that the close writes in the same
+// transaction (final classification), under its expected revision.
+type CloseFunction struct {
+	Name           string
+	Revision       int64
+	Classification model.Classification
+}
+
+// CloseInput describes the close of one operation. The baseline must already be
+// in S3 (the caller puts it with baseline.Put under generation BaseGeneration+1
+// BEFORE closing); the close only references it.
+type CloseInput struct {
+	PK   string
+	OpID string
+	// OpRevision is the revision of the OP row the caller read.
+	OpRevision int64
+	// Fence is the lease the caller holds (owner and epoch).
+	Fence Fence
+	// BaseGeneration is STATE.generation the caller saw (OP.baseGeneration). The
+	// close applies only if it is still the current one: nobody closed in
+	// between (CH-04.2). The new generation is BaseGeneration+1.
+	BaseGeneration int64
+	// Baseline is the already stored baseline of the new generation.
+	Baseline baseline.Ref
+	// Direction is the OP's direction: FORWARD closes RUNNING as SUCCEEDED,
+	// ROLLBACK closes ROLLING_BACK as ROLLED_BACK. A rollback closes with the
+	// same mechanism and also bumps generation and writes the new baseline (the
+	// state after the rollback is a new last good state: SPEC, Revertir).
+	Direction model.Direction
+	// FromStatus and FinalStatus override the defaults of Direction, for the
+	// other closers (adopt: BLOCKED to ADOPTED). FinalStatus must be final.
+	FromStatus  model.OpStatus
+	FinalStatus model.OpStatus
+	// Functions are optional FUNCTION rows to write in the same transaction.
+	Functions []CloseFunction
+	// OpChanges are extra Sets for the OP row (adopt: adoptActor, adoptReason).
+	OpChanges []Change
+}
+
+// CloseWrites returns the writes of the close, for a caller that runs them inside
+// its own Transact (S6, R4, R5). Order: STATE, OP, FUNCTION rows. It returns
+// ErrInvalidInput for bad input and *CloseTooLargeError (ErrCloseTooLarge) when
+// they do not fit in one transaction.
+//
+//  1. STATE, fenced by (Owner, Epoch): generation = base+1 with Set and the
+//     computed value; baselineRef and baselineSha256 from the Ref; availability
+//     AVAILABLE; leaseOwner, activeOperationId, leaseExpiresAt and leaseRunId
+//     removed (leaseEpoch is kept). Conditions: generation = BaseGeneration and
+//     activeOperationId = OpID. The close releases the lease, so it changes the
+//     lease identity: S1's own-write criterion is then "owner and epoch are
+//     what this write left" (owner empty, same epoch); the Set values make the
+//     retry recognisable and the OP's criterion (below) completes it. Incr is
+//     not used for generation: it cannot be verified on replay.
+//  2. OP, revision OpRevision: status final, phase DONE, closedGeneration =
+//     base+1 (Set), only if direction, status and baseGeneration are still what
+//     the caller saw. The OP is written only if the lease is still ours because
+//     the fence is a condition of write 1 in the same transaction (a Check on
+//     STATE would be a second write to the same item, which Transact refuses).
+//  3. Each FUNCTION: classification Set, under its expected revision.
+func CloseWrites(in CloseInput) ([]Write, error) {
+	if err := in.validate(); err != nil {
+		return nil, err
+	}
+	if n := 2 + len(in.Functions); n > MaxTransactItems {
+		return nil, &CloseTooLargeError{Operations: n, Max: MaxTransactItems}
+	}
+	from, final := in.statuses()
+	next := in.BaseGeneration + 1
+	opKey := model.Key{PK: in.PK, SK: model.OpSK(in.OpID)}
+
+	state := UpdateState(in.PK, in.Fence, []Change{
+		Set("generation", next),
+		Set("baselineRef", in.Baseline.URI),
+		Set("baselineSha256", in.Baseline.SHA256),
+		Set("availability", model.AvailabilityAvailable),
+		Remove("leaseOwner"),
+		Remove("activeOperationId"),
+		Remove("leaseExpiresAt"),
+		Remove("leaseRunId"),
+	}, Eq("generation", in.BaseGeneration), Eq("activeOperationId", in.OpID))
+
+	opChanges := append([]Change{
+		Set("status", final),
+		Set("phase", model.PhaseDone),
+		Set("closedGeneration", next),
+	}, in.OpChanges...)
+	op := UpdateRow(opKey, in.OpRevision, opChanges,
+		Eq("direction", in.Direction), Eq("status", from), Eq("baseGeneration", in.BaseGeneration))
+
+	ws := []Write{state, op}
+	for _, f := range in.Functions {
+		ws = append(ws, UpdateRow(model.Key{PK: in.PK, SK: model.FunctionSK(in.OpID, f.Name)}, f.Revision,
+			[]Change{Set("classification", f.Classification)}))
+	}
+	return ws, nil
+}
+
+// Close closes the operation in one transaction (all or nothing). It does not
+// upload the baseline: the caller did, with baseline.Put, and passes the Ref.
+//
+// Results: nil when the close was applied, or was already applied by this same
+// close (a retry after a lost response: the rows hold this close's values);
+// *TransactionCanceledError (ErrTransactionCanceled) with a reason per operation
+// and nothing written when the generation moved, the lease is not ours any more
+// (old epoch), a row has another revision, or another process closed;
+// *CloseTooLargeError; ErrInvalidInput; or a wrapped transient error to retry.
+// One case is not a replay: if our close was applied and then someone acquired
+// the lease again, a retry sees a newer epoch and fails. The caller then reads
+// the OP (status final, closedGeneration = base+1) to know it was closed.
+func (s *Store) Close(ctx context.Context, in CloseInput) error {
+	ws, err := CloseWrites(in)
+	if err != nil {
+		return err
+	}
+	return s.Transact(ctx, ws...)
+}
+
+func (in CloseInput) statuses() (from, final model.OpStatus) {
+	from, final = in.FromStatus, in.FinalStatus
+	switch in.Direction {
+	case model.DirectionForward:
+		from, final = orStatus(from, model.OpRunning), orStatus(final, model.OpSucceeded)
+	case model.DirectionRollback:
+		from, final = orStatus(from, model.OpRollingBack), orStatus(final, model.OpRolledBack)
+	}
+	return from, final
+}
+
+func orStatus(v, def model.OpStatus) model.OpStatus {
+	if v == "" {
+		return def
+	}
+	return v
+}
+
+func (in CloseInput) validate() error {
+	bad := func(format string, a ...any) error {
+		return fmt.Errorf("%w: close: %s", ErrInvalidInput, fmt.Sprintf(format, a...))
+	}
+	switch {
+	case in.PK == "" || in.OpID == "":
+		return bad("PK and OpID are required")
+	case in.Fence.Owner == "" || in.Fence.Epoch < 1:
+		return bad("the fence needs the owner and epoch of the lease being released")
+	case in.BaseGeneration < 0 || in.OpRevision < 0:
+		return bad("negative generation or revision")
+	case in.Baseline.URI == "" || in.Baseline.SHA256 == "":
+		return bad("the baseline Ref needs URI and SHA256 (put it before closing)")
+	case in.Direction != model.DirectionForward && in.Direction != model.DirectionRollback:
+		return bad("direction %q is not FORWARD or ROLLBACK", in.Direction)
+	}
+	if _, final := in.statuses(); !final.IsFinal() {
+		return bad("status %q is not final", final)
+	}
+	for _, f := range in.Functions {
+		if f.Name == "" || f.Classification == "" {
+			return bad("every FUNCTION needs a name and a classification")
+		}
+	}
+	return nil
+}
