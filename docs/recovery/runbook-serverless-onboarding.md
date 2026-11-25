@@ -20,9 +20,12 @@ rows: Annex A CH-09.3 and CH-09.4 of the plan. The code side is in `internal/rec
 
 - `CheckNoStack(ctx, cfn, stackName)`: the onboarding (first deploy) REFUSES to start while the stack exists, in any
   state, and also refuses when it cannot verify that it is gone (fail closed).
-- `CheckFunctionsNotManagedByStack`: a second check that does not depend on the stack name. If a function still
-  carries the tag `aws:cloudformation:stack-name`, a stack still owns it, whatever it is called (custom
-  `provider.stackName`).
+- `CheckFunctionsNotManagedByStack`: a second check that does not depend on the stack name. If a function carries the
+  tag `aws:cloudformation:stack-name` AND the stack that tag names still exists, the onboarding refuses (this
+  covers a custom `provider.stackName`). A tag whose stack is already gone is a harmless leftover and does not
+  refuse. If the stack named by the tag cannot be checked, it refuses (fail closed).
+- S6/G1 always call BOTH checks: `CheckNoStack` with the explicit `stackName` from the service config
+  (`CheckNoServerlessStack` only as a fallback when there is none) and `CheckFunctionsNotManagedByStack`.
 
 Legend:
 
@@ -261,9 +264,8 @@ Three questions: the stack is gone, every retained resource still exists, and no
    Expected per function: `Active  Successful  $LATEST`, then versions (`$LATEST 1 2 ...`), then
    `live  <version>`. NOTE: this changes what S6 observes in the onboarding: the photo of AWS already has a `live`
    alias on a published version, so S6 adopts it instead of creating one. The tags list still shows
-   `aws:cloudformation:stack-name` (CloudFormation tags are informational and stay on retained resources): that is why
-   the code's second check, `CheckFunctionsNotManagedByStack`, will see the tag on a retained function. See the note
-   at the end of step 3.
+   `aws:cloudformation:stack-name` (CloudFormation tags stay on retained resources). After a correct migration that
+   orphan tag is NORMAL: it names a stack that no longer exists, and the code does not refuse because of it.
 
    `ResourceNotFoundException` means the function was deleted: STOP, this is an incident, do not onboard (step 1 did
    not hold).
@@ -315,11 +317,10 @@ Three questions: the stack is gone, every retained resource still exists, and no
    `ref:`, stop and settle it before the first deploy. The first deploy runs AFTER the stack is gone, so a mistake here
    cannot be undone by going back to CloudFormation.
 
-   Note on the second code check: since retained Lambdas keep the tag `aws:cloudformation:stack-name`, S6 must not
-   treat that tag as proof the stack is alive once step 3.1 confirmed it is gone. This is a point for S6 to settle (for
-   example: refuse only if the tag names a stack that `DescribeStacks` still finds, and refuse if it cannot ask). Until
-   that is decided, `CheckFunctionsNotManagedByStack` is useful BEFORE step 2 and for services with a custom stack
-   name; do not call it after the stack is deleted without resolving this.
+   Rule of the second code check: the tag `aws:cloudformation:stack-name` of a Lambda only counts as "managed by a
+   stack" if the stack it names still exists. Retained Lambdas keep the tag after the stack is deleted, so an orphan
+   tag after step 2 is expected and does not block the onboarding; a tag naming a live stack does, and a tag whose
+   stack cannot be checked does too (fail closed).
 
 Undo: nothing to undo in this step. If a check fails after step 2 there is no stack to go back to; fix forward. Record
 the outputs in the ticket.

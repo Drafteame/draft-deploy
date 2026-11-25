@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
+	cfntypes "github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/lambda/types"
 	"github.com/aws/smithy-go"
@@ -51,12 +53,14 @@ func TestFunctionsManagedByStackAreRefused(t *testing.T) {
 	l := newLambda(t, map[string]map[string]string{
 		"platform-test-dev-http": {cfnTag: "custom-stack-name", "team": "x"},
 	})
-	err := run.CheckFunctionsNotManagedByStack(t.Context(), l, []string{"platform-test-dev-http"})
+	cfn := fakes.NewCloudFormation()
+	cfn.AddStack("custom-stack-name", cfntypes.StackStatusUpdateComplete)
+	err := run.CheckFunctionsNotManagedByStack(t.Context(), l, cfn, []string{"platform-test-dev-http"})
 	if !errors.Is(err, run.ErrStackExists) || errors.Is(err, run.ErrStackUnverified) {
 		t.Fatalf("err = %v", err)
 	}
 	var se *run.StackExistsError
-	if !errors.As(err, &se) || se.Name != "custom-stack-name" {
+	if !errors.As(err, &se) || se.Name != "custom-stack-name" || se.Function != "platform-test-dev-http" || se.Status != "UPDATE_COMPLETE" {
 		t.Fatalf("typed = %+v", se)
 	}
 	for _, want := range []string{"custom-stack-name", "platform-test-dev-http", "runbook-serverless-onboarding.md"} {
@@ -72,7 +76,7 @@ func TestFunctionsWithoutStackTagPass(t *testing.T) {
 		"a": nil,
 		"b": {"team": "payments", "ManagedBy": "draft-deploy", "cloudformation:stack-name": "not-the-aws-tag"},
 	})
-	if err := run.CheckFunctionsNotManagedByStack(t.Context(), l, []string{"a", "b"}); err != nil {
+	if err := run.CheckFunctionsNotManagedByStack(t.Context(), l, fakes.NewCloudFormation(), []string{"a", "b"}); err != nil {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -80,7 +84,7 @@ func TestFunctionsWithoutStackTagPass(t *testing.T) {
 func TestFunctionsMissingDoNotCount(t *testing.T) {
 	t.Parallel()
 	l := newLambda(t, nil)
-	if err := run.CheckFunctionsNotManagedByStack(t.Context(), l, []string{"does-not-exist"}); err != nil {
+	if err := run.CheckFunctionsNotManagedByStack(t.Context(), l, fakes.NewCloudFormation(), []string{"does-not-exist"}); err != nil {
 		t.Fatalf("a function that does not exist is not managed: %v", err)
 	}
 }
@@ -92,7 +96,9 @@ func TestFunctionsOneManagedAmongMany(t *testing.T) {
 		"b": {cfnTag: "svc-dev"},
 		"c": {"team": "x"},
 	})
-	err := run.CheckFunctionsNotManagedByStack(t.Context(), l, []string{"a", "missing", "b", "c"})
+	cfn := fakes.NewCloudFormation()
+	cfn.AddStack("svc-dev", cfntypes.StackStatusCreateComplete)
+	err := run.CheckFunctionsNotManagedByStack(t.Context(), l, cfn, []string{"a", "missing", "b", "c"})
 	var se *run.StackExistsError
 	if !errors.As(err, &se) || se.Name != "svc-dev" || !strings.Contains(err.Error(), `"b"`) {
 		t.Fatalf("err = %v", err)
@@ -113,7 +119,7 @@ func TestFunctionsFailClosed(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			l := &errLambda{LambdaReader: newLambda(t, map[string]map[string]string{"a": nil}), err: cause}
-			err := run.CheckFunctionsNotManagedByStack(t.Context(), l, []string{"a"})
+			err := run.CheckFunctionsNotManagedByStack(t.Context(), l, fakes.NewCloudFormation(), []string{"a"})
 			if err == nil || errors.Is(err, run.ErrStackExists) || !errors.Is(err, run.ErrStackUnverified) || !errors.Is(err, cause) {
 				t.Fatalf("err = %v", err)
 			}
@@ -126,7 +132,7 @@ func TestFunctionsMissingWrappedInOperationErrorDoesNotCount(t *testing.T) {
 	nf := &smithy.OperationError{ServiceID: "Lambda", OperationName: "GetFunction",
 		Err: &types.ResourceNotFoundException{Message: aws.String("Function not found")}}
 	l := &errLambda{LambdaReader: newLambda(t, nil), err: nf}
-	if err := run.CheckFunctionsNotManagedByStack(t.Context(), l, []string{"gone"}); err != nil {
+	if err := run.CheckFunctionsNotManagedByStack(t.Context(), l, fakes.NewCloudFormation(), []string{"gone"}); err != nil {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -135,7 +141,7 @@ func TestFunctionsEmptyInputIsAnError(t *testing.T) {
 	t.Parallel()
 	for name, in := range map[string][]string{"nil": nil, "empty": {}, "blank name": {"a", " "}} {
 		l := &errLambda{LambdaReader: newLambda(t, map[string]map[string]string{"a": nil})}
-		err := run.CheckFunctionsNotManagedByStack(t.Context(), l, in)
+		err := run.CheckFunctionsNotManagedByStack(t.Context(), l, fakes.NewCloudFormation(), in)
 		if err == nil || errors.Is(err, run.ErrStackExists) || !errors.Is(err, run.ErrStackUnverified) {
 			t.Fatalf("%s: err = %v", name, err)
 		}
@@ -149,8 +155,101 @@ func TestFunctionsCanceledContext(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	err := run.CheckFunctionsNotManagedByStack(ctx, newLambda(t, map[string]map[string]string{"a": nil}), []string{"a"})
+	err := run.CheckFunctionsNotManagedByStack(ctx, newLambda(t, map[string]map[string]string{"a": nil}), fakes.NewCloudFormation(), []string{"a"})
 	if err == nil || errors.Is(err, run.ErrStackExists) || !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestFunctionsOrphanTagAfterMigrationPasses(t *testing.T) {
+	t.Parallel()
+	// The post-migration case: retained Lambdas keep the tag, the stack is gone.
+	l := newLambda(t, map[string]map[string]string{"a": {cfnTag: "platform-test-dev"}, "b": {cfnTag: "platform-test-dev"}})
+	cfn := fakes.NewCloudFormation()
+	if err := run.CheckFunctionsNotManagedByStack(t.Context(), l, cfn, []string{"a", "b"}); err != nil {
+		t.Fatalf("orphan tag must not refuse: %v", err)
+	}
+	cfn.AddStack("platform-test-dev", cfntypes.StackStatusDeleteComplete)
+	if err := run.CheckFunctionsNotManagedByStack(t.Context(), l, cfn, []string{"a"}); err != nil {
+		t.Fatalf("DELETE_COMPLETE stack must not refuse: %v", err)
+	}
+}
+
+func TestFunctionsTagResolveFailsClosed(t *testing.T) {
+	t.Parallel()
+	causes := map[string]error{
+		"access denied":    apiErr("AccessDenied", "nope"),
+		"throttling":       apiErr("Throttling", "Rate exceeded"),
+		"other validation": apiErr("ValidationError", "bad stack name"),
+		"other stack gone": apiErr("ValidationError", "Stack with id other does not exist"),
+	}
+	for name, cause := range causes {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			l := newLambda(t, map[string]map[string]string{"a": {cfnTag: "svc-dev"}})
+			cfn := &failingCFN{inner: fakes.NewCloudFormation(), err: cause}
+			err := run.CheckFunctionsNotManagedByStack(t.Context(), l, cfn, []string{"a"})
+			if err == nil || errors.Is(err, run.ErrStackExists) || !errors.Is(err, run.ErrStackUnverified) {
+				t.Fatalf("err = %v", err)
+			}
+		})
+	}
+}
+
+func TestFunctionsTagResolveUnexpectedListFailsClosed(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t, map[string]map[string]string{"a": {cfnTag: "svc-dev"}})
+	cfn := &failingCFN{inner: fakes.NewCloudFormation(), out: &cloudformation.DescribeStacksOutput{}}
+	err := run.CheckFunctionsNotManagedByStack(t.Context(), l, cfn, []string{"a"})
+	if err == nil || errors.Is(err, run.ErrStackExists) || !errors.Is(err, run.ErrStackUnverified) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestFunctionsSameStackIsQueriedOnce(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t, map[string]map[string]string{"a": {cfnTag: "gone-dev"}, "b": {cfnTag: "gone-dev"}, "c": {cfnTag: "other-gone"}})
+	cfn := &failingCFN{inner: fakes.NewCloudFormation()}
+	if err := run.CheckFunctionsNotManagedByStack(t.Context(), l, cfn, []string{"a", "b", "c"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := cfn.calls.Load(); got != 2 {
+		t.Fatalf("DescribeStacks calls = %d, want 2 (one per distinct stack)", got)
+	}
+	// Same live stack on several functions: also one query.
+	live := fakes.NewCloudFormation()
+	live.AddStack("live-dev", cfntypes.StackStatusUpdateComplete)
+	cfn2 := &failingCFN{inner: live}
+	l2 := newLambda(t, map[string]map[string]string{"a": {cfnTag: "live-dev"}, "b": {cfnTag: "live-dev"}})
+	err := run.CheckFunctionsNotManagedByStack(t.Context(), l2, cfn2, []string{"a", "b"})
+	if !errors.Is(err, run.ErrStackExists) || cfn2.calls.Load() != 1 {
+		t.Fatalf("err = %v, calls = %d", err, cfn2.calls.Load())
+	}
+}
+
+func TestFunctionsOrphanTagAndLiveTag(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t, map[string]map[string]string{"a": {cfnTag: "old-dev"}, "b": {cfnTag: "live-dev"}})
+	cfn := fakes.NewCloudFormation()
+	cfn.AddStack("live-dev", cfntypes.StackStatusCreateComplete)
+	err := run.CheckFunctionsNotManagedByStack(t.Context(), l, cfn, []string{"a", "b"})
+	var se *run.StackExistsError
+	if !errors.As(err, &se) || se.Name != "live-dev" || se.Function != "b" || !errors.Is(err, run.ErrStackExists) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestFunctionsEmptyTagFailsClosed(t *testing.T) {
+	t.Parallel()
+	for _, v := range []string{"", "   "} {
+		l := newLambda(t, map[string]map[string]string{"a": {cfnTag: v}})
+		cfn := &failingCFN{inner: fakes.NewCloudFormation()}
+		err := run.CheckFunctionsNotManagedByStack(t.Context(), l, cfn, []string{"a"})
+		if err == nil || errors.Is(err, run.ErrStackExists) || !errors.Is(err, run.ErrStackUnverified) {
+			t.Fatalf("tag %q: err = %v", v, err)
+		}
+		if cfn.calls.Load() != 0 {
+			t.Fatalf("tag %q: CloudFormation was called", v)
+		}
 	}
 }

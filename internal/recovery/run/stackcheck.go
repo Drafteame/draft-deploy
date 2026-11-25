@@ -47,8 +47,8 @@ type StackExistsError struct {
 // Error implements error.
 func (e *StackExistsError) Error() string {
 	if e.Function != "" {
-		return fmt.Sprintf("%v: function %q is managed by stack %q (tag %s); retain its resources and delete the stack first, see %s",
-			ErrStackExists, e.Function, e.Name, cfnStackTag, runbookDoc)
+		return fmt.Sprintf("%v: function %q is managed by stack %q, in state %s (tag %s); retain its resources and delete the stack first, see %s",
+			ErrStackExists, e.Function, e.Name, e.Status, cfnStackTag, runbookDoc)
 	}
 	return fmt.Sprintf("%v: stack %q is in state %s; retain its resources and delete it first, see %s",
 		ErrStackExists, e.Name, e.Status, runbookDoc)
@@ -152,22 +152,33 @@ func isStackNotFound(err error, name string) bool {
 
 // CheckFunctionsNotManagedByStack is a second, name-independent safety net for
 // the onboarding. CloudFormation tags every Lambda it creates with
-// aws:cloudformation:stack-name, so if any of the service's functions still
-// carries it, a stack still owns the service, whatever the stack is called
-// (CheckNoStack cannot see a stack with a custom provider.stackName if it is
-// given the derived name).
+// aws:cloudformation:stack-name, so a function that carries it names the stack
+// that owns it, whatever that stack is called (CheckNoStack cannot see a stack
+// with a custom provider.stackName if it is given the derived name).
 //
-// S6/G1 must call it ALWAYS, in addition to CheckNoStack, before creating the
-// STATE row and before touching aliases or versions, with the real function
-// names of the service in that stage. It is read only (GetFunction, which
-// returns the tags).
+// The tag only counts if the stack it NAMES still exists. Lambdas retained by a
+// correct migration keep the tag after the stack is deleted; that leftover is
+// harmless and must not refuse the onboarding. So for each existing function with
+// the tag, the stack named by the tag is resolved with the same strict check as
+// CheckNoStack (once per distinct stack name in the call):
 //
-// A function that does not exist does not count. A function carrying the tag
-// returns a *StackExistsError (errors.Is ErrStackExists) with the stack name
-// from the tag and the function. Any other error fails closed with
-// ErrStackUnverified, and an empty list or a blank name is an input error (never
-// "pass"), because with nothing to look at nothing has been verified.
-func CheckFunctionsNotManagedByStack(ctx context.Context, lam awsapi.LambdaReader, functionNames []string) error {
+//   - the stack exists (any state but DELETE_COMPLETE): *StackExistsError with the
+//     function and the stack from the tag (errors.Is ErrStackExists);
+//   - the stack does not exist (exact "Stack with id <name> does not exist", or
+//     DELETE_COMPLETE): the function does not count;
+//   - anything else, including AccessDenied, throttling, another ValidationError,
+//     an unexpected response, or an empty or unreadable tag: ErrStackUnverified
+//     wrapping the cause (fail closed, never "pass").
+//
+// A function that does not exist is skipped. An empty list or a blank name is an
+// input error (ErrStackUnverified): with nothing to look at nothing was verified.
+//
+// S6/G1 must ALWAYS call both defenses, before creating the STATE row and before
+// touching aliases or versions: CheckNoStack with the explicit stackName from the
+// service config (CheckNoServerlessStack only as a fallback when there is none),
+// and this one with the real function names of the service in that stage. It is
+// read only (GetFunction returns the tags; DescribeStacks).
+func CheckFunctionsNotManagedByStack(ctx context.Context, lam awsapi.LambdaReader, cfn awsapi.CloudFormation, functionNames []string) error {
 	if len(functionNames) == 0 {
 		return fmt.Errorf("%w: no function names to check", ErrStackUnverified)
 	}
@@ -176,6 +187,7 @@ func CheckFunctionsNotManagedByStack(ctx context.Context, lam awsapi.LambdaReade
 			return fmt.Errorf("%w: empty function name", ErrStackUnverified)
 		}
 	}
+	resolved := map[string]error{} // stack name from a tag -> CheckNoStack result
 	for _, fn := range functionNames {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("%w: function %q: %w", ErrStackUnverified, fn, err)
@@ -192,9 +204,26 @@ func CheckFunctionsNotManagedByStack(ctx context.Context, lam awsapi.LambdaReade
 		if out == nil {
 			return fmt.Errorf("%w: get function %q returned nothing", ErrStackUnverified, fn)
 		}
-		if stackName, ok := out.Tags[cfnStackTag]; ok {
-			return &StackExistsError{Name: stackName, Function: fn}
+		stackName, tagged := out.Tags[cfnStackTag]
+		if !tagged {
+			continue
 		}
+		if strings.TrimSpace(stackName) == "" {
+			return fmt.Errorf("%w: function %q has an empty %s tag", ErrStackUnverified, fn, cfnStackTag)
+		}
+		res, seen := resolved[stackName]
+		if !seen {
+			res = CheckNoStack(ctx, cfn, stackName)
+			resolved[stackName] = res
+		}
+		if res == nil {
+			continue // the tag names a stack that is gone: a harmless leftover
+		}
+		var se *StackExistsError
+		if errors.As(res, &se) {
+			return &StackExistsError{Name: se.Name, Status: se.Status, Function: fn}
+		}
+		return fmt.Errorf("function %q carries %s=%q: %w", fn, cfnStackTag, stackName, res)
 	}
 	return nil
 }
