@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/aws/smithy-go"
+
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
@@ -26,7 +28,7 @@ func outcomeOf(err error) outcome {
 	if err == nil {
 		return outcomeConfirmed
 	}
-	if errors.Is(err, ErrRetriesExhausted) {
+	if errors.Is(err, ErrRetriesExhausted) || isPrecondition(err) {
 		return outcomeFailed
 	}
 	switch telemetry.ClassifyError(err) {
@@ -37,10 +39,31 @@ func outcomeOf(err error) outcome {
 	return outcomeUnknown
 }
 
-// retryableCall: AWS certainly did not apply the call (throttling, or a busy function).
+// isPrecondition: 412, the RevisionId the call carried is stale. Repeating the
+// same call with the same RevisionId cannot succeed, so it is never retried.
+func isPrecondition(err error) bool {
+	var api smithy.APIError
+	if errors.As(err, &api) {
+		switch api.ErrorCode() {
+		case "PreconditionFailedException", "PreconditionFailed":
+			return true
+		}
+	}
+	var st interface{ HTTPStatusCode() int }
+	return errors.As(err, &st) && st.HTTPStatusCode() == 412
+}
+
+// maybeApplied: the error says "rejected", but the premise "so nothing was
+// applied" can be false when the client retried inside (an earlier internal
+// attempt applied the change and a later one got a conflict or throttling), or
+// when the RevisionId is stale because our own earlier attempt moved it.
+func maybeApplied(err error) bool { return errors.Is(err, ErrRetriesExhausted) || isPrecondition(err) }
+
+// retryableCall: AWS certainly did not apply the call (throttling, or a busy
+// function; see maybeApplied for the premise). A 412 is not retried.
 func retryableCall(err error) bool {
 	var ge *guardError
-	if asGuard(err, &ge) {
+	if asGuard(err, &ge) || isPrecondition(err) {
 		return false
 	}
 	switch telemetry.ClassifyError(err) {
@@ -67,18 +90,24 @@ func asGuard(err error, target **guardError) bool { return errors.As(err, target
 
 // retrying runs op under the retry policy, counting and announcing each retry on
 // the step span (events retry and throttled).
-func (e *Engine) retrying(st *stepState, retryable func(error) bool, op func() error) error {
+//
+// kind is the sentinel of an exhausted policy: ErrRetriesExhausted for the AWS call
+// (the step is FAILED, or verified first), ErrWriteRetriesExhausted for a
+// DynamoDB write (the step stays as it was). Only AWS throttling counts in
+// step.throttled.count and the throttled event; a DynamoDB throttle is only in
+// step.retry.count.
+func (e *Engine) retrying(st *stepState, kind error, retryable func(error) bool, op func() error) error {
 	attempt := 0
 	return e.cfg.Retry.run(st.sctx, e.cfg.Clock, func() error {
 		attempt++
 		err := op()
 		var ge *guardError
-		if err != nil && !asGuard(err, &ge) && telemetry.ClassifyError(err) == telemetry.ClassThrottle {
+		if err != nil && kind == ErrRetriesExhausted && !asGuard(err, &ge) && telemetry.ClassifyError(err) == telemetry.ClassThrottle {
 			st.res.ThrottledCount++
 			telemetry.Event(st.sctx, telemetry.EventThrottled, telemetry.Attempt(int64(attempt)), telemetry.ErrorClassOf(err))
 		}
 		return err
-	}, retryable, func(failed int, wait time.Duration, err error) {
+	}, kind, retryable, func(failed int, wait time.Duration, err error) {
 		st.res.RetryCount++
 		st.res.Backoff += wait.Milliseconds()
 		telemetry.Event(st.sctx, telemetry.EventRetry, telemetry.Attempt(int64(failed)), telemetry.BackoffMS(wait.Milliseconds()), telemetry.ErrorClassOf(err))
@@ -89,7 +118,7 @@ func (e *Engine) retrying(st *stepState, retryable func(error) bool, op func() e
 // else happens between the Guard and the call (rule 5).
 func (e *Engine) call(sctx context.Context, st *stepState, spec Spec) (string, error) {
 	var result string
-	err := e.retrying(st, retryableCall, func() error {
+	err := e.retrying(st, ErrRetriesExhausted, retryableCall, func() error {
 		if gerr := e.cfg.Lease.Guard(); gerr != nil {
 			return &guardError{err: gerr}
 		}
@@ -110,7 +139,7 @@ func (e *Engine) persist(sctx context.Context, st *stepState, phase telemetry.Ph
 	pctx, end := telemetry.Phase(sctx, phase)
 	defer telemetry.EndWith(end, &err)()
 	var info store.WriteInfo
-	err = e.retrying(st, retryableWrite, func() error {
+	err = e.retrying(st, ErrWriteRetriesExhausted, retryableWrite, func() error {
 		var werr error
 		info, werr = e.cfg.Lease.TransactInfo(pctx, w)
 		return werr

@@ -103,26 +103,34 @@ func (p Policy) Delay(failedAttempt int) time.Duration {
 	return half + time.Duration(p.rnd()*float64(ceil-half))
 }
 
-// ErrRetriesExhausted is wrapped by the error of an operation that kept failing
-// with a retryable error until the attempts ran out. The wrapped error is the
-// last one, so its class (throttle, conflict...) is what telemetry shows.
-var ErrRetriesExhausted = errors.New("engine: retries exhausted")
+// ErrRetriesExhausted is wrapped by the error of an AWS CALL that kept failing
+// with throttling or a conflict until the attempts ran out. The step is FAILED,
+// unless Spec.Verify finds the change applied (see the package documentation).
+// The wrapped error is the last one, so its class (throttle, conflict) is what
+// telemetry shows. Compare ErrWriteRetriesExhausted.
+var ErrRetriesExhausted = errors.New("engine: AWS call retries exhausted")
+
+// ErrWriteRetriesExhausted is the same for a DynamoDB WRITE of the ledger: the
+// step is NOT closed FAILED (the ledger could not be written); it stays INTENT or
+// UNKNOWN and the process stops, and resume resolves it against AWS.
+var ErrWriteRetriesExhausted = errors.New("engine: ledger write retries exhausted")
 
 type exhaustedError struct {
+	kind     error
 	attempts int
 	err      error
 }
 
 func (e *exhaustedError) Error() string {
-	return fmt.Sprintf("%v after %d attempts: %v", ErrRetriesExhausted, e.attempts, e.err)
+	return fmt.Sprintf("%v after %d attempts: %v", e.kind, e.attempts, e.err)
 }
-func (e *exhaustedError) Unwrap() []error { return []error{ErrRetriesExhausted, e.err} }
+func (e *exhaustedError) Unwrap() []error { return []error{e.kind, e.err} }
 
 // run calls op until it succeeds, fails with an error retryable does not accept,
-// or the attempts run out (then *exhaustedError). onRetry is told, before each
+// or the attempts run out (then *exhaustedError wrapping kind). onRetry is told, before each
 // wait, which attempt failed, how long the wait is and why. A canceled context
 // ends the wait with its error.
-func (p Policy) run(ctx context.Context, clk Clock, op func() error, retryable func(error) bool, onRetry func(failed int, wait time.Duration, err error)) error {
+func (p Policy) run(ctx context.Context, clk Clock, op func() error, kind error, retryable func(error) bool, onRetry func(failed int, wait time.Duration, err error)) error {
 	limit := p.attempts()
 	for attempt := 1; ; attempt++ {
 		err := op()
@@ -130,7 +138,7 @@ func (p Policy) run(ctx context.Context, clk Clock, op func() error, retryable f
 			return err
 		}
 		if attempt >= limit {
-			return &exhaustedError{attempts: attempt, err: err}
+			return &exhaustedError{kind: kind, attempts: attempt, err: err}
 		}
 		d := p.Delay(attempt)
 		onRetry(attempt, d, err)

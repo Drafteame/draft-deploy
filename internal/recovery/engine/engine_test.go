@@ -298,3 +298,114 @@ func TestInvalidInput(t *testing.T) {
 		t.Fatalf("resolve without verify = %v", err)
 	}
 }
+
+// Only FAILED is skipped by AfterFailed: INTENT and UNKNOWN keep blocking.
+func TestAfterFailedSkipsOnlyFailed(t *testing.T) {
+	t.Parallel()
+	for _, status := range []model.StepStatus{model.StepIntent, model.StepUnknown} {
+		t.Run(string(status), func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t, nil)
+			en := e.engine()
+			if status == model.StepIntent {
+				e.lease.guardErr = store.ErrLeaseTooShort
+				_, _ = en.Run(t.Context(), e.spec(256))
+				e.lease.guardErr = nil
+			} else {
+				e.lam.LoseResponse("UpdateFunctionConfiguration", 1)
+				_, _ = en.Run(t.Context(), e.spec(256))
+			}
+			calls := e.lam.CallCount("UpdateFunctionConfiguration")
+			next := e.spec(512)
+			next.AfterFailed = true
+			_, err := en.Run(t.Context(), next)
+			var pe *engine.PreviousNotConfirmedError
+			if !errors.As(err, &pe) || pe.Status != status {
+				t.Fatalf("err = %v, want blocked by %s", err, status)
+			}
+			if e.lam.CallCount("UpdateFunctionConfiguration") != calls || len(e.steps()) != 1 {
+				t.Fatal("a blocked step touched AWS or the ledger")
+			}
+		})
+	}
+}
+
+// The SDK may retry inside: an earlier attempt applied the change and the next
+// one got a conflict. Exhausted retries must not become a blind FAILED.
+func appliedThenConflict(e *env, mem int32) func(context.Context) (string, error) {
+	return func(ctx context.Context) (string, error) {
+		if _, err := e.setMemory(mem)(ctx); err != nil {
+			return "", err
+		}
+		return "", &lambdatypes.ResourceConflictException{Message: aws.String("An update is in progress")}
+	}
+}
+
+func TestExhaustedRetriesVerifyBeforeClosingFailed(t *testing.T) {
+	t.Parallel()
+	pol := engine.Policy{MaxAttempts: 2, Rand: func() float64 { return 0 }}
+	t.Run("applied is CONFIRMED", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t, nil)
+		spec := e.spec(256)
+		spec.Call, spec.Verify = appliedThenConflict(e, 256), e.memoryIs(256)
+		res, err := e.engineWith(pol).Run(t.Context(), spec)
+		if err != nil || res.Status != model.StepConfirmed || !res.AlreadyApplied || e.step(1).Status != model.StepConfirmed {
+			t.Fatalf("res=%+v err=%v step=%+v", res, err, e.step(1))
+		}
+	})
+	t.Run("not applied is FAILED", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t, nil)
+		for range 2 {
+			e.lam.RejectNext("UpdateFunctionConfiguration", &lambdatypes.ResourceConflictException{})
+		}
+		spec := e.spec(256)
+		spec.Verify = e.memoryIs(256)
+		res, err := e.engineWith(pol).Run(t.Context(), spec)
+		if !errors.Is(err, engine.ErrNotApplied) || !errors.Is(err, engine.ErrRetriesExhausted) || res.Status != model.StepFailed {
+			t.Fatalf("res=%+v err=%v", res, err)
+		}
+	})
+	t.Run("the read fails: never FAILED blind", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t, nil)
+		spec := e.spec(256)
+		spec.Call = appliedThenConflict(e, 256)
+		spec.Verify = func(context.Context) (bool, string, error) { return false, "", errors.New("read failed") }
+		res, err := e.engineWith(pol).Run(t.Context(), spec)
+		if err == nil || res.Status != model.StepIntent || e.step(1).Status != model.StepIntent {
+			t.Fatalf("res=%+v err=%v step=%+v", res, err, e.step(1))
+		}
+	})
+	t.Run("without verify the premise holds: FAILED", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t, nil)
+		spec := e.spec(256)
+		spec.Call = appliedThenConflict(e, 256)
+		res, err := e.engineWith(pol).Run(t.Context(), spec)
+		if !errors.Is(err, engine.ErrRetriesExhausted) || res.Status != model.StepFailed {
+			t.Fatalf("res=%+v err=%v", res, err)
+		}
+	})
+}
+
+// 412: the RevisionId is stale; the same call cannot succeed, so no retry.
+func TestPreconditionFailedIsNotRetried(t *testing.T) {
+	t.Parallel()
+	for _, withVerify := range []bool{false, true} {
+		e := newEnv(t, nil)
+		e.lam.RejectNext("UpdateFunctionConfiguration", &lambdatypes.PreconditionFailedException{Message: aws.String("revision")})
+		spec := e.spec(256)
+		if withVerify {
+			spec.Verify = e.memoryIs(256)
+		}
+		res, err := e.engine().Run(t.Context(), spec)
+		if err == nil || res.Status != model.StepFailed || e.lam.CallCount("UpdateFunctionConfiguration") != 1 || len(e.clock.Sleeps) != 0 {
+			t.Fatalf("verify=%v res=%+v err=%v calls=%d sleeps=%v", withVerify, res, err, e.lam.CallCount("UpdateFunctionConfiguration"), e.clock.Sleeps)
+		}
+		if withVerify && !errors.Is(err, engine.ErrNotApplied) {
+			t.Fatalf("err = %v", err)
+		}
+	}
+}

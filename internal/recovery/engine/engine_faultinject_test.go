@@ -210,7 +210,7 @@ func TestInjectedDynamoDBDownAfterTheCallLeavesIntentAndDoesNotAdvance(t *testin
 	rec, ctx := telemetrytest.NewRecorder(t)
 	en := e.engineWith(engine.Policy{MaxAttempts: 3, Rand: func() float64 { return 0 }})
 	_, err := en.Run(ctx, e.spec(256))
-	if !errors.Is(err, engine.ErrRetriesExhausted) || telemetry.ClassifyError(err) != telemetry.ClassThrottle {
+	if !errors.Is(err, engine.ErrWriteRetriesExhausted) || telemetry.ClassifyError(err) != telemetry.ClassThrottle {
 		t.Fatalf("err = %v", err)
 	}
 	if e.memory() != 256 || e.step(1).Status != model.StepIntent {
@@ -228,5 +228,28 @@ func TestInjectedDynamoDBDownAfterTheCallLeavesIntentAndDoesNotAdvance(t *testin
 	res, err := e.engine().Resolve(t.Context(), engine.ResolveSpec{Verify: e.memoryIs(256)})
 	if err != nil || res.Status != model.StepConfirmed {
 		t.Fatalf("resolve = %+v, %v", res, err)
+	}
+}
+
+// DynamoDB throttling is only in step.retry.count: step.throttled.count and the
+// throttled event are for AWS (Lambda) throttling.
+func TestDynamoDBThrottleDoesNotCountAsAWSThrottle(t *testing.T) {
+	t.Parallel()
+	var inj *faults.Injector
+	e := newEnv(t, func(db awsapi.DynamoDB) awsapi.DynamoDB {
+		inj = faults.NewInjector()
+		return faults.WrapDynamoDB(inj, db)
+	})
+	inj.Add(faults.Rule{Op: "TransactWriteItems", Call: 1, Times: 2, Kind: faults.Throttle})
+	rec, ctx := telemetrytest.NewRecorder(t)
+	res, err := e.engine().Run(ctx, e.spec(256))
+	if err != nil || res.RetryCount != 2 || res.ThrottledCount != 0 {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+	step := rec.One(t, telemetry.SpanStep)
+	step.RequireAttr(t, "step.retry.count", 2)
+	step.RequireAttr(t, "step.throttled.count", 0)
+	if len(step.EventsNamed(telemetry.EventThrottled)) != 0 || len(step.EventsNamed(telemetry.EventRetry)) != 2 {
+		t.Fatalf("events = %+v", step.Events)
 	}
 }

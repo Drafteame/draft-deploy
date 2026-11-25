@@ -19,15 +19,29 @@
 // A step never starts without the previous one CONFIRMED. A FAILED previous
 // step also blocks, unless the caller says (Spec.AfterFailed) that this step is
 // the decision taken after the failure: a rollback step, or the retry of a step
-// that verify found not applied. A closed step is never modified: the retry of a
-// FAILED step is a new step.
+// that verify found not applied. Only FAILED is skipped: INTENT and UNKNOWN
+// always block, whatever the flag says. The engine does not know the direction
+// of the operation, so it cannot tell a rollback step from a forward one: the
+// callers (R2, R3, R4, G1) must set AfterFailed only on rollback steps or on the
+// explicit retry of a step verify found not applied. A closed step is never
+// modified: the retry of a FAILED step is a new step.
 //
 // # Results
 //
 //   - The call answers: CONFIRMED.
 //   - Throttling or a conflict (function busy): wait (exponential backoff with
 //     jitter, injected clock) and call again, up to Policy.MaxAttempts; when they
-//     run out the step is FAILED and the error wraps ErrRetriesExhausted.
+//     run out the error wraps ErrRetriesExhausted. Same for a 412 (stale
+//     RevisionId), which is never retried with the same RevisionId. This
+//     "rejected" is only a premise, "so nothing was applied", that holds if the AWS
+//     client does not retry inside: an internal attempt may apply the change and
+//     the next one get the conflict or the throttle. So, with Spec.Verify the
+//     engine reads AWS (after Guard) before closing: applied is CONFIRMED, not
+//     applied is FAILED (ErrNotApplied), a failed read leaves the step INTENT
+//     (never FAILED blind). Without Verify the step is FAILED on the premise; the
+//     clients that mutate should then be built with a retry limit of 1.
+//     ErrWriteRetriesExhausted is the other case: a DynamoDB write of the ledger
+//     ran out of attempts and the step stays as it was.
 //   - A definite rejection (validation, permission, not found, a failed
 //     condition): FAILED.
 //   - Anything ambiguous (timeout, 5xx, a cut connection, an error nobody can
@@ -310,6 +324,10 @@ func (e *Engine) Run(ctx context.Context, spec Spec) (res Result, err error) {
 	case outcomeConfirmed:
 		return res, e.close(sctx, st, model.StepConfirmed, result)
 	case outcomeFailed:
+		if spec.Verify != nil && maybeApplied(callErr) {
+			// "Rejected" is not proof that nothing was applied: read AWS first.
+			return res, e.verify(sctx, st, spec.Verify, callErr)
+		}
 		if err = e.close(sctx, st, model.StepFailed, ""); err != nil {
 			return res, err
 		}
