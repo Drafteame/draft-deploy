@@ -14,6 +14,8 @@ The recoverable mode runs only when BOTH are configured:
 | Package bucket | `--package-bucket` | `DRAFT_DEPLOY_PACKAGE_BUCKET` |
 
 - Both are root persistent flags bound to `recovery.Flags`; a non-empty flag wins over the env var.
+- `recovery.ResolveBucket` returns only the package bucket (flag wins over env) and never requires the state table: it is
+  for commands that need just the bucket, such as `prepare`. Every other path uses `Resolve`.
 - `recovery.Resolve` returns `ErrIncompleteConfig` if only one is set (half-configured fails loudly, never "off").
 - `recovery.Activate(ctx, cfg, factory)` is the ONLY way to obtain DynamoDB and S3 clients. Disabled returns
   `(nil, nil)` and never calls the factory. G1 must call it at the top of `deploy`; when it returns nil the deploy
@@ -242,3 +244,14 @@ is a K0 change.
 
 `go.mod` gains `service/dynamodb`, `service/s3` and `service/cloudformation` (the SDK core and smithy-go were bumped
 by `go get` as a consequence). No GitHub client library was added: the `GitHub` interface is library-free.
+
+## Contract adjustments after K0 (rd/k0-contract-1)
+
+- `TestRecoveryStubsAreRegisteredAndNotImplemented` became `TestRecoveryCommandsAreRegistered`: it only checks that each
+  command is registered, because running a command once its task fills it in would execute real work. A command that is
+  still a stub returns `recovery.ErrNotImplemented`; the owner of each command tests the real behaviour.
+- `recovery.ResolveBucket` (see Opt-in) lets `prepare` resolve the bucket without a state table.
+- `awsapi.LambdaInvoker` adds `Invoke` for the VALIDATE_STAGE / VALIDATE_SERVICE healthchecks. It is not part of
+  `awsapi.Lambda`, so fakes written against `Lambda` keep compiling.
+- `fault.Install(Hook)` exists only with the `faultinject` build tag (`internal/recovery/fault/install.go`). The
+  faultinject implementation in `internal/recovery/testkit/fault` uses it instead of linkname.
