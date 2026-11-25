@@ -117,10 +117,16 @@ Check before starting (all READ):
    (read from the repo, nothing run):
 
    - `EnsureRole` (`internal/resources/iam.go`) computes the role name `<service>-<stage>-<name>`
-     (`platform-test-dev-<name>`) from `service.pkl`. With a `ref` it returns the ARN and neither reads nor writes
-     IAM. Without a `ref` it reads that derived name: if the role does not exist it creates it (trust and policies from
-     the PKL, tag `managedBy=draft-deploy`); if it exists WITHOUT the tag `managedBy=draft-deploy` it fails with
+     (`platform-test-dev-<name>`) from `service.pkl`. With a `ref` it returns the string as is and neither reads nor
+     writes IAM. Without a `ref` it reads that derived name: if the role does not exist it creates it (tag
+     `managedBy=draft-deploy`); if it exists WITHOUT the tag `managedBy=draft-deploy` it fails with
      `role "..." exists but is not managed by draft-deploy`.
+   - Before touching anything `deploy` runs `ObserveRole` and `CheckRoleCompatibility`
+     (`internal/actions/deploy/deploy.go`, `internal/deployer/role_compatibility.go`): if the `live` alias already
+     exists and the role of the live version differs from the desired one, the deploy fails with
+     `RoleCompatibilityError` ("execution role change is not supported during gradual rollout"). In platform-test
+     `live` exists (the lambda-deployments plugin creates it and it is retained), so the role cannot be changed in the
+     first deploy.
    - The retained role is `PlatformTestLambdaRole-dev`, a different name from the derived one, and an IAM role cannot
      be renamed.
    - Queues are never created by draft-deploy ("queue creation remains an infrastructure concern"): a queue is
@@ -129,50 +135,67 @@ Check before starting (all READ):
      `<function>:<alias>` for that queue ARN and updates the one it finds, or creates one if none. It also deletes
      mappings of `<function>:<alias>` whose queue is not in the PKL.
 
-   **Role: choose one.**
+   **Role.** The only viable option is (a).
 
-   - (a) Recommended, least change: keep using the retained role. In `service.pkl` point the role at the existing
-     ARN with `ref` (the ARN printed by `aws iam get-role --role-name PlatformTestLambdaRole-dev`, shape
-     `arn:aws:iam::$ACCOUNT_ID:role/PlatformTestLambdaRole-dev`). draft-deploy then never touches the role, and the
-     functions keep their current role. Check the exact PKL field in the service template; I did not run `pkl`.
-   - (b) Adopt the retained role: NOT enough by itself. Tagging only helps when the derived name equals the role
-     name, and it does not (`platform-test-dev-<name>` vs `PlatformTestLambdaRole-dev`). It would apply only to a role
-     that already carries the derived name. If you ever need it, the exact tag is key `managedBy`, value
-     `draft-deploy` (`config.ManagedBy`), and adopting also lets draft-deploy rewrite the role's trust policy and the
-     policies declared in the PKL:
+   - (a) Keep the retained role with `ref` in `service.pkl`. The `ref` must be the EXACT ARN string that Lambda
+     reports as `Role` of the live version, because it is compared as a plain string with what Lambda reports.
+     Copy it from Lambda, NOT from IAM (`aws iam get-role` can return a different Path and the strings would differ):
 
      ```bash
-     aws iam tag-role --role-name <derived-name> --tags Key=managedBy,Value=draft-deploy   # MUTATES
+     aws lambda get-function --region "$REGION" --function-name <fn> --query Configuration.Role --output text
      ```
 
-   - (c) Move to a role of its own: declare the role as managed in `service.pkl` (name, trust, policies). The first
-     deploy runs `EnsureRole`, which creates `platform-test-dev-<name>` with tag `managedBy=draft-deploy` and waits for
-     it to propagate, and then the "update config" step of each function points it at the new role ARN. The old role
-     stays unused; delete it by hand later (`aws iam delete-role` after detaching/deleting its policies, **MUTATES**,
-     not part of this runbook). The policies in the PKL must cover everything the old role allowed, or the functions
-     lose permissions at that deploy.
+     Any difference makes the first deploy fail after the point of no return. I did not run `pkl`; confirm the
+     exact PKL field in the service template. **Before step 2, `draft-deploy plan` (READ) must show ZERO role
+     changes** for every function, with the `ref` already written:
+
+     ```bash
+     draft-deploy plan --service-name "$SERVICE" --stage "$STAGE" --profile "$AWS_PROFILE"
+     ```
+
+   - (b) Adopt a role by tagging it: only for a role that ALREADY has the derived name
+     `<service>-<stage>-<name>`; it does not apply to `PlatformTestLambdaRole-dev`. The exact tag is key `managedBy`,
+     value `draft-deploy` (`config.ManagedBy`), and adopting also lets draft-deploy rewrite the trust policy and the
+     policies declared in the PKL. **MUTATES**, with the account guard:
+
+     ```bash
+     export REGION ACCOUNT_ID STACK STACK_ID
+     bash -euo pipefail <<'EOF'
+     : "${REGION:?}" "${ACCOUNT_ID:?}"
+     [ "$(aws sts get-caller-identity --region "$REGION" --query Account --output text)" = "$ACCOUNT_ID" ] || { echo "ABORT: wrong account"; exit 1; }
+     aws iam tag-role --role-name <derived-name> --tags Key=managedBy,Value=draft-deploy
+     EOF
+     ```
+
+   - (c) Move to a role of its own (declare a managed role and let the first deploy create it): **NOT VIABLE while
+     `live` exists** (`RoleCompatibilityError`, see above). It would need the role to be changed outside
+     draft-deploy first. Do not choose it.
 
    **SQS queue `platform-test-trace-consumer-dev`.** It stays as the retained, infra-style resource: nobody manages it
    after the migration except by hand or by infra code. Declare it in `service.pkl` with `ref` to its ARN
    (`aws sqs get-queue-attributes --region "$REGION" --queue-url <url> --attribute-names QueueArn`) so the function
    `sqs` event resolves. Decision needed from Nico: whether to move it to infra code (Terraform) later.
 
-   **Retained event source mapping.** Step 3.4 prints its `FunctionArn`. The sync only finds a mapping that targets
-   `<function>:live`:
+   **Retained event source mapping: look at it NOW (READ).** The inventory from 0.5 already exists, so find out
+   before step 2 which case applies. The sync only finds a mapping that targets `<function>:live`:
+
+   ```bash
+   jq -r '.StackResourceSummaries[] | select(.ResourceType=="AWS::Lambda::EventSourceMapping") | .PhysicalResourceId' "inventory-$STACK.json" \
+     | while read -r uuid; do
+       aws lambda get-event-source-mapping --region "$REGION" --uuid "$uuid" --query '[UUID,State,EventSourceArn,FunctionArn]' --output text
+     done
+   ```
 
    - If `FunctionArn` ends in `:live`, the first deploy finds it by queue ARN and updates it. Nothing to do.
-   - If it targets the unqualified function (no `:live`), the sync will not see it and will CREATE a second mapping
-     on the alias: two consumers on one queue (double processing). In that case delete the old mapping first
-     (**MUTATES**, consumption pauses until the first deploy recreates it):
-
-     ```bash
-     aws lambda delete-event-source-mapping --region "$REGION" --uuid <uuid-from-the-inventory>
-     ```
+   - If it targets the unqualified function (no `:live`), the sync will not see it and will CREATE a second mapping on
+     the alias: two consumers on one queue (double processing). Then the old mapping has to be deleted, but NOT now:
+     it is done in step 3.7, after the stack is gone and just before step 4, so that there is neither drift nor
+     double consumption in the window.
 
    Anything else in the inventory that `service.pkl` does not declare: leave it, delete it later by hand, or declare it.
 
-   Step 3.5 (below) is how to check this decision against what draft-deploy resolves. **If the decision is not
-   taken, do not go to step 2.**
+   Step 3.5 (below) re-checks this decision against what draft-deploy resolves after the stack is gone. **If the
+   decision is not taken, do not go to step 2.**
 
 ## 1. Last Serverless deploy with `Retain` (MUTATES)
 
@@ -214,10 +237,17 @@ Failure handling:
 
 - Deploy failed and the stack is `UPDATE_ROLLBACK_COMPLETE`: the template is still the old one (no Retain). Fix the
   cause and deploy again; do not delete the stack.
-- Stack is `UPDATE_ROLLBACK_FAILED`: run
-  `aws cloudformation continue-update-rollback --region "$REGION" --stack-name "$STACK_ID"` (**MUTATES**) and read the
-  failure reason with `aws cloudformation describe-stack-events --region "$REGION" --stack-name "$STACK" --max-items 20`
-  (READ).
+- Stack is `UPDATE_ROLLBACK_FAILED`: run (**MUTATES**, with the account guard) and then read the failure reason
+  (READ) with `aws cloudformation describe-stack-events --region "$REGION" --stack-name "$STACK_ID" --max-items 20`:
+
+  ```bash
+  export REGION ACCOUNT_ID STACK STACK_ID
+  bash -euo pipefail <<'EOF'
+  : "${REGION:?}" "${ACCOUNT_ID:?}"
+  [ "$(aws sts get-caller-identity --region "$REGION" --query Account --output text)" = "$ACCOUNT_ID" ] || { echo "ABORT: wrong account"; exit 1; }
+  aws cloudformation continue-update-rollback --region "$REGION" --stack-name "$STACK_ID"
+  EOF
+  ```
 - Undo: nothing to undo. `Retain` only matters when something is deleted.
 
 ## POINT OF NO RETURN: checklist before step 2
@@ -225,58 +255,72 @@ Failure handling:
 Do not run step 2 until every line is true, with its output in the ticket:
 
 - [ ] Step 1.2 is green: `Retain` verified in the `Original` template ALREADY DEPLOYED (not just in the PR).
-- [ ] The same `Retain` check is repeated as the FIRST thing in step 2 (2.1), seconds before the delete, and printed nothing.
-- [ ] The stack is `UPDATE_COMPLETE`.
+- [ ] You understand that the guarded block of step 2.2 repeats the status and `Retain` checks and runs the delete
+      inside it: it either ends without `ABORT` (and has requested the delete) or stops before deleting.
 - [ ] `inventory-$STACK.json` and the evidence from 0.2 are saved.
-- [ ] Termination protection is off (or you will turn it off in 2.2).
+- [ ] Termination protection is off (2.1).
 - [ ] Region and account were confirmed in 0.1 (`$REGION`, `$ACCOUNT_ID` match the service).
-- [ ] The decision in 0.6 (role, queue, mapping) is taken and written in `service.pkl`.
+- [ ] The decision in 0.6 (role `ref` copied from Lambda, queue, mapping) is taken and written in `service.pkl`, and
+      `draft-deploy plan` shows zero role changes.
 - [ ] The service is frozen (0.3).
 
 ## 2. Delete the CloudFormation stack (MUTATES, no way back for the stack)
 
-Everything in this step uses `--stack-name "$STACK_ID"` (the ARN) with `--region "$REGION"`, never the bare name: the
-ARN pins region and account and the call fails if they do not match, so a new terminal with the wrong default
-region or account cannot delete a same-named stack somewhere else.
+Everything here uses `--stack-name "$STACK_ID"` (the ARN) with `--region "$REGION"`, never the bare name: the ARN pins
+region and account and the call fails if they do not match.
 
-1. Guards and a fresh `Retain` check, all READ, in the SAME terminal as the delete. Abort on any failure:
-
-   ```bash
-   (   # subshell: a failure aborts this block without closing your terminal
-   set -e
-   : "${REGION:?}" "${STACK_ID:?}" "${ACCOUNT_ID:?}"
-   [ "$(aws sts get-caller-identity --region "$REGION" --query Account --output text)" = "$ACCOUNT_ID" ] \
-     || { echo "ABORT: wrong account"; false; }
-   case "$STACK_ID" in "arn:aws:cloudformation:$REGION:$ACCOUNT_ID:stack/$STACK/"*) ;; *) echo "ABORT: STACK_ID does not match region/account/stack"; false;; esac
-   aws cloudformation describe-stacks --region "$REGION" --stack-name "$STACK_ID" --query 'Stacks[0].StackStatus' --output text   # must be UPDATE_COMPLETE
-   # Retain check of step 1.2, repeated NOW. It must print NOTHING:
-   aws cloudformation get-template --region "$REGION" --stack-name "$STACK_ID" --template-stage Original --output json \
-     --query TemplateBody | jq 'if type=="string" then fromjson else . end' \
-     | jq -r '.Resources | to_entries[] | select(.value.DeletionPolicy != "Retain") | "\(.key) \(.value.Type)"'
-   )
-   ```
-
-   Expected: the status `UPDATE_COMPLETE` and then no output from the `Retain` check. Any line printed, or any
-   abort: STOP, do not delete.
-
-2. Termination protection must be off (READ; if it prints `True`, turn it off with
-   `aws cloudformation update-termination-protection --region "$REGION" --no-enable-termination-protection --stack-name "$STACK_ID"`,
-   which **MUTATES**):
+1. Termination protection (READ). If it prints `True`, turn it off first with
+   `aws cloudformation update-termination-protection --region "$REGION" --no-enable-termination-protection --stack-name "$STACK_ID"`
+   (**MUTATES**; run it inside the same kind of guarded `bash -euo pipefail` block, with the account check):
 
    ```bash
    aws cloudformation describe-stacks --region "$REGION" --stack-name "$STACK_ID" --query 'Stacks[0].EnableTerminationProtection' --output text
    ```
 
-3. Delete (**MUTATES**):
+2. Guards, fresh `Retain` check and delete, in ONE block (**MUTATES**). It runs in its own `bash -euo pipefail`, so
+   any failing command, an unset variable, or a failure inside a pipe stops it BEFORE the delete; the delete is the
+   last command of the block and cannot run if anything above failed. An empty or failed answer from AWS is not "all
+   Retain": the template must parse and contain resources, or the block aborts.
 
    ```bash
+   export REGION ACCOUNT_ID STACK STACK_ID
+   bash -euo pipefail <<'EOF'
+   : "${REGION:?}" "${STACK_ID:?}" "${ACCOUNT_ID:?}" "${STACK:?}"
+   [ "$(aws sts get-caller-identity --region "$REGION" --query Account --output text)" = "$ACCOUNT_ID" ] \
+     || { echo "ABORT: wrong account"; exit 1; }
+   case "$STACK_ID" in
+     "arn:aws:cloudformation:$REGION:$ACCOUNT_ID:stack/$STACK/"*) ;;
+     *) echo "ABORT: STACK_ID does not match region/account/stack"; exit 1;;
+   esac
+   [ "$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$STACK_ID" --query 'Stacks[0].StackStatus' --output text)" = "UPDATE_COMPLETE" ] \
+     || { echo "ABORT: stack is not UPDATE_COMPLETE"; exit 1; }
+   [ "$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$STACK_ID" --query 'Stacks[0].EnableTerminationProtection' --output text)" = "False" ] \
+     || { echo "ABORT: termination protection is on"; exit 1; }
+   tpl=$(aws cloudformation get-template --region "$REGION" --stack-name "$STACK_ID" --template-stage Original --output json --query TemplateBody)
+   tpl=$(printf '%s' "$tpl" | jq 'if type=="string" then fromjson else . end')
+   printf '%s' "$tpl" | jq -e '(.Resources | type == "object") and ((.Resources | length) > 0)' >/dev/null \
+     || { echo "ABORT: template empty or unreadable"; exit 1; }
+   bad=$(printf '%s' "$tpl" | jq -r '.Resources | to_entries[] | select(.value.DeletionPolicy != "Retain") | "\(.key) \(.value.Type)"')
+   [ -z "$bad" ] || { echo "ABORT, no Retain:"; echo "$bad"; exit 1; }
+   read -r -p "type $STACK to delete it: " answer
+   [ "$answer" = "$STACK" ] || { echo "ABORT: not confirmed"; exit 1; }
    aws cloudformation delete-stack --region "$REGION" --stack-name "$STACK_ID"
+   echo "delete-stack requested"
+   EOF
+   ```
+
+   Expected: it asks for the typed confirmation and ends with `delete-stack requested`. Any `ABORT` or any error
+   means nothing was deleted: fix the cause and run the block again from the top. Do not run `delete-stack` by hand.
+
+3. Wait and verify (outside the block; READ):
+
+   ```bash
    aws cloudformation wait stack-delete-complete --region "$REGION" --stack-name "$STACK_ID"
    ```
 
-   Expected: `delete-stack` prints nothing; `wait` returns 0 after a few minutes (no output until it finishes). The
-   deletion events should say `DELETE_SKIPPED` for every resource (that is what `Retain` does). After deletion the
-   NAME no longer works for `describe-stack-events`: use `$STACK_ID`:
+   Expected: returns 0 after a few minutes (no output until it finishes). The deletion events should say
+   `DELETE_SKIPPED` for every resource (that is what `Retain` does). After deletion the NAME no longer works for
+   `describe-stack-events`: use `$STACK_ID`:
 
    ```bash
    aws cloudformation describe-stack-events --region "$REGION" --stack-name "$STACK_ID" \
@@ -355,7 +399,7 @@ Three questions: the stack is gone, every retained resource still exists, and no
    # SQS: the PhysicalResourceId of AWS::SQS::Queue is the queue URL
    jq -r '.StackResourceSummaries[] | select(.ResourceType=="AWS::SQS::Queue") | .PhysicalResourceId' "inventory-$STACK.json" \
      | xargs -I{} aws sqs get-queue-attributes --region "$REGION" --queue-url {} --attribute-names QueueArn
-   # Event source mappings: the PhysicalResourceId is the UUID
+   # Event source mappings: the PhysicalResourceId is the UUID (their FunctionArn was already read in 0.6)
    jq -r '.StackResourceSummaries[] | select(.ResourceType=="AWS::Lambda::EventSourceMapping") | .PhysicalResourceId' "inventory-$STACK.json" \
      | xargs -I{} aws lambda get-event-source-mapping --region "$REGION" --uuid {} --query '[UUID,State,EventSourceArn,FunctionArn]' --output text
    # Layers (the PhysicalResourceId is the layer version ARN)
@@ -393,6 +437,31 @@ Three questions: the stack is gone, every retained resource still exists, and no
    tag after step 2 is expected and does not block the onboarding; a tag naming a live stack does, and a tag whose
    stack cannot be checked does too (fail closed).
 
+7. Conditional: the retained event source mapping targets the unqualified function (case found in 0.6). Only now,
+   with the stack gone and just before step 4, delete it so the first deploy creates the one on `live`
+   (**MUTATES**; consumption of the queue pauses until the first deploy recreates it). It must come AFTER the `Retain`
+   was confirmed (1.2) and the stack was deleted (2). Set `FN` to the name of the function whose mapping you are
+   deleting. The UUID comes from the inventory; the block prints each `FunctionArn`, skips mappings of other
+   functions, and asks for confirmation before deleting:
+
+   ```bash
+   export REGION ACCOUNT_ID STACK FN
+   bash -euo pipefail <<'EOF'
+   : "${REGION:?}" "${ACCOUNT_ID:?}" "${STACK:?}" "${FN:?}"
+   [ "$(aws sts get-caller-identity --region "$REGION" --query Account --output text)" = "$ACCOUNT_ID" ] || { echo "ABORT: wrong account"; exit 1; }
+   uuids=$(jq -r '.StackResourceSummaries[] | select(.ResourceType=="AWS::Lambda::EventSourceMapping") | .PhysicalResourceId' "inventory-$STACK.json")
+   [ -n "$uuids" ] || { echo "ABORT: no mapping in the inventory"; exit 1; }
+   for uuid in $uuids; do
+     fa=$(aws lambda get-event-source-mapping --region "$REGION" --uuid "$uuid" --query 'FunctionArn' --output text)
+     echo "mapping $uuid -> $fa"
+     case "$fa" in *":function:$FN") ;; *) echo "skip: not the unqualified mapping of $FN"; continue;; esac
+     read -r -p "delete mapping $uuid ($fa)? type yes: " ans
+     [ "$ans" = "yes" ] || { echo "ABORT: not confirmed"; exit 1; }
+     aws lambda delete-event-source-mapping --region "$REGION" --uuid "$uuid"
+   done
+   EOF
+   ```
+
 Undo: nothing to undo in this step. If a check fails after step 2 there is no stack to go back to; fix forward. Record
 the outputs in the ticket.
 
@@ -408,7 +477,7 @@ Permissions: the identity running the onboarding needs `cloudformation:DescribeS
 `lambda:ListTags`. Without `lambda:ListTags` the second check cannot see the function tags and refuses (fail closed)
 instead of passing.
 
-Prerequisites: steps 1 to 3 done, with the decision of 0.6 applied in `service.pkl`; `deploy.yml` of the service says
+Prerequisites: steps 1 to 3 done (including 3.7 if 0.6 found a mapping on the unqualified function), with the decision of 0.6 applied in `service.pkl`; `deploy.yml` of the service says
 `type: draft-deploy` and `recovery: { dev: true }` (PILOT-2); the service is frozen.
 
 Before: confirm there is no state yet (READ). The partition key is the full form from `docs/recovery/CONTRACTS.md`,
