@@ -301,10 +301,10 @@ func TestStopsWritingUnder30s(t *testing.T) {
 		}
 	}
 
-	// The fenced DynamoDB write is refused too (before calling DynamoDB).
-	err := l.Transact(t.Context(), Create(testOp("op-A", 1, model.OpPending)))
-	if !errors.Is(err, ErrLeaseExpired) {
-		t.Fatalf("Transact with an expired lease = %v, want ErrLeaseExpired", err)
+	// The 30 s margin protects AWS, not DynamoDB annotations: the fenced write
+	// goes through (the fence in DynamoDB decides), even with the lease expired.
+	if err := l.Transact(t.Context(), Create(testOp("op-A", 1, model.OpPending))); err != nil {
+		t.Fatalf("Transact with a short or expired lease = %v, want nil (fence still holds)", err)
 	}
 	// A renewal puts it back in the safe zone.
 	if err := l.Renew(t.Context()); err != nil {
@@ -908,5 +908,154 @@ func TestCurrentStateFromErrors(t *testing.T) {
 	}
 	if _, ok := CurrentState(errors.New("x")); ok {
 		t.Error("untyped error")
+	}
+}
+
+// TestDynamoWritesIgnoreThe30sMargin (item: guard split): with 10 s left Guard
+// (for AWS) refuses, but annotating in DynamoDB is allowed; a lost or released
+// lease is refused by both.
+func TestDynamoWritesIgnoreThe30sMargin(t *testing.T) {
+	t.Parallel()
+	s, clock := newLeaseStore(t)
+	seedAvailable(t, s, 12, 3)
+	l := mustAcquire(t, s, ownerN(t, 1), 12, "op-X")
+	mustDo(t, s, Create(testOp("op-X", 1, model.OpRunning)))
+	clock.Advance(LeaseDuration - 10*time.Second)
+	if err := l.Guard(); !errors.Is(err, ErrLeaseTooShort) {
+		t.Fatalf("Guard = %v, want ErrLeaseTooShort", err)
+	}
+	if err := l.GuardWrite(); err != nil {
+		t.Fatalf("GuardWrite = %v, want nil", err)
+	}
+	if err := l.Transact(t.Context(), UpdateRow(opKey("op-X"), 1, []Change{Set("status", model.OpBlocked)})); err != nil {
+		t.Fatalf("annotation with 10 s left: %v", err)
+	}
+	if err := l.Release(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.GuardWrite(); !errors.Is(err, ErrLeaseExpired) {
+		t.Fatalf("GuardWrite after Release = %v", err)
+	}
+	if err := l.Transact(t.Context(), Create(testOp("op-Y", 1, model.OpPending))); !errors.Is(err, ErrLeaseExpired) {
+		t.Fatalf("Transact after Release = %v", err)
+	}
+	// Renew after Release: ErrLeaseLost although nothing was stolen (documented).
+	if err := l.Renew(t.Context()); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("Renew after Release = %v, want ErrLeaseLost", err)
+	}
+}
+
+// TestTransactStateBlocksOpAndState: OP=BLOCKED and STATE=BLOCKED in one
+// transaction through the Lease, fenced.
+func TestTransactStateBlocksOpAndState(t *testing.T) {
+	t.Parallel()
+	s, clock := newLeaseStore(t)
+	seedAvailable(t, s, 12, 3)
+	l := mustAcquire(t, s, ownerN(t, 1), 12, "op-X")
+	mustDo(t, s, Create(testOp("op-X", 1, model.OpRunning)))
+	clock.Advance(LeaseDuration - 5*time.Second) // short: still allowed (annotation)
+	err := l.TransactState(t.Context(),
+		[]Change{Set("availability", model.AvailabilityBlocked)}, nil,
+		UpdateRow(opKey("op-X"), 1, []Change{Set("status", model.OpBlocked)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := mustGetState(t, s); st.Availability != model.AvailabilityBlocked || st.LeaseOwner != l.Owner || st.LeaseEpoch != 4 {
+		t.Fatalf("state = %+v", st)
+	}
+	if op := mustGetOp(t, s, "op-X"); op.Status != model.OpBlocked {
+		t.Fatalf("op = %+v", op)
+	}
+
+	t.Run("a failed extra condition does not mark the lease lost", func(t *testing.T) {
+		err := l.TransactState(t.Context(),
+			[]Change{Set("availability", model.AvailabilityBusy)},
+			[]Cond{Eq("availability", model.AvailabilityAvailable)},
+			UpdateRow(opKey("op-X"), 2, []Change{Set("status", model.OpRunning)}))
+		if !errors.Is(err, ErrTransactionCanceled) || errors.Is(err, ErrLeaseLost) {
+			t.Fatalf("err = %v, want plain ErrTransactionCanceled", err)
+		}
+		if err := l.GuardWrite(); err != nil {
+			t.Fatalf("lease wrongly marked lost: %v", err)
+		}
+		if op := mustGetOp(t, s, "op-X"); op.Status != model.OpBlocked {
+			t.Fatalf("op changed in a canceled transaction: %+v", op)
+		}
+	})
+}
+
+// TestTransactStateAfterTakeoverFails: the old owner cannot block after a takeover
+// and learns it lost the lease; nothing changes.
+func TestTransactStateAfterTakeoverFails(t *testing.T) {
+	t.Parallel()
+	s, clock := newLeaseStore(t)
+	seedAvailable(t, s, 12, 3)
+	old := mustAcquire(t, s, ownerN(t, 1), 12, "op-X")
+	mustDo(t, s, Create(testOp("op-X", 1, model.OpRunning)))
+	expireAndTakeOver(t, s, clock, ownerN(t, 2))
+	before := mustGetState(t, s)
+	err := old.TransactState(t.Context(),
+		[]Change{Set("availability", model.AvailabilityBlocked)}, nil,
+		UpdateRow(opKey("op-X"), 1, []Change{Set("status", model.OpBlocked)}))
+	if !errors.Is(err, ErrLeaseLost) || !errors.Is(err, ErrTransactionCanceled) {
+		t.Fatalf("err = %v, want ErrLeaseLost and ErrTransactionCanceled", err)
+	}
+	if mustGetState(t, s) != before || mustGetOp(t, s, "op-X").Status != model.OpRunning {
+		t.Fatal("a stale TransactState changed rows")
+	}
+	if err := old.GuardWrite(); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("GuardWrite = %v", err)
+	}
+}
+
+// interleaveDB runs hook once, just before the first UpdateItem reaches the
+// table: another deploy acquires and releases between our read and our write.
+type interleaveDB struct {
+	awsapi.DynamoDB
+	once sync.Once
+	hook func()
+}
+
+func (d *interleaveDB) UpdateItem(ctx context.Context, in *dynamodb.UpdateItemInput, o ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error) {
+	d.once.Do(d.hook)
+	return d.DynamoDB.UpdateItem(ctx, in, o...)
+}
+
+// TestAcquireRetriesAfterQuickAcquireRelease: between GetState and the write,
+// another deploy acquired and released (same generation, epoch moved). The fence
+// fails, the row is AVAILABLE again, and Acquire re-reads and wins at epoch+2.
+func TestAcquireRetriesAfterQuickAcquireRelease(t *testing.T) {
+	t.Parallel()
+	fake := fakeddb.NewDynamoDB(testTable)
+	clock := &leaseClock{t: testNow}
+	other, err := New(&guardDB{t: t, inner: fake}, testTable, WithClock(clock.Now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedAvailable(t, other, 12, 3)
+	idb := &interleaveDB{DynamoDB: &guardDB{t: t, inner: fake}}
+	idb.hook = func() {
+		l, err := other.Acquire(t.Context(), testPK, ownerN(t, 9), 12, "op-other")
+		if err != nil {
+			t.Errorf("interleaved acquire: %v", err)
+			return
+		}
+		if err := l.Release(t.Context()); err != nil {
+			t.Errorf("interleaved release: %v", err)
+		}
+	}
+	s, err := New(idb, testTable, WithClock(clock.Now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := s.Acquire(t.Context(), testPK, ownerN(t, 1), 12, "op-A")
+	if err != nil {
+		t.Fatalf("Acquire = %v, want success on the second read", err)
+	}
+	if l.Epoch != 5 {
+		t.Fatalf("epoch = %d, want 5 (3, +1 other acquire, +1 ours)", l.Epoch)
+	}
+	if st := mustGetState(t, s); st.LeaseOwner != l.Owner || st.LeaseEpoch != 5 {
+		t.Fatalf("state = %+v", st)
 	}
 }

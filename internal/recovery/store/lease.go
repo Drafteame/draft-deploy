@@ -103,6 +103,7 @@ type Lease struct {
 	mu        sync.Mutex
 	expiresAt int64 // epoch ms, as last confirmed by DynamoDB
 	lost      bool
+	released  bool
 }
 
 func newLease(s *Store, pk string, o Owner, epoch, expiresAt int64) *Lease {
@@ -121,9 +122,42 @@ func (l *Lease) ExpiresAt() int64 {
 
 func (l *Lease) stateKey() model.Key { return model.Key{PK: l.PK, SK: model.SKState} }
 
-// Guard is the write guard (rule 5: nothing touches AWS without a valid lease).
-// X1 calls it BEFORE every AWS write. It uses the store's clock.
+// Two guards, two jobs:
+//
+//   - Guard / GuardAt protect AWS (rule 5): they refuse with less than
+//     StopWritingUnder left. X1 calls Guard immediately before every call that
+//     changes AWS.
+//   - GuardWrite protects DynamoDB writes (Transact, TransactState): it refuses
+//     only a lease already known to be lost or released. The 30 s margin does not
+//     apply to them: annotating an INTENT, moving a step to UNKNOWN or FAILED, or
+//     blocking with a reason must still be recorded when the lease is short, and
+//     the fence in the condition (owner and epoch in DynamoDB) is what decides.
+//
+// Inherent window: Guard checks the lease, then the caller calls AWS; between
+// the two the process can freeze and wake after a takeover. DynamoDB writes are
+// protected by the fence, but Lambda knows nothing of our lease (CH-01.6): that
+// call is covered by RevisionId (X7) and the final verification against AWS. So
+// X1 must keep the AWS call right after Guard, with no I/O in between.
+
+// Guard is the guard before an AWS write (rule 5). It uses the store's clock.
 func (l *Lease) Guard() error { return l.GuardAt(l.s.Now()) }
+
+// GuardWrite is the guard before a DynamoDB write: it fails with ErrLeaseLost if
+// DynamoDB already said another owner holds the lease, and with ErrLeaseExpired
+// if this lease was released; otherwise it lets the fence decide. It never calls
+// DynamoDB and ignores the clock.
+func (l *Lease) GuardWrite() error {
+	l.mu.Lock()
+	lost, released := l.lost, l.released
+	l.mu.Unlock()
+	switch {
+	case lost:
+		return fmt.Errorf("%w (owner %s, epoch %d)", ErrLeaseLost, l.Owner, l.Epoch)
+	case released:
+		return fmt.Errorf("%w: the lease was released", ErrLeaseExpired)
+	}
+	return nil
+}
 
 // GuardAt is Guard at a given time. It returns ErrLeaseLost if DynamoDB already
 // told this process it lost the lease, ErrLeaseExpired when no time is left (or
@@ -167,6 +201,11 @@ func (l *Lease) setExpiry(ms int64) {
 // caller must stop. A transient error leaves the lease as it was; call again
 // (a renewal has no side effect to repeat: a lost response is harmless).
 //
+// Renew after Release returns ErrLeaseLost although nothing was stolen: the
+// release removed the owner, so the fence fails. A transient error (throttling,
+// TransactionConflict, timeout) is returned untyped and the lease stays usable:
+// G1 retries it on its next tick.
+//
 // Renew is allowed when the local expiry has passed but nobody took the lease:
 // the fence is what decides, and a takeover racing with it resolves in DynamoDB.
 func (l *Lease) Renew(ctx context.Context) error {
@@ -198,7 +237,10 @@ func (l *Lease) lostIfRefused(err error) error {
 // close of S5, rule 2): fenced with this lease, it removes leaseOwner,
 // leaseExpiresAt, leaseRunId and activeOperationId, sets availability =
 // AVAILABLE and keeps leaseEpoch. extra changes (generation = base+1, baselineRef)
-// are added to the same write; they must not repeat those attributes. After a
+// are added to the same write; they must not repeat those attributes. S5's close
+// writes exactly this shape (the same four Remove and availability = AVAILABLE,
+// plus generation, baselineRef); prefer this method to a copy, so they cannot
+// diverge. After a
 // transaction that contains it succeeds, drop the Lease (it holds nothing now).
 func (l *Lease) ReleaseWrite(extra ...Change) Write {
 	changes := append([]Change{
@@ -217,6 +259,9 @@ func (l *Lease) Release(ctx context.Context) error {
 		return l.lostIfRefused(err)
 	}
 	l.setExpiry(0)
+	l.mu.Lock()
+	l.released = true
+	l.mu.Unlock()
 	return nil
 }
 
@@ -238,17 +283,42 @@ func (l *Lease) Fenced(ws ...Write) []Write {
 }
 
 // Transact is the way a lease holder writes OP, FUNCTION, STEP and REQUEST rows:
-// it runs Guard (a process with less than 30 s left stops writing), then the
-// writes in one transaction under FenceCheck. If the fence fails the lease is
-// marked lost and the error wraps ErrLeaseLost and ErrTransactionCanceled.
+// it runs GuardWrite (not the 30 s Guard, see above), then the writes in one
+// transaction under FenceCheck. If the fence fails the lease is marked lost and
+// the error wraps ErrLeaseLost and ErrTransactionCanceled. A transaction canceled
+// for TransactionConflict or throttling is returned untyped (transient): retry.
+// To change STATE too (OP=BLOCKED with STATE=BLOCKED) use TransactState.
 func (l *Lease) Transact(ctx context.Context, ws ...Write) error {
-	if err := l.Guard(); err != nil {
+	if err := l.GuardWrite(); err != nil {
 		return err
 	}
 	err := l.s.Transact(ctx, l.Fenced(ws...)...)
 	var tce *TransactionCanceledError
 	if errors.As(err, &tce) && len(tce.Reasons) > 0 && tce.Reasons[0].ConditionFailed() {
 		return l.lostIfRefused(err) // the fence (index 0) failed
+	}
+	return err
+}
+
+// TransactState is Transact for a transaction that also changes STATE: it builds
+// the STATE write itself, fenced with this lease (UpdateState(pk, Fence(),
+// changes, conds...); a STATE write that keeps the identity needs at least one
+// Set), and runs it first with ws in one transaction. ws must not touch STATE.
+// If it is canceled, the lease is marked lost only when the STATE row shows
+// another owner or epoch; a failed extra condition (conds) is a plain
+// ErrTransactionCanceled and the lease stays usable. Same GuardWrite as Transact.
+func (l *Lease) TransactState(ctx context.Context, changes []Change, conds []Cond, ws ...Write) error {
+	if err := l.GuardWrite(); err != nil {
+		return err
+	}
+	all := append([]Write{UpdateState(l.PK, l.Fence(), changes, conds...)}, ws...)
+	err := l.s.Transact(ctx, all...)
+	var tce *TransactionCanceledError
+	if errors.As(err, &tce) && len(tce.Reasons) > 0 && tce.Reasons[0].ConditionFailed() {
+		var cur model.State
+		if tce.Reasons[0].Decode(&cur) != nil || cur.LeaseOwner != l.Owner || cur.LeaseEpoch != l.Epoch {
+			return l.lostIfRefused(err)
+		}
 	}
 	return err
 }
