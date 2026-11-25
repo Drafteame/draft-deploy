@@ -18,7 +18,19 @@ The recoverable mode runs only when BOTH are configured:
 - `recovery.Activate(ctx, cfg, factory)` is the ONLY way to obtain DynamoDB and S3 clients. Disabled returns
   `(nil, nil)` and never calls the factory. G1 must call it at the top of `deploy`; when it returns nil the deploy
   continues exactly as before.
-- Enforced by `TestDeployWithoutStateTableIsUnchanged` (no client built, deploy flag surface unchanged).
+- `TestDeployWithoutStateTableIsUnchanged` has a limited, real scope: it checks `Resolve`/`Activate` (disabled, factory
+  never called) and that the local flags of `deploy` are unchanged. It does NOT run `deploy.Exec` and does NOT compare
+  output (K0 cannot touch `internal/actions/deploy`). See "Obligaciones de G1".
+- Status of the wiring: `Resolve` (including the env vars `DRAFT_DEPLOY_STATE_TABLE` / `DRAFT_DEPLOY_PACKAGE_BUCKET`)
+  is NOT wired in production until G1. Until then `--state-table` and `--package-bucket` are inert in `deploy` and
+  `plan`. They show up in the inherited `--help` of every command; this is an accepted decision.
+
+## Obligaciones de G1
+
+1. Call `recovery.Resolve(recovery.Flags, os.Getenv)` and `recovery.Activate` at the start of `deploy.Exec`; when
+   `Activate` returns nil the deploy must continue exactly as today.
+2. Harden `TestDeployWithoutStateTableIsUnchanged`: inject a counting client factory into `deploy.Exec` (no DynamoDB or
+   S3 client built when disabled) and compare the deploy output against a golden file captured before the change.
 
 ## Package layout
 
@@ -142,6 +154,27 @@ None of them is a Lambda version.
   UPDATE_UNPUBLISHED_FIELD, PREFLIGHT, UPDATE_ALIAS, VALIDATE_STAGE, VALIDATE_SERVICE, ENSURE_IAM,
   RECONCILE_HTTP_API, SYNC_TRIGGERS, DELETE_FUNCTION, TAKEOVER, ADOPT. New kinds are added here by K0 only.
 
+## Conventions that parallel tasks rely on
+
+- **Timestamps**: the SPEC shows only illustrative times (`10:05`) and fixes no format. K0 fixes **epoch milliseconds
+  (UTC) as `int64`** for every time compared in a condition. `STATE.leaseExpiresAt` is `int64` (omitted when zero).
+  Never `time.Time` (attributevalue would encode it as an RFC3339 string and zero values are not omitted).
+- **Step numbers**: `n` is `int64` starting at **1**; step 0 does not exist. The step engine (X1) assigns them,
+  sequentially per OP. Hence `OP.blockedStep` and `OP.closedGeneration` with `omitempty` are valid (0 means unset).
+- **`Step.Desired` / `Step.Result`**: canonical JSON (object keys sorted, no insignificant whitespace) so X2 compares
+  desired against AWS in a stable way.
+- **REQUEST idempotency**: create `REQUEST#<hash>` with `attribute_not_exists(PK)`. The loser of the race reads the
+  row (consistent read, rule 4), finds `operationId` and resumes or reports "already running in run X"; it never
+  opens a second OP.
+- **`leaseRunId`**: `<runID>/<attempt>` with both parts decimal integers (e.g. `4821/1`), parseable into the
+  `RunAttemptStatus(ctx, repo, runID, attempt)` arguments of `awsapi.GitHub`.
+- **StepKind provenance**: verbatim from the SPEC: `UPDATE_PUBLISHED_CONFIG`, `PREFLIGHT`, `UPDATE_ALIAS`,
+  `VALIDATE_STAGE`, `VALIDATE_SERVICE`, `UPDATE_CODE`, `TAKEOVER`, `ADOPT` (and `ENSURE_IAM`, `RECONCILE_HTTP_API`,
+  `SYNC_TRIGGERS` from open point 2). Proposed by K0: `CREATE_FUNCTION`, `PUBLISH_VERSION`,
+  `UPDATE_UNPUBLISHED_FIELD`, `DELETE_FUNCTION`.
+- **Change rule**: `awsapi` and the enums/kinds are contract. A task that needs a new method or kind asks for it in its
+  report; the orchestrator applies it in `rd/k0-contract-<n>`. Nobody else edits them.
+
 ## Lease
 
 - Duration 5 min, renewed every 1 min.
@@ -181,7 +214,11 @@ INTENT --(no answer)--> UNKNOWN --(read AWS: applied)--> CONFIRMED
   `Hook`, and `Cut(step, phase) error`, which the engine calls at every phase. The default hook is a no-op.
 - `DRAFT_DEPLOY_FAULT_CUT=<step>:<phase>` is read ONLY by a file guarded by the `faultinject` build tag (B2), which
   installs the hook from `init`. The active hook variable is unexported, so no production code can set it.
-- The AWS client interceptor (throttling, timeout, 5xx, lost response on call N) lives in `testkit`/`_test` files.
+- Split: `internal/recovery/fault` holds the hook contract (untagged, no-op, called by the engine).
+  `internal/recovery/testkit/fault` (B2) holds the client interceptor (throttling, timeout, 5xx, lost response on
+  call N) and the code that reads `DRAFT_DEPLOY_FAULT_CUT`, all behind the `faultinject` build tag.
+- Guardrail: `TestFaultEnvIsNotReadOutsideFaultinjectFiles` fails if any .go file without the `faultinject` tag reads
+  the variable via `os.Getenv`/`os.LookupEnv`.
 - In a production build no code path reads the variable or activates any injector.
 
 ## AWS client interfaces

@@ -1,6 +1,9 @@
 package model
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
 func TestKeys(t *testing.T) {
 	t.Parallel()
@@ -48,5 +51,16 @@ func TestOpStatusFinal(t *testing.T) {
 		if s.IsFinal() {
 			t.Errorf("%s must not be final", s)
 		}
+	}
+}
+
+func TestLeaseExpiresAtIsEpochMillis(t *testing.T) {
+	t.Parallel()
+	f, ok := reflect.TypeFor[State]().FieldByName("LeaseExpiresAt")
+	if !ok || f.Type.Kind() != reflect.Int64 {
+		t.Fatalf("LeaseExpiresAt must be int64 epoch milliseconds, got %v", f.Type)
+	}
+	if tag := f.Tag.Get("dynamodbav"); tag != "leaseExpiresAt,omitempty" {
+		t.Fatalf("tag = %q", tag)
 	}
 }

@@ -3,10 +3,8 @@ package commands
 import (
 	"context"
 	"errors"
-	"slices"
+	"strings"
 	"testing"
-
-	"github.com/spf13/pflag"
 
 	deploycmd "github.com/Drafteame/draft-deploy/cmd/commands/deploy"
 	"github.com/Drafteame/draft-deploy/internal/recovery"
@@ -25,10 +23,15 @@ func (f *countingFactory) NewS3(context.Context) (awsapi.S3, error) {
 	return nil, nil
 }
 
-// TestDeployWithoutStateTableIsUnchanged pins the opt-in contract: with no
-// state table and no package bucket configured (flag or env) the recoverable
-// mode stays off, no DynamoDB or S3 client is ever built and the deploy command
-// keeps exactly its pre-recovery flag surface.
+// TestDeployWithoutStateTableIsUnchanged pins the opt-in contract at the level
+// K0 can reach: with no state table and no package bucket configured (flag or
+// env) Resolve reports the mode disabled, Activate never calls the client
+// factory, and the deploy command keeps exactly its pre-recovery local flags.
+//
+// Real scope: it does NOT run deploy.Exec and does NOT compare deploy output,
+// because internal/actions/deploy is not a K0 file. G1 is obliged to wire
+// Resolve+Activate at the top of deploy.Exec and to harden this test with an
+// injected factory and golden output (see "Obligaciones de G1" in CONTRACTS.md).
 func TestDeployWithoutStateTableIsUnchanged(t *testing.T) {
 	env := func(string) string { return "" }
 
@@ -61,13 +64,20 @@ func TestDeployWithoutStateTableIsUnchanged(t *testing.T) {
 		"rollout-min-invocations", "rollout-step-seconds", "rollout-steps",
 		"service-dir", "service-name", "source", "stage",
 	}
-	var gotDeployFlags []string
-	deploycmd.GetCmd().Flags().VisitAll(func(f *pflag.Flag) {
-		gotDeployFlags = append(gotDeployFlags, f.Name)
-	})
-	slices.Sort(gotDeployFlags)
-	if !slices.Equal(gotDeployFlags, wantDeployFlags) {
-		t.Fatalf("deploy flags changed:\n got  %v\n want %v", gotDeployFlags, wantDeployFlags)
+	usages := deploycmd.GetCmd().Flags().FlagUsages()
+	got := 0
+	for _, line := range strings.Split(usages, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "-") {
+			got++
+		}
+	}
+	if got != len(wantDeployFlags) {
+		t.Fatalf("deploy has %d local flags, want %d", got, len(wantDeployFlags))
+	}
+	for _, name := range wantDeployFlags {
+		if deploycmd.GetCmd().Flags().Lookup(name) == nil {
+			t.Fatalf("deploy lost flag --%s", name)
+		}
 	}
 }
 

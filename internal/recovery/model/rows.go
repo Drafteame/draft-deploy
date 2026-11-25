@@ -1,7 +1,5 @@
 package model
 
-import "time"
-
 // Key is embedded by every row: the table's PK and SK.
 type Key struct {
 	PK string `dynamodbav:"PK"`
@@ -17,9 +15,9 @@ type State struct {
 	BaselineRef       string       `dynamodbav:"baselineRef,omitempty"`
 	ActiveOperationID string       `dynamodbav:"activeOperationId,omitempty"`
 	LeaseOwner        string       `dynamodbav:"leaseOwner,omitempty"`
-	LeaseEpoch        int64        `dynamodbav:"leaseEpoch"` // fencing turn; +1 per acquire/takeover
-	LeaseExpiresAt    time.Time    `dynamodbav:"leaseExpiresAt,omitempty"`
-	LeaseRunID        string       `dynamodbav:"leaseRunId,omitempty"` // "<github run>/<attempt>"
+	LeaseEpoch        int64        `dynamodbav:"leaseEpoch"`               // fencing turn; +1 per acquire/takeover
+	LeaseExpiresAt    int64        `dynamodbav:"leaseExpiresAt,omitempty"` // epoch milliseconds (UTC); compared in conditions
+	LeaseRunID        string       `dynamodbav:"leaseRunId,omitempty"`     // "<github run>/<attempt>"
 }
 
 // Request is the REQUEST#<hash> row: makes a deploy request idempotent.
