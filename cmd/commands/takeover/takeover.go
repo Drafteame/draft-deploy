@@ -1,21 +1,181 @@
-// Package takeover exposes the `takeover` command (stub until its recovery task lands).
+// Package takeover exposes the `takeover` command: take the lease of a service
+// whose previous run stopped, once GitHub confirms that run ended.
 package takeover
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
+	pkgaws "github.com/Drafteame/draft-deploy/internal/pkg/aws"
 	"github.com/Drafteame/draft-deploy/internal/recovery"
+	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
+	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	recoverpkg "github.com/Drafteame/draft-deploy/internal/recovery/recover"
+	"github.com/Drafteame/draft-deploy/internal/recovery/store"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
-var takeoverCmd = &cobra.Command{
-	Use:   "takeover",
-	Short: "Confirm the previous job ended and take over the lease",
-	RunE: func(*cobra.Command, []string) error {
-		return fmt.Errorf("takeover: %w", recovery.ErrNotImplemented)
-	},
+// options are the flags of the command.
+type options struct {
+	Service, Stage, Account, Region, Profile string
+	Repo                                     string
+	RunID                                    int64
+	Attempt                                  int
 }
+
+// deps are the collaborators of the command. Tests replace newDeps with fakes
+// so no AWS or GitHub client is ever created.
+type deps struct {
+	Store  recoverpkg.TakeoverStore
+	GitHub awsapi.GitHub
+	// PK is the partition of the service (account and region resolved).
+	PK string
+}
+
+var newDeps = func(ctx context.Context, o options) (deps, error) {
+	cfg, err := recovery.Resolve(recovery.Flags, os.Getenv)
+	if err != nil {
+		return deps{}, err
+	}
+	if !cfg.Enabled() {
+		return deps{}, errors.New("takeover needs --state-table and --package-bucket (or their environment variables)")
+	}
+	awscfg, err := pkgaws.LoadConfig(ctx, o.Profile)
+	if err != nil {
+		return deps{}, err
+	}
+	account, region := o.Account, o.Region
+	if account == "" {
+		if account, err = pkgaws.GetAccountID(ctx, awscfg); err != nil {
+			return deps{}, fmt.Errorf("resolving account: %w", err)
+		}
+	}
+	if region == "" {
+		region = awscfg.Region
+	}
+	ddb, err := recovery.NewClientFactory(awscfg).NewDynamoDB(ctx)
+	if err != nil {
+		return deps{}, err
+	}
+	st, err := store.New(ddb, cfg.StateTable)
+	if err != nil {
+		return deps{}, err
+	}
+	token := firstNonEmpty(os.Getenv("GITHUB_TOKEN"), os.Getenv("GH_TOKEN"))
+	if token == "" {
+		return deps{}, errors.New("takeover needs a GitHub token in GITHUB_TOKEN (actions: write) to ask about the previous run")
+	}
+	return deps{
+		Store:  st,
+		GitHub: &recoverpkg.GitHubREST{Token: token, BaseURL: firstNonEmpty(os.Getenv("GITHUB_API_URL"), recoverpkg.DefaultGitHubAPI)},
+		PK:     model.PartitionKey(account, region, o.Service, o.Stage),
+	}, nil
+}
+
+func firstNonEmpty(vs ...string) string {
+	for _, v := range vs {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func newCmd() *cobra.Command {
+	var o options
+	cmd := &cobra.Command{
+		Use:   "takeover",
+		Short: "Confirm the previous job ended and take over the lease",
+		Long: `Take over a service whose previous run stopped (the reservation expired).
+
+  draft-deploy takeover --service-name igaming --stage prod
+
+takeover asks GitHub about the run that holds the reservation (leaseRunId). It
+only takes over when GitHub says that run ended; if it is still running it asks
+GitHub to cancel it and waits. If GitHub does not answer, or the reservation has
+not expired yet, it takes nothing and the service stays as it was. The takeover
+is recorded as a TAKEOVER step (who lost the reservation, which run was
+confirmed) and the reservation turn (leaseEpoch) goes up, so the old process
+cannot write any more.
+
+It does not touch AWS. The new reservation lasts 5 minutes and is not renewed by
+this command: resume and rollback take over by themselves, in the same process
+that then continues the work.
+
+This process is identified by --run-id and --run-attempt (default
+GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT). It needs --state-table and
+--package-bucket (or their environment variables) and GITHUB_TOKEN.`,
+		Args:          cobra.NoArgs,
+		SilenceUsage:  true,
+		SilenceErrors: false,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return run(cmd, &o)
+		},
+	}
+	f := cmd.Flags()
+	f.StringVar(&o.Service, "service-name", "", "Service name")
+	f.StringVar(&o.Stage, "stage", "dev", "Deployment stage")
+	f.StringVar(&o.Account, "account", "", "AWS account id (default: the one of the credentials)")
+	f.StringVar(&o.Region, "region", "", "AWS region (default: the one of the credentials)")
+	f.StringVar(&o.Profile, "profile", "", "AWS profile (defaults to AWS_PROFILE / default credentials chain)")
+	f.StringVar(&o.Repo, "repo", "", "GitHub repository owner/name of the run that holds the reservation (default GITHUB_REPOSITORY)")
+	f.Int64Var(&o.RunID, "run-id", 0, "GitHub run id of this process (default GITHUB_RUN_ID)")
+	f.IntVar(&o.Attempt, "run-attempt", 0, "GitHub run attempt of this process (default GITHUB_RUN_ATTEMPT)")
+	_ = cmd.MarkFlagRequired("service-name")
+	return cmd
+}
+
+func run(cmd *cobra.Command, o *options) error {
+	o.Repo = firstNonEmpty(o.Repo, os.Getenv("GITHUB_REPOSITORY"))
+	if o.RunID == 0 {
+		o.RunID, _ = strconv.ParseInt(os.Getenv("GITHUB_RUN_ID"), 10, 64)
+	}
+	if o.Attempt == 0 {
+		o.Attempt, _ = strconv.Atoi(os.Getenv("GITHUB_RUN_ATTEMPT"))
+	}
+	if o.Repo == "" || o.RunID < 1 || o.Attempt < 1 {
+		return errors.New("takeover needs --repo, --run-id and --run-attempt (or GITHUB_REPOSITORY, GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT): they identify this process")
+	}
+	owner, err := store.NewOwner(o.RunID, o.Attempt, store.NewExecID())
+	if err != nil {
+		return err
+	}
+	d, err := newDeps(cmd.Context(), *o)
+	if err != nil {
+		return err
+	}
+	res, err := recoverpkg.RunTakeover(cmd.Context(), d.Store, d.GitHub,
+		recoverpkg.TakeoverInput{PK: d.PK, Repo: o.Repo, Owner: owner, PollEvery: wait.poll, WaitMax: wait.max},
+		telemetry.RunInfo{Service: o.Service, Stage: o.Stage})
+	if err != nil {
+		return err
+	}
+	out := cmd.OutOrStdout()
+	if res.Replayed {
+		_, _ = fmt.Fprintf(out, "Already taken over by this process (turn %d). Nothing written.\n", res.Lease.Epoch)
+		return nil
+	}
+	_, _ = fmt.Fprintf(out, "Took over %s of %s: run %s ended", o.Service, o.Stage, res.PreviousRunID)
+	if res.Canceled {
+		_, _ = fmt.Fprint(out, " (canceled by takeover)")
+	}
+	_, _ = fmt.Fprintf(out, ".\nOperation %s, reservation turn %d, step %d recorded. The reservation lasts 5 minutes and this command does not renew it.\n",
+		res.OpID, res.Lease.Epoch, res.StepSeq)
+	return nil
+}
+
+// wait bounds the wait for a canceled run to end; zero means the defaults of
+// recover (tests shorten it).
+var wait struct{ poll, max time.Duration }
+
+var takeoverCmd = newCmd()
 
 // GetCmd returns the command.
 func GetCmd() *cobra.Command {
