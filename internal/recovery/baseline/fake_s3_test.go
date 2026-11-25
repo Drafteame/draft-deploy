@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/md5" //nolint:gosec // S3 ETags are MD5; this is a test fake.
 	"encoding/hex"
+	"errors"
 	"io"
 	"sync"
 
@@ -21,13 +22,20 @@ type fakeS3 struct {
 	versions map[string][][]byte
 	etags    map[string][]string
 	puts     int
+	// conflict makes a conditional PutObject answer 409 ConditionalRequestConflict.
+	conflict bool
+	// loseResponse applies the write but returns an error, like a lost response.
+	loseResponse bool
 }
 
 func newFakeS3() *fakeS3 {
 	return &fakeS3{versions: map[string][][]byte{}, etags: map[string][]string{}}
 }
 
-func (f *fakeS3) PutObject(_ context.Context, in *s3.PutObjectInput, _ ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
+func (f *fakeS3) PutObject(ctx context.Context, in *s3.PutObjectInput, _ ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	body, err := io.ReadAll(in.Body)
 	if err != nil {
 		return nil, err
@@ -36,6 +44,9 @@ func (f *fakeS3) PutObject(_ context.Context, in *s3.PutObjectInput, _ ...func(*
 	defer f.mu.Unlock()
 	f.puts++
 	key := aws.ToString(in.Bucket) + "/" + aws.ToString(in.Key)
+	if f.conflict {
+		return nil, &smithy.GenericAPIError{Code: "ConditionalRequestConflict", Message: "A conflicting operation is in progress"}
+	}
 	if aws.ToString(in.IfNoneMatch) == "*" && len(f.versions[key]) > 0 {
 		return nil, &smithy.GenericAPIError{Code: "PreconditionFailed", Message: "At least one of the pre-conditions you specified did not hold"}
 	}
@@ -43,10 +54,16 @@ func (f *fakeS3) PutObject(_ context.Context, in *s3.PutObjectInput, _ ...func(*
 	etag := `"` + hex.EncodeToString(sum[:]) + `"`
 	f.versions[key] = append(f.versions[key], body)
 	f.etags[key] = append(f.etags[key], etag)
+	if f.loseResponse {
+		return nil, errors.New("connection reset by peer")
+	}
 	return &s3.PutObjectOutput{ETag: aws.String(etag)}, nil
 }
 
-func (f *fakeS3) GetObject(_ context.Context, in *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+func (f *fakeS3) GetObject(ctx context.Context, in *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	key := aws.ToString(in.Bucket) + "/" + aws.ToString(in.Key)
@@ -54,7 +71,8 @@ func (f *fakeS3) GetObject(_ context.Context, in *s3.GetObjectInput, _ ...func(*
 	if len(vs) == 0 {
 		return nil, &s3types.NoSuchKey{}
 	}
-	return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader(vs[len(vs)-1]))}, nil
+	et := f.etags[key]
+	return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader(vs[len(vs)-1])), ETag: aws.String(et[len(et)-1])}, nil
 }
 
 func (f *fakeS3) HeadObject(context.Context, *s3.HeadObjectInput, ...func(*s3.Options)) (*s3.HeadObjectOutput, error) {
