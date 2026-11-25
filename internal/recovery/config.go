@@ -11,6 +11,10 @@ import (
 	"fmt"
 	"strings"
 
+	awssdk "github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 )
 
@@ -129,4 +133,23 @@ func Activate(ctx context.Context, cfg Config, f ClientFactory) (*Clients, error
 		return nil, fmt.Errorf("creating S3 client: %w", err)
 	}
 	return &Clients{DynamoDB: ddb, S3: s3c}, nil
+}
+
+// NewClientFactory returns the production ClientFactory. Every client of the
+// recoverable mode is built from the one aws.Config of the run (the one
+// internal/pkg/aws.LoadConfig returns), never from a second configuration: that
+// config carries the shared HTTP client, retryer, region, credentials and, when
+// tracing is on, the otelaws middleware, so recovery calls show up as spans of
+// the deploy trace. A new AWS client of the recoverable mode must come from here
+// or from the same aws.Config.
+func NewClientFactory(cfg awssdk.Config) ClientFactory { return configFactory{cfg: cfg} }
+
+type configFactory struct{ cfg awssdk.Config }
+
+func (f configFactory) NewDynamoDB(context.Context) (awsapi.DynamoDB, error) {
+	return dynamodb.NewFromConfig(f.cfg), nil
+}
+
+func (f configFactory) NewS3(context.Context) (awsapi.S3, error) {
+	return s3.NewFromConfig(f.cfg), nil
 }
