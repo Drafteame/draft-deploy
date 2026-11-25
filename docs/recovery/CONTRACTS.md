@@ -162,7 +162,9 @@ None of them is a Lambda version.
 - **Step numbers**: `n` is `int64` starting at **1**; step 0 does not exist. The step engine (X1) assigns them,
   sequentially per OP. Hence `OP.blockedStep` and `OP.closedGeneration` with `omitempty` are valid (0 means unset).
 - **`Step.Desired` / `Step.Result`**: canonical JSON (object keys sorted, no insignificant whitespace) so X2 compares
-  desired against AWS in a stable way.
+  desired against AWS in a stable way. Integers are written without decimals or exponent (`100`, not `100.0`);
+  slices keep an order defined by the emitter (the emitter must sort anything that is semantically a set, such as
+  layers or tags, before serializing; the comparer never re-sorts).
 - **REQUEST idempotency**: create `REQUEST#<hash>` with `attribute_not_exists(PK)`. The loser of the race reads the
   row (consistent read, rule 4), finds `operationId` and resumes or reports "already running in run X"; it never
   opens a second OP.
@@ -170,7 +172,7 @@ None of them is a Lambda version.
   `RunAttemptStatus(ctx, repo, runID, attempt)` arguments of `awsapi.GitHub`.
 - **StepKind provenance**: verbatim from the SPEC: `UPDATE_PUBLISHED_CONFIG`, `PREFLIGHT`, `UPDATE_ALIAS`,
   `VALIDATE_STAGE`, `VALIDATE_SERVICE`, `UPDATE_CODE`, `TAKEOVER`, `ADOPT` (and `ENSURE_IAM`, `RECONCILE_HTTP_API`,
-  `SYNC_TRIGGERS` from open point 2). Proposed by K0: `CREATE_FUNCTION`, `PUBLISH_VERSION`,
+  `SYNC_TRIGGERS` from SPEC #abiertos, "Abierto 2", and task X8). Proposed by K0: `CREATE_FUNCTION`, `PUBLISH_VERSION`,
   `UPDATE_UNPUBLISHED_FIELD`, `DELETE_FUNCTION`.
 - **Change rule**: `awsapi` and the enums/kinds are contract. A task that needs a new method or kind asks for it in its
   report; the orchestrator applies it in `rd/k0-contract-<n>`. Nobody else edits them.
@@ -206,6 +208,9 @@ INTENT --(no answer)--> UNKNOWN --(read AWS: applied)--> CONFIRMED
 3. Reads that decide anything are strongly consistent (`ConsistentRead`).
 4. When a condition fails, check whether the write was our own before giving up (`ReturnValuesOnConditionCheckFailure`
    returns the row as it is; if owner and epoch are ours, the write had been applied and we continue).
+   Criterion for "own write": on `STATE`, the returned row has `leaseOwner` and `leaseEpoch` equal to the values this
+   process wrote; on every other row, `revision` equals the revision this write set. S1 implements this check once,
+   in the store, and S2/S3/S5/S7 reuse it so they cannot diverge.
 5. Nothing touches AWS before holding the lease.
 
 ## Fault injection (contract only; B2 implements)
@@ -217,8 +222,13 @@ INTENT --(no answer)--> UNKNOWN --(read AWS: applied)--> CONFIRMED
 - Split: `internal/recovery/fault` holds the hook contract (untagged, no-op, called by the engine).
   `internal/recovery/testkit/fault` (B2) holds the client interceptor (throttling, timeout, 5xx, lost response on
   call N) and the code that reads `DRAFT_DEPLOY_FAULT_CUT`, all behind the `faultinject` build tag.
-- Guardrail: `TestFaultEnvIsNotReadOutsideFaultinjectFiles` fails if any .go file without the `faultinject` tag reads
-  the variable via `os.Getenv`/`os.LookupEnv`.
+- Guardrail: `TestFaultEnvIsNotReadOutsideFaultinjectFiles` fails if any .go file that is not exempt reads the
+  variable. A file is exempt only if its build constraint (`//go:build` or legacy `// +build`, evaluated with
+  `go/build/constraint`) can hold only with the `faultinject` tag; `!faultinject` and `faultinject || x` are scanned.
+  Covered: `os.Getenv`, `os.LookupEnv`, `syscall.Getenv` with the literal, `EnvCut`, concatenated literals or a
+  file-local const. Not covered: `os.Environ`/`syscall.Environ` (the exec package legitimately passes the environment to children), names built at run time, consts from other
+  files, `os.ExpandEnv`, cgo, reflection. It is a guardrail against slips, not against adversaries. Its own cases are
+  tested on in-memory sources (`TestGuardClassifiesSources`).
 - In a production build no code path reads the variable or activates any injector.
 
 ## AWS client interfaces
