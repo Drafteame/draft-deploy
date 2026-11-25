@@ -1,8 +1,12 @@
 package model
 
 import (
+	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 )
 
 func TestKeys(t *testing.T) {
@@ -62,5 +66,46 @@ func TestLeaseExpiresAtIsEpochMillis(t *testing.T) {
 	}
 	if tag := f.Tag.Get("dynamodbav"); tag != "leaseExpiresAt,omitempty" {
 		t.Fatalf("tag = %q", tag)
+	}
+}
+
+// The store (S1) marshals rows with dynamodbav tags: pin that the contract rows
+// round-trip and that omitempty drops zero values, so a zero lease expiry never
+// becomes a stored "0" that a condition could read.
+func TestRowsRoundTripThroughAttributeValue(t *testing.T) {
+	t.Parallel()
+	in := State{Generation: 12, LeaseEpoch: 4, LeaseExpiresAt: 1764100000000}
+	av, err := attributevalue.MarshalMap(in)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var out State
+	if err := attributevalue.UnmarshalMap(av, &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if out.Generation != 12 || out.LeaseEpoch != 4 || out.LeaseExpiresAt != 1764100000000 {
+		t.Fatalf("round trip lost data: %+v", out)
+	}
+	zero, err := attributevalue.MarshalMap(State{Generation: 1})
+	if err != nil {
+		t.Fatalf("marshal zero: %v", err)
+	}
+	if _, ok := zero["leaseExpiresAt"]; ok {
+		t.Fatalf("zero leaseExpiresAt must be omitted, got %v", zero["leaseExpiresAt"])
+	}
+}
+
+// The new contract fields are omitempty: a manifest or baseline written before
+// they existed must serialize exactly as it did.
+func TestNewSnapshotFieldsAreOmittedWhenEmpty(t *testing.T) {
+	t.Parallel()
+	b, err := json.Marshal(FunctionSnapshot{Name: "f", Exists: true})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, key := range []string{"state", "lastUpdateStatus", "architectures", "vpcSubnetIds", "vpcSecurityGroupIds", "publishedCodeSha256", "provisionedStatus"} {
+		if strings.Contains(string(b), `"`+key+`"`) {
+			t.Fatalf("empty %s must be omitted, got %s", key, b)
+		}
 	}
 }
