@@ -186,6 +186,11 @@ None of them is a Lambda version.
 - Expiry does not prove the previous process died: takeover asks GitHub about `leaseRunId`; if GitHub cannot answer,
   it does not take over.
 - Every write carries `leaseEpoch` and is accepted only if it is still the current one.
+- Two guards (G1, X1): `Lease.Guard`/`GuardAt` say "the lease is current with at least 30 s left"; they go right before
+  every call to AWS (exactly 30 s left still passes; "less than 30 s" stops). `Lease.GuardWrite` only says "not lost, not
+  released", and it is what DynamoDB writes through `Lease.Transact`/`TransactState` use: there the fence (a `Check` of
+  `leaseOwner` and `leaseEpoch` on STATE inside the transaction) decides, not the clock. Never use `GuardWrite` as
+  "the lease is valid" before calling AWS.
 
 ## Step state machine
 

@@ -142,10 +142,11 @@ func (l *Lease) stateKey() model.Key { return model.Key{PK: l.PK, SK: model.SKSt
 // Guard is the guard before an AWS write (rule 5). It uses the store's clock.
 func (l *Lease) Guard() error { return l.GuardAt(l.s.Now()) }
 
-// GuardWrite is the guard before a DynamoDB write. It does NOT mean "I hold a
-// current lease": it only means "I have not lost it and have not released it".
-// Whether the lease is current enough to call AWS is Guard's answer, and only
-// Guard's. It fails with ErrLeaseLost if
+// GuardWrite is the guard before a DynamoDB write. It does NOT mean "reserva
+// vigente" (a current lease); for calls to AWS use Guard. It only means "I have
+// not lost the lease and have not released it": the 30 s margin stops AWS calls
+// only, and in DynamoDB the fence (the STATE Check in the transaction) decides.
+// It fails with ErrLeaseLost if
 // DynamoDB already said another owner holds the lease, and with ErrLeaseExpired
 // if this lease was released; otherwise it lets the fence decide. It never calls
 // DynamoDB and ignores the clock.
