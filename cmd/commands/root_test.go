@@ -162,9 +162,25 @@ func TestResolveBucketNeedsNoStateTable(t *testing.T) {
 	}
 }
 
+func TestResolveRequestID(t *testing.T) {
+	t.Parallel()
+	env := map[string]string{recovery.EnvRequestID: "from-env"}
+	getenv := func(k string) string { return env[k] }
+
+	if got := recovery.ResolveRequestID(recovery.Config{}, getenv); got != "from-env" {
+		t.Fatalf("env request id = %q, want from-env", got)
+	}
+	if got := recovery.ResolveRequestID(recovery.Config{RequestID: " from-flag "}, getenv); got != "from-flag" {
+		t.Fatalf("flag must win and be trimmed, got %q", got)
+	}
+	if got := recovery.ResolveRequestID(recovery.Config{}, func(string) string { return "" }); got != "" {
+		t.Fatalf("no request id = %q, want empty", got)
+	}
+}
+
 func TestRootDeclaresOptInFlags(t *testing.T) {
 	t.Parallel()
-	for _, name := range []string{"state-table", "package-bucket"} {
+	for _, name := range []string{"state-table", "package-bucket", "request-id"} {
 		if GetCmd().PersistentFlags().Lookup(name) == nil {
 			t.Fatalf("root is missing persistent flag --%s", name)
 		}
