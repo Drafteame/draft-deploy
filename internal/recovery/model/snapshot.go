@@ -17,10 +17,17 @@ type FunctionSnapshot struct {
 	AliasRouting map[string]float64 `json:"aliasRouting,omitempty"` // version -> weight, e.g. {"42":1}
 	Versions     []string           `json:"versions,omitempty"`
 	Published    PublishedConfig    `json:"published"`
-	CodeSHA256   string             `json:"codeSha256,omitempty"`
+	CodeSHA256   string             `json:"codeSha256,omitempty"` // $LATEST
+	// PublishedCodeSHA256 is the code hash of the version the alias points to,
+	// for drift detection (L3) and for verifying a publish (X2, X3).
+	PublishedCodeSHA256 string `json:"publishedCodeSha256,omitempty"`
 	// Fields that live outside the version.
 	ReservedConcurrency    *int32            `json:"reservedConcurrency,omitempty"`
 	ProvisionedConcurrency *int32            `json:"provisionedConcurrency,omitempty"`
+	// ProvisionedStatus is IN_PROGRESS, READY or FAILED (empty when there is no
+	// provisioned concurrency); ProvisionedReason carries AWS's StatusReason.
+	ProvisionedStatus string `json:"provisionedStatus,omitempty"`
+	ProvisionedReason string `json:"provisionedReason,omitempty"`
 	AsyncInvoke            map[string]string `json:"asyncInvoke,omitempty"`
 	Tags                   map[string]string `json:"tags,omitempty"`
 }
