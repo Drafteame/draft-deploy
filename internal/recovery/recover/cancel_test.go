@@ -373,3 +373,29 @@ func TestCancelLeaseFailureThatIsNotBusyPropagates(t *testing.T) {
 		t.Fatalf("err=%v", err)
 	}
 }
+
+// Kills the mutation that drops Eq("activeOperationId") from the transaction:
+// only the active operation changes under the same fence, so only that
+// condition can reject the write.
+func TestCancelWriteFailsWhenActiveOperationChanged(t *testing.T) {
+	t.Parallel()
+	e := newStatusEnv(t)
+	pk := cancelSetup(e)
+	c := NewCanceller(racingStore{cancelStore: e.st, beforeTransact: func() {
+		cur, _ := e.st.GetState(context.Background(), pk)
+		err := e.st.Do(context.Background(), store.UpdateState(pk, store.Fence{Owner: cur.LeaseOwner, Epoch: cur.LeaseEpoch},
+			[]store.Change{store.Set("activeOperationId", "op2")}))
+		if err != nil {
+			t.Error(err)
+		}
+	}}, &statusTestLease{st: e.st})
+	_, err := c.Cancel(t.Context(), cancelReq("late"))
+	if !errors.Is(err, ErrCancelConflict) {
+		t.Fatalf("err=%v", err)
+	}
+	op, _ := e.st.GetOp(t.Context(), pk, "op1")
+	st, _ := e.st.GetState(t.Context(), pk)
+	if op.Status != model.OpRunning || st.ActiveOperationID != "op2" || st.Availability != model.AvailabilityBusy {
+		t.Fatalf("nothing may be applied: op=%+v state=%+v", op, st)
+	}
+}

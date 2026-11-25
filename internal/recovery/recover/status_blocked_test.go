@@ -2,9 +2,15 @@ package recover
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"strings"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+
+	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 )
 
@@ -31,7 +37,7 @@ func TestStatusBlockedNone(t *testing.T) {
 	if err := got.WriteJSON(&out); err != nil {
 		t.Fatal(err)
 	}
-	if want := "{\n  \"schemaVersion\": 1,\n  \"count\": 0,\n  \"blocked\": []\n}\n"; out.String() != want {
+	if want := "{\n  \"schemaVersion\": 1,\n  \"count\": 0,\n  \"blocked\": [],\n  \"unreadable\": []\n}\n"; out.String() != want {
 		t.Fatalf("got %q", out.String())
 	}
 	out.Reset()
@@ -68,7 +74,8 @@ func TestStatusBlockedOneGolden(t *testing.T) {
       "since": null,
       "suggestedCommand": "draft-deploy resume --service-name orders --stage prod"
     }
-  ]
+  ],
+  "unreadable": []
 }
 `
 	if out.String() != golden {
@@ -178,5 +185,90 @@ func TestStatusBlockedNeedsScanner(t *testing.T) {
 	e := newStatusEnv(t)
 	if _, err := NewStatusReader(e.st, nil, statusTestTable, nil).Blocked(t.Context()); err == nil {
 		t.Fatal("want error without scanner")
+	}
+}
+
+func TestStatusBlockedUnreadableRowDoesNotAbort(t *testing.T) {
+	t.Parallel()
+	e := newStatusEnv(t)
+	putBlocked(e, "alpha", "dev", model.BlockDrift, 1)
+	// A BLOCKED STATE whose generation is not a number: it cannot be decoded.
+	badPK := statusTestPK("broken", "dev")
+	e.scan.items = append(e.scan.items, map[string]types.AttributeValue{
+		"PK": &types.AttributeValueMemberS{Value: badPK}, "SK": &types.AttributeValueMemberS{Value: model.SKState},
+		"availability": &types.AttributeValueMemberS{Value: string(model.AvailabilityBlocked)},
+		"generation":   &types.AttributeValueMemberS{Value: "not-a-number"},
+	})
+	putBlocked(e, "zeta", "dev", model.BlockDrift, 1)
+
+	got, err := statusReader(e).Blocked(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Count != 2 || got.Blocked[0].Service != "alpha" || got.Blocked[1].Service != "zeta" {
+		t.Fatalf("got %+v", got)
+	}
+	if len(got.Unreadable) != 1 || got.Unreadable[0].PK != badPK || got.Unreadable[0].Error == "" {
+		t.Fatalf("unreadable %+v", got.Unreadable)
+	}
+	var out bytes.Buffer
+	if err := got.WriteJSON(&out); err != nil || !strings.Contains(out.String(), `"unreadable": [`) || !strings.Contains(out.String(), badPK) {
+		t.Fatalf("err=%v %s", err, out.String())
+	}
+	out.Reset()
+	if err := got.WriteText(&out); err != nil || !strings.Contains(out.String(), "WARNING: 1 blocked row(s) could not be read") {
+		t.Fatalf("err=%v %s", err, out.String())
+	}
+}
+
+// failGetFor fails GetItem for one partition.
+type failGetFor struct {
+	awsapi.DynamoDB
+	pk string
+}
+
+func (f failGetFor) GetItem(ctx context.Context, in *dynamodb.GetItemInput, o ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	if v, ok := in.Key["PK"].(*types.AttributeValueMemberS); ok && v.Value == f.pk {
+		return nil, errors.New("ProvisionedThroughputExceededException")
+	}
+	return f.DynamoDB.GetItem(ctx, in, o...)
+}
+
+func TestStatusBlockedFailedOpReadIsReportedAndOthersListed(t *testing.T) {
+	t.Parallel()
+	e := newStatusEnv(t)
+	putBlocked(e, "alpha", "dev", model.BlockDrift, 1)
+	putBlocked(e, "beta", "dev", model.BlockDrift, 1)
+	r := NewStatusReader(newStatusStoreOver(t, failGetFor{DynamoDB: e.ddb, pk: statusTestPK("alpha", "dev")}), e.scan, statusTestTable, statusTestClock)
+
+	got, err := r.Blocked(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Count != 1 || got.Blocked[0].Service != "beta" || len(got.Unreadable) != 1 || got.Unreadable[0].PK != statusTestPK("alpha", "dev") {
+		t.Fatalf("got %+v", got)
+	}
+	if !strings.Contains(got.Unreadable[0].Error, "Throughput") {
+		t.Fatalf("error %q", got.Unreadable[0].Error)
+	}
+}
+
+func TestRunStatusBlockedExitsNonZeroWithUnreadable(t *testing.T) {
+	t.Parallel()
+	e := newStatusEnv(t)
+	putBlocked(e, "beta", "dev", model.BlockDrift, 1)
+	e.scan.items = append(e.scan.items, map[string]types.AttributeValue{
+		"PK": &types.AttributeValueMemberS{Value: statusTestPK("broken", "dev")}, "SK": &types.AttributeValueMemberS{Value: model.SKState},
+		"availability": &types.AttributeValueMemberS{Value: string(model.AvailabilityBlocked)},
+		"generation":   &types.AttributeValueMemberS{Value: "x"},
+	})
+	var out bytes.Buffer
+	env, _ := runEnv(e, true, &out)
+	err := RunStatus(t.Context(), env, StatusOptions{Blocked: true, JSON: true})
+	if !errors.Is(err, ErrBlockedUnreadable) {
+		t.Fatalf("err=%v", err)
+	}
+	if !strings.Contains(out.String(), `"service": "beta"`) {
+		t.Fatalf("the readable rows must still be printed: %s", out.String())
 	}
 }

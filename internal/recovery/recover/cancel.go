@@ -89,6 +89,16 @@ func (e *CancelBusyError) Is(target error) bool { return target == ErrCancelBusy
 // as "busy". Acquire must also succeed over an expired reservation or a
 // blocked service nobody runs. Release gives the turn back without touching
 // anything else and is called only when cancel gives up after acquiring.
+//
+// KNOWN GAP: S2's lease does NOT satisfy this interface today. S2's Acquire
+// requires availability AVAILABLE, and S2's Release removes activeOperationId
+// and sets AVAILABLE; calling that Release after cancel gives up would free a
+// service that still has an open operation. Cancel therefore keeps refusing to
+// run (the command's newLease is unwired) until S2/G1 offer two primitives:
+// "take the turn without changing availability or activeOperationId" and "give
+// the turn back" that only removes the lease* attributes. For a BUSY or BLOCKED
+// service with an expired lease the turn would come from TakeOver plus
+// Lease.Fence(). The primitive is a contract request, not defined here.
 type CancelLease interface {
 	Acquire(ctx context.Context, pk, owner, runID string) (store.Fence, error)
 	Release(ctx context.Context, pk string, fence store.Fence) error

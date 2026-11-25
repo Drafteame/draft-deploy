@@ -108,10 +108,17 @@ func RunStatus(ctx context.Context, env CommandEnv, opts StatusOptions) error {
 		if err != nil {
 			return err
 		}
+		write := rep.WriteText
 		if opts.JSON {
-			return rep.WriteJSON(env.Out)
+			write = func(w io.Writer) error { return rep.WriteJSON(w) }
 		}
-		return rep.WriteText(env.Out)
+		if err := write(env.Out); err != nil {
+			return err
+		}
+		if len(rep.Unreadable) > 0 {
+			return fmt.Errorf("%w: %d row(s), see \"unreadable\"", ErrBlockedUnreadable, len(rep.Unreadable))
+		}
+		return nil
 	}
 	if opts.Service == "" || opts.Stage == "" {
 		return errors.New("status needs --service-name and --stage (or --blocked)")

@@ -29,7 +29,7 @@ func newCmd() *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "status",
-		Short: "Show recorded progress and what AWS says today",
+		Short: "Show the recorded state of a service, or list blocked services",
 		Long: `Show the state of a service in recoverable mode: availability, generation,
 who holds the reservation, the active operation and, when blocked, why and what
 to run next. It only reads.
@@ -38,8 +38,9 @@ to run next. It only reads.
   draft-deploy status --service-name igaming --stage prod --json
   draft-deploy status --blocked --json
 
---blocked lists every blocked service of the account and region. Its --json
-output is versioned (schemaVersion) and meant for machines.
+--blocked lists every blocked service in the state table (all accounts and
+regions recorded in it). Its --json output is versioned (schemaVersion) and
+meant for machines. status only reads the recorded state; it does not query AWS.
 
 Needs --state-table and --package-bucket (or their environment variables).`,
 		Args:          cobra.NoArgs,
@@ -60,7 +61,7 @@ Needs --state-table and --package-bucket (or their environment variables).`,
 	f.StringVar(&opts.Region, "region", "", "AWS region (default: the one of the credentials)")
 	f.StringVar(&profile, "profile", "", "AWS profile (defaults to AWS_PROFILE / default credentials chain)")
 	f.BoolVar(&opts.JSON, "json", false, "Write stable, versioned JSON for machines")
-	f.BoolVar(&opts.Blocked, "blocked", false, "List every blocked service instead of one")
+	f.BoolVar(&opts.Blocked, "blocked", false, "List every blocked service in the state table instead of one")
 	cmd.MarkFlagsMutuallyExclusive("blocked", "service-name")
 	return cmd
 }

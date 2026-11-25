@@ -68,14 +68,34 @@ type BlockedService struct {
 //	  ]
 //	}
 //
+// "unreadable" ({"pk","error"} objects) is always an array too; see
+// BlockedReport.Unreadable. The exit code is != 0 when it is not empty.
+//
 // "blocked" is always an array (empty when nothing is blocked), sorted by
 // account, region, service and stage. The exit code is 0 whether or not there
-// are blocked services. Unknown fields must be ignored by readers.
+// are blocked services, and != 0 only if "unreadable" is not empty. Unknown fields must be ignored by readers.
 type BlockedReport struct {
 	SchemaVersion int              `json:"schemaVersion"`
 	Count         int              `json:"count"`
 	Blocked       []BlockedService `json:"blocked"`
+	// Unreadable lists blocked rows that could not be read completely (a
+	// STATE that does not decode, an OP read that failed). They are NOT in
+	// Blocked. Added within schemaVersion 1: always an array, empty when all
+	// rows were readable. Readers must treat a non-empty list as a warning.
+	Unreadable []BlockedUnreadable `json:"unreadable"`
 }
+
+// BlockedUnreadable is a row of `status --blocked` that could not be read.
+// PK is the partition key of the row ("" when even that is missing) and Error
+// is a short description.
+type BlockedUnreadable struct {
+	PK    string `json:"pk"`
+	Error string `json:"error"`
+}
+
+// ErrBlockedUnreadable is returned by `status --blocked` (after printing the
+// report) when some blocked rows could not be read, so the exit code is != 0.
+var ErrBlockedUnreadable = errors.New("some blocked services could not be read")
 
 // Blocked lists every service whose STATE has availability BLOCKED, scanning
 // the table with a consistent read and following LastEvaluatedKey. The table is
@@ -84,24 +104,26 @@ func (r *StatusReader) Blocked(ctx context.Context) (BlockedReport, error) {
 	if r.scanner == nil || r.table == "" {
 		return BlockedReport{}, errors.New("status --blocked needs a scanner and a table")
 	}
-	states, err := r.scanBlocked(ctx)
+	states, unreadable, err := r.scanBlocked(ctx)
 	if err != nil {
 		return BlockedReport{}, err
 	}
 	sort.Slice(states, func(i, j int) bool { return states[i].PK < states[j].PK })
-	rep := BlockedReport{SchemaVersion: StatusSchemaVersion, Blocked: []BlockedService{}}
+	rep := BlockedReport{SchemaVersion: StatusSchemaVersion, Blocked: []BlockedService{}, Unreadable: unreadable}
 	for _, st := range states {
 		svc, err := r.blockedService(ctx, st)
 		if err != nil {
-			return BlockedReport{}, err
+			rep.Unreadable = append(rep.Unreadable, BlockedUnreadable{PK: st.PK, Error: err.Error()})
+			continue
 		}
 		rep.Blocked = append(rep.Blocked, svc)
 	}
+	sort.Slice(rep.Unreadable, func(i, j int) bool { return rep.Unreadable[i].PK < rep.Unreadable[j].PK })
 	rep.Count = len(rep.Blocked)
 	return rep, nil
 }
 
-func (r *StatusReader) scanBlocked(ctx context.Context) ([]model.State, error) {
+func (r *StatusReader) scanBlocked(ctx context.Context) ([]model.State, []BlockedUnreadable, error) {
 	in := &dynamodb.ScanInput{
 		TableName:        aws.String(r.table),
 		FilterExpression: aws.String("#a0 = :v0 AND #a1 = :v1"),
@@ -116,20 +138,27 @@ func (r *StatusReader) scanBlocked(ctx context.Context) ([]model.State, error) {
 		ConsistentRead: aws.Bool(true),
 	}
 	var states []model.State
+	unreadable := []BlockedUnreadable{}
 	for {
 		out, err := r.scanner.Scan(ctx, in)
 		if err != nil {
-			return nil, fmt.Errorf("scanning %s for blocked services: %w", r.table, err)
+			return nil, nil, fmt.Errorf("scanning %s for blocked services: %w", r.table, err)
 		}
 		for _, it := range out.Items {
 			var st model.State
 			if err := attributevalue.UnmarshalMap(it, &st); err != nil {
-				return nil, fmt.Errorf("decoding STATE row: %w", err)
+				pk, _ := it["PK"].(*types.AttributeValueMemberS)
+				u := BlockedUnreadable{Error: fmt.Sprintf("decoding STATE row: %v", err)}
+				if pk != nil {
+					u.PK = pk.Value
+				}
+				unreadable = append(unreadable, u)
+				continue
 			}
 			states = append(states, st)
 		}
 		if len(out.LastEvaluatedKey) == 0 {
-			return states, nil
+			return states, unreadable, nil
 		}
 		in.ExclusiveStartKey = out.LastEvaluatedKey
 	}
@@ -171,11 +200,12 @@ func (b BlockedReport) WriteJSON(w io.Writer) error {
 
 // WriteText writes the report for people, one block per service.
 func (b BlockedReport) WriteText(w io.Writer) error {
-	if b.Count == 0 {
-		return statusWrite(w, "No blocked services.\n")
-	}
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "%d blocked service(s):\n", b.Count)
+	if b.Count == 0 {
+		sb.WriteString("No blocked services.\n")
+	} else {
+		fmt.Fprintf(&sb, "%d blocked service(s):\n", b.Count)
+	}
 	for _, s := range b.Blocked {
 		fmt.Fprintf(&sb, "\n%s (stage %s, account %s, %s)\n", s.Service, s.Stage, s.Account, s.Region)
 		fmt.Fprintf(&sb, "  reason:  %s\n", s.Message)
@@ -183,6 +213,12 @@ func (b BlockedReport) WriteText(w io.Writer) error {
 			fmt.Fprintf(&sb, "  step:    %d\n", s.Step)
 		}
 		fmt.Fprintf(&sb, "  next:    %s\n", s.SuggestedCommand)
+	}
+	if len(b.Unreadable) > 0 {
+		fmt.Fprintf(&sb, "\nWARNING: %d blocked row(s) could not be read and are not listed above:\n", len(b.Unreadable))
+		for _, u := range b.Unreadable {
+			fmt.Fprintf(&sb, "  %s: %s\n", statusOr(u.PK, "(no key)"), u.Error)
+		}
 	}
 	return statusWrite(w, sb.String())
 }
