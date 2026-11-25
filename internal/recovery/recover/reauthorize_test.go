@@ -476,3 +476,56 @@ func TestReauthorizeMissingRows(t *testing.T) {
 		t.Fatalf("missing state: %v, want ErrNotFound", err)
 	}
 }
+
+// TestReauthorizeLeaseHalves: the fence must match owner AND epoch; one half
+// right and the other wrong is rejected, with and without a lease in STATE.
+func TestReauthorizeLeaseHalves(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, 13, 12)
+	f.do(t, store.UpdateState(testPK, store.Fence{}, []store.Change{
+		store.Set("leaseOwner", "run-9/1"), store.Set("leaseEpoch", int64(5)),
+	}))
+	f.db.writes.Store(0)
+	for name, fence := range map[string]store.Fence{
+		"owner only matches":  {Owner: "run-9/1", Epoch: 6},
+		"epoch only matches":  {Owner: "run-8/1", Epoch: 5},
+		"owner without epoch": {Owner: "run-9/1"},
+		"epoch without owner": {Epoch: 5},
+	} {
+		in := input()
+		in.Fence = fence
+		if _, err := Reauthorize(t.Context(), f.st, in); !errors.Is(err, ErrLeaseMismatch) {
+			t.Fatalf("%s: err = %v, want ErrLeaseMismatch", name, err)
+		}
+	}
+	if f.db.writes.Load() != 0 || f.op(t).BaseGeneration != 12 {
+		t.Fatal("wrote with a half-matching fence")
+	}
+}
+
+// TestReauthorizeFenceClaimsLeaseWhenFree: STATE has no lease, the caller claims one.
+func TestReauthorizeFenceClaimsLeaseWhenFree(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, 13, 12)
+	in := input()
+	in.Fence = store.Fence{Owner: "run-9/1", Epoch: 1}
+	if _, err := Reauthorize(t.Context(), f.st, in); !errors.Is(err, ErrLeaseMismatch) {
+		t.Fatalf("err = %v, want ErrLeaseMismatch", err)
+	}
+}
+
+// TestReauthorizeTrimsReasonAndActor: surrounding whitespace is not stored.
+func TestReauthorizeTrimsReasonAndActor(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, 13, 12)
+	in := input()
+	in.Actor = "  nico \n"
+	in.Reason = "\t why not  \n"
+	if _, err := Reauthorize(t.Context(), f.st, in); err != nil {
+		t.Fatal(err)
+	}
+	got := f.op(t)
+	if got.ReauthorizedBy != "nico" || got.ReauthorizeReason != "why not" {
+		t.Fatalf("stored %q / %q, want trimmed", got.ReauthorizedBy, got.ReauthorizeReason)
+	}
+}

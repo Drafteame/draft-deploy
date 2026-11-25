@@ -65,3 +65,23 @@ func TestGenerationCheckOpUsesOpBaseAndStateGeneration(t *testing.T) {
 		t.Fatalf("old op: %v, want ErrStalePackage", err)
 	}
 }
+
+func TestStalePackageMessageWarnsAboutReplan(t *testing.T) {
+	t.Parallel()
+	msg := CheckGeneration(12, 13).Error()
+	for _, want := range []string{"generation 12", "generation 13", "nothing was changed in AWS", "reauthorize", "recomputed"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("message %q lacks %q", msg, want)
+		}
+	}
+}
+
+func TestGenerationNeedsReplanWhenReauthorized(t *testing.T) {
+	t.Parallel()
+	if NeedsReplan(model.Op{}) {
+		t.Fatal("an op never reauthorized must not force a replan")
+	}
+	if !NeedsReplan(model.Op{ReauthorizedBy: "nico", ReauthorizedFromGeneration: 12}) {
+		t.Fatal("a reauthorized op must be replanned")
+	}
+}

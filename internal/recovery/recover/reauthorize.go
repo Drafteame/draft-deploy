@@ -19,7 +19,10 @@ var (
 	// AWS yet) can be rebased.
 	ErrNotReauthorizable = errors.New("recover: op cannot be reauthorized")
 	// ErrAuthorizationRecorded: the op already has a reauthorization record
-	// (reauthorizedBy); it is never overwritten.
+	// (reauthorizedBy); it is never overwritten. Second reauthorization: another
+	// deploy closed again after the first one, so the package is stale again.
+	// The path is not to re-authorize the same op twice but to `cancel` it (it
+	// changed nothing in AWS) and run a new deploy, which gets a fresh base.
 	ErrAuthorizationRecorded = errors.New("recover: op already has an authorization record")
 	// ErrReauthorizeConflict: the OP or STATE changed between the read and the
 	// write (another reauthorize, another deploy closing, a lease change). Read
@@ -36,11 +39,17 @@ type ReauthorizeStore interface {
 
 // ReauthorizeInput is the request of the `reauthorize` command.
 type ReauthorizeInput struct {
-	PK     string      // SERVICE#<acct>#<region>#<service>#<stage>
-	OpID   string      // the op whose package is wanted on purpose
-	Actor  string      // who authorizes (required)
-	Reason string      // why (required; blank is an input error)
-	Fence  store.Fence // the lease identity the caller sees in STATE (zero = no lease)
+	PK     string // SERVICE#<acct>#<region>#<service>#<stage>
+	OpID   string // the op whose package is wanted on purpose
+	Actor  string // who authorizes (required)
+	Reason string // why (required; blank is an input error)
+	// Fence is the lease identity the caller believes is current in STATE: owner
+	// AND epoch must both equal STATE's (a zero Fence means "STATE has no
+	// lease"). reauthorize does not acquire a lease and touches no AWS; the fence
+	// only guarantees the caller is not acting on a view where someone else
+	// holds, or has taken over, the service. The same identity is re-checked
+	// inside the transaction.
+	Fence store.Fence
 }
 
 // ReauthorizeResult says what happened.
@@ -74,6 +83,10 @@ type ReauthorizeResult struct {
 //     If anything moved, the transaction is rejected and the error is
 //     ErrReauthorizeConflict (errors.Is also store.ErrTransactionCanceled).
 //     Of two concurrent reauthorize, one wins; the other sees the new revision.
+//
+// Second reauthorization: refused with ErrAuthorizationRecorded, whose message
+// and doc give the path (cancel the op and deploy again). Resume must replan a
+// reauthorized op: planner.NeedsReplan(op).
 //
 // Record: OP.reauthorizedBy/reauthorizeReason/reauthorizedFromGeneration, apart
 // from adoptActor/adoptReason, which are never touched: an op with an adopt

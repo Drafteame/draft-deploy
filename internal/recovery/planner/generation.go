@@ -25,7 +25,7 @@ type StalePackageError struct {
 
 // Error implements error.
 func (e *StalePackageError) Error() string {
-	return fmt.Sprintf("planner: stale package: prepared against generation %d but the service is at generation %d (another deploy closed since); nothing was changed in AWS; run `reauthorize` if you really want this package", e.Base, e.Current)
+	return fmt.Sprintf("planner: stale package: prepared against generation %d but the service is at generation %d (another deploy closed since); nothing was changed in AWS; run `reauthorize` if you really want this package (the plan is then recomputed against the current state, not reused as is)", e.Base, e.Current)
 }
 
 // Is implements errors.Is.
@@ -63,3 +63,11 @@ func CheckGeneration(base, current int64) error {
 func CheckOpGeneration(op model.Op, state model.State) error {
 	return CheckGeneration(op.BaseGeneration, state.Generation)
 }
+
+// NeedsReplan says whether resume must recompute the plan (classification and
+// steps) instead of reusing the one computed against the old generation: true
+// when the op carries a reauthorization (ReauthorizedBy), because the AWS state
+// the old plan was built on is no longer the current one. reauthorize only
+// re-bases the generation; it never recomputes the plan. Resume (R-task) calls
+// this before executing.
+func NeedsReplan(op model.Op) bool { return op.ReauthorizedBy != "" }
