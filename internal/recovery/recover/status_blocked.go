@@ -1,0 +1,188 @@
+package recover
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"sort"
+	"strings"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+
+	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/store"
+)
+
+// statusScanner is the only DynamoDB call `status --blocked` adds to the ones
+// awsapi.DynamoDB already has. *dynamodb.Client satisfies it. awsapi.DynamoDB
+// does not have Scan (K0 contract), so the command takes the scanner next to
+// the store instead of widening that interface.
+type statusScanner interface {
+	Scan(ctx context.Context, in *dynamodb.ScanInput, opts ...func(*dynamodb.Options)) (*dynamodb.ScanOutput, error)
+}
+
+// BlockedService is one entry of `status --blocked`.
+type BlockedService struct {
+	Service     string `json:"service"`
+	Stage       string `json:"stage"`
+	Account     string `json:"account"`
+	Region      string `json:"region"`
+	OperationID string `json:"operationId"`
+	// Reason is the model.BlockReason code ("" when the operation is missing).
+	Reason  model.BlockReason `json:"reason"`
+	Message string            `json:"message"`
+	// Step is OP.blockedStep (0 when unknown).
+	Step int64 `json:"step"`
+	// Since is reserved: the model records no block time yet, so it is always
+	// null in schemaVersion 1. When the model gains one it is filled in
+	// (epoch milliseconds, UTC) without a version bump.
+	Since            *int64 `json:"since"`
+	SuggestedCommand string `json:"suggestedCommand"`
+}
+
+// BlockedReport is the document written by `status --blocked --json`. It is a
+// CONTRACT with the daily reminder of the api repo (C4).
+//
+// Schema (schemaVersion 1):
+//
+//	{
+//	  "schemaVersion": 1,
+//	  "count": 1,
+//	  "blocked": [
+//	    {
+//	      "service": "igaming",            // string
+//	      "stage": "prod",                 // string
+//	      "account": "123456789012",       // string
+//	      "region": "us-east-1",           // string
+//	      "operationId": "01J...",         // string, "" when unknown
+//	      "reason": "AWS_RESULT_UNKNOWN",  // model.BlockReason code, "" when unknown
+//	      "message": "an AWS call ...",    // the reason in words
+//	      "step": 2,                       // blocked step number, 0 when unknown
+//	      "since": null,                   // reserved, always null for now
+//	      "suggestedCommand": "draft-deploy resume --service-name igaming --stage prod"
+//	    }
+//	  ]
+//	}
+//
+// "blocked" is always an array (empty when nothing is blocked), sorted by
+// account, region, service and stage. The exit code is 0 whether or not there
+// are blocked services. Unknown fields must be ignored by readers.
+type BlockedReport struct {
+	SchemaVersion int              `json:"schemaVersion"`
+	Count         int              `json:"count"`
+	Blocked       []BlockedService `json:"blocked"`
+}
+
+// Blocked lists every service whose STATE has availability BLOCKED, scanning
+// the table with a consistent read and following LastEvaluatedKey. The table is
+// small; if it grows, a GSI on availability replaces the scan.
+func (r *StatusReader) Blocked(ctx context.Context) (BlockedReport, error) {
+	if r.scanner == nil || r.table == "" {
+		return BlockedReport{}, errors.New("status --blocked needs a scanner and a table")
+	}
+	states, err := r.scanBlocked(ctx)
+	if err != nil {
+		return BlockedReport{}, err
+	}
+	sort.Slice(states, func(i, j int) bool { return states[i].PK < states[j].PK })
+	rep := BlockedReport{SchemaVersion: StatusSchemaVersion, Blocked: []BlockedService{}}
+	for _, st := range states {
+		svc, err := r.blockedService(ctx, st)
+		if err != nil {
+			return BlockedReport{}, err
+		}
+		rep.Blocked = append(rep.Blocked, svc)
+	}
+	rep.Count = len(rep.Blocked)
+	return rep, nil
+}
+
+func (r *StatusReader) scanBlocked(ctx context.Context) ([]model.State, error) {
+	in := &dynamodb.ScanInput{
+		TableName:        aws.String(r.table),
+		FilterExpression: aws.String("#a0 = :v0 AND #a1 = :v1"),
+		ExpressionAttributeNames: map[string]string{
+			"#a0": "SK",
+			"#a1": "availability",
+		},
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":v0": &types.AttributeValueMemberS{Value: model.SKState},
+			":v1": &types.AttributeValueMemberS{Value: string(model.AvailabilityBlocked)},
+		},
+		ConsistentRead: aws.Bool(true),
+	}
+	var states []model.State
+	for {
+		out, err := r.scanner.Scan(ctx, in)
+		if err != nil {
+			return nil, fmt.Errorf("scanning %s for blocked services: %w", r.table, err)
+		}
+		for _, it := range out.Items {
+			var st model.State
+			if err := attributevalue.UnmarshalMap(it, &st); err != nil {
+				return nil, fmt.Errorf("decoding STATE row: %w", err)
+			}
+			states = append(states, st)
+		}
+		if len(out.LastEvaluatedKey) == 0 {
+			return states, nil
+		}
+		in.ExclusiveStartKey = out.LastEvaluatedKey
+	}
+}
+
+func (r *StatusReader) blockedService(ctx context.Context, st model.State) (BlockedService, error) {
+	account, region, service, stage := statusSplitPK(st.PK)
+	svc := BlockedService{Service: service, Stage: stage, Account: account, Region: region, OperationID: st.ActiveOperationID}
+	if st.ActiveOperationID != "" {
+		op, err := r.store.GetOp(ctx, st.PK, st.ActiveOperationID)
+		switch {
+		case err == nil:
+			svc.Reason = op.BlockReason
+			svc.Step = op.BlockedStep
+		case !errors.Is(err, store.ErrNotFound):
+			return BlockedService{}, fmt.Errorf("reading operation %s of %s: %w", st.ActiveOperationID, st.PK, err)
+		}
+	}
+	svc.Message = statusReasonText(svc.Reason)
+	svc.SuggestedCommand = statusSuggestedCommand(svc.Reason, service, stage)
+	return svc, nil
+}
+
+// statusSplitPK splits SERVICE#<acct>#<region>#<service>#<stage>. A key that
+// does not have that shape yields the whole key as the service, so a blocked
+// service is never dropped from the list.
+func statusSplitPK(pk string) (account, region, service, stage string) {
+	parts := strings.Split(pk, "#")
+	if len(parts) != 5 || parts[0] != "SERVICE" {
+		return "", "", pk, ""
+	}
+	return parts[1], parts[2], parts[3], parts[4]
+}
+
+// WriteJSON writes the report as indented JSON.
+func (b BlockedReport) WriteJSON(w io.Writer) error {
+	return statusWriteJSON(w, b)
+}
+
+// WriteText writes the report for people, one block per service.
+func (b BlockedReport) WriteText(w io.Writer) error {
+	if b.Count == 0 {
+		return statusWrite(w, "No blocked services.\n")
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "%d blocked service(s):\n", b.Count)
+	for _, s := range b.Blocked {
+		fmt.Fprintf(&sb, "\n%s (stage %s, account %s, %s)\n", s.Service, s.Stage, s.Account, s.Region)
+		fmt.Fprintf(&sb, "  reason:  %s\n", s.Message)
+		if s.Step != 0 {
+			fmt.Fprintf(&sb, "  step:    %d\n", s.Step)
+		}
+		fmt.Fprintf(&sb, "  next:    %s\n", s.SuggestedCommand)
+	}
+	return statusWrite(w, sb.String())
+}
