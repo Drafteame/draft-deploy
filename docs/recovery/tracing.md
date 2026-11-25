@@ -26,9 +26,17 @@ Las trazas llegan a Datadog por dos caminos y no ven lo mismo. Saber cuál está
 | Eventos (`retry`, `lease.lost`...) | **No se replican** (solo se mira `exception`, que no usamos). Usá los contadores (`step.retry.count`...). | Se ven en la pestaña de eventos del span. |
 | Span link (`deploy.resumed`) | **No se replica.** Unir re-runs con `deploy.op.id`. | Se ve en Span Links. |
 | `error.message` | El replay pisa el tag con la descripción del status, que es la **clase** (`throttle`...), no el texto. El texto completo solo está en APM. | Texto completo (hasta 1 KiB) + `error.type` + `error.stack` (hasta 4 KiB). |
-| Presupuesto | `max-spans` = 200 por run, gana lo más superficial: en un deploy grande se caen primero los spans `recovery.step.*`. `recovery.run` y `recovery.step` suelen sobrevivir. | Sin recorte propio; depende del sampling del backend. |
+| Presupuesto | `max-spans` = 200 **por replay (por job)**, gana lo más superficial. Un deploy de 14 funciones y 31 pasos genera unos 450-500 spans: con el tope se conservan `recovery.run` y `recovery.step` pero se pierden las fases (`recovery.step.*`), las llamadas AWS, los polls y los últimos pasos. | Sin recorte propio; depende del sampling del backend. |
 
 Por eso cada query de la sección 4 trae las dos formas cuando existen. Los atributos numéricos siempre van con `@`.
+
+Consecuencias prácticas:
+
+- Para deploys de más de ~10 pasos, la cascada completa (fases, llamadas AWS, polls) solo se ve en APM.
+- Q1-Q7 siguen sirviendo en CI Visibility: los atributos que usan están en `recovery.run` y `recovery.step`, que sobreviven al tope. Los pasos finales de un deploy grande pueden faltar.
+- En CI Visibility, `error.type` y `error.stack` llegan como tags string truncados; `error.message` llega pisado por la clase.
+- `plan.drift.functions` (lista) llega a CI Visibility como un único tag con los valores unidos por coma **[T3: confirmar el formato]**.
+- **Recomendación para O3**: evaluar subir `--max-spans` solo para draft-deploy (por ejemplo 500) o filtrar los spans de polling. Costo: una request HTTPS por span, `concurrency` 4, `deadline` 180 s.
 
 ## 1. Qué es una traza de un deploy recuperable
 
@@ -85,6 +93,7 @@ recovery.run                  deploy.command=deploy deploy.service=platform-test
 ├─ recovery.step              step.seq=1 step.kind=UPDATE_CODE step.function=api-handler          9.8s
 |  |                          step.status=CONFIRMED step.attempts=1 step.retry.count=0
 |  |                          step.throttled.count=0 step.already_applied=false
+|  |                          step.wait_ms=7900 step.wait.polls=8
 |  ├─ recovery.step.intent                                                                       0.04s
 |  ├─ Lambda.UpdateFunctionCode                                                                  1.6s
 |  ├─ recovery.step.wait      step.wait_ms=7900 step.wait.polls=8                                7.9s
@@ -237,10 +246,10 @@ evento `exception` (no se usa `RecordError`).
 | `server_5xx` | Error del servicio AWS (5xx). | Reintentos ya hechos. Re-run; si persiste, estado de AWS. |
 | `conditional_failed` | Falló una condición de DynamoDB: otro escritor (reserva, generación) o escritura propia. | Mirar `lease.outcome` y `db.own_write`. Si fue carrera real, el otro deploy tiene la reserva (escenarios 2, 4). |
 | `lost_response` | La respuesta se perdió: puede o no haberse aplicado. | Re-run: el verify decide. **Hoy casi no aparece** (sección 7). |
-| `validation` | AWS rechazó el pedido (400, parámetro inválido). | Es un problema del paquete o de la config, no de infraestructura: reintentar no sirve. Leer `error.message`. |
+| `validation` | AWS rechazó el pedido (400, parámetro inválido). | Es un problema del paquete o de la config, no de infraestructura: reintentar no sirve. Leer `error.message` (solo en APM; en CI Visibility mirá `error.type` y `error.stack`). |
 | `permission` | Acceso denegado o credenciales vencidas (401/403). | Revisar el rol del deploy; no reintentar. Si son credenciales vencidas, re-run. |
-| `not_found` | No existe (función, objeto S3, versión). | Paquete borrado (escenario 9) o función eliminada a mano (escenario 6). |
-| `conflict` | Conflicto de concurrencia (409/412, transacción en curso). | Otro proceso tocó el recurso a la vez; mirar `lambda.revision_id.before/after` y el escenario 6. |
+| `not_found` | No existe (función, objeto S3, versión). | Paquete borrado (escenario 9) o función eliminada a mano (no hay escenario propio: abrir el paso y `recovery.observe.function`; el escenario 6 trata solo drift de configuración). |
+| `conflict` | Conflicto de concurrencia (409/412, transacción en curso). | Otro proceso tocó el recurso a la vez; mirar `lambda.revision_id.before/after` y los `recovery.lease.*` del otro run; si es un cambio externo de configuración, escenario 6. |
 | `canceled` | El contexto se canceló (SIGTERM, timeout del job, cancelación). | Esperado en cancelaciones. Si no cancelaste, el runner murió: re-run (escenario 11). |
 | `unknown` | No encaja en ninguna. | Leer `error.message` y `error.type`; si se repite, pedir una clase nueva vía O0 (sección 6). |
 
@@ -298,7 +307,7 @@ Los "Group by" y "Measure" se configuran en el widget Timeseries/Top list/Table 
 - Group by (dos niveles): `deploy.service` y `error.class` | Visualize como Top list o Table, medida: count
 - Se usa: qué tipo de error domina en cada servicio. `throttle` alto = bajar `--parallel`; `permission` = rol; `unknown`
   alto = clasificación incompleta.
-- Para ver **todos** los errores (no solo pasos), sacá `recovery.step` / `resource_name:recovery.step` de la búsqueda.
+- Para ver errores de otros spans (lease, package, validate...) sacá `recovery.step` / `resource_name:recovery.step` de la búsqueda, pero entonces **no agrupes por `deploy.service`**: ese atributo solo está en `recovery.run` y `recovery.step`. Agrupá por `deploy.op.id` o por nombre de span, y buscá el servicio en el `recovery.run` de esa operación.
 
 ### Q4. Deploys retomados (`deploy.resumed:true`)
 
@@ -310,7 +319,7 @@ Los "Group by" y "Measure" se configuran en el widget Timeseries/Top list/Table 
 
 - Búsqueda: `recovery.validate validation.decision:rollback` (CI) | `resource_name:recovery.validate @validation.decision:rollback` (APM)
 - Group by: `deploy.service` (si el atributo no está en `recovery.validate`, usar `deploy.op.id` y abrir el `recovery.run`)
-- Se usa: cada fila es un deploy que se revirtió solo. Ver `validation.error_rate` contra `validation.threshold`,
+- Se usa: cada fila es una validación que decidió revertir. Ojo: **los rollbacks por un paso `FAILED` no pasan por `recovery.validate`**; para todos los rollbacks usá `recovery.run deploy.outcome:rolled_back` (o `deploy.op.direction:ROLLBACK`). **[T3: confirmar si el rollback automático es el mismo `recovery.run` o uno nuevo con `deploy.command:rollback`.]** Ver `validation.error_rate` contra `validation.threshold`,
   `validation.healthcheck.status` y `validation.cloudwatch_error:true` (si es `true`, la decisión se tomó sin poder leer
   CloudWatch). Los runs correspondientes: `recovery.run deploy.outcome:rolled_back`.
 
@@ -334,15 +343,16 @@ Los "Group by" y "Measure" se configuran en el widget Timeseries/Top list/Table 
 - CI Visibility: `recovery.lease.renew lease.outcome:lost`, o `recovery.run deploy.block.reason:LEASE_LOST`
 - APM: `resource_name:recovery.lease.renew @lease.outcome:lost`. Para ver el evento: abrir el span y buscar `lease.lost`
   en eventos (los eventos no se filtran en la búsqueda **[T3: ¿hay filtro por nombre de evento?]**).
-- Se usa: pérdidas de reserva por servicio (`deploy.service`). Cada una es un runner que se quedó sin renovar: mirar
+- `deploy.service` no está en `recovery.lease.renew`: para agrupar por servicio consultá `recovery.run deploy.block.reason:LEASE_LOST` (`@deploy.block.reason` en APM) y agrupá ahí; en el span de lease, agrupá por `deploy.op.id`.
+- Se usa: contar pérdidas de reserva. Cada una es un runner que se quedó sin renovar: mirar
   `lease.renew_failed` anteriores y su `error.class` (escenario 4).
 
 ### Q9. Takeovers
 
 - Búsqueda: `recovery.takeover` (CI) | `resource_name:recovery.takeover` (APM)
-- Alternativa: `recovery.run deploy.command:takeover`, y los runs que quedaron como `deploy.run.attempt:>1`
-- Group by: `deploy.service` | Se usa: takeovers hechos a mano o automáticos; cada uno es un servicio que quedó ocupado.
-  `deploy.lease.epoch` sube con cada uno.
+- Alternativa, y la forma de agrupar por servicio: `recovery.run deploy.command:takeover` (`@deploy.command:takeover` en APM), o los runs con `@deploy.run.attempt:>1`. `deploy.service` no está en `recovery.takeover`: ahí agrupá por `deploy.op.id`.
+- Se usa: ver takeovers hechos; cada uno es un servicio que quedó ocupado. `deploy.lease.epoch` sube con cada uno.
+- **Ojo**: esta query sirve para auditar, no para decidir un takeover. Ver el escenario 12 antes de hacer uno.
 
 ### Q10. Deploys cancelados
 
@@ -377,9 +387,9 @@ es `recovery.validate`: depende de `validation.window_s`, es una espera configur
 **2. Deploy bloqueado.**
 Filtro: `recovery.run deploy.outcome:blocked` y `deploy.service:<servicio>` (Q7).
 Lectura: `deploy.block.reason` dice por qué y `deploy.block.step` en qué paso. Con APM, el evento `blocked` está en el run.
-Siguiente: `DRIFT` -> escenario 5; `AWS_RESULT_UNKNOWN` -> escenario 3; `LEASE_LOST` -> escenario 4;
+Siguiente: `DRIFT` -> escenario 6; `AWS_RESULT_UNKNOWN` -> escenario 3; `LEASE_LOST` -> escenario 4;
 `ARTIFACT_UNAVAILABLE` -> escenario 9; `CHECK_FAILED`/`INCOMPATIBLE_EXECUTOR`/`CODE_STORAGE_QUOTA`/`UNSUPPORTED_CHANGE`/`AWS_ERROR`
--> abrir el paso bloqueado y leer `error.class` y `error.message`.
+-> abrir el paso bloqueado y leer `error.class` y `error.message` (este último solo en APM; en CI Visibility, `error.type`).
 
 **3. Paso en UNKNOWN.**
 Filtro: `recovery.step step.status:UNKNOWN` (CI) | `resource_name:recovery.step @step.status:UNKNOWN` (APM).
@@ -387,6 +397,7 @@ Lectura: el paso no tiene `recovery.step.confirm`; `error.class` suele ser `time
 siguiente de la misma `deploy.op.id` (Q4): si hay un `recovery.step.verify` con `verify.already_applied` o
 `step.already_applied:true`, ya se resolvió solo. Si no hay re-run, hay que lanzarlo. Si el re-run también termina en
 `AWS_RESULT_UNKNOWN`, es de una persona (el runbook de emergencia).
+Limitación: `step.status:UNKNOWN` solo ve pasos cuyo span se cerró y se exportó. Si el runner murió o lo mató el OOM, el span nunca sale: no habrá traza del run cortado. En ese caso mirá `status` y el run 2 (`step.already_applied:true` o el `recovery.step.verify`).
 
 **4. Reserva perdida.**
 Filtro: Q8.
@@ -405,7 +416,8 @@ y link al primer run.
 Filtro: `recovery.plan plan.drift.detected:true` (CI) | `resource_name:recovery.plan @plan.drift.detected:true` (APM).
 Lectura: `plan.drift.functions` lista las funciones (ordenadas, máx. 20, después `…+N`); evento `drift.detected` en APM.
 Alguien cambió Lambda fuera del deploy. Comparar `lambda.revision_id.before`/`after` en los pasos y el
-`recovery.observe.function` de esa función. El run queda `blocked` con `DRIFT`. Un paso fallado con `lambda.revision_id.before` distinto del esperado indica el mismo cambio externo detectado al escribir **[T3: confirmar qué `error.class` lleva]**.
+`recovery.observe.function` de esa función. El run queda `blocked` con `DRIFT`. Un paso fallado con `lambda.revision_id.before` distinto del esperado indica el mismo cambio externo detectado al escribir **[T3: confirmar qué `error.class` lleva]**. En CI Visibility `plan.drift.functions` es un único tag con los nombres unidos por coma.
+Qué hacer: decidir si el cambio externo se acepta; si sí, `deploy --adopt-drift --reason "<motivo>"` o `adopt` (ver SPEC); si no, revertirlo en AWS y re-run.
 
 **7. Validación fallida con rollback.**
 Filtro: Q5.
@@ -413,7 +425,7 @@ Lectura: en `recovery.validate`: `validation.decision=rollback`. Mirar `validati
 se compara `validation.error_rate` contra `validation.threshold`; con `low` se decide por el healthcheck
 (`validation.healthcheck.status`, `.latency_ms`). Si `validation.cloudwatch_error=true`, no se pudo leer CloudWatch y la
 decisión es la de respaldo. Después de la validación, los pasos con `deploy.op.direction=ROLLBACK` son el rollback; el
-run termina `deploy.outcome=rolled_back`.
+run termina `deploy.outcome=rolled_back`. **[T3: confirmar si el rollback automático es el mismo `recovery.run` o uno nuevo con `deploy.command=rollback`.]**
 
 **8. Throttling.**
 Filtro: Q6, y `recovery.step @step.throttled.count:>0`.
@@ -424,7 +436,7 @@ Si falló con `error.class=throttle`, se agotaron los reintentos: bajar `--paral
 **9. Paquete no disponible.**
 Filtro: `recovery.package.fetch error.class:*` (CI) | `resource_name:recovery.package.fetch @error.class:*` (APM), y
 `deploy.block.reason:ARTIFACT_UNAVAILABLE`.
-Lectura: `package.hash` esperado y el span falló; leé `error.class` (`not_found` si el objeto no está) y `error.message`. Si el hash no coincide, no hay evento `package.verified` en APM. Sin paquete no se puede continuar; sí revertir (el rollback no lo necesita).
+Lectura: `package.hash` esperado y el span falló; leé `error.class` (`not_found` si el objeto no está) y `error.message` (solo en APM; en CI Visibility, `error.type`). Si el hash no coincide, no hay evento `package.verified` en APM. Sin paquete no se puede continuar; sí revertir (el rollback no lo necesita).
 
 **10. Resume que repite un paso ya aplicado.**
 Filtro: `recovery.step step.already_applied:true` (CI) | `resource_name:recovery.step @step.already_applied:true` (APM).
@@ -441,8 +453,7 @@ corte (SIGTERM, timeout del job): el paso queda `INTENT`/`UNKNOWN` y se retoma c
 **12. Servicio ocupado ("ocupado por el deploy X").**
 Filtro: `recovery.lease.acquire lease.outcome:busy` | `recovery.run deploy.outcome:busy`.
 Lectura: `lease.holder.run_id` es quién la tiene. Si el run dueño sigue renovando (`recovery.lease.renew` cada minuto),
-esperar. Si dejó de renovar: `lease.outcome=stale_takeover_required` en un intento posterior, y toca el takeover
-(escenario 5).
+esperar. Si dejó de renovar: `lease.outcome=stale_takeover_required` en un intento posterior. **Que la reserva venza no prueba que el proceso murió.** Antes de un takeover verificá que el job de GitHub terminó (el "Re-run failed jobs" lo hace solo; a mano, lo confirma un operador). Si la API de GitHub no responde, **NO hagas takeover**: re-run cuando vuelva. Sobre un runner congelado que despierta tarde queda el hueco de X7 (ver SPEC, "Pruebas de caos"). Qué se ve después: escenario 5.
 
 **13. Choque con otro deploy (generación).**
 Filtro: `recovery.lease.acquire error.class:*` y `deploy.generation.base`.
