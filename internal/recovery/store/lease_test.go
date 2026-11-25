@@ -968,17 +968,27 @@ func TestTransactStateBlocksOpAndState(t *testing.T) {
 	}
 
 	t.Run("a failed extra condition does not mark the lease lost", func(t *testing.T) {
+		// The OP revision is right (read from the row); only the extra
+		// condition on STATE fails (availability is BLOCKED, not AVAILABLE).
+		rev := mustGetOp(t, s, "op-X").Revision
 		err := l.TransactState(t.Context(),
 			[]Change{Set("availability", model.AvailabilityBusy)},
 			[]Cond{Eq("availability", model.AvailabilityAvailable)},
-			UpdateRow(opKey("op-X"), 2, []Change{Set("status", model.OpRunning)}))
-		if !errors.Is(err, ErrTransactionCanceled) || errors.Is(err, ErrLeaseLost) {
+			UpdateRow(opKey("op-X"), rev, []Change{Set("status", model.OpRunning)}))
+		var tce *TransactionCanceledError
+		if !errors.As(err, &tce) || errors.Is(err, ErrLeaseLost) {
 			t.Fatalf("err = %v, want plain ErrTransactionCanceled", err)
+		}
+		if !tce.Reasons[0].ConditionFailed() || tce.Reasons[1].ConditionFailed() {
+			t.Fatalf("reasons = %+v: only the STATE condition may fail", tce.Reasons)
 		}
 		if err := l.GuardWrite(); err != nil {
 			t.Fatalf("lease wrongly marked lost: %v", err)
 		}
-		if op := mustGetOp(t, s, "op-X"); op.Status != model.OpBlocked {
+		if st := mustGetState(t, s); st.Availability != model.AvailabilityBlocked {
+			t.Fatalf("state changed: %+v", st)
+		}
+		if op := mustGetOp(t, s, "op-X"); op.Status != model.OpBlocked || op.Revision != rev {
 			t.Fatalf("op changed in a canceled transaction: %+v", op)
 		}
 	})
@@ -1057,5 +1067,158 @@ func TestAcquireRetriesAfterQuickAcquireRelease(t *testing.T) {
 	}
 	if st := mustGetState(t, s); st.LeaseOwner != l.Owner || st.LeaseEpoch != 5 {
 		t.Fatalf("state = %+v", st)
+	}
+}
+
+// countDB counts the transactions that reach DynamoDB and can fail UpdateItem
+// with a transient error that is NOT applied.
+type countDB struct {
+	awsapi.DynamoDB
+	mu      sync.Mutex
+	txns    int
+	failUpd bool
+}
+
+func (c *countDB) TransactWriteItems(ctx context.Context, in *dynamodb.TransactWriteItemsInput, o ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+	c.mu.Lock()
+	c.txns++
+	c.mu.Unlock()
+	return c.DynamoDB.TransactWriteItems(ctx, in, o...)
+}
+
+func (c *countDB) UpdateItem(ctx context.Context, in *dynamodb.UpdateItemInput, o ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error) {
+	c.mu.Lock()
+	fail := c.failUpd
+	c.mu.Unlock()
+	if fail {
+		return nil, timeoutErr{}
+	}
+	return c.DynamoDB.UpdateItem(ctx, in, o...)
+}
+
+func (c *countDB) set(fail bool) {
+	c.mu.Lock()
+	c.failUpd = fail
+	c.mu.Unlock()
+}
+
+func (c *countDB) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.txns
+}
+
+func newCountStore(t *testing.T) (*Store, *leaseClock, *countDB) {
+	t.Helper()
+	clock := &leaseClock{t: testNow}
+	db := &countDB{DynamoDB: &guardDB{t: t, inner: fakeddb.NewDynamoDB(testTable)}}
+	s, err := New(db, testTable, WithClock(clock.Now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, clock, db
+}
+
+// TestTransactStateRefusedByGuardWrite: a released or lost lease never reaches
+// DynamoDB (no transaction is sent), and the error says which.
+func TestTransactStateRefusedByGuardWrite(t *testing.T) {
+	t.Parallel()
+	blocked := []Change{Set("availability", model.AvailabilityBlocked)}
+	t.Run("released", func(t *testing.T) {
+		t.Parallel()
+		s, _, db := newCountStore(t)
+		seedAvailable(t, s, 12, 3)
+		l := mustAcquire(t, s, ownerN(t, 1), 12, "op-X")
+		if err := l.Release(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		before := db.count()
+		if err := l.TransactState(t.Context(), blocked, nil); !errors.Is(err, ErrLeaseExpired) {
+			t.Fatalf("err = %v, want ErrLeaseExpired", err)
+		}
+		if db.count() != before {
+			t.Fatal("a released lease sent a transaction to DynamoDB")
+		}
+	})
+	t.Run("lost", func(t *testing.T) {
+		t.Parallel()
+		s, clock, db := newCountStore(t)
+		seedAvailable(t, s, 12, 3)
+		old := mustAcquire(t, s, ownerN(t, 1), 12, "op-X")
+		expireAndTakeOver(t, s, clock, ownerN(t, 2))
+		if err := old.Renew(t.Context()); !errors.Is(err, ErrLeaseLost) {
+			t.Fatalf("Renew = %v", err)
+		}
+		before := db.count()
+		if err := old.TransactState(t.Context(), blocked, nil); !errors.Is(err, ErrLeaseLost) {
+			t.Fatalf("err = %v, want ErrLeaseLost", err)
+		}
+		if err := old.Transact(t.Context(), Create(testOp("op-Z", 1, model.OpPending))); !errors.Is(err, ErrLeaseLost) {
+			t.Fatalf("Transact err = %v, want ErrLeaseLost", err)
+		}
+		if db.count() != before {
+			t.Fatal("a lost lease sent a transaction to DynamoDB")
+		}
+	})
+}
+
+// TestTransactStateNoRowIsNotLost (H1): when the canceled STATE row does not
+// exist (nothing to compare), the error is returned and the lease is not marked lost.
+func TestTransactStateNoRowIsNotLost(t *testing.T) {
+	t.Parallel()
+	s, _ := newLeaseStore(t)
+	l := newLease(s, testPK, ownerN(t, 1), 4, testNow.Add(LeaseDuration).UnixMilli()) // no STATE in the table
+	err := l.TransactState(t.Context(), []Change{Set("availability", model.AvailabilityBlocked)}, nil)
+	if !errors.Is(err, ErrTransactionCanceled) || errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("err = %v, want plain ErrTransactionCanceled", err)
+	}
+	if err := l.GuardWrite(); err != nil {
+		t.Fatalf("lease marked lost for a missing row: %v", err)
+	}
+}
+
+// TestRenewTransientErrorKeepsLocalExpiry: a failed renewal must not move the
+// expiry this process believes in.
+func TestRenewTransientErrorKeepsLocalExpiry(t *testing.T) {
+	t.Parallel()
+	s, clock, db := newCountStore(t)
+	seedAvailable(t, s, 12, 3)
+	l := mustAcquire(t, s, ownerN(t, 1), 12, "op-A")
+	before := l.ExpiresAt()
+	clock.Advance(RenewEvery)
+	db.set(true)
+	err := l.Renew(t.Context())
+	if err == nil || errors.Is(err, ErrConditionFailed) || errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("Renew = %v, want a transient error", err)
+	}
+	if got := l.ExpiresAt(); got != before {
+		t.Fatalf("local expiry moved to %d after a failed renewal (was %d)", got, before)
+	}
+	if st := mustGetState(t, s); st.LeaseExpiresAt != before {
+		t.Fatalf("row expiry = %d, want %d", st.LeaseExpiresAt, before)
+	}
+	db.set(false)
+	if err := l.Renew(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if l.ExpiresAt() <= before {
+		t.Fatal("successful renewal did not extend")
+	}
+}
+
+// TestSetExpiryNeverShrinks: renewals confirmed out of order cannot shorten the
+// expiry; only Release resets it to zero.
+func TestSetExpiryNeverShrinks(t *testing.T) {
+	t.Parallel()
+	s, _ := newLeaseStore(t)
+	l := newLease(s, testPK, ownerN(t, 1), 4, 1000)
+	l.setExpiry(2000)
+	l.setExpiry(1500)
+	if got := l.ExpiresAt(); got != 2000 {
+		t.Fatalf("expiry = %d, want 2000", got)
+	}
+	l.setExpiry(0)
+	if got := l.ExpiresAt(); got != 0 {
+		t.Fatalf("expiry after release = %d, want 0", got)
 	}
 }

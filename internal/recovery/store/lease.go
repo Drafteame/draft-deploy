@@ -142,7 +142,10 @@ func (l *Lease) stateKey() model.Key { return model.Key{PK: l.PK, SK: model.SKSt
 // Guard is the guard before an AWS write (rule 5). It uses the store's clock.
 func (l *Lease) Guard() error { return l.GuardAt(l.s.Now()) }
 
-// GuardWrite is the guard before a DynamoDB write: it fails with ErrLeaseLost if
+// GuardWrite is the guard before a DynamoDB write. It does NOT mean "I hold a
+// current lease": it only means "I have not lost it and have not released it".
+// Whether the lease is current enough to call AWS is Guard's answer, and only
+// Guard's. It fails with ErrLeaseLost if
 // DynamoDB already said another owner holds the lease, and with ErrLeaseExpired
 // if this lease was released; otherwise it lets the fence decide. It never calls
 // DynamoDB and ignores the clock.
@@ -307,6 +310,11 @@ func (l *Lease) Transact(ctx context.Context, ws ...Write) error {
 // If it is canceled, the lease is marked lost only when the STATE row shows
 // another owner or epoch; a failed extra condition (conds) is a plain
 // ErrTransactionCanceled and the lease stays usable. Same GuardWrite as Transact.
+//
+// changes are annotations of STATE (availability, blockReason-like fields,
+// baselineRef): they must not touch leaseOwner or leaseEpoch nor Incr the epoch
+// (the write keeps the lease identity; S1 refuses Incr there). Acquire, takeover
+// and release have their own forms.
 func (l *Lease) TransactState(ctx context.Context, changes []Change, conds []Cond, ws ...Write) error {
 	if err := l.GuardWrite(); err != nil {
 		return err
@@ -315,8 +323,11 @@ func (l *Lease) TransactState(ctx context.Context, changes []Change, conds []Con
 	err := l.s.Transact(ctx, all...)
 	var tce *TransactionCanceledError
 	if errors.As(err, &tce) && len(tce.Reasons) > 0 && tce.Reasons[0].ConditionFailed() {
+		// Lost only when the row decodes and shows another identity. A missing
+		// or undecodable row, or a failed extra condition, proves nothing about
+		// who holds the lease: return the error as it is.
 		var cur model.State
-		if tce.Reasons[0].Decode(&cur) != nil || cur.LeaseOwner != l.Owner || cur.LeaseEpoch != l.Epoch {
+		if tce.Reasons[0].Decode(&cur) == nil && (cur.LeaseOwner != l.Owner || cur.LeaseEpoch != l.Epoch) {
 			return l.lostIfRefused(err)
 		}
 	}
