@@ -20,8 +20,8 @@ func TestCloseSpanOnSuccess(t *testing.T) {
 	}
 	sp := rec.One(t, telemetry.SpanClose)
 	sp.RequireAttr(t, "db.transaction.items", int64(4)) // STATE, OP, two FUNCTION
-	sp.RequireNoAttr(t, "db.own_write")
-	sp.RequireNoAttr(t, "db.condition_failed")
+	sp.RequireAttr(t, "db.own_write", false)
+	sp.RequireAttr(t, "db.condition_failed", false)
 	if len(sp.EventsNamed(telemetry.EventOwnWriteRecognized)) != 0 {
 		t.Fatal("a plain close must not emit own_write_recognized")
 	}
@@ -63,7 +63,7 @@ func TestCloseSpanWhenFenceIsLost(t *testing.T) {
 	sp := rec.One(t, telemetry.SpanClose)
 	sp.RequireError(t, telemetry.ClassConditionalFailed)
 	sp.RequireAttr(t, "db.condition_failed", true)
-	sp.RequireNoAttr(t, "db.own_write")
+	sp.RequireAttr(t, "db.own_write", false)
 }
 
 func TestCloseSpanWhenResultIsUnknown(t *testing.T) {
