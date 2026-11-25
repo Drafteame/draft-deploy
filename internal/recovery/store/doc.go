@@ -62,9 +62,12 @@
 //     counters are written with Set and the computed value (S5: generation =
 //     base+1 with Set), because an Incr cannot be verified on replay. Incr needs
 //     a delta >= 1, and leaseEpoch cannot be removed.
-//   - A STATE write that keeps the lease identity (renew, block, close without
-//     releasing) is recognised as an own write only if it has a Set: the row must
-//     keep the fence's owner and epoch and hold the Set values.
+//   - In every STATE write the own-write criterion is identity AND values: the
+//     row has the owner and epoch the write leaves, every Set holds its value and
+//     every Remove is absent (the identity alone names nobody after a release or
+//     close). A write that keeps the identity needs at least one Set to be
+//     recognised. Incr is not verified, so it is only for writes that change the
+//     identity to a unique one (acquire, takeover).
 //   - Accepted limits of the own-write criterion: two processes with the same
 //     leaseOwner string are indistinguishable (S2 builds a unique owner from
 //     runID/attempt plus an execution id); two writers that set exactly the same

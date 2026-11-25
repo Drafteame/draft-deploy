@@ -175,14 +175,15 @@ type Fence struct {
 // Deltas must be >= 1 and leaseEpoch cannot be removed. A counter that must survive an own-write check
 // (generation at close) should be written with Set and the computed value.
 //
-// Own write: when the changes alter the lease identity, a failed condition is our
-// own write if the returned row has the leaseOwner and leaseEpoch this write
-// set (a lost response of an acquire that was applied). When the changes keep
-// the identity (a renewal, a block, a close that does not release), the write is
-// ours if the returned row still has the fence's leaseOwner and leaseEpoch (only
-// the holder of that fence can write it) AND the attributes this write sets have
-// its values. Without at least one Set there is nothing to compare, so a failure
-// is never ours.
+// Own write (one criterion for every STATE write): a failed condition is our own
+// write if the returned row has the leaseOwner and leaseEpoch this write leaves
+// (the fence's when it keeps the identity) AND every attribute it sets has its
+// value AND every attribute it removes is absent. The identity alone is not
+// enough: a release or close leaves the owner empty and keeps the epoch, an
+// identity that names nobody, so another closer with the same fence would
+// look like us. Incr is not verified; it is only for writes that change the
+// identity to a unique one (acquire, takeover). Without at least one Set, a write
+// that keeps the identity has nothing to compare and a failure is never ours.
 func UpdateState(pk string, fence Fence, changes []Change, extra ...Cond) Write {
 	key := model.Key{PK: pk, SK: model.SKState}
 	if _, err := checkKey(key); err != nil {
@@ -207,21 +208,19 @@ func UpdateState(pk string, fence Fence, changes []Change, extra ...Cond) Write 
 	}
 	next := intendedIdentity(fence, c)
 	w := Write{kind: writeUpdate, key: key, expr: c.expr, cond: cond, names: b.exprNames(), vals: b.exprValues()}
-	sameIdentity := func(cur item, id Fence) bool {
-		return strAttr(cur, attrLeaseOwner) == id.Owner && intAttr(cur, attrLeaseEpoch) == id.Epoch
-	}
-	if next != fence {
-		w.own = func(cur item) bool { return cur != nil && sameIdentity(cur, next) }
-		return w
-	}
-	if len(c.incr) > 0 {
+	if next == fence && len(c.incr) > 0 {
 		return invalidWrite(fmt.Errorf("%w: a STATE write that keeps the lease identity cannot Incr (an Incr cannot be verified on replay): write counters with Set and the computed value", ErrInvalidInput))
 	}
-	if len(c.set) == 0 {
-		return w
+	// Own-write criterion, the same for every STATE write: the identity the write
+	// leaves AND every Set holding its value AND every Remove absent. The
+	// identity alone is not enough: a release or close leaves owner empty and
+	// keeps the epoch, which names nobody. Incr is not verified, which is why it
+	// is only for writes that change the identity to a unique one.
+	if next == fence && len(c.set) == 0 {
+		return w // nothing to compare: a failure is never ours
 	}
 	w.own = func(cur item) bool {
-		if cur == nil || !sameIdentity(cur, fence) {
+		if cur == nil || strAttr(cur, attrLeaseOwner) != next.Owner || intAttr(cur, attrLeaseEpoch) != next.Epoch {
 			return false
 		}
 		for a, av := range c.set {
