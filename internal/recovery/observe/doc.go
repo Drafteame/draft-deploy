@@ -15,9 +15,15 @@
 //
 // # Failure model
 //
+// Reads go alias first, then versions (the alias version must be listed; one
+// reread, else ErrAliasVersionNotListed). A NotFound on the alias or on the
+// async config triggers a new GetFunction: if the function is gone the whole
+// observation fails with ErrFunctionVanished. The async config is read only on
+// the alias; a function without alias reports none.
+//
 // A function that does not exist is information, not an error: its entry has
 // Exists=false (L2 reads it as "new"). Any other AWS error (access denied,
-// exhausted throttling, 5xx), a cancelled context or a pagination loop fails the
+// exhausted throttling, 5xx), a cancelled context (wrapped, errors.Is still works) or a pagination loop fails the
 // WHOLE observation with a *Error; the Snapshot is then empty, never partial.
 //
 // # Comparing with the manifest

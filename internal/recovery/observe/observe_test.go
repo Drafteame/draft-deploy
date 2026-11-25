@@ -5,11 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"runtime"
+	"sync/atomic"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/lambda/types"
+	"github.com/aws/smithy-go"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
@@ -379,7 +382,7 @@ func TestObserveRepeatedMarkerFailsInsteadOfLooping(t *testing.T) {
 
 func TestObserveAccessDeniedFailsEverything(t *testing.T) {
 	t.Parallel()
-	denied := errors.New("AccessDeniedException: not allowed")
+	denied := &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "not allowed"}
 	for _, method := range []string{"GetFunction", "GetAlias", "ListVersionsByFunction", "GetFunctionConcurrency", "GetProvisionedConcurrencyConfig", "GetFunctionEventInvokeConfig", "ListTags"} {
 		t.Run(method, func(t *testing.T) {
 			t.Parallel()
@@ -401,8 +404,9 @@ func TestObserveAccessDeniedFailsEverything(t *testing.T) {
 			if !errors.As(err, &oe) || oe.Op != method || oe.Function == "" {
 				t.Errorf("want typed *observe.Error for %s, got %#v", method, err)
 			}
-			if !errors.Is(err, denied) {
-				t.Errorf("cause must be wrapped: %v", err)
+			var api smithy.APIError
+			if !errors.As(err, &api) || api.ErrorCode() != "AccessDeniedException" {
+				t.Errorf("the AWS error must stay reachable with errors.As: %v", err)
 			}
 		})
 	}
@@ -415,8 +419,9 @@ func TestObserveCancelledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	s, err := observe.Observe(ctx, l, aliasLive, []observe.Target{{Key: "fn", Name: "fn"}})
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("want context.Canceled, got %v", err)
+	var oe *observe.Error
+	if !errors.Is(err, context.Canceled) || !errors.As(err, &oe) {
+		t.Fatalf("want a typed *observe.Error wrapping context.Canceled, got %v", err)
 	}
 	if s.Functions != nil {
 		t.Error("no snapshot on cancel")
@@ -538,5 +543,382 @@ func TestObserveIsReadOnly(t *testing.T) {
 		if got := l.CallCount(w); got != before[w] {
 			t.Errorf("%s was called by Observe", w)
 		}
+	}
+}
+
+// hook wraps the fake so tests can intercept reads. Each hook gets the real
+// result and may replace it.
+type hook struct {
+	*fakes.Lambda
+	getFunction  func(in *lambda.GetFunctionInput, out *lambda.GetFunctionOutput, err error) (*lambda.GetFunctionOutput, error)
+	getAlias     func(out *lambda.GetAliasOutput, err error) (*lambda.GetAliasOutput, error)
+	listVersions func(out *lambda.ListVersionsByFunctionOutput, err error) (*lambda.ListVersionsByFunctionOutput, error)
+	beforeAsync  func()
+	tagsResource atomic.Pointer[string]
+	asyncCalls   atomic.Int32
+}
+
+func (h *hook) GetFunction(ctx context.Context, in *lambda.GetFunctionInput, o ...func(*lambda.Options)) (*lambda.GetFunctionOutput, error) {
+	out, err := h.Lambda.GetFunction(ctx, in, o...)
+	if h.getFunction != nil {
+		return h.getFunction(in, out, err)
+	}
+	return out, err
+}
+
+func (h *hook) GetAlias(ctx context.Context, in *lambda.GetAliasInput, o ...func(*lambda.Options)) (*lambda.GetAliasOutput, error) {
+	out, err := h.Lambda.GetAlias(ctx, in, o...)
+	if h.getAlias != nil {
+		return h.getAlias(out, err)
+	}
+	return out, err
+}
+
+func (h *hook) ListVersionsByFunction(ctx context.Context, in *lambda.ListVersionsByFunctionInput, o ...func(*lambda.Options)) (*lambda.ListVersionsByFunctionOutput, error) {
+	out, err := h.Lambda.ListVersionsByFunction(ctx, in, o...)
+	if h.listVersions != nil {
+		return h.listVersions(out, err)
+	}
+	return out, err
+}
+
+func (h *hook) GetFunctionEventInvokeConfig(ctx context.Context, in *lambda.GetFunctionEventInvokeConfigInput, o ...func(*lambda.Options)) (*lambda.GetFunctionEventInvokeConfigOutput, error) {
+	h.asyncCalls.Add(1)
+	if h.beforeAsync != nil {
+		h.beforeAsync()
+	}
+	return h.Lambda.GetFunctionEventInvokeConfig(ctx, in, o...)
+}
+
+func (h *hook) ListTags(ctx context.Context, in *lambda.ListTagsInput, o ...func(*lambda.Options)) (*lambda.ListTagsOutput, error) {
+	h.tagsResource.Store(in.Resource)
+	return h.Lambda.ListTags(ctx, in, o...)
+}
+
+func liveFn(t *testing.T, name string) (*fakes.Lambda, string) {
+	t.Helper()
+	l := fakes.NewLambda(nil)
+	create(t, l, name)
+	v := publish(t, l, name)
+	makeAlias(t, l, name, v, nil)
+	return l, v
+}
+
+func deleteFn(t *testing.T, l *fakes.Lambda, name string) {
+	t.Helper()
+	if _, err := l.DeleteFunction(t.Context(), &lambda.DeleteFunctionInput{FunctionName: aws.String(name)}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestObserveFunctionDeletedBeforeAliasReadFailsEverything(t *testing.T) {
+	t.Parallel()
+	l, _ := liveFn(t, "fn")
+	h := &hook{Lambda: l}
+	h.getAlias = func(out *lambda.GetAliasOutput, err error) (*lambda.GetAliasOutput, error) {
+		deleteFn(t, l, "fn")
+		return l.GetAlias(t.Context(), &lambda.GetAliasInput{FunctionName: aws.String("fn"), Name: aws.String(aliasLive)})
+	}
+	s, err := observe.Observe(t.Context(), h, aliasLive, []observe.Target{{Key: "fn", Name: "fn"}})
+	if !errors.Is(err, observe.ErrFunctionVanished) || s.Functions != nil {
+		t.Fatalf("a function deleted mid-read must fail the observation, got %v / %v", err, s.Functions)
+	}
+}
+
+func TestObserveFunctionDeletedBeforeAsyncReadFailsEverything(t *testing.T) {
+	t.Parallel()
+	l, _ := liveFn(t, "fn")
+	h := &hook{Lambda: l}
+	h.beforeAsync = func() { deleteFn(t, l, "fn") }
+	_, err := observe.Observe(t.Context(), h, aliasLive, []observe.Target{{Key: "fn", Name: "fn"}})
+	if !errors.Is(err, observe.ErrFunctionVanished) {
+		t.Fatalf("want ErrFunctionVanished, got %v", err)
+	}
+}
+
+func TestObserveAsyncConfigIsOnlyReadOnTheAlias(t *testing.T) {
+	t.Parallel()
+	l := fakes.NewLambda(nil)
+	create(t, l, "fn")
+	// A config on $LATEST (no qualifier) must not leak into the snapshot.
+	if _, err := l.PutFunctionEventInvokeConfig(t.Context(), &lambda.PutFunctionEventInvokeConfigInput{FunctionName: aws.String("fn"), MaximumRetryAttempts: aws.Int32(2)}); err != nil {
+		t.Fatal(err)
+	}
+	h := &hook{Lambda: l}
+	s, err := observe.Observe(t.Context(), h, aliasLive, []observe.Target{{Key: "fn", Name: "fn"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Functions["fn"].AsyncInvoke != nil || h.asyncCalls.Load() != 0 {
+		t.Errorf("without alias async config is omitted: %v (%d calls)", s.Functions["fn"].AsyncInvoke, h.asyncCalls.Load())
+	}
+}
+
+func truncateLast(out *lambda.ListVersionsByFunctionOutput) *lambda.ListVersionsByFunctionOutput {
+	cp := *out
+	cp.Versions = out.Versions[:len(out.Versions)-1]
+	return &cp
+}
+
+func TestObserveAliasMovedDuringReadIsRereadOnce(t *testing.T) {
+	t.Parallel()
+	l, v1 := liveFn(t, "fn")
+	v2 := publishNew(t, l, "fn", 256)
+	if _, err := l.UpdateAlias(t.Context(), &lambda.UpdateAliasInput{FunctionName: aws.String("fn"), Name: aws.String(aliasLive), FunctionVersion: aws.String(v2)}); err != nil {
+		t.Fatal(err)
+	}
+	h := &hook{Lambda: l}
+	var n atomic.Int32
+	h.listVersions = func(out *lambda.ListVersionsByFunctionOutput, err error) (*lambda.ListVersionsByFunctionOutput, error) {
+		if n.Add(1) == 1 { // stale first list: the alias version is missing
+			return truncateLast(out), err
+		}
+		return out, err
+	}
+	s, err := observe.Observe(t.Context(), h, aliasLive, []observe.Target{{Key: "fn", Name: "fn"}})
+	if err != nil {
+		t.Fatalf("one reread must recover: %v", err)
+	}
+	if !reflect.DeepEqual(s.Functions["fn"].Versions, []string{v1, v2}) {
+		t.Errorf("versions: %v", s.Functions["fn"].Versions)
+	}
+}
+
+func TestObserveAliasVersionMissingFromListFails(t *testing.T) {
+	t.Parallel()
+	l, _ := liveFn(t, "fn")
+	h := &hook{Lambda: l}
+	h.listVersions = func(out *lambda.ListVersionsByFunctionOutput, err error) (*lambda.ListVersionsByFunctionOutput, error) {
+		return truncateLast(out), err
+	}
+	_, err := observe.Observe(t.Context(), h, aliasLive, []observe.Target{{Key: "fn", Name: "fn"}})
+	var oe *observe.Error
+	if !errors.Is(err, observe.ErrAliasVersionNotListed) || !errors.As(err, &oe) {
+		t.Fatalf("want typed ErrAliasVersionNotListed, got %v", err)
+	}
+}
+
+func TestObserveVersionedGetFunctionErrorFailsEverything(t *testing.T) {
+	t.Parallel()
+	l, _ := liveFn(t, "fn")
+	h := &hook{Lambda: l}
+	h.getFunction = func(in *lambda.GetFunctionInput, out *lambda.GetFunctionOutput, err error) (*lambda.GetFunctionOutput, error) {
+		if in.Qualifier != nil {
+			return nil, &smithy.GenericAPIError{Code: "AccessDeniedException"}
+		}
+		return out, err
+	}
+	s, err := observe.Observe(t.Context(), h, aliasLive, []observe.Target{{Key: "fn", Name: "fn"}})
+	var oe *observe.Error
+	if err == nil || !errors.As(err, &oe) || oe.Op != "GetFunction" || s.Functions != nil {
+		t.Fatalf("want typed error from the versioned GetFunction, got %v", err)
+	}
+}
+
+func TestObserveListTagsUsesUnqualifiedARN(t *testing.T) {
+	t.Parallel()
+	l, _ := liveFn(t, "fn")
+	h := &hook{Lambda: l}
+	if _, err := observe.Observe(t.Context(), h, aliasLive, []observe.Target{{Key: "fn", Name: "fn"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := aws.ToString(h.tagsResource.Load()); got != fakes.FunctionARN("fn") {
+		t.Errorf("ListTags resource = %q, want %q", got, fakes.FunctionARN("fn"))
+	}
+}
+
+func TestObserveParallelismIsBounded(t *testing.T) {
+	t.Parallel()
+	l := fakes.NewLambda(nil)
+	var targets []observe.Target
+	for i := range 12 {
+		n := fmt.Sprintf("fn-%02d", i)
+		create(t, l, n)
+		targets = append(targets, observe.Target{Key: n, Name: n})
+	}
+	var inflight, peak atomic.Int32
+	entered := make(chan struct{}, 64) // a function without alias reads GetFunction twice
+	release := make(chan struct{})
+	h := &hook{Lambda: l}
+	h.getFunction = func(in *lambda.GetFunctionInput, out *lambda.GetFunctionOutput, err error) (*lambda.GetFunctionOutput, error) {
+		if in.Qualifier != nil {
+			return out, err
+		}
+		cur := inflight.Add(1)
+		for p := peak.Load(); cur > p; p = peak.Load() {
+			if peak.CompareAndSwap(p, cur) {
+				break
+			}
+		}
+		entered <- struct{}{}
+		<-release
+		inflight.Add(-1)
+		return out, err
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := observe.Observe(t.Context(), h, aliasLive, targets)
+		done <- err
+	}()
+	for range 4 {
+		<-entered
+	}
+	for range 50 {
+		runtime.Gosched() // give a buggy 5th worker the chance to start
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if peak.Load() != 4 {
+		t.Errorf("peak concurrency = %d, want exactly 4", peak.Load())
+	}
+}
+
+// blockingLambda fails fn-00 and makes every other function wait for the
+// context to be cancelled, so the test only finishes if cancellation works.
+type blockingLambda struct {
+	*fakes.Lambda
+	denied  error
+	started atomic.Int32
+}
+
+func (b *blockingLambda) GetFunction(ctx context.Context, in *lambda.GetFunctionInput, o ...func(*lambda.Options)) (*lambda.GetFunctionOutput, error) {
+	if in.Qualifier == nil {
+		b.started.Add(1)
+		if aws.ToString(in.FunctionName) == "fn-00" {
+			return nil, b.denied
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return b.Lambda.GetFunction(ctx, in, o...)
+}
+
+func TestObserveFirstErrorCancelsTheRestWithoutHanging(t *testing.T) {
+	t.Parallel()
+	l := fakes.NewLambda(nil)
+	var targets []observe.Target
+	for i := range 20 {
+		n := fmt.Sprintf("fn-%02d", i)
+		create(t, l, n)
+		targets = append(targets, observe.Target{Key: n, Name: n})
+	}
+	b := &blockingLambda{Lambda: l, denied: &smithy.GenericAPIError{Code: "AccessDeniedException"}}
+	_, err := observe.Observe(t.Context(), b, aliasLive, targets) // hangs if cancellation is broken
+	var api smithy.APIError
+	if !errors.As(err, &api) || api.ErrorCode() != "AccessDeniedException" {
+		t.Fatalf("want the first (injected) error, got %v", err)
+	}
+	if b.started.Load() >= 20 {
+		t.Errorf("work was not cancelled: %d of 20 functions started", b.started.Load())
+	}
+}
+
+func TestObservePublishedCodeShaDiffersFromLatest(t *testing.T) {
+	t.Parallel()
+	l, _ := liveFn(t, "fn")
+	before, _ := observeOne(t, l, "fn")
+	if before.PublishedCodeSHA256 == "" || before.PublishedCodeSHA256 != before.CodeSHA256 {
+		t.Fatalf("fresh publish: latest %q published %q", before.CodeSHA256, before.PublishedCodeSHA256)
+	}
+	if _, err := l.UpdateFunctionCode(t.Context(), &lambda.UpdateFunctionCodeInput{FunctionName: aws.String("fn"), ZipFile: []byte("new code")}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := observeOne(t, l, "fn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.PublishedCodeSHA256 != before.PublishedCodeSHA256 || after.CodeSHA256 == after.PublishedCodeSHA256 {
+		t.Errorf("code updated but not published: latest %q published %q", after.CodeSHA256, after.PublishedCodeSHA256)
+	}
+}
+
+func TestObserveProvisionedStatusAndReason(t *testing.T) {
+	t.Parallel()
+	cases := map[types.ProvisionedConcurrencyStatusEnum]string{
+		types.ProvisionedConcurrencyStatusEnumInProgress: "",
+		types.ProvisionedConcurrencyStatusEnumReady:      "",
+		types.ProvisionedConcurrencyStatusEnumFailed:     "subnet exhausted",
+	}
+	for st, reason := range cases {
+		t.Run(string(st), func(t *testing.T) {
+			t.Parallel()
+			l, _ := liveFn(t, "fn")
+			if _, err := l.PutProvisionedConcurrencyConfig(t.Context(), &lambda.PutProvisionedConcurrencyConfigInput{FunctionName: aws.String("fn"), Qualifier: aws.String(aliasLive), ProvisionedConcurrentExecutions: aws.Int32(3)}); err != nil {
+				t.Fatal(err)
+			}
+			if err := l.SetProvisionedStatus("fn", aliasLive, st, reason); err != nil {
+				t.Fatal(err)
+			}
+			got, err := observeOne(t, l, "fn")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.ProvisionedStatus != string(st) || got.ProvisionedReason != reason {
+				t.Errorf("status/reason = %q/%q, want %q/%q", got.ProvisionedStatus, got.ProvisionedReason, st, reason)
+			}
+		})
+	}
+	// No config: no status either.
+	l, _ := liveFn(t, "none")
+	got, _ := observeOne(t, l, "none")
+	if got.ProvisionedStatus != "" || got.ProvisionedReason != "" {
+		t.Errorf("no provisioned config must carry no status: %+v", got.FunctionSnapshot)
+	}
+}
+
+func TestObservePublishedArchitectureVPCAndFunctionState(t *testing.T) {
+	t.Parallel()
+	l, _ := liveFn(t, "fn")
+	h := &hook{Lambda: l}
+	h.getFunction = func(in *lambda.GetFunctionInput, out *lambda.GetFunctionOutput, err error) (*lambda.GetFunctionOutput, error) {
+		if err != nil {
+			return out, err
+		}
+		cfg := *out.Configuration // never mutate the fake's own state
+		if in.Qualifier != nil {
+			cfg.Architectures = []types.Architecture{types.ArchitectureArm64}
+			cfg.VpcConfig = &types.VpcConfigResponse{SubnetIds: []string{"subnet-b", "subnet-a"}, SecurityGroupIds: []string{"sg-2", "sg-1"}}
+		} else {
+			cfg.LastUpdateStatus = types.LastUpdateStatusInProgress
+		}
+		o := *out
+		o.Configuration = &cfg
+		return &o, nil
+	}
+	s, err := observe.Observe(t.Context(), h, aliasLive, []observe.Target{{Key: "fn", Name: "fn"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs := s.Functions["fn"]
+	if !reflect.DeepEqual(fs.Published.Architectures, []string{"arm64"}) {
+		t.Errorf("architectures: %v", fs.Published.Architectures)
+	}
+	if !reflect.DeepEqual(fs.Published.VPCSubnetIDs, []string{"subnet-a", "subnet-b"}) || !reflect.DeepEqual(fs.Published.VPCSecurityGroupIDs, []string{"sg-1", "sg-2"}) {
+		t.Errorf("vpc must be sorted: %v %v", fs.Published.VPCSubnetIDs, fs.Published.VPCSecurityGroupIDs)
+	}
+	if fs.State != "Active" || fs.LastUpdateStatus != "InProgress" {
+		t.Errorf("state/lastUpdateStatus = %q/%q", fs.State, fs.LastUpdateStatus)
+	}
+}
+
+func TestObserveLastUpdateStatusFailed(t *testing.T) {
+	t.Parallel()
+	l, _ := liveFn(t, "fn")
+	h := &hook{Lambda: l}
+	h.getFunction = func(in *lambda.GetFunctionInput, out *lambda.GetFunctionOutput, err error) (*lambda.GetFunctionOutput, error) {
+		if err != nil || in.Qualifier != nil {
+			return out, err
+		}
+		cfg := *out.Configuration
+		cfg.LastUpdateStatus = types.LastUpdateStatusFailed
+		o := *out
+		o.Configuration = &cfg
+		return &o, nil
+	}
+	s, err := observe.Observe(t.Context(), h, aliasLive, []observe.Target{{Key: "fn", Name: "fn"}})
+	if err != nil || s.Functions["fn"].LastUpdateStatus != "Failed" {
+		t.Fatalf("got %+v, %v", s.Functions["fn"], err)
 	}
 }
