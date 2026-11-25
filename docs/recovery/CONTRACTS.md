@@ -1,0 +1,197 @@
+# Recoverable deploys: contracts (K0)
+
+Source of truth: the SPEC (`recoverable-deploys-mvp/SPEC.html`, sections #guarda and #campos). Where the SPEC and
+`docs/draft-deploy-recovery-mvp.md` disagree, the SPEC wins. Task K0 owns this file and the shared types; the
+other tasks consume them and ask K0 for changes instead of redefining anything.
+
+## Opt-in (safety)
+
+The recoverable mode runs only when BOTH are configured:
+
+| Setting | Flag | Env |
+|---|---|---|
+| State table | `--state-table` | `DRAFT_DEPLOY_STATE_TABLE` |
+| Package bucket | `--package-bucket` | `DRAFT_DEPLOY_PACKAGE_BUCKET` |
+
+- Both are root persistent flags bound to `recovery.Flags`; a non-empty flag wins over the env var.
+- `recovery.Resolve` returns `ErrIncompleteConfig` if only one is set (half-configured fails loudly, never "off").
+- `recovery.Activate(ctx, cfg, factory)` is the ONLY way to obtain DynamoDB and S3 clients. Disabled returns
+  `(nil, nil)` and never calls the factory. G1 must call it at the top of `deploy`; when it returns nil the deploy
+  continues exactly as before.
+- Enforced by `TestDeployWithoutStateTableIsUnchanged` (no client built, deploy flag surface unchanged).
+
+## Package layout
+
+| Package | Owner | Content |
+|---|---|---|
+| `internal/recovery` | K0 | opt-in config, `Activate`, `ErrNotImplemented` |
+| `internal/recovery/model` | K0 | rows, enums, keys, `Snapshot`, `Manifest` |
+| `internal/recovery/awsapi` | K0 | small AWS client interfaces (DynamoDB, S3, Lambda reader/writer, CloudFormation, GitHub) |
+| `internal/recovery/fault` | K0 (B2 implements) | fault hook contract (see below) |
+| `internal/recovery/store` | S1, then S2, S3, S5, S7 | `Store` + DynamoDB implementation |
+| `internal/recovery/baseline` | S4 | `Baseline` + S3 implementation |
+| `internal/recovery/pkgstore` | P1, P2 | upload, download, verify packages and manifest |
+| `internal/recovery/observe` | L1 | AWS to `Snapshot` |
+| `internal/recovery/planner` | L2-L5 | classification, drift, generations, IAM rule |
+| `internal/recovery/engine` | X1, X2 | step engine and verification |
+| `internal/recovery/steps/<type>` | X3-X9 | one subpackage per step family |
+| `internal/recovery/run` | G1 | full orchestration |
+| `internal/recovery/recover` | R1-R6 | status, cancel, takeover, resume, rollback, adopt, reauthorize |
+| `internal/recovery/testkit` | B1, B2 | fakes, fault injector, DynamoDB fake or Local |
+| `cmd/commands/<cmd>` | K0 stubs, each R fills | prepare, status, cancel, takeover, resume, rollback, adopt, reauthorize |
+
+Adjustments to PLAN section 4: added `internal/recovery/awsapi` (client interfaces need a home both the real code and
+the testkit can import without a cycle) and `internal/recovery/fault` (the engine's hook call sites are untagged
+production code, so the hook contract cannot live in testkit). `deploy` and `plan` are still registered in `main.go`;
+the new stubs are registered in `cmd/commands/root.go`. The per-package interfaces (`Store`, `Baseline`,
+`PackageStore`, `Observer`, `Planner`, `Engine`, `Runner`, `Recoverer`, `Kit`) are intentionally empty: the owning
+task defines the methods.
+
+## DynamoDB keys (one table, one partition per service and stage)
+
+```
+PK = SERVICE#<acct>#<region>#<service>#<stage>
+SK = STATE                          service state and lease
+SK = REQUEST#<hash>                 makes a deploy request idempotent
+SK = OP#<id>                        a deploy (or rollback, onboard, adopt)
+SK = OP#<id>#FUNCTION#<fn>          one function of that op
+SK = OP#<id>#STEP#<%012d>           one recorded step
+```
+
+No global item, no secondary indexes, no Streams, no TTL. Large documents go to S3; DynamoDB holds the path and hash.
+Helpers: `model.PartitionKey`, `RequestSK`, `OpSK`, `FunctionSK`, `StepSK`, `StepPrefix`, `FunctionPrefix`.
+Secrets are never stored: only references (name and version in SSM or Secrets Manager).
+
+## Fields (copied from SPEC #campos)
+
+### STATE (one per service and stage)
+
+| Field | What it is | Why it exists | Example |
+|---|---|---|---|
+| availability | AVAILABLE (free), BUSY (a deploy is running), BLOCKED (a deploy stopped half way) | first thing a deploy checks; without it a new merge could start over a half-done deploy | BUSY |
+| generation | closed deploys; +1 per close | detects stale plans: if another deploy closed since the package was prepared, the plan is rejected | 12 to 13 |
+| baselineRef | S3 link to the last good state (version and config per function) | where a rollback goes back to | .../baseline-12.json |
+| activeOperationId | deploy occupying the service; empty when free | the "busy" message names it; resume and rollback know which op without an id | op-X |
+| leaseOwner | process holding the lease (each execution has its own id) | renewals check it is still ours; shows who is working | exec-1 |
+| leaseEpoch | lease turn number; +1 each time someone takes it (3 to 4 on start, 4 to 5 on takeover) | fencing: a replaced process writes with an old turn and is rejected; expiry time alone is not enough. Protects DynamoDB only; Lambda is covered by RevisionId | 4 |
+| leaseExpiresAt | when the lease expires if nobody renews; lasts 5 min, renewed every minute | detects silent processes; the process stops writing with less than 30 s left | 10:05 |
+| leaseRunId | GitHub job and attempt of the lease holder | proof the previous process ended: takeover asks GitHub about this run | 4821/1 |
+
+### REQUEST#<hash> (one per deploy request; hash comes from the package and the service)
+
+| Field | What it is | Why it exists | Example |
+|---|---|---|---|
+| operationId | the deploy created for this request | a re-run brings the same hash, finds this row and resumes that deploy instead of opening another | op-X |
+
+### OP#<id> (one per operation)
+
+| Field | What it is | Why it exists | Example |
+|---|---|---|---|
+| kind | operation type (DEPLOY, ONBOARD, ADOPT) | defines the rules and allows history filtering | DEPLOY |
+| status | PENDING, RUNNING, BLOCKED, ROLLING_BACK, SUCCEEDED, ROLLED_BACK, CANCELLED, ADOPTED | shown by status, Slack and the job summary; decides which commands are allowed | RUNNING |
+| phase | what it is doing inside the status (reading AWS, updating code, updating config, validating, restoring...) | says where to resume without walking every step | UPDATING_CODE |
+| direction | FORWARD (applying) or ROLLBACK (going back); never back to FORWARD | a re-run cannot re-apply the package after a rollback was decided | FORWARD |
+| revision | change counter of this row; each write states the value it read and bumps it by 1 | two writes that read the same revision: only the first wins. Differs from leaseEpoch, which stops a process that is no longer the owner | 1 to 2 |
+| baseGeneration | service generation when the package was prepared | compared with STATE.generation; mismatch means stale plan and needs reauthorize | 12 |
+| packageRef | S3 link to the package | every retry uses exactly the same package, no rebuild | s3://.../manifest.json |
+| blockReason | why it blocked, as a code | Slack and status translate it to words and a suggested command | AWS_RESULT_UNKNOWN |
+| blockedStep | step where it blocked | leads straight to the doubtful step | 2 |
+| closedGeneration | generation left at close | ties each deploy to the baseline it produced, for audit | 13 |
+| adoptActor / adoptReason | who adopted and why; only if it ended ADOPTED | adopt accepts AWS as is; this signs it for audit | role/platform-oncall |
+
+ONBOARD ops additionally carry `observedRef` (`s3://.../observed-op-0.json`, the photo of AWS).
+
+### OP#<id>#FUNCTION#<fn> (one per function of the op)
+
+| Field | What it is | Why it exists | Example |
+|---|---|---|---|
+| classification | what the function needs: nothing, code, config, both, create, delete, or drift | decides which steps are built and in what order (create first, delete last); untouched functions are not changed; drift blocks before touching AWS | CODE_AND_CONFIG |
+
+### OP#<id>#STEP#<n> (one per step; never modified once closed, a retry creates a new step)
+
+| Field | What it is | Why it exists | Example |
+|---|---|---|---|
+| kind | what the step does (update code, update config, move alias, validate, take over, adopt...) | on resume it says what to ask AWS to know if it was applied; an UPDATE_ALIAS is verified by reading the alias | UPDATE_ALIAS |
+| desired | what AWS was asked | compared with what AWS has now: if equal, the step was applied even if nobody confirmed | live: v42 100% |
+| status | INTENT (recorded before calling AWS), UNKNOWN (not known if AWS applied it), CONFIRMED (applied and verified), FAILED (AWS rejected) | the ledger; INTENT is written before the call so any cut leaves a trace; never start a step without the previous CONFIRMED | INTENT |
+| executionId | which process did the step | after a takeover, separates what each process did | exec-1 |
+| result | what a validation measured | shows with numbers why it passed or rolled back | errores v42 0.0% |
+| previousOwner / confirmedBy | on a TAKEOVER: who lost the lease and proof it had ended | records the takeover happened with the previous process finished | exec-1, run 4821/1 completed |
+| observedRef / actor / reason | on an ADOPT: photo of AWS, who, why | the photo becomes the new baseline; who and why for audit | role/platform-oncall |
+
+(`model.Step` also records `leaseEpoch`, the turn under which the step was written, for fencing audits.)
+
+### Counters
+
+| Counter | Counts | Protects against |
+|---|---|---|
+| generation | closed deploys of the service; +1 per close | a package prepared against an old state being applied without reauthorize |
+| revision | changes within one row | two writes of the same op overwriting each other |
+| leaseEpoch | times someone took the lease | a replaced process still writing |
+
+None of them is a Lambda version.
+
+### Enums
+
+- Op status: `PENDING RUNNING BLOCKED ROLLING_BACK SUCCEEDED ROLLED_BACK CANCELLED ADOPTED`. Final: the last four.
+  There is no FAILED: a failure leaves the op BLOCKED until someone decides.
+- Block reason: `DRIFT UNSUPPORTED_CHANGE AWS_RESULT_UNKNOWN AWS_ERROR CHECK_FAILED LEASE_LOST ARTIFACT_UNAVAILABLE INCOMPATIBLE_EXECUTOR CODE_STORAGE_QUOTA MANUAL_INTERVENTION`.
+- Function class: `NOOP CODE_ONLY CONFIG_ONLY CODE_AND_CONFIG CREATE DELETE DRIFT UNSUPPORTED_CHANGE`.
+- Manifest field action: `SET REMOVE (only when explicit) PRESERVE`.
+- Step kinds (`model.StepKind`): CREATE_FUNCTION, UPDATE_CODE, UPDATE_PUBLISHED_CONFIG, PUBLISH_VERSION,
+  UPDATE_UNPUBLISHED_FIELD, PREFLIGHT, UPDATE_ALIAS, VALIDATE_STAGE, VALIDATE_SERVICE, ENSURE_IAM,
+  RECONCILE_HTTP_API, SYNC_TRIGGERS, DELETE_FUNCTION, TAKEOVER, ADOPT. New kinds are added here by K0 only.
+
+## Lease
+
+- Duration 5 min, renewed every 1 min.
+- With less than 30 s left the process stops writing (clock skew margin).
+- Expiry does not prove the previous process died: takeover asks GitHub about `leaseRunId`; if GitHub cannot answer,
+  it does not take over.
+- Every write carries `leaseEpoch` and is accepted only if it is still the current one.
+
+## Step state machine
+
+```
+INTENT --(no answer)--> UNKNOWN --(read AWS: applied)--> CONFIRMED
+  |                        |
+  |                        +--(read AWS: not applied / rejected)--> FAILED
+  +--(AWS answered ok)----------------------------------> CONFIRMED
+  +--(AWS rejected)-------------------------------------> FAILED
+```
+
+- INTENT is written before calling AWS; the result is written after.
+- CONFIRMED and FAILED are closed: the step is never modified again; a retry is a new step.
+- A step never starts without the previous step CONFIRMED.
+- `model.StepStatus.CanTransitionTo` encodes it. If the process dies, the step stays INTENT and the lease expires by itself.
+
+## The five race rules (implemented by the `store` layer)
+
+1. Every write is conditional.
+2. Every change to STATE together with another row is one transaction (reserve, block, takeover, adopt and close all
+   write their rows in a single transaction).
+3. Reads that decide anything are strongly consistent (`ConsistentRead`).
+4. When a condition fails, check whether the write was our own before giving up (`ReturnValuesOnConditionCheckFailure`
+   returns the row as it is; if owner and epoch are ours, the write had been applied and we continue).
+5. Nothing touches AWS before holding the lease.
+
+## Fault injection (contract only; B2 implements)
+
+- Package `internal/recovery/fault`: `Phase` (`before_intent`, `after_intent`, `after_call`, `before_confirm`),
+  `Hook`, and `Cut(step, phase) error`, which the engine calls at every phase. The default hook is a no-op.
+- `DRAFT_DEPLOY_FAULT_CUT=<step>:<phase>` is read ONLY by a file guarded by the `faultinject` build tag (B2), which
+  installs the hook from `init`. The active hook variable is unexported, so no production code can set it.
+- The AWS client interceptor (throttling, timeout, 5xx, lost response on call N) lives in `testkit`/`_test` files.
+- In a production build no code path reads the variable or activates any injector.
+
+## AWS client interfaces
+
+`internal/recovery/awsapi` declares `DynamoDB`, `S3`, `LambdaReader`, `LambdaWriter` (`Lambda` = both),
+`CloudFormation` (describe only, for onboarding) and `GitHub` (run attempt status and cancel, for takeover). They list
+only the methods used so B1 can fake them and B2 can wrap them; the SDK clients satisfy them directly. Adding a method
+is a K0 change.
+
+## Dependencies added
+
+`go.mod` gains `service/dynamodb`, `service/s3` and `service/cloudformation` (the SDK core and smithy-go were bumped
+by `go get` as a consequence). No GitHub client library was added: the `GitHub` interface is library-free.

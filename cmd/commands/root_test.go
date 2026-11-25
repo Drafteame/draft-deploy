@@ -1,0 +1,142 @@
+package commands
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"testing"
+
+	"github.com/spf13/pflag"
+
+	deploycmd "github.com/Drafteame/draft-deploy/cmd/commands/deploy"
+	"github.com/Drafteame/draft-deploy/internal/recovery"
+	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
+)
+
+type countingFactory struct{ dynamo, s3 int }
+
+func (f *countingFactory) NewDynamoDB(context.Context) (awsapi.DynamoDB, error) {
+	f.dynamo++
+	return nil, nil
+}
+
+func (f *countingFactory) NewS3(context.Context) (awsapi.S3, error) {
+	f.s3++
+	return nil, nil
+}
+
+// TestDeployWithoutStateTableIsUnchanged pins the opt-in contract: with no
+// state table and no package bucket configured (flag or env) the recoverable
+// mode stays off, no DynamoDB or S3 client is ever built and the deploy command
+// keeps exactly its pre-recovery flag surface.
+func TestDeployWithoutStateTableIsUnchanged(t *testing.T) {
+	env := func(string) string { return "" }
+
+	cfg, err := recovery.Resolve(recovery.Config{}, env)
+	if err != nil {
+		t.Fatalf("Resolve() error = %v", err)
+	}
+	if cfg.Enabled() {
+		t.Fatal("recoverable mode must be disabled without configuration")
+	}
+
+	f := &countingFactory{}
+	clients, err := recovery.Activate(t.Context(), cfg, f)
+	if err != nil {
+		t.Fatalf("Activate() error = %v", err)
+	}
+	if clients != nil {
+		t.Fatal("Activate() must return no clients when disabled")
+	}
+	if f.dynamo != 0 || f.s3 != 0 {
+		t.Fatalf("clients instantiated while disabled: dynamodb=%d s3=%d", f.dynamo, f.s3)
+	}
+
+	// The deploy command must not gain, lose or rename any local flag: the
+	// recovery switches are root persistent flags, not deploy flags.
+	wantDeployFlags := []string{
+		"dry-run", "function", "keep-versions", "parallel", "profile",
+		"rollout", "rollout-bake-seconds", "rollout-error-threshold",
+		"rollout-evaluation-seconds", "rollout-metrics-delay-seconds",
+		"rollout-min-invocations", "rollout-step-seconds", "rollout-steps",
+		"service-dir", "service-name", "source", "stage",
+	}
+	var gotDeployFlags []string
+	deploycmd.GetCmd().Flags().VisitAll(func(f *pflag.Flag) {
+		gotDeployFlags = append(gotDeployFlags, f.Name)
+	})
+	slices.Sort(gotDeployFlags)
+	if !slices.Equal(gotDeployFlags, wantDeployFlags) {
+		t.Fatalf("deploy flags changed:\n got  %v\n want %v", gotDeployFlags, wantDeployFlags)
+	}
+}
+
+func TestResolveRequiresBothSettings(t *testing.T) {
+	t.Parallel()
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+
+	cases := []struct {
+		name    string
+		flags   recovery.Config
+		env     map[string]string
+		want    recovery.Config
+		wantErr bool
+	}{
+		{name: "both from env", env: map[string]string{recovery.EnvStateTable: "t", recovery.EnvPackageBucket: "b"}, want: recovery.Config{StateTable: "t", PackageBucket: "b"}},
+		{name: "flag wins over env", flags: recovery.Config{StateTable: "ft", PackageBucket: "fb"}, env: map[string]string{recovery.EnvStateTable: "t", recovery.EnvPackageBucket: "b"}, want: recovery.Config{StateTable: "ft", PackageBucket: "fb"}},
+		{name: "mixed flag and env", flags: recovery.Config{StateTable: "ft"}, env: map[string]string{recovery.EnvPackageBucket: "b"}, want: recovery.Config{StateTable: "ft", PackageBucket: "b"}},
+		{name: "only table", env: map[string]string{recovery.EnvStateTable: "t"}, wantErr: true},
+		{name: "only bucket", flags: recovery.Config{PackageBucket: "b"}, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := recovery.Resolve(tc.flags, env(tc.env))
+			if tc.wantErr {
+				if !errors.Is(err, recovery.ErrIncompleteConfig) {
+					t.Fatalf("error = %v, want ErrIncompleteConfig", err)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("Resolve() = %+v, %v; want %+v", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestActivateBuildsClientsOnlyWhenEnabled(t *testing.T) {
+	t.Parallel()
+	f := &countingFactory{}
+	clients, err := recovery.Activate(t.Context(), recovery.Config{StateTable: "t", PackageBucket: "b"}, f)
+	if err != nil || clients == nil {
+		t.Fatalf("Activate() = %v, %v", clients, err)
+	}
+	if f.dynamo != 1 || f.s3 != 1 {
+		t.Fatalf("dynamo=%d s3=%d, want 1 each", f.dynamo, f.s3)
+	}
+}
+
+// Subtests are sequential: cobra's Find mutates shared flag sets.
+func TestRecoveryStubsAreRegisteredAndNotImplemented(t *testing.T) {
+	for _, name := range []string{"prepare", "status", "cancel", "takeover", "resume", "rollback", "adopt", "reauthorize"} {
+		t.Run(name, func(t *testing.T) {
+			c, _, err := GetCmd().Find([]string{name})
+			if err != nil || c.Name() != name {
+				t.Fatalf("command %q not registered: %v", name, err)
+			}
+			if err := c.RunE(c, nil); !errors.Is(err, recovery.ErrNotImplemented) {
+				t.Fatalf("RunE error = %v, want ErrNotImplemented", err)
+			}
+		})
+	}
+}
+
+func TestRootDeclaresOptInFlags(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"state-table", "package-bucket"} {
+		if GetCmd().PersistentFlags().Lookup(name) == nil {
+			t.Fatalf("root is missing persistent flag --%s", name)
+		}
+	}
+}
