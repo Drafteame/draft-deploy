@@ -23,6 +23,15 @@ type DynamoDB interface {
 	TransactWriteItems(ctx context.Context, in *dynamodb.TransactWriteItemsInput, opts ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error)
 }
 
+// DynamoDBScanner is the Scan call that `status --blocked` (R6, C4) needs to list
+// the blocked services. It is deliberately NOT part of DynamoDB, so existing
+// fakes keep satisfying DynamoDB; code that needs it asks for it explicitly (a
+// type assertion on the client, or a separate parameter). The production client
+// (*dynamodb.Client) satisfies both.
+type DynamoDBScanner interface {
+	Scan(ctx context.Context, in *dynamodb.ScanInput, opts ...func(*dynamodb.Options)) (*dynamodb.ScanOutput, error)
+}
+
 // S3 is the subset of the S3 client used by the package store and the baseline.
 type S3 interface {
 	GetObject(ctx context.Context, in *s3.GetObjectInput, opts ...func(*s3.Options)) (*s3.GetObjectOutput, error)

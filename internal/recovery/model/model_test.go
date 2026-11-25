@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 )
 
 func TestKeys(t *testing.T) {
@@ -163,5 +164,38 @@ func TestOpReauthorizationFieldsAreSeparateFromAdopt(t *testing.T) {
 	}
 	if back.AdoptActor != "a" || back.ReauthorizedBy != "b" || back.ReauthorizedFromGeneration != 12 {
 		t.Fatalf("the two audit records must coexist: %+v", back)
+	}
+}
+
+// BlockedAt, CancelActor and CancelReason are additive: a row that never had
+// them stores nothing, and they round-trip when set.
+func TestBlockAndCancelAuditFieldsAreOptional(t *testing.T) {
+	zero, err := attributevalue.MarshalMap(Op{})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, k := range []string{"blockedAt", "cancelActor", "cancelReason"} {
+		if _, ok := zero[k]; ok {
+			t.Fatalf("an op without %s must not store it", k)
+		}
+	}
+	av, err := attributevalue.MarshalMap(Op{BlockedAt: 1700000000123, CancelActor: "sha256:0123456789abcdef", CancelReason: "stuck deploy"})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if av["blockedAt"] == nil || av["cancelActor"] == nil || av["cancelReason"] == nil {
+		t.Fatalf("attribute names: %v", av)
+	}
+	var back Op
+	if err := attributevalue.UnmarshalMap(av, &back); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if back.BlockedAt != 1700000000123 || back.CancelActor != "sha256:0123456789abcdef" || back.CancelReason != "stuck deploy" {
+		t.Fatalf("round trip: %+v", back)
+	}
+	// An old row (without the attributes) reads with zero values.
+	var old Op
+	if err := attributevalue.UnmarshalMap(map[string]types.AttributeValue{"kind": &types.AttributeValueMemberS{Value: "DEPLOY"}}, &old); err != nil || old.BlockedAt != 0 || old.CancelActor != "" {
+		t.Fatalf("old row: %+v %v", old, err)
 	}
 }

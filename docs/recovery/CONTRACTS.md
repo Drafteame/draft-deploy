@@ -33,6 +33,12 @@ The recoverable mode runs only when BOTH are configured:
    `Activate` returns nil the deploy must continue exactly as today.
 2. Harden `TestDeployWithoutStateTableIsUnchanged`: inject a counting client factory into `deploy.Exec` (no DynamoDB or
    S3 client built when disabled) and compare the deploy output against a golden file captured before the change.
+3. L4 obligation (`planner.CheckManifestGeneration`): before ANY effect (no AWS write, no row written), G1 calls
+   `planner.CheckManifestGeneration(manifest, current)` with the `STATE.generation` it read. It then creates the OP with
+   `baseGeneration=base` (`planner.ManifestBase`) and the condition `STATE.generation==current`. It stops with
+   `*StalePackageError` unless `--reauthorize` was used (then `recovery.reauthorize` records who and why). The G1 test uses a
+   `Manifest.BaseGeneration` that is not nil and goes through the real path; no path ignores the manifest (a nil base means
+   "the current generation", an explicit 0 counts). Known nit: a repeated `prepare` does not refresh `baseGeneration`.
 
 ## Package layout
 
@@ -111,6 +117,8 @@ Secrets are never stored: only references (name and version in SSM or Secrets Ma
 | blockReason | why it blocked, as a code | Slack and status translate it to words and a suggested command | AWS_RESULT_UNKNOWN |
 | blockedStep | step where it blocked | leads straight to the doubtful step | 2 |
 | closedGeneration | generation left at close | ties each deploy to the baseline it produced, for audit | 13 |
+| blockedAt | when it blocked, epoch milliseconds (UTC), written with blockReason; absent in rows from before the field (`status --blocked` shows it as `since`) | tells how long a service has been blocked (C4 alert age) | 1700000000123 |
+| cancelActor / cancelReason | who canceled and why; only if it ended CANCELLED. The actor is a hash or a role, never a name or email; the reason is short and without PII | cancel signs the closure for audit (R6) | sha256:0123456789abcdef / stuck deploy |
 | adoptActor / adoptReason | who adopted and why; only if it ended ADOPTED | adopt accepts AWS as is; this signs it for audit | role/platform-oncall |
 
 ONBOARD ops additionally carry `observedRef` (`s3://.../observed-op-0.json`, the photo of AWS).
@@ -253,6 +261,14 @@ by `go get` as a consequence). No GitHub client library was added: the `GitHub` 
 - `recovery.ResolveBucket` (see Opt-in) lets `prepare` resolve the bucket without a state table.
 - `awsapi.LambdaInvoker` adds `Invoke` for the VALIDATE_STAGE / VALIDATE_SERVICE healthchecks. It is not part of
   `awsapi.Lambda`, so fakes written against `Lambda` keep compiling.
+- `awsapi.DynamoDBScanner` adds `Scan` for `status --blocked` (R6, C4). It is not part of `awsapi.DynamoDB`, so existing
+  fakes keep compiling; the production `*dynamodb.Client` satisfies both.
+- `recovery.IdentityResolver` / `recovery.IdentityClientFactory` (contract-8): a `ClientFactory` that also returns
+  `Identity(ctx) (account, region, err)`, the pair that forms the partition key (R6's `StatusAWS` has this method). The
+  interface is separate, so factories that do not resolve the identity stay `ClientFactory`; no production factory is
+  changed here.
+- `model.Op` gains `BlockedAt` (epoch ms, with `blockReason`) and `CancelActor`/`CancelReason` (R6); all `omitempty`, so old
+  rows read as before. Nobody writes them yet: the writers (G1/X1 for `BlockedAt`, R6 for the cancel pair) do it in their tasks.
 - `fault.Install(Hook)` exists only with the `faultinject` build tag (`internal/recovery/fault/install.go`). The
   faultinject implementation in `internal/recovery/testkit/fault` uses it instead of linkname.
 
