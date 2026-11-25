@@ -156,7 +156,7 @@ func (l *Lease) GuardWrite() error {
 	l.mu.Unlock()
 	switch {
 	case lost:
-		return fmt.Errorf("%w (owner %s, epoch %d)", ErrLeaseLost, l.Owner, l.Epoch)
+		return fmt.Errorf("%w (epoch %d)", ErrLeaseLost, l.Epoch)
 	case released:
 		return fmt.Errorf("%w: the lease was released", ErrLeaseExpired)
 	}
@@ -172,7 +172,7 @@ func (l *Lease) GuardAt(now time.Time) error {
 	lost, exp := l.lost, l.expiresAt
 	l.mu.Unlock()
 	if lost {
-		return fmt.Errorf("%w (owner %s, epoch %d)", ErrLeaseLost, l.Owner, l.Epoch)
+		return fmt.Errorf("%w (epoch %d)", ErrLeaseLost, l.Epoch)
 	}
 	left := time.Duration(exp-now.UnixMilli()) * time.Millisecond
 	switch {
@@ -198,21 +198,8 @@ func (l *Lease) setExpiry(ms int64) {
 	l.mu.Unlock()
 }
 
-// Renew extends the lease to now + LeaseDuration. The write is fenced with this
-// lease's own owner and epoch and only Sets the computed expiry: the identity is
-// kept, so it never Incrs (S1 rule). If a takeover got in first the fence fails
-// and the result is ErrConditionFailed wrapped with ErrLeaseLost (CH-04.4): the
-// caller must stop. A transient error leaves the lease as it was; call again
-// (a renewal has no side effect to repeat: a lost response is harmless).
-//
-// Renew after Release returns ErrLeaseLost although nothing was stolen: the
-// release removed the owner, so the fence fails. A transient error (throttling,
-// TransactionConflict, timeout) is returned untyped and the lease stays usable:
-// G1 retries it on its next tick.
-//
-// Renew is allowed when the local expiry has passed but nobody took the lease:
-// the fence is what decides, and a takeover racing with it resolves in DynamoDB.
-func (l *Lease) Renew(ctx context.Context) error {
+// renew is Renew without telemetry (see lease_telemetry.go for the contract).
+func (l *Lease) renew(ctx context.Context) error {
 	l.mu.Lock()
 	lost := l.lost
 	l.mu.Unlock()
@@ -392,14 +379,8 @@ func (s *Store) AcquireWrite(seen model.State, owner Owner, baseGeneration int64
 // maxAcquireTries bounds the re-read loop of Acquire.
 const maxAcquireTries = 3
 
-// Acquire reads STATE (consistently) and runs AcquireWrite alone. If the write
-// loses only because another deploy acquired and released in between (the row is
-// AVAILABLE again at the same generation) it re-reads and tries again, at most
-// maxAcquireTries times; any other loss is returned as is. If the row already
-// says this very owner holds the lease for this operation (an earlier attempt
-// whose answer was lost), it returns that lease: owners are unique per process,
-// so it cannot be someone else's.
-func (s *Store) Acquire(ctx context.Context, pk string, owner Owner, baseGeneration int64, operationID string) (*Lease, error) {
+// acquire is Acquire without telemetry (see lease_telemetry.go for the contract).
+func (s *Store) acquire(ctx context.Context, pk string, owner Owner, baseGeneration int64, operationID string) (*Lease, error) {
 	if err := owner.valid(); err != nil {
 		return nil, err
 	}
