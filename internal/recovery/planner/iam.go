@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -19,10 +20,15 @@ import (
 //   - Wildcards are NOT expanded. "s3:*" is the literal action "s3:*": replacing
 //     s3:GetObject with s3:* removes the pair (s3:getobject, r). This can reject
 //     a change that widens access; that is the conservative choice.
-//   - NotAction/NotResource cannot be compared safely, so they are kept as
-//     distinct literal tokens ("NotAction:x"). Any change to them is a removal.
-//   - Condition is part of the pair identity (canonical JSON). Changing a
+//   - NotAction/NotResource mean "everything except the list", so the whole
+//     list is ONE token (elements lowercased for actions, deduplicated, sorted
+//     and joined): growing the list narrows access. Any change to the set
+//     replaces the pair, so the old Allow pair is a removal; a new Deny pair is
+//     a removal too.
+//   - Condition is part of the pair identity (canonical JSON; single strings
+//     become one-element lists and string lists are sorted). Changing a
 //     condition removes the old pair and adds a new one, so it is rejected.
+//     Condition operators and keys are not normalized further.
 //   - An Allow pair present in the current policy and absent in the desired one
 //     is a removal. Adding a Deny pair is also a removal (it takes access away);
 //     removing a Deny pair only widens access and counts as an addition.
@@ -51,7 +57,7 @@ type IAMStatement struct {
 	NotActions   []string
 	Resources    []string
 	NotResources []string
-	Condition    map[string]any // nil when absent
+	Condition    string // canonical JSON set by ParseIAMPolicy, "" when absent
 }
 
 // IAMPolicy is an IAM policy document reduced to its statements.
@@ -98,7 +104,7 @@ type IAMRemovalError struct{ Removed []IAMPair }
 func (e *IAMRemovalError) Error() string {
 	return fmt.Sprintf("iam: deploy removes %d permission(s): %s; a normal deploy may only add permissions; "+
 		"to remove, first deploy code that no longer uses them, then run a separate deploy with "+
-		"--allow-iam-removal --reason \"...\"", len(e.Removed), joinPairs(e.Removed))
+		"--allow-iam-removal --reason \"...\"", len(e.Removed), iamJoinPairs(e.Removed))
 }
 
 // Is makes errors.Is(err, ErrIAMRemoval) work.
@@ -120,7 +126,7 @@ func (e *IAMRemovalOnlyError) Error() string {
 		parts = append(parts, "configuration changes")
 	}
 	if len(e.Added) > 0 {
-		parts = append(parts, "added permissions: "+joinPairs(e.Added))
+		parts = append(parts, "added permissions: "+iamJoinPairs(e.Added))
 	}
 	return "iam: --allow-iam-removal deploy may only remove permissions, found " + strings.Join(parts, "; ") +
 		"; split them into a separate deploy"
@@ -140,7 +146,7 @@ func (e *IAMRemovalOnlyError) Is(target error) bool { return target == ErrIAMRem
 // Without removals it passes (AllowRemoval alone, with nothing to remove, is a
 // no-op that also passes as long as nothing else changes).
 func CheckIAMRule(in IAMRuleInput) (IAMDecision, error) {
-	cur, want := pairSet(in.Current), pairSet(in.Desired)
+	cur, want := iamPairSet(in.Current), iamPairSet(in.Desired)
 	var d IAMDecision
 	for k, p := range cur {
 		if _, ok := want[k]; !ok {
@@ -153,9 +159,9 @@ func CheckIAMRule(in IAMRuleInput) (IAMDecision, error) {
 		}
 	}
 	// Both directions flip for Deny: a new Deny takes access away, a dropped one adds it.
-	d.Removed, d.Added = reclassifyDeny(d.Removed, d.Added)
-	sortPairs(d.Removed)
-	sortPairs(d.Added)
+	d.Removed, d.Added = iamReclassifyDeny(d.Removed, d.Added)
+	iamSortPairs(d.Removed)
+	iamSortPairs(d.Added)
 
 	if !in.AllowRemoval {
 		if len(d.Removed) > 0 {
@@ -173,9 +179,9 @@ func CheckIAMRule(in IAMRuleInput) (IAMDecision, error) {
 	return d, nil
 }
 
-// reclassifyDeny moves Deny pairs across lists: a Deny missing in the desired
+// iamReclassifyDeny moves Deny pairs across lists: a Deny missing in the desired
 // policy is an addition of access; a Deny new in the desired policy is a removal.
-func reclassifyDeny(removed, added []IAMPair) (rem, add []IAMPair) {
+func iamReclassifyDeny(removed, added []IAMPair) (rem, add []IAMPair) {
 	for _, p := range removed {
 		if p.Effect == "Deny" {
 			add = append(add, p)
@@ -193,19 +199,14 @@ func reclassifyDeny(removed, added []IAMPair) (rem, add []IAMPair) {
 	return rem, add
 }
 
-func pairSet(p IAMPolicy) map[IAMPair]IAMPair {
+func iamPairSet(p IAMPolicy) map[IAMPair]IAMPair {
 	out := map[IAMPair]IAMPair{}
 	for _, s := range p.Statements {
-		cond := ""
-		if len(s.Condition) > 0 {
-			b, _ := json.Marshal(s.Condition) // map keys are sorted; cannot fail for parsed JSON
-			cond = string(b)
-		}
-		acts := tokens(s.Actions, s.NotActions, "NotAction:", strings.ToLower)
-		ress := tokens(s.Resources, s.NotResources, "NotResource:", func(x string) string { return x })
+		acts := iamTokens(s.Actions, s.NotActions, "NotAction:", strings.ToLower)
+		ress := iamTokens(s.Resources, s.NotResources, "NotResource:", func(x string) string { return x })
 		for _, a := range acts {
 			for _, r := range ress {
-				pr := IAMPair{Effect: s.Effect, Action: a, Resource: r, Condition: cond}
+				pr := IAMPair{Effect: s.Effect, Action: a, Resource: r, Condition: s.Condition}
 				out[pr] = pr
 			}
 		}
@@ -213,22 +214,30 @@ func pairSet(p IAMPolicy) map[IAMPair]IAMPair {
 	return out
 }
 
-func tokens(plain, not []string, prefix string, norm func(string) string) []string {
-	out := make([]string, 0, len(plain)+len(not))
+// iamTokens returns one token per plain element and, when a Not list exists,
+// a single token for the whole (normalized, deduplicated, sorted) list.
+func iamTokens(plain, not []string, prefix string, norm func(string) string) []string {
+	out := make([]string, 0, len(plain)+1)
 	for _, x := range plain {
 		out = append(out, norm(x))
 	}
-	for _, x := range not {
-		out = append(out, prefix+norm(x))
+	if len(not) > 0 {
+		set := make([]string, 0, len(not))
+		for _, x := range not {
+			set = append(set, norm(x))
+		}
+		sort.Strings(set)
+		set = slices.Compact(set)
+		out = append(out, prefix+strings.Join(set, "\x00"))
 	}
 	return out
 }
 
-func sortPairs(ps []IAMPair) {
+func iamSortPairs(ps []IAMPair) {
 	sort.Slice(ps, func(i, j int) bool { return ps[i].String() < ps[j].String() })
 }
 
-func joinPairs(ps []IAMPair) string {
+func iamJoinPairs(ps []IAMPair) string {
 	s := make([]string, len(ps))
 	for i, p := range ps {
 		s[i] = p.String()
@@ -242,10 +251,14 @@ func joinPairs(ps []IAMPair) string {
 // or a list of strings. A statement needs Effect Allow/Deny, one of
 // Action/NotAction and one of Resource/NotResource is optional (principal-less
 // resource policies are out of scope here). Principal and Sid are ignored.
+// A nil document or one without Statement is an error (fail closed: an empty
+// Current would make every desired permission look like an addition); an empty
+// Statement list is a valid empty policy.
 func ParseIAMPolicy(doc map[string]any) (IAMPolicy, error) {
 	var raw []any
 	switch s := doc["Statement"].(type) {
 	case nil:
+		return IAMPolicy{}, errors.New("iam: policy has no Statement (refusing to treat it as empty)")
 	case []any:
 		raw = s
 	case map[string]any:
@@ -284,7 +297,7 @@ func parseStatement(m map[string]any) (IAMStatement, error) {
 		key string
 		dst *[]string
 	}{{"Action", &st.Actions}, {"NotAction", &st.NotActions}, {"Resource", &st.Resources}, {"NotResource", &st.NotResources}} {
-		if *f.dst, err = stringList(m[f.key]); err != nil {
+		if *f.dst, err = iamStringList(m[f.key]); err != nil {
 			return st, fmt.Errorf("%s: %w", f.key, err)
 		}
 	}
@@ -295,14 +308,20 @@ func parseStatement(m map[string]any) (IAMStatement, error) {
 		st.Resources = []string{""} // no resource: keep the pair comparable
 	}
 	if c, ok := m["Condition"].(map[string]any); ok {
-		st.Condition = c
+		if len(c) > 0 {
+			b, err := json.Marshal(iamNormalizeCondition(c)) // map keys are sorted
+			if err != nil {
+				return st, fmt.Errorf("Condition cannot be serialized: %w", err)
+			}
+			st.Condition = string(b)
+		}
 	} else if m["Condition"] != nil {
 		return st, fmt.Errorf("Condition must be an object, got %T", m["Condition"])
 	}
 	return st, nil
 }
 
-func stringList(v any) ([]string, error) {
+func iamStringList(v any) ([]string, error) {
 	switch x := v.(type) {
 	case nil:
 		return nil, nil
@@ -322,5 +341,37 @@ func stringList(v any) ([]string, error) {
 		return out, nil
 	default:
 		return nil, fmt.Errorf("want string or list, got %T", v)
+	}
+}
+
+// iamNormalizeCondition turns single strings into one-element lists and sorts
+// string lists, so "x" equals ["x"] and ["a","b"] equals ["b","a"].
+func iamNormalizeCondition(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, e := range x {
+			out[k] = iamNormalizeCondition(e)
+		}
+		return out
+	case string:
+		return []string{x}
+	case []string:
+		out := slices.Clone(x)
+		sort.Strings(out)
+		return out
+	case []any:
+		strs := make([]string, 0, len(x))
+		for _, e := range x {
+			str, ok := e.(string)
+			if !ok {
+				return x
+			}
+			strs = append(strs, str)
+		}
+		sort.Strings(strs)
+		return strs
+	default:
+		return v
 	}
 }
