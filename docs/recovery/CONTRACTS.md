@@ -488,6 +488,8 @@ traceparent. `deploy.outcome`, `deploy.block.reason`, `deploy.block.step` (`<op 
 `step.throttled.count` and `step.already_applied` (zero is queryable) and `step.wait_ms`/`step.wait.polls` only when the
 step waited.
 
+A CODE_AND_CONFIG function counts in `plan.functions.changed_code` and in `plan.functions.changed_config` (the facets can sum to more than the total).
+
 Planner packages (L2-L5) do not open spans: they return counts and drift names (for example a `planner.TraceInfo(result)`
 returning `telemetry.PlanInfo`) and G1 passes them to the `recovery.plan` span. P1, S4, L5 and X9 are retrofitted by O1.
 
