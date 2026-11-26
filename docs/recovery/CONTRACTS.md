@@ -189,6 +189,10 @@ Rule: a re-run NEVER exits 0 when the deploy was not applied.
   `RequestFailed` would redeploy the same package, could exit 0 and the REQUEST row would still point at the FAILED op.
   `resolutionOf` (~608) returns `ResolutionUnknown` for the new class. Mandatory G1-B test: same request + OP FAILED => exit != 0
   AND no new OP created (no OP row, no lease). Request to O0 (not invented here): a `Resolution` "failed" in the telemetry catalog.
+- **ROLLED_BACK, ADOPTED and CANCELLED (G1-B, `RequestDone`)**: a re-run of the same request id exits `ExitNotDeployed` (3), NEVER 0,
+  with an error (`NotDeployedError`: the package was not deployed; use a NEW `--request-id`), no new OP and no lease. The run
+  span outcome is `rolled_back`, `canceled`, and for ADOPTED `canceled` as well (the catalog has no `adopted`; REQUEST TO O0: add it).
+  A deploy that was BLOCKED and then adopted leaves its REQUEST pointing at the ADOPTED op: the original deploy was never applied.
 - **Without K0's contract change, the re-run of the same request-id does not retry.**
 - **Target (decision of Nico, NOT implemented)**: since FAILED leaves the service AVAILABLE and the generation unchanged, the
   re-run of the same request starts a NEW attempt reusing the package (as F10); the FAILED op stays as history. That needs the REQUEST row to move from the FAILED op to the
