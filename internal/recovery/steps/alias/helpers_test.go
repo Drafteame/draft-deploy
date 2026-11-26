@@ -274,7 +274,8 @@ func (h *hookLambda) UpdateAlias(ctx context.Context, in *lambda.UpdateAliasInpu
 // nthThrottle throttles the n-th Invoke (1-based) and passes the rest through.
 type nthThrottle struct {
 	inner awsapi.LambdaInvoker
-	n     int
+	n     int // first throttled call
+	upTo  int // last throttled call; 0 means only n
 	mu    sync.Mutex
 	calls int
 }
@@ -282,7 +283,7 @@ type nthThrottle struct {
 func (t *nthThrottle) Invoke(ctx context.Context, in *lambda.InvokeInput, opts ...func(*lambda.Options)) (*lambda.InvokeOutput, error) {
 	t.mu.Lock()
 	t.calls++
-	hit := t.calls == t.n
+	hit := t.calls >= t.n && t.calls <= max(t.n, t.upTo)
 	t.mu.Unlock()
 	if hit {
 		return nil, &lambdatypes.TooManyRequestsException{Message: aws.String("Rate exceeded")}

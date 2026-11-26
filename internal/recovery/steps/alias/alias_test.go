@@ -384,23 +384,6 @@ func TestRollbackAndGateFlagsAreValidatedByTheController(t *testing.T) {
 	}
 }
 
-// After a confirmed move away from blue, the ledger authorizes a Move.Rollback to blue.
-func TestMoveAliasRollbackIsAcceptedWhenTheLedgerShowsTheOrigin(t *testing.T) {
-	t.Parallel()
-	e := newEnv(t, false)
-	fwd := alias.Move{Function: fnName, Alias: live, Version: e.green, Blue: e.blue, From: e.blue, GreenPercent: 10, NoHealthcheck: true}
-	if _, err := e.ctl.MoveAlias(t.Context(), fwd); err != nil {
-		t.Fatal(err)
-	}
-	back := alias.Move{Function: fnName, Alias: live, Version: e.blue, From: e.green, GreenPercent: 100, Rollback: true}
-	if _, err := e.ctl.MoveAlias(t.Context(), back); err != nil {
-		t.Fatal(err)
-	}
-	if v, w := e.aliasState(); v != e.blue || len(w) != 0 {
-		t.Fatalf("alias = %s %v", v, w)
-	}
-}
-
 func TestNewRejectsAnIncompleteConfig(t *testing.T) {
 	t.Parallel()
 	if _, err := alias.New(alias.Config{}); err == nil {

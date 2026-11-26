@@ -12,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 
+	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
@@ -27,7 +28,10 @@ const emptyHealthPayload = `{}`
 // the final checks of a new alias and of a direct flip; healthCheckInterval is
 // deployer's unexported healthCheckInterval. Both are repeated here because
 // bluegreen.go does not export them and must not be modified.
+// maxInvokeAttempts bounds the in-place retry of a throttled Invoke during a wait
+// (the client of bluegreen.go retries three times).
 const (
+	maxInvokeAttempts   = 3
 	aliasHealthPings    = 3
 	healthCheckInterval = time.Minute
 )
@@ -53,21 +57,32 @@ func (c *Controller) healthcheck(ctx context.Context, p Params, qualifier string
 		payload = []byte(emptyHealthPayload)
 	}
 	start := c.now()
-	out, err := c.cfg.Invoker.Invoke(ctx, &lambda.InvokeInput{
-		FunctionName:   aws.String(p.Function),
-		Qualifier:      aws.String(qualifier),
-		InvocationType: lambdatypes.InvocationTypeRequestResponse,
-		ClientContext:  aws.String(healthClientContext),
-		Payload:        payload,
-	})
+	var out *lambda.InvokeOutput
+	var err error
+	for attempt := 1; ; attempt++ {
+		out, err = c.cfg.Invoker.Invoke(ctx, &lambda.InvokeInput{
+			FunctionName:   aws.String(p.Function),
+			Qualifier:      aws.String(qualifier),
+			InvocationType: lambdatypes.InvocationTypeRequestResponse,
+			ClientContext:  aws.String(healthClientContext),
+			Payload:        payload,
+		})
+		if err == nil || passThrottle || attempt >= maxInvokeAttempts || !isThrottle(err) {
+			break
+		}
+		// In the wait the engine cannot repeat the call (it would repeat the whole
+		// wait) and the client does not retry (RetryMaxAttempts=1): a bounded retry
+		// in place, with the engine's backoff and the injected clock.
+		if serr := c.cfg.Clock.Sleep(ctx, engine.Policy{}.Delay(attempt)); serr != nil {
+			return serr
+		}
+	}
 	if err != nil {
-		switch telemetry.ClassifyError(err) {
-		case telemetry.ClassCanceled:
+		switch {
+		case telemetry.ClassifyError(err) == telemetry.ClassCanceled:
 			return err
-		case telemetry.ClassThrottle, telemetry.ClassConflict:
-			if passThrottle {
-				return err
-			}
+		case passThrottle && isThrottle(err):
+			return err
 		}
 		return &HealthcheckError{Function: p.Function, Qualifier: qualifier, Reason: "invocation failed", Cause: err}
 	}
@@ -133,4 +148,9 @@ func (c *Controller) metrics(ctx context.Context, function, alias, version strin
 		return metrics{}, errors.Join(errors.New("reading Lambda Invocations"), err)
 	}
 	return metrics{Errors: errs, Invocations: inv, Datapoints: dps}, nil
+}
+
+func isThrottle(err error) bool {
+	c := telemetry.ClassifyError(err)
+	return c == telemetry.ClassThrottle || c == telemetry.ClassConflict
 }

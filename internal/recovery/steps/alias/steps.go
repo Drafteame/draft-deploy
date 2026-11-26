@@ -180,11 +180,9 @@ type Move struct {
 	// rejects low traffic without one). The zero value is the safe one: a forward
 	// move needs a passed PREFLIGHT for Version in the ledger.
 	NoHealthcheck bool
-	// Rollback marks the move that restores the previous version: it is the only
-	// kind allowed to start after a FAILED step (Spec.AfterFailed). MoveAlias
-	// accepts it only when the ledger holds a CONFIRMED UPDATE_ALIAS that moved
-	// away FROM Version (the version being restored); RollbackAlias, used by
-	// Rollout, restores the Baseline's blue version.
+	// Rollback is reserved for RollbackAlias: the public MoveAlias rejects it
+	// (ErrInvalidMove). A rollback is the only step allowed after a FAILED one
+	// (Spec.AfterFailed), so it cannot be something a caller asks for.
 	Rollback bool
 }
 
@@ -215,6 +213,15 @@ func (m Move) check() error {
 		return fmt.Errorf("%w: creating an alias is a 100%% move", ErrInvalidMove)
 	}
 	return nil
+}
+
+// fromIsLive: From is a version the alias serves now (its primary one or one that
+// receives a share). A rollback may also find the alias already at its destination.
+func (m Move) fromIsLive(a aliasState) bool {
+	if _, split := a.weights[m.From]; split || a.version == m.From {
+		return true
+	}
+	return m.Rollback && a.version == m.Version
 }
 
 func (m Move) matches(a aliasState) bool {
@@ -252,50 +259,56 @@ func (c *Controller) cleared(ctx context.Context, function, version string) erro
 // MoveAlias runs one UPDATE_ALIAS. Everything that can refuse the move runs before
 // the engine writes anything. See the package documentation.
 func (c *Controller) MoveAlias(ctx context.Context, m Move) (engine.Result, error) {
-	return c.move(ctx, m, false)
+	if m.Rollback {
+		return engine.Result{}, fmt.Errorf("%w: rollback is not a public move, use RollbackAlias", ErrInvalidMove)
+	}
+	return c.move(ctx, m)
 }
 
-// RollbackAlias restores the blue version of the Baseline (100%) with the only
-// step allowed after a FAILED one. It refuses any other destination.
+// RollbackAlias restores the previous version at 100% with the only step allowed
+// after a FAILED one. The destination is the Baseline's blue version or, when the
+// caller lost the Baseline, the origin of a CONFIRMED UPDATE_ALIAS of this function
+// and alias that moved TO p.Version in the ledger. Nothing else is accepted.
 func (c *Controller) RollbackAlias(ctx context.Context, p Params, b Baseline) (engine.Result, error) {
-	if b.BlueVersion == "" || p.Version == "" || b.BlueVersion == p.Version {
+	dest := b.BlueVersion
+	if dest == "" {
+		var err error
+		if dest, err = c.originOf(ctx, p.Function, p.Alias, p.Version); err != nil {
+			return engine.Result{}, err
+		}
+	}
+	if dest == "" || p.Version == "" || dest == p.Version {
 		return engine.Result{}, fmt.Errorf("%w: there is no previous version to restore", ErrInvalidMove)
 	}
 	return c.move(ctx, Move{
-		Function: p.Function, Alias: p.Alias, Version: b.BlueVersion, GreenPercent: 100, From: p.Version, Rollback: true,
-	}, true)
+		Function: p.Function, Alias: p.Alias, Version: dest, GreenPercent: 100, From: p.Version, Rollback: true,
+	})
 }
 
-// restorable reports whether the ledger holds a CONFIRMED UPDATE_ALIAS of this
-// function and alias that moved away FROM version: that version is what a
-// rollback may restore.
-func (c *Controller) restorable(ctx context.Context, function, aliasName, version string) error {
+// originOf returns the version the alias moved away from in the first CONFIRMED
+// UPDATE_ALIAS of this function and alias whose target is version.
+func (c *Controller) originOf(ctx context.Context, function, aliasName, version string) (string, error) {
 	steps, err := c.cfg.Steps.ListSteps(ctx, c.cfg.PK, c.cfg.OpID)
 	if err != nil {
-		return fmt.Errorf("alias: read the ledger: %w", err)
+		return "", fmt.Errorf("alias: read the ledger: %w", err)
 	}
 	for _, s := range steps {
 		if s.Kind != kindAlias || s.Status != model.StepConfirmed {
 			continue
 		}
 		var d moveDesired
-		if json.Unmarshal([]byte(s.Desired), &d) == nil && d.Function == function && d.Alias == aliasName && d.From == version && d.Version != version {
-			return nil
+		if json.Unmarshal([]byte(s.Desired), &d) == nil && d.Function == function && d.Alias == aliasName && d.Version == version && d.From != "" && d.From != version {
+			return d.From, nil
 		}
 	}
-	return fmt.Errorf("%w: the ledger has no confirmed move away from version %s, it cannot be restored", ErrInvalidMove, version)
+	return "", fmt.Errorf("%w: the ledger has no confirmed move to version %s, there is nothing to restore", ErrInvalidMove, version)
 }
 
-func (c *Controller) move(ctx context.Context, m Move, rollbackAuthorized bool) (engine.Result, error) {
+func (c *Controller) move(ctx context.Context, m Move) (engine.Result, error) {
 	if err := m.check(); err != nil {
 		return engine.Result{}, err
 	}
-	switch {
-	case m.Rollback && !rollbackAuthorized:
-		if err := c.restorable(ctx, m.Function, m.Alias, m.Version); err != nil {
-			return engine.Result{}, err
-		}
-	case !m.Rollback && !m.NoHealthcheck:
+	if !m.Rollback && !m.NoHealthcheck {
 		if err := c.cleared(ctx, m.Function, m.Version); err != nil {
 			return engine.Result{}, err
 		}
@@ -320,6 +333,8 @@ func (c *Controller) move(ctx context.Context, m Move, rollbackAuthorized bool) 
 	switch {
 	case !exists && m.From != "":
 		return engine.Result{}, fmt.Errorf("%w: alias %s does not exist", ErrAliasDrift, m.Alias)
+	case exists && m.From != "" && !m.fromIsLive(cur):
+		return engine.Result{}, fmt.Errorf("%w: alias %s serves %s, not %s", ErrAliasDrift, m.Alias, cur.version, m.From)
 	case exists && !m.matches(cur) && cur.version != m.From && cur.version != m.Version:
 		return engine.Result{}, fmt.Errorf("%w: alias %s points to %s, expected %s", ErrAliasDrift, m.Alias, cur.version, m.From)
 	case exists && m.From == "" && !m.matches(cur):

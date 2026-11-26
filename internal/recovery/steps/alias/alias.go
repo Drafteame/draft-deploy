@@ -40,8 +40,11 @@
 //     that same version in the ledger. The only way around it is
 //     Move.NoHealthcheck, for a service that has no healthcheck configured
 //     (allowed only with traffic); the zero value is the safe one;
-//   - a Rollback move restores a version the ledger shows the alias moved away
-//     from (RollbackAlias, used by Rollout, restores the Baseline's blue version).
+//   - a rollback is never a public move: MoveAlias rejects Move.Rollback.
+//     RollbackAlias (used by Rollout; R3/R4 call it too) restores 100% to the
+//     Baseline's blue version or, with no Baseline, to the origin of a CONFIRMED
+//     UPDATE_ALIAS of that function and alias in the ledger;
+//   - From, when given, must be a version the alias serves now.
 //
 // Spec.Verify reads the alias, so a lost response is resolved by looking at AWS,
 // never by repeating blind. UpdateAlias carries the RevisionId read when the move
@@ -55,19 +58,23 @@
 //
 // Same: escalones, threshold, minimum, windows (deployer.RolloutConfig); the
 // healthcheck protocol; one alias healthcheck right away and one per minute
-// during each wait (waitAndCheck); three alias pings in VALIDATE_SERVICE
-// (checkAliasHealth(..., 3)); the policy of rolloutFailed. bluegreen.go does not
+// during each wait (waitAndCheck); the policy of rolloutFailed; the three alias pings of
+// checkAliasHealth(..., 3) after a new alias or a direct flip. bluegreen.go does not
 // export healthCheckInterval (1 minute), the literal 3, the health ClientContext
 // nor its CloudWatch read: they are repeated in this package (health.go) and
 // must be kept in step by hand.
 //
 // Different, on purpose:
 //
+//   - VALIDATE_SERVICE (three alias pings) also closes the GRADUAL path, where
+//     bluegreen.go does not ping three times: X5 only deletes after a
+//     VALIDATE_SERVICE CONFIRMED, so every deploy ends with one.
 //   - The bake is ONE ValidateStage of cfg.Bake; bluegreen iterates by Interval
 //     (identical with the defaults, both 3 minutes).
 //   - A throttled Invoke before the wait starts repeats the Call (the engine's
-//     retry); during the wait it is a failed healthcheck (a retry would repeat
-//     the whole wait).
+//     retry); during the wait it is retried in place up to three attempts with
+//     the engine's backoff (a retry of the Call would repeat the whole wait); a
+//     non-throttle error, or the attempts exhausted, is a failed healthcheck.
 //   - With low traffic, CloudWatch failing in the middle of a deploy also rolls
 //     back (as bluegreen.go, more conservative than the SPEC).
 //   - A new alias whose VALIDATE_SERVICE fails stays on the new version with no
