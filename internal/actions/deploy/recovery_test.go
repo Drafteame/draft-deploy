@@ -99,3 +99,22 @@ func TestInputCarriesTheReauthorization(t *testing.T) {
 		}
 	}
 }
+
+// --reauthorize (or its reason) in the classic mode is refused before ANY dependency
+// is touched; nothing changes when neither flag is set.
+func TestReauthorizeWithoutRecoveryFailsBeforeAnyCall(t *testing.T) {
+	boom := func() { t.Fatal("a dependency was called before the refusal") }
+	deps := Deps{
+		LoadAWSConfig: func(context.Context, string) (awssdk.Config, error) { boom(); return awssdk.Config{}, nil },
+	}
+	for name, opts := range map[string]Options{
+		"reauthorize":        {Reauthorize: true},
+		"reason only":        {ReauthorizeReason: "x"},
+		"both, half-set env": {Reauthorize: true, ReauthorizeReason: "x"},
+	} {
+		err := ExecWith(t.Context(), opts, deps)
+		if err == nil || !strings.Contains(err.Error(), "--reauthorize needs --state-table and --package-bucket") {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+}

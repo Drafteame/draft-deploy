@@ -93,3 +93,14 @@ func (e *env) failHealth(key, version string) {
 		return fakes.InvokeResult{FunctionError: "Unhandled", Payload: []byte(`{"errorMessage":"boom"}`)}, nil
 	})
 }
+
+// mustRunExec is Run with the Lambda client that reports real code hashes.
+func mustRunExec(t *testing.T, e *env, in Input) *Session {
+	t.Helper()
+	s, err := Run(t.Context(), e.execDeps(), in)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	t.Cleanup(func() { s.Finish(nil) })
+	return s
+}

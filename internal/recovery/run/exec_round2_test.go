@@ -3,9 +3,11 @@ package run
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
@@ -149,7 +151,7 @@ func TestRollbackIfMovedGates(t *testing.T) {
 			e.serverlessFn("a", "code-a")
 			e.seedService()
 			h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
-			s := mustRun(t, e, e.execInput(h, "x1"))
+			s := mustRunExec(t, e, e.execInput(h, "x1"))
 			x := newExecutor(s)
 			cause := errors.New("cause")
 			if _, err := s.Kit.Engine.Run(t.Context(), engine.Spec{Kind: model.StepValidateStage, Function: "f", Desired: "{}",
@@ -173,7 +175,7 @@ func TestWriteOpRefusesAnOperationThatIsNoLongerForward(t *testing.T) {
 	e.serverlessFn("a", "code-a")
 	e.seedService()
 	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
-	s := mustRun(t, e, e.execInput(h, "x1"))
+	s := mustRunExec(t, e, e.execInput(h, "x1"))
 	x := newExecutor(s)
 	if err := x.writeOpDir(model.OpRollingBack, model.PhaseRestoring, model.DirectionRollback); err != nil {
 		t.Fatal(err)
@@ -185,14 +187,13 @@ func TestWriteOpRefusesAnOperationThatIsNoLongerForward(t *testing.T) {
 	}
 }
 
-// The alias baseline is written once: a row that already has one is not
-// overwritten, and a process that lost the lease cannot write it.
-func TestPersistBaselinesNeverOverwritesAndIsFenced(t *testing.T) {
+// The alias baseline is written once: a row that already has one is not overwritten.
+func TestPersistBaselinesNeverOverwrites(t *testing.T) {
 	e := newEnv(t)
 	e.serverlessFn("a", "code-a")
 	e.seedService()
 	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
-	s := mustRun(t, e, e.execInput(h, "x1"))
+	s := mustRunExec(t, e, e.execInput(h, "x1"))
 	opID := s.Op.SK[len("OP#"):]
 	x := newExecutor(s)
 	x.baselines["a"] = alias.Baseline{BlueVersion: "1", Traffic: "low"}
@@ -206,10 +207,24 @@ func TestPersistBaselinesNeverOverwritesAndIsFenced(t *testing.T) {
 	if row, _ := e.store.GetFunction(t.Context(), rPK, opID, "a"); row.BlueVersion != "1" || row.TrafficClass != model.TrafficLow {
 		t.Fatalf("overwritten: %+v", row)
 	}
+}
+
+// A process that lost the lease cannot persist the baseline: the write is refused by
+// the fence and nothing reaches the row.
+func TestPersistBaselinesIsFencedByTheLease(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.seedService()
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+	s := mustRunExec(t, e, e.execInput(h, "x1"))
+	x := newExecutor(s)
+	x.baselines["a"] = alias.Baseline{BlueVersion: "5", Traffic: "low"}
 	stealLease(t, e, s)
-	x.baselines["a"] = alias.Baseline{BlueVersion: "5"}
 	if err := x.persistBaselines(); err == nil {
 		t.Fatal("a process without the lease wrote the baseline")
+	}
+	if row, _ := e.store.GetFunction(t.Context(), rPK, s.Op.SK[len("OP#"):], "a"); row.BlueVersion != "" || row.TrafficClass != "" {
+		t.Fatalf("the row was written without the lease: %+v", row)
 	}
 }
 
@@ -267,11 +282,182 @@ func TestExecuteRereadsTheRevisionAfterARuntimeField(t *testing.T) {
 	cfg := baseConfig()
 	cfg["concurrency"] = set(5)
 	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2", config: cfg})
-	_, res, err := execute(t, e, e.execInput(h, "x1"))
+	d := e.execDeps()
+	ml := &moveRevisionLambda{shaLambda: d.Clients.Lambda.(shaLambda)}
+	d.Clients.Lambda = ml
+	s, err := Run(t.Context(), d, e.execInput(h, "x1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Finish(nil) })
+	res, err := s.Execute()
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
+	if ml.n == 0 {
+		t.Fatal("the concurrency call never moved the revision: the check is vacuous")
+	}
 	if !slices.Contains(stepKinds(e.steps(t, res.OpID)), model.StepUpdateUnpublishedField) {
 		t.Fatal("no runtime field step ran: the check would be vacuous")
+	}
+}
+
+// moveRevisionLambda moves the RevisionId of the function on every concurrency call,
+// as a Lambda that bumps it would (the fake of B1 does not, and T0 has not measured
+// it): the test double that makes the re-read after a runtime field matter.
+type moveRevisionLambda struct {
+	shaLambda
+	n int
+}
+
+func (l *moveRevisionLambda) PutFunctionConcurrency(ctx context.Context, in *lambda.PutFunctionConcurrencyInput, o ...func(*lambda.Options)) (*lambda.PutFunctionConcurrencyOutput, error) {
+	out, err := l.shaLambda.PutFunctionConcurrency(ctx, in, o...)
+	if err == nil {
+		l.n++
+		_, err = l.shaLambda.UpdateFunctionConfiguration(ctx, &lambda.UpdateFunctionConfigurationInput{FunctionName: in.FunctionName, Description: ptr(fmt.Sprintf("bump-%d", l.n))})
+	}
+	return out, err
+}
+
+// validatedPassed (what lets stale triggers be removed) is set only by a validation
+// that ran a REAL healthcheck: with the healthcheck on it is true, with it off it is not.
+func TestValidatedPassedFollowsTheHealthcheck(t *testing.T) {
+	for name, enabled := range map[string]bool{"healthcheck on": true, "healthcheck off": false} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.serverlessFn("a", "code-a")
+			e.seedService()
+			h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+			in := e.execInput(h, "x1")
+			in.Health.Enabled = enabled
+			in.Strategy = "direct"
+			s := mustRunExec(t, e, in)
+			x := newExecutor(s)
+			if _, err := x.execute(); err != nil {
+				t.Fatal(err)
+			}
+			if x.validatedPassed != enabled {
+				t.Fatalf("validatedPassed = %v, want %v", x.validatedPassed, enabled)
+			}
+		})
+	}
+}
+
+// What the close checks about reserved concurrency, tags and a function that is still
+// Pending (waited for, not refused).
+func TestExecuteFinalCheckReservedTagsAndPending(t *testing.T) {
+	cfgOf := func() map[string]model.ManifestField {
+		cfg := baseConfig()
+		cfg["concurrency"] = set(5)
+		cfg["tags"] = set(map[string]string{"team": "x"})
+		return cfg
+	}
+	run := func(t *testing.T, edit func(*model.Snapshot)) (*Result, error, *env) {
+		e := newEnv(t)
+		e.serverlessFn("a", "code-a")
+		e.seedService()
+		h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2", config: cfgOf()})
+		s, err := Run(t.Context(), e.finalObserve(edit)(e.execDeps()), e.execInput(h, "x1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Finish(nil) })
+		res, err := s.Execute()
+		return res, err, e
+	}
+	t.Run("reserved concurrency differs", func(t *testing.T) {
+		_, err, _ := run(t, func(s *model.Snapshot) {
+			fs := s.Functions["a"]
+			n := int32(9)
+			fs.ReservedConcurrency = &n
+			s.Functions["a"] = fs
+		})
+		var be *BlockedError
+		if !errors.As(err, &be) {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("tag missing", func(t *testing.T) {
+		_, err, _ := run(t, func(s *model.Snapshot) { fs := s.Functions["a"]; fs.Tags = map[string]string{}; s.Functions["a"] = fs })
+		var be *BlockedError
+		if !errors.As(err, &be) {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("pending is waited for", func(t *testing.T) {
+		calls := 0
+		res, err, _ := run(t, func(s *model.Snapshot) {
+			calls++
+			if calls == 1 {
+				fs := s.Functions["a"]
+				fs.State = "Pending"
+				s.Functions["a"] = fs
+			}
+		})
+		if err != nil || res.Status != model.OpSucceeded || calls < 2 {
+			t.Fatalf("err %v result %+v observations %d: Pending must be waited for and observed again", err, res, calls)
+		}
+	})
+}
+
+// A restored function does not close ROLLED_BACK if the work context was canceled
+// (the lease may be going): it blocks instead.
+func TestFailStepDoesNotCloseRolledBackWithACanceledContext(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.seedService()
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+	s := mustRunExec(t, e, e.execInput(h, "x1"))
+	x := newExecutor(s)
+	x.attempted["a"], x.justRestored = true, "a"
+	s.cancel(ErrRenewalFailed)
+	_, err := x.failStep(errors.New("validation failed"))
+	var be *BlockedError
+	var rb *RolledBackError
+	if errors.As(err, &rb) || !errors.As(err, &be) {
+		t.Fatalf("err = %v", err)
+	}
+	if op, _ := e.store.GetOp(t.Context(), rPK, s.Op.SK[len("OP#"):]); op.Direction != model.DirectionForward {
+		t.Fatalf("the operation was turned to %s with a canceled context", op.Direction)
+	}
+}
+
+// A closed UPDATE_ALIAS (CONFIRMED or FAILED) is not a pending move: nothing is
+// resolved and the ledger does not change.
+func TestResolvePendingMoveIgnoresClosedMoves(t *testing.T) {
+	for name, fail := range map[string]bool{"confirmed": false, "failed": true} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.serverlessFn("a", "code-a")
+			e.seedService()
+			h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+			s := mustRunExec(t, e, e.execInput(h, "x1"))
+			x := newExecutor(s)
+			if err := x.start(); err != nil {
+				t.Fatal(err)
+			}
+			for _, ps := range s.Plan.Steps {
+				if ps.Kind == model.StepPreflight {
+					break
+				}
+				if err := x.step(ps); err != nil {
+					t.Fatal(err)
+				}
+			}
+			p, _, _ := x.params(s.Plan.Steps[2])
+			mv := alias.Move{Function: p.Function, Alias: "live", Version: p.Version, GreenPercent: 50, Blue: "1", From: "1", NoHealthcheck: true}
+			x.lastMove["a"] = mv
+			if fail {
+				e.lam.RejectNext("UpdateAlias", &lambdatypes.InvalidParameterValueException{Message: ptr("no")})
+			}
+			_, merr := s.Kit.Alias.MoveAlias(t.Context(), mv)
+			if (merr != nil) != fail {
+				t.Fatalf("move err = %v", merr)
+			}
+			before := len(e.steps(t, s.Op.SK[len("OP#"):]))
+			if out, err := x.resolvePendingMove("a"); out != moveNothingPending || err != nil || len(e.steps(t, s.Op.SK[len("OP#"):])) != before {
+				t.Fatalf("outcome %v err %v", out, err)
+			}
+		})
 	}
 }

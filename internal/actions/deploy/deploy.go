@@ -123,6 +123,11 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 	if err != nil {
 		return err
 	}
+	// The reauthorization flags only mean something in recoverable mode: refuse them
+	// before any AWS call (evaluated only when one of them is set).
+	if (opts.Reauthorize || opts.ReauthorizeReason != "") && !rec.Enabled() {
+		return fmt.Errorf("--reauthorize needs --state-table and --package-bucket (the recoverable mode)")
+	}
 	serviceDir, err := resolveService(opts.ServiceDir, opts.ServiceName)
 	if err != nil {
 		return err

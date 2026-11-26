@@ -109,3 +109,25 @@ func TestATamperedExistingPackageIsAnErrorNotARecompile(t *testing.T) {
 		t.Fatalf("err %v compiled %d", err, compiled)
 	}
 }
+
+// A request whose operation has no row yet (an orphan: the first run died between the
+// request and the operation) has no package: `prepare` runs.
+func TestAnOrphanRequestIsNotAnExistingPackage(t *testing.T) {
+	req, hash, st := packageFixture(t)
+	pk := model.PartitionKey(req.Account, req.Region, req.Service, req.Stage)
+	if err := st.Transact(t.Context(), store.CreateRequestWrite(pk, store.RequestHash(req.RequestID), "op-ghost")); err != nil {
+		t.Fatal(err)
+	}
+	compiled := 0
+	old := build
+	t.Cleanup(func() { build = old })
+	build = func(context.Context, prepareaction.Options) (*prepareaction.Result, error) {
+		compiled++
+		return &prepareaction.Result{Manifest: model.Manifest{Hash: hash}}, nil
+	}
+	t.Setenv(recovery.EnvStateTable, "state")
+	t.Setenv(recovery.EnvPackageBucket, "bkt")
+	if got, err := preparePackage(t.Context(), deployaction.Options{}, req); err != nil || got != hash || compiled != 1 {
+		t.Fatalf("%q %v compiled %d", got, err, compiled)
+	}
+}
