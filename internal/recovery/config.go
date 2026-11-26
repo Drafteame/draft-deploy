@@ -96,6 +96,21 @@ type ClientFactory interface {
 	NewS3(ctx context.Context) (awsapi.S3, error)
 }
 
+// IdentityResolver returns the account and region of the credentials, which
+// form the partition key of a service (model.PartitionKey). It is separate from
+// ClientFactory so existing factories and fakes keep satisfying ClientFactory.
+type IdentityResolver interface {
+	Identity(ctx context.Context) (account, region string, err error)
+}
+
+// IdentityClientFactory is a ClientFactory that also resolves the identity. The
+// commands that act on one service (status, cancel) ask for it; a factory that
+// cannot resolve the identity (one that never calls STS) is only a ClientFactory.
+type IdentityClientFactory interface {
+	ClientFactory
+	IdentityResolver
+}
+
 // Clients are the AWS clients that exist only in recoverable mode.
 type Clients struct {
 	DynamoDB awsapi.DynamoDB

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 )
 
 func TestKeys(t *testing.T) {
@@ -184,5 +185,106 @@ func TestOpTraceParentIsOmittedWhenEmptyAndRoundTrips(t *testing.T) {
 	var back Op
 	if err := attributevalue.UnmarshalMap(av, &back); err != nil || back.TraceParent != tp {
 		t.Fatalf("round trip: %v %q", err, back.TraceParent)
+	}
+}
+
+// BlockedAt, CancelActor and CancelReason are additive: a row that never had
+// them stores nothing, and they round-trip when set.
+func TestBlockAndCancelAuditFieldsAreOptional(t *testing.T) {
+	zero, err := attributevalue.MarshalMap(Op{})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, k := range []string{"blockedAt", "cancelActor", "cancelReason"} {
+		if _, ok := zero[k]; ok {
+			t.Fatalf("an op without %s must not store it", k)
+		}
+	}
+	av, err := attributevalue.MarshalMap(Op{BlockedAt: 1700000000123, CancelActor: "sha256:0123456789abcdef", CancelReason: "stuck deploy"})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if av["blockedAt"] == nil || av["cancelActor"] == nil || av["cancelReason"] == nil {
+		t.Fatalf("attribute names: %v", av)
+	}
+	var back Op
+	if err := attributevalue.UnmarshalMap(av, &back); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if back.BlockedAt != 1700000000123 || back.CancelActor != "sha256:0123456789abcdef" || back.CancelReason != "stuck deploy" {
+		t.Fatalf("round trip: %+v", back)
+	}
+	// An old row (without the attributes) reads with zero values.
+	var old Op
+	if err := attributevalue.UnmarshalMap(map[string]types.AttributeValue{"kind": &types.AttributeValueMemberS{Value: "DEPLOY"}}, &old); err != nil || old.BlockedAt != 0 || old.CancelActor != "" {
+		t.Fatalf("old row: %+v %v", old, err)
+	}
+}
+
+func TestOnboardGenerationIsOne(t *testing.T) {
+	t.Parallel()
+	if OnboardGeneration != 1 {
+		t.Fatalf("OnboardGeneration = %d, want 1 (the generation the onboarding leaves)", OnboardGeneration)
+	}
+}
+
+// The snapshot additions are optional: a snapshot without them marshals as
+// before, and they round-trip when set.
+func TestSnapshotContract9FieldsAreOptionalAndRoundTrip(t *testing.T) {
+	t.Parallel()
+	old, err := json.Marshal(FunctionSnapshot{Name: "f", Exists: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"versionCodeSha256", "ephemeralStorageMb", "tracing", "deadLetter", "kmsKeyArn", "fileSystemConfigs", "logging", "vpcIpv6AllowedForDualStack"} {
+		if strings.Contains(string(old), k) {
+			t.Fatalf("an empty snapshot must not write %s: %s", k, old)
+		}
+	}
+	in := FunctionSnapshot{Name: "f", Exists: true,
+		VersionCodeSHA256: map[string]string{"3": "abc"},
+		Latest: PublishedConfig{MemoryMB: 256, EphemeralStorageMB: 1024, Tracing: "Active", DeadLetter: "arn:dlq", KMSKeyArn: "arn:kms",
+			VPCIPv6AllowedForDualStack: true,
+			FileSystemConfigs:          []FileSystemConfig{{ARN: "arn:efs", LocalMountPath: "/mnt/x"}},
+			Logging:                    &LoggingConfig{LogFormat: "JSON", LogGroup: "/g", ApplicationLogLevel: "INFO", SystemLogLevel: "WARN"}}}
+	b, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back FunctionSnapshot
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(in, back) {
+		t.Fatalf("round trip:\n%+v\n%+v", in, back)
+	}
+}
+
+// A snapshot without the contract-9 fields encodes exactly as before (the old
+// bytes, so the sha256 of a re-encoded baseline does not change), and one with
+// them emits every key under its documented name.
+func TestSnapshotEncodingGolden(t *testing.T) {
+	t.Parallel()
+	const old = `{"name":"f","exists":true,"published":{"runtime":"go1.x"}}`
+	b, err := json.Marshal(FunctionSnapshot{Name: "f", Exists: true, Published: PublishedConfig{Runtime: "go1.x"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) != old {
+		t.Fatalf("encoding changed:\n got %s\nwant %s", b, old)
+	}
+	full := FunctionSnapshot{Name: "f", Exists: true,
+		Latest:            PublishedConfig{Runtime: "r"},
+		VersionCodeSHA256: map[string]string{"1": "h"},
+		Published: PublishedConfig{VPCIPv6AllowedForDualStack: true, EphemeralStorageMB: 512, Tracing: "Active", DeadLetter: "d", KMSKeyArn: "k",
+			FileSystemConfigs: []FileSystemConfig{{ARN: "a", LocalMountPath: "/m"}},
+			Logging:           &LoggingConfig{LogFormat: "JSON", LogGroup: "g", ApplicationLogLevel: "INFO", SystemLogLevel: "WARN"}}}
+	b, err = json.Marshal(full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"name":"f","exists":true,"published":{"vpcIpv6AllowedForDualStack":true,"ephemeralStorageMb":512,"tracing":"Active","deadLetter":"d","kmsKeyArn":"k","fileSystemConfigs":[{"arn":"a","localMountPath":"/m"}],"logging":{"logFormat":"JSON","logGroup":"g","applicationLogLevel":"INFO","systemLogLevel":"WARN"}},"latest":{"runtime":"r"},"versionCodeSha256":{"1":"h"}}`
+	if string(b) != want {
+		t.Fatalf("encoding:\n got %s\nwant %s", b, want)
 	}
 }
