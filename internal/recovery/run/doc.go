@@ -60,6 +60,33 @@
 // exactly but must reproduce Rollout's rollback logic; (c) change L2 to the shape
 // of Rollout.
 //
+// Further notes for G1-B:
+//
+//   - A plan with only DELETE_FUNCTION steps, or only runtime fields, still has a
+//     VALIDATE_SERVICE step with ValidateService == [] (no function is rolled
+//     out), and X5 demands a CONFIRMED VALIDATE_SERVICE with a passed healthcheck
+//     that nobody may synthesize. How to validate (or to refuse the delete) in that
+//     case is a G1-B decision.
+//   - Option (a) above (provisioned concurrency with the direct strategy before
+//     Rollout) applies it to the OLD version, because provisioned concurrency
+//     lives on the alias; T0 must confirm that against AWS before relying on it.
+//   - --adopt-drift has no field in Input: adopting drift is R5's.
+//
+// # Finishing a session
+//
+// Session.Finish goes AFTER the close or the block: it cancels Session.Ctx and
+// ends recovery.run. Done and Resume sessions need Finish too (they leave the
+// run span open otherwise). Finish releases nothing: the release is S5's
+// (ReleaseWrite) or recover.Block's. If G1-B dies, the lease expires and R2 takes
+// the turn.
+//
+// # Contract requests (not edited here)
+//
+//   - The event `blocked` is emitted without attributes (RunResult is not an
+//     Attributer; FinishRun writes deploy.block.*), and the catalog has no
+//     `drift.blocked`: drift is `drift.detected` on recovery.plan plus `blocked`
+//     on recovery.run. Request to O0.
+//
 // # Secrets
 //
 // The Plan holds resolved environment values in memory (they are sent to Lambda

@@ -287,6 +287,9 @@ func requireClients(steps []PlanStep, in Input, c Clients) error {
 		if err := need(model.StepReconcileHTTPAPI, c.API != nil, "HTTP API"); err != nil {
 			return err
 		}
+		if err := need(model.StepReconcileHTTPAPI, c.APIPerms != nil, "HTTP API Lambda permissions"); err != nil {
+			return err
+		}
 	}
 	for _, s := range steps {
 		var err error
@@ -296,7 +299,9 @@ func requireClients(steps []PlanStep, in Input, c Clients) error {
 				err = need(s.Kind, c.Metrics != nil, "CloudWatch")
 			}
 		case model.StepReconcileHTTPAPI:
-			err = need(s.Kind, c.API != nil, "HTTP API")
+			if err = need(s.Kind, c.API != nil, "HTTP API"); err == nil {
+				err = need(s.Kind, c.APIPerms != nil, "HTTP API Lambda permissions")
+			}
 		case model.StepSyncTriggers:
 			if err = need(s.Kind, c.Triggers != nil, "Lambda triggers"); err == nil {
 				if err = need(s.Kind, c.EventBridge != nil, "EventBridge"); err == nil {

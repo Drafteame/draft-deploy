@@ -15,6 +15,7 @@ import (
 
 	"github.com/Drafteame/draft-deploy/internal/config"
 	apiv2 "github.com/Drafteame/draft-deploy/internal/httpapi"
+	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/planner"
 	httpapisteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/httpapi"
@@ -43,6 +44,10 @@ func TestPlanNeedsTheClientsOfItsSteps(t *testing.T) {
 		{name: "alias without invoker", kind: model.StepPreflight, client: "Lambda invoker", cut: func(c *Clients) { c.Invoker = nil }},
 		{name: "alias without cloudwatch", kind: model.StepPreflight, client: "CloudWatch", cut: func(c *Clients) { c.Metrics = nil }},
 		{name: "http api", kind: model.StepReconcileHTTPAPI, client: "HTTP API", cut: func(c *Clients) { c.API = nil },
+			input: func(in *Input) {
+				in.HTTPAPI = &httpapisteps.ReconcileInput{Desired: apiv2.Desired{Name: "x"}, Revision: "r"}
+			}},
+		{name: "http api permissions", kind: model.StepReconcileHTTPAPI, client: "HTTP API Lambda permissions", cut: func(c *Clients) { c.APIPerms = nil },
 			input: func(in *Input) {
 				in.HTTPAPI = &httpapisteps.ReconcileInput{Desired: apiv2.Desired{Name: "x"}, Revision: "r"}
 			}},
@@ -411,6 +416,7 @@ func TestOrphanRequestReusesItsOperationID(t *testing.T) {
 // read STATE as AVAILABLE before either reserves, so the loser can only be stopped
 // by the CONDITIONAL write (not by seeing BUSY).
 func TestSimultaneousDeploysBothReadStateBeforeAnyAcquires(t *testing.T) {
+	rec, ctx := telemetrytest.NewRecorder(t)
 	e := newEnv(t)
 	e.serverlessFn("a", "code-a")
 	e.seedService()
@@ -423,7 +429,7 @@ func TestSimultaneousDeploysBothReadStateBeforeAnyAcquires(t *testing.T) {
 	res := make(chan out, 2)
 	for _, id := range []string{"x1", "x2"} {
 		go func() {
-			s, err := Run(t.Context(), e.deps(), e.input(h, id))
+			s, err := Run(ctx, e.deps(), e.input(h, id))
 			res <- out{s, err}
 		}()
 	}
@@ -440,8 +446,25 @@ func TestSimultaneousDeploysBothReadStateBeforeAnyAcquires(t *testing.T) {
 			t.Fatalf("unexpected error: %v", o.err)
 		}
 	}
-	if winners != 1 || busy != 1 || !e.flaky.barrierHit() {
-		t.Fatalf("winners=%d busy=%d barrier=%v", winners, busy, e.flaky.barrierHit())
+	if winners != 1 || busy != 1 || !e.flaky.barrierHit() || e.flaky.barrierArrivals() != 2 {
+		t.Fatalf("winners=%d busy=%d barrier=%v arrivals=%d", winners, busy, e.flaky.barrierHit(), e.flaky.barrierArrivals())
+	}
+	// The loser was stopped BY the reservation transaction (its condition failed),
+	// not by a pre-check that saw BUSY: its lease.acquire span says busy and its
+	// write was refused by a failed condition.
+	var acquired, refused int
+	for _, sp := range rec.Named(telemetry.SpanLeaseAcquire) {
+		switch sp.String(string(telemetry.AttrLeaseOutcome)) {
+		case "acquired":
+			acquired++
+		case "busy":
+			refused++
+			sp.RequireError(t, telemetry.ClassConflict)
+			sp.RequireAttr(t, "db.condition_failed", true)
+		}
+	}
+	if acquired != 1 || refused != 1 {
+		t.Fatalf("lease.acquire spans: acquired=%d busy=%d", acquired, refused)
 	}
 }
 
@@ -539,5 +562,63 @@ func TestBuildPlanRefusesAsyncBeforeTheAliasOfACreatedFunction(t *testing.T) {
 	}
 	if _, err := buildPlan(mk(cs(model.StepCreateFunction, ""), cs(model.StepPublishVersion, ""), cs(model.StepUpdateAlias, ""), cs(model.StepUpdateUnpublishedField, planner.ClassifyFieldAsync))); err != nil {
 		t.Fatalf("the right order must plan: %v", err)
+	}
+}
+
+// --- findings of the second review --------------------------------------------------
+
+// An interrupted onboarding leaves STATE BUSY, generation 0, activeOperationId=op-0
+// and no OP#op-0: Run must answer BUSY, not a generation integrity error.
+func TestInterruptedOnboardingReadsAsBusyNotAsIntegrity(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+	if err := e.store.Do(t.Context(), store.Create(model.State{
+		Key: model.Key{PK: rPK, SK: model.SKState}, Availability: model.AvailabilityBusy, Generation: 0,
+		ActiveOperationID: store.OnboardOpID, LeaseOwner: "dead/1/exec", LeaseRunID: "99/1", LeaseEpoch: 1, LeaseExpiresAt: e.clk.Now().Add(-1).UnixMilli(),
+	})); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Run(t.Context(), e.deps(), e.input(h, "x1"))
+	var busy *BusyError
+	if !errors.Is(err, ErrBusy) || !errors.As(err, &busy) || busy.OpID != store.OnboardOpID || errors.Is(err, planner.ErrGenerationIntegrity) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// Without STATE the onboarding leaves generation 1: a package prepared against
+// another generation stops BEFORE the onboarding writes anything.
+func TestPackageBaseIsCheckedBeforeTheOnboardingWritesAnything(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	h := e.uploadPkg(i64(5), pkgFn{key: "a", code: "code-a2"})
+	rows := e.ddb.Len()
+	lamBefore := e.lam.CallCount("PublishVersion") + e.lam.CallCount("CreateAlias") + e.lam.CallCount("UpdateFunctionCode")
+	_, err := Run(t.Context(), e.deps(), e.input(h, "x1"))
+	if !errors.Is(err, planner.ErrGenerationIntegrity) {
+		t.Fatalf("err = %v", err)
+	}
+	if e.ddb.Len() != rows {
+		t.Fatalf("rows written: %d -> %d", rows, e.ddb.Len())
+	}
+	if got := e.lam.CallCount("PublishVersion") + e.lam.CallCount("CreateAlias") + e.lam.CallCount("UpdateFunctionCode"); got != lamBefore {
+		t.Fatal("the onboarding touched Lambda")
+	}
+	if n := len(e.s3.Versions(rBucket, baseline.Key(rService, rStage, model.OnboardGeneration))); n != 0 {
+		t.Fatalf("a baseline was written: %d versions", n)
+	}
+}
+
+// A lost answer of the reservation is resolved by sending the same write again
+// (rule 4): S1 recognises its own replay and the run goes on.
+func TestLostAnswerOfTheReservationIsRetried(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.seedService()
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+	e.flaky.loseTransactAnswers(1)
+	s := mustRun(t, e, e.input(h, "x1"))
+	if s.Disposition != DispositionProceed || s.Lease == nil {
+		t.Fatalf("session = %+v", s)
 	}
 }

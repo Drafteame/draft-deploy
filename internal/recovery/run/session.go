@@ -262,6 +262,14 @@ func (r *runner) proceed(s *Session) error {
 	// 3. Onboard when STATE is missing (before acquiring).
 	state, err := d.Store.GetState(r.ctx, r.pk)
 	if errors.Is(err, store.ErrNotFound) {
+		// Before ANY effect (the onboarding writes STATE and a baseline): a package
+		// prepared against another generation than the one the onboarding leaves
+		// must stop here.
+		if base, fromManifest := planner.ManifestBase(pkg.Manifest, model.OnboardGeneration); fromManifest {
+			if gerr := planner.CheckGeneration(base, model.OnboardGeneration); gerr != nil {
+				return gerr
+			}
+		}
 		if d.CFN == nil || d.Clients.Lambda == nil {
 			return fmt.Errorf("%w: the service has no STATE and the onboarding needs CloudFormation and Lambda clients", ErrInvalidInput)
 		}
@@ -278,18 +286,20 @@ func (r *runner) proceed(s *Session) error {
 	}
 	s.State = state
 
-	// 4. The generation rule, before ANY effect.
-	base, gerr := planner.CheckManifestGeneration(pkg.Manifest, state.Generation)
-	stale := errors.Is(gerr, planner.ErrStalePackage)
-	telemetry.UpdateRun(r.rctx, telemetry.RunInfo{BaseGeneration: base})
-	if gerr != nil && !(stale && in.Reauthorize != nil) {
-		return gerr
-	}
+	// 4. Availability first (an interrupted onboarding is BUSY with generation 0
+	// and no OP#op-0: it must read as busy, not as a generation integrity error),
+	// then the generation rule, before ANY effect.
 	switch state.Availability {
 	case model.AvailabilityBlocked:
 		return &ServiceBlockedError{OpID: state.ActiveOperationID}
 	case model.AvailabilityBusy:
 		return &BusyError{OpID: state.ActiveOperationID, RunID: state.LeaseRunID, LeaseExpiresAt: state.LeaseExpiresAt}
+	}
+	base, gerr := planner.CheckManifestGeneration(pkg.Manifest, state.Generation)
+	stale := errors.Is(gerr, planner.ErrStalePackage)
+	telemetry.UpdateRun(r.rctx, telemetry.RunInfo{BaseGeneration: base})
+	if gerr != nil && !(stale && in.Reauthorize != nil) {
+		return gerr
 	}
 
 	// 5. Reserve: STATE + OP (+ REQUEST) in one transaction; start the renewal.
@@ -340,7 +350,12 @@ func (r *runner) acquire(s *Session, state model.State, base int64) error {
 		writes = append(writes, store.CreateRequestWrite(r.pk, r.hash, r.opID))
 	}
 	actx, end := telemetry.Start(r.ctx, telemetry.SpanLeaseAcquire)
-	info, err := d.Store.TransactInfo(actx, writes...)
+	var info store.WriteInfo
+	for range maxUnknownRetries { // rule 4: a lost answer is resolved by sending the same write again
+		if info, err = d.Store.TransactInfo(actx, writes...); !errors.Is(err, store.ErrResultUnknown) {
+			break
+		}
+	}
 	telemetry.Annotate(actx, dbInfo(info, err))
 	switch {
 	case err == nil:

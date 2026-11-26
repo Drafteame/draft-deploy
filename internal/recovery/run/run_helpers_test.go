@@ -72,6 +72,7 @@ type flakyDDB struct {
 	barrierDone           bool
 	// after is called once after the first STATE read returns.
 	after func()
+	lose  int
 }
 
 func (f *flakyDDB) barrier(n int) {
@@ -81,6 +82,26 @@ func (f *flakyDDB) barrier(n int) {
 }
 
 func (f *flakyDDB) barrierHit() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.barrierDone }
+
+func (f *flakyDDB) barrierArrivals() int { f.mu.Lock(); defer f.mu.Unlock(); return f.barrierSeen }
+
+// loseTransactAnswers applies the next n transactions and then reports a timeout:
+// the write happened and its answer was lost.
+func (f *flakyDDB) loseTransactAnswers(n int) { f.mu.Lock(); f.lose = n; f.mu.Unlock() }
+
+func (f *flakyDDB) TransactWriteItems(ctx context.Context, in *dynamodb.TransactWriteItemsInput, o ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+	out, err := f.DynamoDB.TransactWriteItems(ctx, in, o...)
+	f.mu.Lock()
+	lose := f.lose > 0 && err == nil
+	if lose {
+		f.lose--
+	}
+	f.mu.Unlock()
+	if lose {
+		return nil, context.DeadlineExceeded
+	}
+	return out, err
+}
 
 func (f *flakyDDB) afterStateRead(fn func()) { f.mu.Lock(); f.after = fn; f.mu.Unlock() }
 
