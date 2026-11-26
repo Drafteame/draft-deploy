@@ -38,27 +38,35 @@ The recoverable mode runs only when BOTH are configured:
    `baseGeneration=base` (`planner.ManifestBase`) and the condition `STATE.generation==current`. It stops with
    `*StalePackageError` unless `--reauthorize` was used (then `recovery.reauthorize` records who and why). The G1 test uses a
    `Manifest.BaseGeneration` that is not nil and goes through the real path; no path ignores the manifest (a nil base means
-   "the current generation", an explicit 0 counts). Known nit: a repeated `prepare` does not refresh `baseGeneration`.
+   "the current generation", an explicit 0 counts). A repeated `prepare` does not refresh `baseGeneration`: safe and deliberate (see "package base generation").
 
 ## Onboarding interrumpido
 
 An onboarding that dies after reserving leaves STATE `BUSY` with `activeOperationId=op-0`, `generation=0` and NO `OP#op-0` row.
 `status` and R1 show it as "onboarding interrumpido"; detection: `GetOp(activeOperationId)` returns `ErrNotFound` and
 `generation=0`. R3 owns `TestResumeInterruptedOnboarding` (row CH-04.10 of Annex A of the PLAN): it takes the turn through R2,
-re-runs the idempotent steps 2-4, ADOPTS the existing baseline 1 (Get + sha; `baseline.Put` is write-once) and closes with the
-new fence.
+re-runs what is re-executable, ADOPTS the existing baseline 1 (Get + sha; `baseline.Put` is write-once) and closes with the
+new fence. Precisely: step 2 of the onboarding (the reservation) already exists; what is re-executable is 3-4 (version/alias and
+baseline); step 5 is the closing transaction that R3 does with the new fence. Who takes the turn is takeover (R2/R3); `status`
+shows it (R6); R1 only refuses with a clear message.
 
 ## Obligaciones de G1/R3/R4 (accumulated)
 
+- **L3:** treat a baseline without `Latest`, `VersionCodeSHA256` or the new `PublishedConfig` fields as NOT comparable in those
+  fields (otherwise L1 filling them produces false drift).
 - **L4 (G1):** see point 3 of "Obligaciones de G1" above.
 - **Guards:** pass `lease.Guard` and the complete configuration `Baseline` to X3, and `lease.Guard` to X5 (`Steps.Guard`).
 - **X6 baseline:** persist `BlueVersion` and the traffic class of X6's Baseline and NEVER recompute it once the alias moved.
 - **Rollout (X6) is not resumable:** R3 resolves INTENT/UNKNOWN and continues with the rollback. R3 does NOT close
   PREFLIGHT/VALIDATE_STAGE/VALIDATE_SERVICE with a Verify (they are closed FAILED).
 - **Engine.Resolve for CREATE_FUNCTION:** ALWAYS wire X5's strict verifier (`VerifyCreate`), not X2's `Verifier.CreateFunction`.
-- **VALIDATE_SERVICE:** `CONFIRMED` implies the result `{"healthcheck":"passed"}` (X5 requires it; `skipped` blocks the forward delete).
-- **AfterFailed:** only on rollback steps. State-machine exception: only FAILED is skipped, never INTENT/UNKNOWN.
-- **Lambda client:** the production client is built with `RetryMaxAttempts=1`.
+- **VALIDATE_SERVICE:** only the result `{"healthcheck":"passed"}` counts as validation. X6 closes the step CONFIRMED with
+  `{"healthcheck":"skipped"}` when `Health.Enabled=false`; that stays CONFIRMED but BLOCKS the forward delete (X5 treats it as "not
+  validated" and refuses with `ErrValidationPending`). R3, R4 and G1 must never synthesize `passed` when they close the step by
+  Verify. One per service.
+- **AfterFailed:** only on rollback steps OR on the explicit retry of a step that verify found not applied (X1 `engine.go`). State-machine exception: only FAILED is skipped, never INTENT/UNKNOWN.
+- **Lambda client:** X3 applies a single attempt per call (`singleAttempt`); X5 recommends building the production client with
+  `RetryMaxAttempts=1`.
 - **Lease and context:** G1 must cancel the ctx before the lease expires: some reads have no Guard (CloudWatch, GetFunction/GetAlias).
 - **Step.result:** PUBLISH_VERSION `{"version":"<n>"}`, UPDATE_CODE `{"codeSha256":"..."}`. The ledger never stores env values (keys only).
 - **S6:** `OnboardInput.StackName` is passed by G1; Onboard must take `store.Owner` and `store.LeaseDuration` when S2 is integrated and

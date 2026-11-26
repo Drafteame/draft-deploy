@@ -18,9 +18,9 @@ type FunctionSnapshot struct {
 	Versions     []string           `json:"versions,omitempty"`
 	Published    PublishedConfig    `json:"published"`
 	// Latest is the configuration of $LATEST (Published is the one of the
-	// version the alias points to). Like Published it is a struct value, so it
-	// is always written (as {} when empty). Nobody fills it yet: L1 does (see CONTRACTS).
-	Latest PublishedConfig `json:"latest"`
+	// version the alias points to). omitzero keeps a snapshot without it
+	// byte-identical to the old encoding (S4 Put idempotency). Nobody fills it yet: L1 does (see CONTRACTS).
+	Latest PublishedConfig `json:"latest,omitzero"`
 	// VersionCodeSHA256 maps a published version number to its code hash. Filled
 	// by L1; lets a verifier check any version, not only the alias target.
 	VersionCodeSHA256 map[string]string `json:"versionCodeSha256,omitempty"`
