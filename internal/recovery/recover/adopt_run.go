@@ -250,6 +250,22 @@ type AdoptDriftRequest struct {
 	Owner       store.Owner
 }
 
+// AdoptBlockedError is ErrNotAdoptable for a service that a previous deploy
+// BLOCKED: it names the operation and why it blocked, so a caller can report it.
+type AdoptBlockedError struct {
+	Service, Stage, OpID string
+	Reason               model.BlockReason
+}
+
+// Error implements error.
+func (e *AdoptBlockedError) Error() string {
+	return fmt.Sprintf("%v: %s/%s is blocked by operation %s: close it first (rollback if it can go back, adopt if not), then deploy",
+		ErrNotAdoptable, e.Service, e.Stage, e.OpID)
+}
+
+// Is makes errors.Is(err, ErrNotAdoptable) true.
+func (e *AdoptBlockedError) Is(target error) bool { return target == ErrNotAdoptable }
+
 // AdoptDriftResult says what happened. Adopted=false is not an error: Reason
 // says why the deploy can go on without adopting.
 type AdoptDriftResult struct {
@@ -264,7 +280,10 @@ type AdoptDriftResult struct {
 // deploy that follows starts from it. The generation moves (+1): the package the
 // deploy prepares AFTER this reads the new one, so no reauthorization is needed.
 // The cost, from the SPEC: if that deploy fails, the rollback returns to the adopted
-// state, drift included.
+// state, drift included. Two more costs: the adoption happens BEFORE the package is
+// compiled or prepared, so if the build or `prepare` fail afterwards the drift stays
+// adopted (irreversibly) with no deploy; and a --adopt-drift with no drift leaves one
+// CANCELLED ADOPT operation row and moves leaseEpoch by +1 on every deploy.
 //
 //   - No reason or no actor: ErrAdoptInput, before anything is read.
 //   - A request that already has an operation (a re-run): Adopted=false.
@@ -303,8 +322,11 @@ func AdoptDrift(ctx context.Context, d AdoptDeps, req AdoptDriftRequest) (res Ad
 	}
 	switch state.Availability {
 	case model.AvailabilityBlocked:
-		return AdoptDriftResult{}, fmt.Errorf("%w: %s/%s is blocked by operation %s: close it first (rollback if it can go back, adopt if not), then deploy",
-			ErrNotAdoptable, req.Service, req.Stage, state.ActiveOperationID)
+		blocked := &AdoptBlockedError{Service: req.Service, Stage: req.Stage, OpID: state.ActiveOperationID}
+		if op, err := d.Store.GetOp(ctx, req.PK, state.ActiveOperationID); err == nil {
+			blocked.Reason = op.BlockReason
+		}
+		return AdoptDriftResult{}, blocked
 	case model.AvailabilityAvailable:
 	default:
 		return AdoptDriftResult{}, busyError(state)

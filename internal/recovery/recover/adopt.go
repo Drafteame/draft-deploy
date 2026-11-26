@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
@@ -54,6 +56,23 @@ var (
 	// was nothing to adopt. Internal; the public result is AdoptDriftResult.Adopted=false.
 	errNoDrift = errors.New("recover: no drift against the baseline")
 )
+
+// MaxAdoptActorLen bounds a GitHub login (39) plus the "[bot]" suffix.
+const MaxAdoptActorLen = 44
+
+var actorRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,38}(\[bot\])?$`)
+
+// hasVisibleChar reports whether s has at least one letter, number, punctuation
+// or symbol: a reason made only of spaces, zero-width or other format characters
+// (U+200B...) would sign an adoption with nothing in it.
+func hasVisibleChar(s string) bool {
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) || unicode.IsPunct(r) || unicode.IsSymbol(r) {
+			return true
+		}
+	}
+	return false
+}
 
 // MaxAdoptReasonBytes bounds the reason that is stored in the OP and the ADOPT
 // step: it is an audit note, not a report.
@@ -177,6 +196,31 @@ type AdoptResult struct {
 //
 // A BLOCKED service stays BLOCKED, and the lease stays ours until it expires, when
 // any step before the transaction fails: nothing was applied.
+//
+// Refused too (ErrAdoptIncomplete): an alias that splits traffic (a canary at 90/10
+// adopted would make a future rollback restore that split) and a baseline that
+// would be empty (no function exists in AWS any more).
+//
+// Known limits, documented decisions:
+//
+//   - The actor is the CI login (GITHUB_TRIGGERING_ACTOR, then GITHUB_ACTOR), checked
+//     against the alphabet of GitHub logins. From a laptop with credentials it can be
+//     forged: acceptable in CI, which is where the SPEC runs adopt. The SPEC shows a
+//     role (role/platform-oncall); this implementation stores the login.
+//   - The baseline is written BEFORE the close. If the close fails after the Put, the
+//     object baselines/<service>/<stage>/<generation+1>.json stays and is not
+//     referenced by STATE; any later close to that generation with another content
+//     (another adopt, a deploy, a rollback) fails with baseline.ErrAlreadyExists. The
+//     same content is accepted (idempotent retry). ErrAdoptBaselineExists names the
+//     object and the manual deletion. CONTRACT REQUEST (Nico decides): a way to
+//     supersede or collect an unreferenced baseline (S4/S5).
+//   - A service whose baseline cannot be read or has no baselineSha256 is adopted only
+//     when the package of the blocked operation names its functions; a free service
+//     (no package) in that state cannot be adopted (ErrAdoptIncomplete).
+//   - Deviation from K0 contract-6 ("a deploy can carry an adopted drift": adoptActor
+//     and adoptReason on the OP of the deploy): `deploy --adopt-drift` adopts in an
+//     ADOPT operation of its own, before the deploy's operation exists. Each is its own
+//     audit record; the deploy's OP does not carry adoptActor.
 func Adopt(ctx context.Context, d AdoptDeps, in AdoptInput) (res AdoptResult, err error) {
 	ctx, end := telemetry.Start(ctx, telemetry.SpanAdopt)
 	defer telemetry.EndWith(end, &err)()
@@ -189,8 +233,12 @@ func validateAdopt(d AdoptDeps, in AdoptInput, needLease bool) error {
 		return fmt.Errorf("%w: adopt needs a reason (--reason): an adoption is not signed without one", ErrAdoptInput)
 	case len(strings.TrimSpace(in.Reason)) > MaxAdoptReasonBytes:
 		return fmt.Errorf("%w: the reason is longer than %d bytes", ErrAdoptInput, MaxAdoptReasonBytes)
+	case !hasVisibleChar(in.Reason):
+		return fmt.Errorf("%w: the reason has no visible character (only spaces, invisible or formatting characters)", ErrAdoptInput)
 	case strings.TrimSpace(in.Actor) == "":
 		return fmt.Errorf("%w: adopt needs who adopts (the actor of the CI run, GITHUB_ACTOR)", ErrAdoptInput)
+	case !actorRE.MatchString(strings.TrimSpace(in.Actor)):
+		return fmt.Errorf("%w: the actor is not a GitHub login (letters, digits, '-' and '_', at most %d characters, optional [bot])", ErrAdoptInput, MaxAdoptActorLen)
 	case in.PK == "" || in.Service == "" || in.Stage == "" || in.Alias == "":
 		return fmt.Errorf("%w: partition, service, stage and alias are required", ErrAdoptInput)
 	case needLease && in.Lease == nil:
@@ -206,7 +254,10 @@ func adopt(ctx context.Context, d AdoptDeps, in AdoptInput) (AdoptResult, error)
 		return AdoptResult{}, err
 	}
 	in.Actor, in.Reason = strings.TrimSpace(in.Actor), strings.TrimSpace(in.Reason)
-	if err := in.Lease.GuardWrite(); err != nil {
+	// Guard (not GuardWrite): adopt READS AWS next, and a read needs a lease that is
+	// still valid with margin; an expired or lost lease stops here, before any
+	// observation or write.
+	if err := in.Lease.Guard(); err != nil {
 		return AdoptResult{}, fmt.Errorf("%w: %w", ErrAdoptLease, err)
 	}
 	state, op, err := adoptTarget(ctx, d.Store, in)
@@ -239,17 +290,30 @@ func adopt(ctx context.Context, d AdoptDeps, in AdoptInput) (AdoptResult, error)
 			delete(snap.Functions, k)
 		}
 	}
+	if len(snap.Functions) == 0 {
+		return AdoptResult{}, fmt.Errorf("%w: no function of the service exists in AWS: an empty baseline is not adopted", ErrAdoptIncomplete)
+	}
 	if err := checkBaselineable(snap); err != nil {
 		return AdoptResult{}, err
 	}
 	res.Functions = slices.Collect(maps.Keys(snap.Functions))
 	slices.Sort(res.Functions)
 
+	if err := in.Lease.Guard(); err != nil {
+		return AdoptResult{}, fmt.Errorf("%w: %w", ErrAdoptLease, err)
+	}
 	next := state.Generation + 1
 	ref, err := d.Baseline.Put(ctx, in.Service, in.Stage, next, snap)
 	if err != nil {
 		if errors.Is(err, baseline.ErrAlreadyExists) {
-			return AdoptResult{}, fmt.Errorf("%w (generation %d): %w", ErrAdoptBaselineExists, next, err)
+			var ae *baseline.AlreadyExistsError
+			where := "baselines/" + in.Service + "/" + in.Stage + "/" + fmt.Sprint(next) + ".json"
+			if errors.As(err, &ae) {
+				where = ae.URI
+			}
+			return AdoptResult{}, fmt.Errorf("%w (generation %d): %s holds other content and is NOT referenced by STATE (it was left by an adopt or a close that wrote it and did not finish). "+
+				"To unblock: check that STATE is still at generation %d with no operation running, delete that object by hand (every version of it, if the bucket is versioned: "+
+				"`aws s3api delete-object --bucket <bucket> --key <key> [--version-id <id>]`) and run adopt again: %w", ErrAdoptBaselineExists, next, where, state.Generation, err)
 		}
 		return AdoptResult{}, fmt.Errorf("adopt: write the baseline of generation %d: %w", next, err)
 	}
@@ -416,3 +480,7 @@ const maxAdoptUnknownTries = 3
 
 // opIDOf is the operation id of an OP row.
 func opIDOf(op model.Op) string { return strings.TrimPrefix(op.SK, "OP#") }
+
+// ValidAdoptActor reports whether actor is acceptable as who signs an adoption: a
+// GitHub login (optionally a [bot]).
+func ValidAdoptActor(actor string) bool { return actorRE.MatchString(strings.TrimSpace(actor)) }

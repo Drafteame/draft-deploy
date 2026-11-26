@@ -129,6 +129,8 @@ func checkBaselineable(snap model.Snapshot) error {
 			missing = "no alias"
 		case len(f.AliasRouting) == 0:
 			missing = "the alias serves no version"
+		case len(f.AliasRouting) != 1 || !servesWhole(f.AliasRouting):
+			missing = "the alias splits traffic between versions (a canary or gradual rollout in progress): a rollback would restore that split; finish or revert it first"
 		case f.Published.RevisionID == "":
 			missing = "no RevisionId of the published configuration"
 		}
@@ -137,4 +139,12 @@ func checkBaselineable(snap model.Snapshot) error {
 		}
 	}
 	return nil
+}
+
+// servesWhole reports whether the routing sends all traffic to one version.
+func servesWhole(routing map[string]float64) bool {
+	for _, w := range routing {
+		return w == 1
+	}
+	return false
 }

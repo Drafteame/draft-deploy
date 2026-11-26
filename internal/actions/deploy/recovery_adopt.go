@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -32,12 +33,20 @@ func (r *Recovery) adoptDriftArgs(opts Options) (*adoptDriftArgs, error) {
 		}
 		return nil, nil
 	}
-	actor := strings.TrimSpace(r.env("GITHUB_ACTOR"))
+	// Who triggered THIS run (a re-run by someone else is theirs), then who started the
+	// workflow.
+	actor := strings.TrimSpace(r.env("GITHUB_TRIGGERING_ACTOR"))
+	if actor == "" {
+		actor = strings.TrimSpace(r.env("GITHUB_ACTOR"))
+	}
 	if reason == "" {
 		return nil, fmt.Errorf("--adopt-drift needs --reason: what is in AWS is not adopted without saying why")
 	}
 	if actor == "" {
 		return nil, fmt.Errorf("--adopt-drift needs the actor of the CI run (GITHUB_ACTOR)")
+	}
+	if !actorOK(actor) {
+		return nil, fmt.Errorf("--adopt-drift: the CI actor %q is not a GitHub login", actor)
 	}
 	return &adoptDriftArgs{actor: actor, reason: reason}, nil
 }
@@ -86,4 +95,29 @@ func (r *Recovery) adoptDrift(ctx context.Context, rcfg recovery.Config, rr reco
 		log.Warnf("adopt: %s", w)
 	}
 	return nil
+}
+
+// actorOK validates the actor with the rules of the adopt (a GitHub login).
+func actorOK(actor string) bool { return recover.ValidAdoptActor(actor) }
+
+// adoptFailure turns a failed adoption into what the deploy would have produced for the
+// same situation: the exit code of G1 (2 for a service blocked by a previous deploy, 5
+// for a service another run holds, 1 for anything else) and the result file CI reads
+// (C3, Slack), so a refused --adopt-drift is reported like a refused deploy. The deploy
+// did not start in any of them.
+func (r *Recovery) adoptFailure(err error) error {
+	rep := run.Report{SchemaVersion: 1, Result: "FAILED", ExitCode: run.ExitFailed}
+	var blocked *recover.AdoptBlockedError
+	var busy *recover.AdoptBusyError
+	switch {
+	case errors.As(err, &blocked):
+		rep.Result, rep.Reason, rep.OperationID, rep.ExitCode = string(model.OpBlocked), string(blocked.Reason), blocked.OpID, run.ExitBlocked
+	case errors.As(err, &busy):
+		rep.Result, rep.OperationID, rep.ExitCode = "BUSY", busy.OpID, run.ExitBusy
+	}
+	log.Infof("recoverable deploy: result=%s reason=%s operation=%s (--adopt-drift: the deploy did not start)", rep.Result, rep.Reason, rep.OperationID)
+	if werr := run.WriteResultFile(r.env(run.EnvResultFile), rep); werr != nil {
+		log.Warnf("recoverable deploy: %v", werr) // the exit code still says how it ended
+	}
+	return &ExitError{Code: rep.ExitCode, Err: err}
 }

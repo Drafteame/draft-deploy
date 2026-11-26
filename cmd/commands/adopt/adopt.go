@@ -41,7 +41,8 @@ func newCmd() *cobra.Command {
 		Use:   "adopt",
 		Short: "Record what is in AWS today as the new baseline",
 		Long: `Accept what AWS holds today as the new starting point of a service, and
-sign it: who (the actor of the CI run, GITHUB_ACTOR), when and why (--reason).
+sign it: who (the actor of the CI run: GITHUB_TRIGGERING_ACTOR, else GITHUB_ACTOR; from
+a laptop it can be forged, so adopt is meant for CI), when and why (--reason).
 
   draft-deploy adopt --service-name igaming --stage prod --reason "alias moved by hand, adopting v42"
 
@@ -90,12 +91,17 @@ process or its run is not confirmed ended (retry later), 1 any other error.`,
 func run(cmd *cobra.Command, o *options) error {
 	// 1. What needs no AWS is checked first: no reason, no actor, no opt-in, no
 	// process identity never reaches a client.
-	reason, actor := strings.TrimSpace(o.Reason), strings.TrimSpace(os.Getenv("GITHUB_ACTOR"))
+	// Who triggered THIS run (a re-run by someone else is theirs), then who started the
+	// workflow. From a laptop with credentials the variable can be set to anything: the
+	// signature is trustworthy in CI only.
+	reason, actor := strings.TrimSpace(o.Reason), firstNonEmpty(os.Getenv("GITHUB_TRIGGERING_ACTOR"), os.Getenv("GITHUB_ACTOR"))
 	switch {
 	case reason == "":
 		return fmt.Errorf("%w: --reason is required: an adoption is not signed without one", recoverpkg.ErrAdoptInput)
 	case actor == "":
 		return fmt.Errorf("%w: adopt needs who adopts: GITHUB_ACTOR is not set (run it from the CI workflow)", recoverpkg.ErrAdoptInput)
+	case !recoverpkg.ValidAdoptActor(actor):
+		return fmt.Errorf("%w: the CI actor %q is not a GitHub login", recoverpkg.ErrAdoptInput, actor)
 	}
 	cfg, err := recovery.Resolve(recovery.Flags, os.Getenv)
 	if err != nil {

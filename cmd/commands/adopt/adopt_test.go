@@ -27,10 +27,22 @@ const (
 var pk = model.PartitionKey("123456789012", "us-east-1", "svc", "dev")
 
 type harness struct {
+	opID     string
 	st       *store.Store
 	s3       *fakes.S3
 	newDeps  int
 	observed int
+}
+
+// capStore records the id of the operation a reservation names.
+type capStore struct {
+	recoverpkg.AdoptStore
+	h *harness
+}
+
+func (c *capStore) AcquireWrite(seen model.State, owner store.Owner, base int64, opID string) (store.Write, *store.Lease, error) {
+	c.h.opID = opID
+	return c.AdoptStore.AcquireWrite(seen, owner, base, opID)
 }
 
 func fn(version string) model.FunctionSnapshot {
@@ -68,7 +80,7 @@ func setup(t *testing.T) *harness {
 	newDeps = func(context.Context, recovery.Config, options) (deps, error) {
 		h.newDeps++
 		return deps{PK: pk, AdoptRunDeps: recoverpkg.AdoptRunDeps{AdoptDeps: recoverpkg.AdoptDeps{
-			Store: st, Baseline: bl,
+			Store: &capStore{AdoptStore: st, h: h}, Baseline: bl,
 			Observe: func(context.Context, []observe.Target) (model.Snapshot, error) {
 				h.observed++
 				return model.Snapshot{Functions: map[string]model.FunctionSnapshot{"api": fn("8")}}, nil
@@ -222,4 +234,30 @@ func TestAdoptIsRegisteredWithItsFlags(t *testing.T) {
 			t.Fatalf("missing --%s", f)
 		}
 	}
+}
+
+// The actor is who triggered the run, then who started the workflow; one that is not a
+// GitHub login is rejected before any client.
+func TestAdoptCommandActor(t *testing.T) {
+	h := setup(t)
+	enable(t, "starter")
+	t.Setenv("GITHUB_TRIGGERING_ACTOR", "bad actor!")
+	if _, _, err := execute(t, args("--reason", "x")...); !errors.Is(err, recoverpkg.ErrAdoptInput) || h.newDeps != 0 {
+		t.Fatalf("err=%v newDeps=%d", err, h.newDeps)
+	}
+	t.Setenv("GITHUB_TRIGGERING_ACTOR", "rerunner")
+	if _, _, err := execute(t, args("--reason", "x")...); err != nil {
+		t.Fatal(err)
+	}
+	ops, err := h.st.ListSteps(t.Context(), pk, lastOp(t, h))
+	if err != nil || len(ops) != 1 || ops[0].Actor != "rerunner" {
+		t.Fatalf("steps %+v err %v", ops, err)
+	}
+}
+
+// lastOp finds the ADOPT operation the command opened through STATE's history: the
+// service is free again, so it is the one the single step belongs to.
+func lastOp(t *testing.T, h *harness) string {
+	t.Helper()
+	return h.opID
 }

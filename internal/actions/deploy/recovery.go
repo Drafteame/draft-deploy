@@ -158,8 +158,15 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 		// BEFORE the package: `prepare` reads STATE.generation, and the adoption moves
 		// it (+1), so the package is prepared against the generation the deploy will
 		// run at and needs no reauthorization.
+		//
+		// Consequences (documented decisions): the drift is adopted BEFORE anything is
+		// compiled or prepared, so if the build or `prepare` fail afterwards the drift
+		// stays adopted, irreversibly, with no deploy; a --adopt-drift with no drift
+		// leaves one CANCELLED ADOPT operation row and bumps leaseEpoch by 1 on every
+		// deploy; and the adoption is an ADOPT operation of its own, not adoptActor on
+		// the deploy's OP (K0 contract-6 imagined the latter).
 		if err := r.adoptDrift(ctx, rcfg, rr, clients, in, requestID, *adoptArgs); err != nil {
-			return err
+			return r.adoptFailure(err)
 		}
 	}
 	if in.PackageHash, err = r.Package(ctx, rr.opts, PackageRequest{

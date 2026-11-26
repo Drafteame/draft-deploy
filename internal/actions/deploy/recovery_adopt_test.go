@@ -2,7 +2,10 @@ package deploy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -12,6 +15,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/recovery"
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
+	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/recover"
 	"github.com/Drafteame/draft-deploy/internal/recovery/run"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
@@ -191,5 +195,70 @@ func TestAdoptDriftWithoutRecoveryFailsBeforeAnyCall(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "--adopt-drift needs --state-table and --package-bucket") {
 			t.Errorf("%s: err = %v", name, err)
 		}
+	}
+}
+
+// A refused --adopt-drift is reported like a refused deploy: G1's exit code (2 blocked,
+// 5 busy, 1 otherwise) and the result file C3 reads; the deploy does not start.
+func TestAdoptDriftFailureKeepsTheExitCodeAndWritesTheResultFile(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err        error
+		code       int
+		result     string
+		reason, op string
+	}{
+		"blocked": {&recover.AdoptBlockedError{Service: "svc", Stage: "dev", OpID: "op-9", Reason: model.BlockDrift}, run.ExitBlocked, "BLOCKED", "DRIFT", "op-9"},
+		"busy":    {&recover.AdoptBusyError{OpID: "op-7", RunID: "5/1"}, run.ExitBusy, "BUSY", "", "op-7"},
+		"other":   {errors.New("boom"), run.ExitFailed, "FAILED", "", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "result.json")
+			c := &adoptCalls{}
+			h := adoptHook(c, adoptEnv(map[string]string{run.EnvResultFile: file}), func(context.Context, recover.AdoptDeps, recover.AdoptDriftRequest) (recover.AdoptDriftResult, error) {
+				return recover.AdoptDriftResult{}, tc.err
+			})
+			err := execAdopt(h, Options{AdoptDrift: true, AdoptReason: "x"})
+			var exit *ExitError
+			if !errors.As(err, &exit) || exit.Code != tc.code || !errors.Is(err, tc.err) {
+				t.Fatalf("err=%v (code %v)", err, exit)
+			}
+			if got := strings.Join(c.order, ","); got != "adopt" {
+				t.Fatalf("order %s: the deploy started", got)
+			}
+			b, rerr := os.ReadFile(file)
+			if rerr != nil {
+				t.Fatal(rerr)
+			}
+			var rep map[string]any
+			if err := json.Unmarshal(b, &rep); err != nil {
+				t.Fatal(err)
+			}
+			if rep["result"] != tc.result || rep["schemaVersion"] != float64(1) || rep["reason"] != orNil(tc.reason) || rep["operationId"] != orNil(tc.op) {
+				t.Fatalf("result file %s", b)
+			}
+		})
+	}
+}
+
+func orNil(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+// The actor is who triggered this run, then who started the workflow, and it must be a
+// GitHub login.
+func TestAdoptDriftActorPreference(t *testing.T) {
+	r := func(env map[string]string) *Recovery { return &Recovery{Getenv: adoptEnv(env)} }
+	got, err := r(map[string]string{"GITHUB_TRIGGERING_ACTOR": "rerunner"}).adoptDriftArgs(Options{AdoptDrift: true, AdoptReason: "x"})
+	if err != nil || got.actor != "rerunner" {
+		t.Fatalf("triggering actor: %+v %v", got, err)
+	}
+	if got, err = r(nil).adoptDriftArgs(Options{AdoptDrift: true, AdoptReason: "x"}); err != nil || got.actor != "octocat" {
+		t.Fatalf("fallback: %+v %v", got, err)
+	}
+	if _, err = r(map[string]string{"GITHUB_TRIGGERING_ACTOR": "bad actor!"}).adoptDriftArgs(Options{AdoptDrift: true, AdoptReason: "x"}); err == nil {
+		t.Fatal("an actor that is not a login was accepted")
 	}
 }
