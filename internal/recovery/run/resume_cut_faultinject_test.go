@@ -84,7 +84,7 @@ func (e *env) outcome(t *testing.T, opID string) outcome {
 	for k, fs := range snap.Functions {
 		out.Functions[k] = fnOf(fs)
 	}
-	doc, err := e.bl.Get(t.Context(), rService, rStage, st.Generation, st.BaselineSHA256)
+	doc, err := e.bl.Get(t.Context(), rService, rStage, refOf(st))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -317,22 +317,27 @@ func TestResumeOfAPlanThatDeletesEndsOrBlocksBeforeAnyStep(t *testing.T) {
 type dyingBaseline struct {
 	baseline.Baseline
 	generation int64
+	stored     *baseline.Ref // the Ref of the Put the process died after
 }
 
 func (d dyingBaseline) Put(ctx context.Context, service, stage string, generation int64, snap model.Snapshot) (baseline.Ref, error) {
 	ref, err := d.Baseline.Put(ctx, service, stage, generation, snap)
 	if err == nil && generation == d.generation {
+		if d.stored != nil {
+			*d.stored = ref
+		}
 		panic(cutPanic{"baseline", "after_put"})
 	}
 	return ref, err
 }
 
-// A process that died between the write of the new baseline and the close: the baseline is write-once, so resume adopts the
-// stored one (AWS still matches it) instead of writing another, and closes pointing at it.
+// A process that died between the write of the new baseline and the close: the key is content-addressed, so resume Puts the
+// same content again (the same key, one object: idempotent) and closes pointing at it.
 func TestResumeAdoptsTheBaselineAnEarlierAttemptStored(t *testing.T) {
 	e, h := cutScenario(t)
 	deps := e.shaDeps()
-	deps.Baseline = dyingBaseline{Baseline: e.bl, generation: 2}
+	var stored baseline.Ref
+	deps.Baseline = dyingBaseline{Baseline: e.bl, generation: 2, stored: &stored}
 	s, err := Run(t.Context(), deps, e.execInput(h, "x1"))
 	if err != nil {
 		t.Fatal(err)
@@ -354,7 +359,7 @@ func TestResumeAdoptsTheBaselineAnEarlierAttemptStored(t *testing.T) {
 	}
 	opID := s.r.opID
 	e.die(s)
-	key := baseline.Key(rService, rStage, 2)
+	key := baseline.Key(rService, rStage, 2, stored.SHA256)
 	if n := e.baselineWrites(key); n != 1 {
 		t.Fatalf("setup: baseline 2 written %d times", n)
 	}
@@ -367,8 +372,11 @@ func TestResumeAdoptsTheBaselineAnEarlierAttemptStored(t *testing.T) {
 	if n := e.baselineWrites(key); n != 1 {
 		t.Fatalf("baseline 2 was written %d times", n)
 	}
-	if _, err := e.bl.Get(t.Context(), rService, rStage, 2, st.BaselineSHA256); err != nil {
-		t.Fatalf("STATE points at a baseline that is not the stored one: %v", err)
+	if st.BaselineRef != stored.URI || st.BaselineSHA256 != stored.SHA256 {
+		t.Fatalf("STATE points at %s (%s), not at the stored baseline %s (%s)", st.BaselineRef, st.BaselineSHA256, stored.URI, stored.SHA256)
+	}
+	if _, err := e.bl.Get(t.Context(), rService, rStage, refOf(st)); err != nil {
+		t.Fatalf("STATE points at a baseline that cannot be read: %v", err)
 	}
 	if op := e.op(t, opID); op.Status != model.OpSucceeded {
 		t.Fatalf("op = %+v", op)

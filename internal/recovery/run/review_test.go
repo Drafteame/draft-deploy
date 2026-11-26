@@ -15,7 +15,6 @@ import (
 
 	"github.com/Drafteame/draft-deploy/internal/config"
 	apiv2 "github.com/Drafteame/draft-deploy/internal/httpapi"
-	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/planner"
 	httpapisteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/httpapi"
@@ -594,6 +593,7 @@ func TestPackageBaseIsCheckedBeforeTheOnboardingWritesAnything(t *testing.T) {
 	h := e.uploadPkg(i64(5), pkgFn{key: "a", code: "code-a2"})
 	rows := e.ddb.Len()
 	lamBefore := e.lam.CallCount("PublishVersion") + e.lam.CallCount("CreateAlias") + e.lam.CallCount("UpdateFunctionCode")
+	e.markObjects()
 	_, err := Run(t.Context(), e.deps(), e.input(h, "x1"))
 	if !errors.Is(err, planner.ErrGenerationIntegrity) {
 		t.Fatalf("err = %v", err)
@@ -604,9 +604,8 @@ func TestPackageBaseIsCheckedBeforeTheOnboardingWritesAnything(t *testing.T) {
 	if got := e.lam.CallCount("PublishVersion") + e.lam.CallCount("CreateAlias") + e.lam.CallCount("UpdateFunctionCode"); got != lamBefore {
 		t.Fatal("the onboarding touched Lambda")
 	}
-	if n := len(e.s3.Versions(rBucket, baseline.Key(rService, rStage, model.OnboardGeneration))); n != 0 {
-		t.Fatalf("a baseline was written: %d versions", n)
-	}
+	// The baseline key is content-addressed and cannot be computed in advance: no new object in the bucket.
+	e.requireNoNewObjects(t, "the onboarding")
 }
 
 // A lost answer of the reservation is resolved by sending the same write again

@@ -80,6 +80,7 @@ func pendingMove(t *testing.T, applied, indeterminate bool) (*env, *Result, erro
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Finish(nil) })
+	e.markObjects()
 	res, err := s.Execute()
 	return e, res, err
 }
@@ -137,9 +138,7 @@ func TestPendingAliasMoveThatDidNotApplyEndsFailedAndReleasesTheService(t *testi
 	if op.Status != model.OpFailed || op.FailReason != model.FailVerifiedNotApplied || op.FailedStep != stepSeq(move) || op.ClosedGeneration != 0 {
 		t.Fatalf("op = %+v", op)
 	}
-	if _, err := e.bl.Get(t.Context(), rService, rStage, 2, ""); err == nil {
-		t.Fatal("a failed close wrote a baseline")
-	}
+	e.requireNoNewObjects(t, "a failed close")
 	rep := reportOfError(err, res, "")
 	if rep.Result != "FAILED" || rep.ExitCode != ExitFailed || rep.FailReason != "VERIFIED_NOT_APPLIED" || rep.FailedStep != stepSeq(move) || rep.OperationID != res.OpID {
 		t.Fatalf("report = %+v", rep)

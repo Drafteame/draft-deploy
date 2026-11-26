@@ -54,7 +54,7 @@ func TestExecuteCodeOnlyClosesAndReleases(t *testing.T) {
 	if v := e.aliasVersion(t, "a"); v == oldVersion || v == "" {
 		t.Fatalf("alias still on %q", v)
 	}
-	doc, err := e.bl.Get(t.Context(), rService, rStage, 2, st.BaselineSHA256)
+	doc, err := e.bl.Get(t.Context(), rService, rStage, refOf(st))
 	if err != nil {
 		t.Fatalf("baseline of generation 2: %v", err)
 	}
@@ -113,7 +113,7 @@ func TestExecuteCreateFunction(t *testing.T) {
 		t.Fatal("the new function has no alias")
 	}
 	st, _ := e.store.GetState(t.Context(), rPK)
-	doc, err := e.bl.Get(t.Context(), rService, rStage, st.Generation, st.BaselineSHA256)
+	doc, err := e.bl.Get(t.Context(), rService, rStage, refOf(st))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +177,7 @@ func TestExecuteDeleteGoesAfterValidateService(t *testing.T) {
 		t.Fatal("the function was not deleted")
 	}
 	st, _ := e.store.GetState(t.Context(), rPK)
-	doc, err := e.bl.Get(t.Context(), rService, rStage, st.Generation, st.BaselineSHA256)
+	doc, err := e.bl.Get(t.Context(), rService, rStage, refOf(st))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -309,7 +309,7 @@ func TestExecuteValidationFailureRestoresTheAliasAndClosesRolledBack(t *testing.
 	if st.Availability != model.AvailabilityAvailable || st.Generation != 2 || op.Status != model.OpRolledBack || op.Direction != model.DirectionRollback || op.Phase != model.PhaseDone {
 		t.Fatalf("state %+v op %+v", st, op)
 	}
-	doc, err := e.bl.Get(t.Context(), rService, rStage, 2, st.BaselineSHA256)
+	doc, err := e.bl.Get(t.Context(), rService, rStage, refOf(st))
 	if err != nil || servedVersion(doc.Snapshot.Functions["a"]) != "1" {
 		t.Fatalf("baseline of the rollback: %v %v", doc.Snapshot.Functions["a"].AliasRouting, err)
 	}
@@ -384,6 +384,7 @@ func TestExecuteRefusesToCloseWithABaselineThatIsNotComparable(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Finish(nil) })
+	e.markObjects()
 	res, err := s.Execute()
 	var be *BlockedError
 	var inc *IncompleteBaselineError
@@ -394,9 +395,7 @@ func TestExecuteRefusesToCloseWithABaselineThatIsNotComparable(t *testing.T) {
 	if st.Generation != 1 || st.Availability != model.AvailabilityBlocked {
 		t.Fatalf("state = %+v", st)
 	}
-	if _, err := e.bl.Get(t.Context(), rService, rStage, 2, ""); err == nil {
-		t.Fatal("a baseline of generation 2 was written")
-	}
+	e.requireNoNewObjects(t, "a refused close")
 	_ = res
 }
 
@@ -412,7 +411,7 @@ func TestExecuteBaselineIsObservedAfterTheSteps(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, _ := e.store.GetState(t.Context(), rPK)
-	doc, err := e.bl.Get(t.Context(), rService, rStage, 2, st.BaselineSHA256)
+	doc, err := e.bl.Get(t.Context(), rService, rStage, refOf(st))
 	if err != nil {
 		t.Fatal(err)
 	}

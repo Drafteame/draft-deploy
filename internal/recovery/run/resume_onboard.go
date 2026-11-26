@@ -2,10 +2,8 @@ package run
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
-	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
 	"github.com/Drafteame/draft-deploy/internal/recovery/recover"
@@ -22,36 +20,28 @@ import (
 // reservation, each part idempotent:
 //
 //  1. the live alias and its version, where they are missing (ensureLive reads first);
-//  2. the baseline 1: when one is already stored it is ADOPTED (read, with its hash checked), never
-//     written again (baseline.Put is write-once); otherwise AWS is observed and it is written;
+//  2. the baseline 1: AWS is observed and the snapshot is Put again (contract-13: STATE has no baselineRef
+//     yet, so there is nothing to adopt; the same content is the same key and the Put is idempotent, other
+//     content is another key and the earlier object stays as harmless garbage);
 //  3. one transaction with the NEW fence (the owner and epoch of the takeover): OP#op-0 ONBOARD
 //     ADOPTED and STATE released at generation 1 with that baseline.
 //
-// The functions come from the baseline when it exists and from the package (in.PackageHash,
-// verified by P2) otherwise. The service is not deployed by this: its package was never applied, so
+// The functions come from the package (in.PackageHash, verified by P2): without a baselineRef in STATE
+// there is no baseline to read them from. The service is not deployed by this: its package was never applied, so
 // the exit code is "not deployed" and the deploy is run again, which now takes the normal path.
 func resumeOnboarding(ctx context.Context, d Deps, in ResumeInput, state model.State, pk string) (sess *Session, res *Result, err error) {
 	if d.Clients.Lambda == nil {
 		return nil, nil, fmt.Errorf("%w: a Lambda client is required", ErrInvalidInput)
 	}
-	// The functions: the existing baseline 1 names them; without one the package does.
-	adopted, found, err := adoptBaseline(ctx, d, in, model.OnboardGeneration)
-	if err != nil {
-		return nil, nil, err
+	// The functions: the package names them (STATE has no baselineRef to read them from).
+	if in.PackageHash == "" {
+		return nil, nil, fmt.Errorf("%w: the functions to register are unknown: pass the package hash of the deploy that died", ErrInvalidInput)
 	}
-	var targets []observe.Target
-	switch {
-	case found:
-		targets = targetsFor(model.Manifest{}, &adopted.snap)
-	case in.PackageHash == "":
-		return nil, nil, fmt.Errorf("%w: the baseline 1 of the service was never written, so the functions to register are unknown: pass the package hash of the deploy that died", ErrInvalidInput)
-	default:
-		pkg, perr := d.Packages.Verify(ctx, in.Service, in.Stage, in.Account, in.Region, in.PackageHash)
-		if perr != nil {
-			return nil, nil, &PackageError{Reason: packageReason(perr), Cause: perr}
-		}
-		targets = targetsFor(pkg.Manifest, nil)
+	pkg, perr := d.Packages.Verify(ctx, in.Service, in.Stage, in.Account, in.Region, in.PackageHash)
+	if perr != nil {
+		return nil, nil, &PackageError{Reason: packageReason(perr), Cause: perr}
 	}
+	targets := targetsFor(pkg.Manifest, nil)
 
 	clk := storeClock{s: d.Store, sleep: d.Sleep}
 	rctx, endRun := telemetry.StartRun(ctx, telemetry.RunInfo{
@@ -81,42 +71,15 @@ func resumeOnboarding(ctx context.Context, d Deps, in ResumeInput, state model.S
 	s.renewer = r.renewer
 	telemetry.UpdateRun(rctx, telemetry.RunInfo{LeaseEpoch: take.Lease.Epoch})
 
-	res, err = r.finishOnboarding(targets, adopted, found, state)
+	res, err = r.finishOnboarding(targets, state)
 	if err == nil {
 		telemetry.FinishRun(rctx, telemetry.RunResult{Outcome: telemetry.OutcomeClosed})
 	}
 	return s, res, err
 }
 
-// adoptedBaseline is a baseline 1 that was already stored.
-type adoptedBaseline struct {
-	snap model.Snapshot
-	ref  baseline.Ref
-}
-
-// adoptBaseline reads the baseline of a generation if it exists, and proves its hash: the hash of its
-// canonical encoding is passed back to Get, which refuses a document that does not have it. It never
-// writes.
-func adoptBaseline(ctx context.Context, d Deps, in ResumeInput, generation int64) (adoptedBaseline, bool, error) {
-	doc, err := d.Baseline.Get(ctx, in.Service, in.Stage, generation, "")
-	switch {
-	case errors.Is(err, baseline.ErrNotFound):
-		return adoptedBaseline{}, false, nil
-	case err != nil:
-		return adoptedBaseline{}, false, fmt.Errorf("resume: read the baseline %d: %w", generation, err)
-	}
-	_, sum, err := baseline.Encode(doc)
-	if err != nil {
-		return adoptedBaseline{}, false, err
-	}
-	if _, err := d.Baseline.Get(ctx, in.Service, in.Stage, generation, sum); err != nil {
-		return adoptedBaseline{}, false, fmt.Errorf("resume: the baseline %d does not match its own hash: %w", generation, err)
-	}
-	return adoptedBaseline{snap: doc.Snapshot, ref: baseline.Ref{URI: "s3://" + d.Bucket + "/" + baseline.Key(in.Service, in.Stage, generation), SHA256: sum}}, true, nil
-}
-
 // finishOnboarding is steps 1 to 3 of resumeOnboarding, under the new lease.
-func (r *runner) finishOnboarding(targets []observe.Target, adopted adoptedBaseline, found bool, state model.State) (res *Result, err error) {
+func (r *runner) finishOnboarding(targets []observe.Target, state model.State) (res *Result, err error) {
 	d, in := r.d, r.in
 	ctx, end := telemetry.Start(r.ctx, telemetry.SpanOnboard)
 	defer telemetry.EndWith(end, &err)()
@@ -142,22 +105,23 @@ func (r *runner) finishOnboarding(targets []observe.Target, adopted adoptedBasel
 			return nil, err
 		}
 	}
-	// 2. Baseline 1: the stored one is adopted; otherwise it is written.
-	ref := adopted.ref
-	if !found {
-		snap, oerr := observe.Observe(ctx, d.Clients.reader(), in.Alias, targets)
-		if oerr != nil {
-			return nil, fmt.Errorf("resume: observe: %w", oerr)
-		}
-		if ref, err = d.Baseline.Put(ctx, in.Service, in.Stage, model.OnboardGeneration, snap); err != nil {
-			return nil, fmt.Errorf("resume: store baseline 1: %w", err)
-		}
+	// 2. Baseline 1: observed and Put (idempotent: the same content is the same key).
+	snap, oerr := observe.Observe(ctx, d.Clients.reader(), in.Alias, targets)
+	if oerr != nil {
+		return nil, fmt.Errorf("resume: observe: %w", oerr)
+	}
+	ref, err := d.Baseline.Put(ctx, in.Service, in.Stage, model.OnboardGeneration, snap)
+	if err != nil {
+		return nil, fmt.Errorf("resume: store baseline 1: %w", err)
 	}
 	// 3. OP#op-0 and STATE released, with the fence of this lease.
 	if r.renewer != nil {
 		r.renewer.Stop() // the closing write releases the lease
 	}
-	ws := store.FinishOnboardWrites(r.pk, store.OnboardReservation{Owner: r.lease.Owner, Epoch: r.lease.Epoch}, ref.URI, ref.SHA256, ref.URI)
+	ws, err := store.FinishOnboardWrites(r.pk, store.OnboardReservation{Owner: r.lease.Owner, Epoch: r.lease.Epoch}, ref, ref.URI)
+	if err != nil {
+		return nil, fmt.Errorf("resume: close the onboarding: %w", err)
+	}
 	if err := writeRetry(ctx, &db, func() (store.WriteInfo, error) { return d.Store.TransactInfo(ctx, ws...) }); err != nil {
 		return nil, fmt.Errorf("resume: close the onboarding: %w", err)
 	}

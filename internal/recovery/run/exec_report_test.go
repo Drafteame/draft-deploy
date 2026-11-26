@@ -334,7 +334,7 @@ func TestExecuteNeverWritesEnvValuesAnywhere(t *testing.T) {
 				}
 			}
 			if !blocked {
-				out, err := e.s3.GetObject(t.Context(), &s3.GetObjectInput{Bucket: ptr(rBucket), Key: ptr(baseline.Key(rService, rStage, 2))})
+				out, err := e.s3.GetObject(t.Context(), &s3.GetObjectInput{Bucket: ptr(rBucket), Key: ptr(baseline.Key(rService, rStage, 2, e.state(t).BaselineSHA256))})
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -465,7 +465,10 @@ func (r *runner) block(reason model.BlockReason, cause error) error {
 // plan observes AWS, checks drift and IAM, classifies and builds the plan.
 func (r *runner) plan(s *Session, state model.State) error {
 	d, in := r.d, r.in
-	doc, err := d.Baseline.Get(r.ctx, in.Service, in.Stage, state.Generation, state.BaselineSHA256)
+	doc, err := d.Baseline.Get(r.ctx, in.Service, in.Stage, baseline.Ref{URI: state.BaselineRef, SHA256: state.BaselineSHA256})
+	if err == nil && doc.Generation != state.Generation {
+		err = fmt.Errorf("%w: the baseline STATE points at is generation %d, STATE is at %d", baseline.ErrIntegrity, doc.Generation, state.Generation)
+	}
 	if err != nil {
 		// A service that is not new must have a baseline: hard error (L3).
 		return r.block(model.BlockCheckFailed, fmt.Errorf("baseline of generation %d: %w", state.Generation, err))

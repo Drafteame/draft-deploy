@@ -173,6 +173,25 @@ type env struct {
 	// fake Lambda hashes with a toy function, so a function could never be
 	// "unchanged" otherwise.
 	realSHA bool
+	// objMark is the number of objects in the bucket when markObjects was called.
+	objMark int
+}
+
+// refOf is the Ref STATE holds: what every reader passes to baseline.Get (contract-13).
+func refOf(st model.State) baseline.Ref {
+	return baseline.Ref{URI: st.BaselineRef, SHA256: st.BaselineSHA256}
+}
+
+// markObjects remembers how many objects the bucket holds. The baseline key is content-addressed
+// and cannot be computed in advance, so "no baseline was written" is "no new object since the mark".
+func (e *env) markObjects() { e.objMark = e.s3.ObjectCount(rBucket) }
+
+// requireNoNewObjects fails when the bucket holds more objects than at markObjects.
+func (e *env) requireNoNewObjects(t *testing.T, what string) {
+	t.Helper()
+	if n := e.s3.ObjectCount(rBucket); n != e.objMark {
+		t.Fatalf("%s: the bucket holds %d object(s), want %d (a baseline was written)", what, n, e.objMark)
+	}
 }
 
 func newEnv(t *testing.T) *env {
