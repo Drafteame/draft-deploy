@@ -79,6 +79,13 @@ func (l *cghLambda) UpdateFunctionCode(ctx context.Context, in *lambda.UpdateFun
 	return out, err
 }
 
+func (l *cghLambda) UpdateFunctionConfiguration(ctx context.Context, in *lambda.UpdateFunctionConfigurationInput, o ...func(*lambda.Options)) (out *lambda.UpdateFunctionConfigurationOutput, err error) {
+	if cerr := l.call(ctx, "UpdateFunctionConfiguration", func() error { out, err = l.Lambda.UpdateFunctionConfiguration(ctx, in, o...); return err }); cerr != nil {
+		return nil, cerr
+	}
+	return out, err
+}
+
 func (l *cghLambda) PublishVersion(ctx context.Context, in *lambda.PublishVersionInput, o ...func(*lambda.Options)) (out *lambda.PublishVersionOutput, err error) {
 	if cerr := l.call(ctx, "PublishVersion", func() error { out, err = l.Lambda.PublishVersion(ctx, in, o...); return err }); cerr != nil {
 		return nil, cerr

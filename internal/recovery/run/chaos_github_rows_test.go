@@ -58,10 +58,15 @@ func TestChaos_CH01_1_runner_dies_in_the_middle_of_a_step(t *testing.T) {
 					pending++
 				}
 			}
-			// Traffic: no function was left half way: the alias serves a published version, never $LATEST.
+			// Traffic: no function was left half way: each alias serves a published version, never $LATEST. It is the OLD
+			// one (1) except for the function whose alias move was applied before the cut: that one serves the NEW one (2).
 			for k, v := range oldVersion {
-				if got := e.aliasVersion(t, k); got == "$LATEST" || got == "" {
-					t.Fatalf("function %s: alias on %q after the kill (it served %q before)", k, got, v)
+				want := v
+				if name == "after the first UpdateAlias" && k == "a" {
+					want = "2"
+				}
+				if got := e.aliasVersion(t, k); got != want {
+					t.Fatalf("function %s: alias on %q after the kill (it served %q before), want %q", k, got, v, want)
 				}
 			}
 
@@ -555,7 +560,11 @@ func TestChaos_CH01_6_frozen_runner_wakes_after_a_takeover(t *testing.T) {
 		if len(ans) != 1 || ans[0] == nil || !strings.Contains(ans[0].Error(), "PreconditionFailed") {
 			t.Fatalf("Lambda answered the alias move of the woken process with %v, want one PreconditionFailed (stale RevisionId)", ans)
 		}
-		// Its writes to DynamoDB are rejected (old lease epoch): nothing of the new owner was overwritten and nothing was added.
+		// Nothing of the new owner was overwritten and nothing was added. The rejection of its writes comes from the lost
+		// flag and from the row revisions the new owner moved, not from the epoch fence as such: the fence itself is covered
+		// by the store tests TestFencedWritesCarryTheEpochInTheCondition, TestStaleLeaseTransactMarksLost and
+		// TestStaleEpochCannotWrite, and by the run tests TestExecuteLostLeaseMakesNoAWSCallAndWritesNoBlock and
+		// TestPersistBaselinesIsFencedByTheLease.
 		stateA, opA, stepsA := rowsOf(t, e, opID)
 		if stateA != stateB || !reflect.DeepEqual(opA, opB) || !reflect.DeepEqual(stepsA, stepsB) || e.ddb.Len() != rowsB {
 			t.Fatalf("the woken process changed rows:\nSTATE %+v -> %+v\nOP %+v -> %+v\nsteps %d -> %d, rows %d -> %d", stateB, stateA, opB, opA, len(stepsB), len(stepsA), rowsB, e.ddb.Len())
@@ -582,9 +591,10 @@ func TestChaos_CH01_6_frozen_runner_wakes_after_a_takeover(t *testing.T) {
 			}
 			ans := f.lam.answers(method)
 			// DIVERGES from Annex A CH-01.6: the annex says only the alias move is protected by RevisionId and that code,
-			// configuration and publishing are a gap (task X7). The code now sends the RevisionId it read on the code update
-			// and on the version publish as well, so Lambda refuses them too when the function changed in between. What stays
-			// open is what has no RevisionId (see the last subtest).
+			// configuration and publishing are a gap (task X7). The code now sends the RevisionId it read on the code update,
+			// on the configuration update (see its own subtest) and on the version publish as well, so Lambda refuses
+			// those too when the function changed in between. It is NOT true of everything: a reserved concurrency, the
+			// asynchronous invocation config, tags, create and delete carry no RevisionId (see the last subtest).
 			if len(ans) != 1 || ans[0] == nil || !strings.Contains(ans[0].Error(), "PreconditionFailed") {
 				t.Fatalf("Lambda answered the %s of the woken process with %v, want one PreconditionFailed (stale RevisionId)", method, ans)
 			}
@@ -599,6 +609,55 @@ func TestChaos_CH01_6_frozen_runner_wakes_after_a_takeover(t *testing.T) {
 			}
 		})
 	}
+
+	// UpdateFunctionConfiguration carries the RevisionId too (steps/lambda/revision.go, X7): a configuration update that was
+	// going out is refused when the new owner already changed the function.
+	t.Run("an UpdateFunctionConfiguration that was going out", func(t *testing.T) {
+		e := newEnv(t)
+		e.serverlessFn("a", "code-a")
+		e.seedService()
+		cfg := baseConfig()
+		cfg["memorySize"] = set(256)
+		h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2", config: cfg})
+		f := &cghFrozen{started: make(chan struct{}), release: make(chan struct{}), done: make(chan struct{})}
+		d, lam := e.cghDepsLambda(f.hold(func(p, m string) bool { return p == "before" && m == "UpdateFunctionConfiguration" }))
+		s, err := Run(t.Context(), d, e.cghInput(h, 4821, 1, rSHA))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.s, f.lam = s, lam
+		go func() {
+			defer close(f.done)
+			f.res, f.err = s.Execute()
+		}()
+		cghRecv(t, f.started, "the runner to reach UpdateFunctionConfiguration")
+		s.renewer.Stop()
+		e.clk.Advance(store.LeaseDuration + time.Minute)
+		in, _ := e.cghResumeInput(h, 1, rSHA)
+		in.Owner = cghOwner(t, 4822, 1, "the-new-process")
+		if rep, err := Resume(t.Context(), e.execDeps(), in); err != nil || rep.Result != "SUCCEEDED" {
+			t.Fatalf("Resume = %+v, %v", rep, err)
+		}
+		stateB, opB, stepsB := rowsOf(t, e, s.r.opID)
+		aliasB, rowsB := e.aliasVersion(t, "a"), e.ddb.Len()
+
+		close(f.release)
+		cghRecv(t, f.done, "the woken process to end")
+		if f.err == nil {
+			t.Fatalf("the woken process ended with no error: %+v", f.res)
+		}
+		ans := f.lam.answers("UpdateFunctionConfiguration")
+		if len(ans) != 1 || ans[0] == nil || !strings.Contains(ans[0].Error(), "PreconditionFailed") {
+			t.Fatalf("Lambda answered the UpdateFunctionConfiguration of the woken process with %v, want one PreconditionFailed (stale RevisionId)", ans)
+		}
+		if got := e.aliasVersion(t, "a"); got != aliasB {
+			t.Fatalf("the woken process moved the alias %s -> %s", aliasB, got)
+		}
+		stateA, opA, stepsA := rowsOf(t, e, s.r.opID)
+		if stateA != stateB || !reflect.DeepEqual(opA, opB) || !reflect.DeepEqual(stepsA, stepsB) || e.ddb.Len() != rowsB {
+			t.Fatalf("the woken process changed rows: STATE %+v -> %+v, steps %d -> %d, rows %d -> %d", stateB, stateA, len(stepsB), len(stepsA), rowsB, e.ddb.Len())
+		}
+	})
 
 	// The gap the annex names: a reserved concurrency has no RevisionId, so a call that was already going out sets it
 	// after the new owner finished.
@@ -639,7 +698,7 @@ func TestChaos_CH01_6_frozen_runner_wakes_after_a_takeover(t *testing.T) {
 		if ans := f.lam.answers("PutFunctionConcurrency"); len(ans) != 1 || ans[0] != nil {
 			t.Fatalf("Lambda answered %v, want it applied: a reserved concurrency carries no RevisionId", ans)
 		}
-		// Even so its rows are refused: the DynamoDB fence still stops it.
+		// Even so its rows are not written: its lease is lost and the new owner moved the row revisions (see the first subtest for where the epoch fence itself is covered).
 		stateA, opA, stepsA := rowsOf(t, e, s.r.opID)
 		if stateA != stateB || !reflect.DeepEqual(opA, opB) || !reflect.DeepEqual(stepsA, stepsB) {
 			t.Fatalf("the woken process changed rows")

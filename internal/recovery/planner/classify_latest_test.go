@@ -112,9 +112,27 @@ func TestClassifyLatestEqualsManifestAddsNothing(t *testing.T) {
 // built from the published version alone.
 func TestClassifyWithoutLatestIsComparedOnlyWithPublished(t *testing.T) {
 	t.Parallel()
-	res := classifyOne(t, classifyDesired("code-1", nil), classifyBaseObserved())
-	if c := classifyClass(t, res, "a"); c != model.ClassNoop {
-		t.Fatalf("class = %s, want NOOP", c)
+	for name, tc := range map[string]struct {
+		code      string
+		wantClass model.Classification
+		wantKinds []model.StepKind
+	}{
+		"same code":    {"code-1", model.ClassNoop, nil},
+		"changed code": {"code-2", model.ClassCodeOnly, []model.StepKind{model.StepUpdateCode, model.StepPublishVersion, model.StepPreflight, model.StepUpdateAlias, model.StepValidateStage}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			res := classifyOne(t, classifyDesired(tc.code, nil), classifyBaseObserved())
+			f := classifyFunctionOf(t, res, "a")
+			if f.Class != tc.wantClass {
+				t.Fatalf("class = %s, want %s", f.Class, tc.wantClass)
+			}
+			// The zero $LATEST is not compared with the manifest: it would differ in every field.
+			if len(f.LatestOnlyFields) != 0 || len(f.ConfigFields) != 0 {
+				t.Fatalf("latest-only %v, config %v, want none: a snapshot with no $LATEST has no differences to report", f.LatestOnlyFields, f.ConfigFields)
+			}
+			classifyWantKinds(t, classifyKinds(res, "a"), tc.wantKinds)
+		})
 	}
 }
 

@@ -344,8 +344,14 @@ func (tc chiCut) kill(t *testing.T, c *chiSvc) (sess *Session, opID string, cutS
 // function can be missing. R3 does not read AWS to close them: the pending row is closed FAILED
 // ("superseded", it runs again) even when AWS already has everything (a verify would have said
 // CONFIRMED in the "after the last call" cases), and the end state is the one of the deploy that
-// never died. This test is the service with NO event sources (IAM and HTTP API cuts): see the
+// never died. About "a route is missing": the world has no routes (see the fidelity limit in
+// chaos_iam_fakes_test.go), so it is only measured through ServesNew. This test is the service with NO event sources (IAM and HTTP API cuts): see the
 // next test for a service whose plan also removes stale triggers.
+//
+// The surviving mutation M13 of the review (validationComplete never true, so a resume that already has its
+// validation CONFIRMED and passed would run it again, or skip it wrongly) is not killed here: it is covered
+// by resume_restored_test.go (TestResumeAfterAForwardValidationThatPassedStillSucceeds and
+// TestResumeAfterAValidationFailedOnARestoredAliasBlocksInsteadOfSucceeding).
 func TestChaos_CH08_1_ProcessDiesWhileIAMOrTheHTTPAPIChange(t *testing.T) {
 	want, _ := chiControl(t, chiNoEvents)
 	for _, tc := range chiCuts() {
