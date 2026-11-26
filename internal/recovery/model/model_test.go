@@ -373,3 +373,68 @@ func walkAVMap(m map[string]types.AttributeValue, path string, leaks *[]string, 
 		walkAV(e, path+"/"+k, leaks, forbidden)
 	}
 }
+
+// BlueVersion and TrafficClass are additive: a row written before they existed
+// decodes the same and reads as a new alias; set values round-trip; empty ones
+// are not stored (the row keeps its shape).
+func TestFunctionRowBaselineFieldsRoundTripAndOmit(t *testing.T) {
+	t.Parallel()
+	in := FunctionRow{Revision: 2, BlueVersion: "7", TrafficClass: TrafficWithTraffic}
+	av, err := attributevalue.MarshalMap(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := av["blueVersion"].(*types.AttributeValueMemberS).Value; got != "7" {
+		t.Fatalf("blueVersion = %q", got)
+	}
+	if got := av["trafficClass"].(*types.AttributeValueMemberS).Value; got != "with_traffic" {
+		t.Fatalf("trafficClass = %q", got)
+	}
+	var back FunctionRow
+	if err := attributevalue.UnmarshalMap(av, &back); err != nil || !reflect.DeepEqual(in, back) {
+		t.Fatalf("round trip: %+v (%v)", back, err)
+	}
+	zero, err := attributevalue.MarshalMap(FunctionRow{Revision: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"blueVersion", "trafficClass"} {
+		if _, ok := zero[k]; ok {
+			t.Fatalf("empty %s must be omitted", k)
+		}
+	}
+	j, err := json.Marshal(FunctionRow{})
+	if err != nil || strings.Contains(string(j), "blueVersion") || strings.Contains(string(j), "trafficClass") {
+		t.Fatalf("json must omit empty fields: %s (%v)", j, err)
+	}
+	// An old row (no new attributes) decodes and reads as a new alias.
+	old := map[string]types.AttributeValue{"revision": &types.AttributeValueMemberN{Value: "5"}}
+	var o FunctionRow
+	if err := attributevalue.UnmarshalMap(old, &o); err != nil || o.Revision != 5 {
+		t.Fatalf("old row: %+v (%v)", o, err)
+	}
+	if b := o.AliasBaseline(); !b.NewAlias() || b.Traffic != "" {
+		t.Fatalf("old row baseline = %+v", b)
+	}
+}
+
+func TestFunctionRowAliasBaseline(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		row  FunctionRow
+		want AliasBaseline
+	}{
+		"with traffic": {FunctionRow{BlueVersion: "3", TrafficClass: TrafficWithTraffic}, AliasBaseline{"3", TrafficWithTraffic}},
+		"low":          {FunctionRow{BlueVersion: "3", TrafficClass: TrafficLow}, AliasBaseline{"3", TrafficLow}},
+		"unknown low":  {FunctionRow{BlueVersion: "3", TrafficClass: "bogus"}, AliasBaseline{"3", TrafficLow}},
+		"not recorded": {FunctionRow{BlueVersion: "3"}, AliasBaseline{"3", ""}},
+		"new alias":    {FunctionRow{}, AliasBaseline{}},
+	} {
+		if got := tc.row.AliasBaseline(); got != tc.want {
+			t.Errorf("%s: %+v, want %+v", name, got, tc.want)
+		}
+	}
+	if string(TrafficLow) != "low" || string(TrafficWithTraffic) != "with_traffic" {
+		t.Fatal("values must match telemetry.TrafficClass")
+	}
+}

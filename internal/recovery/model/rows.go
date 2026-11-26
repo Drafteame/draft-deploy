@@ -74,6 +74,48 @@ type FunctionRow struct {
 	// The store increments it on every update; callers pass it back as the
 	// expected revision of the next update.
 	Revision int64 `dynamodbav:"revision,omitempty"`
+	// BlueVersion and TrafficClass are the alias baseline of this function,
+	// persisted by G1-B once, BEFORE the first alias movement, and never
+	// overwritten (see CONTRACTS.md, "Alias baseline persistence"). Both empty
+	// means the alias is new (or the baseline was not recorded).
+	BlueVersion  string       `json:"blueVersion,omitempty" dynamodbav:"blueVersion,omitempty"`
+	TrafficClass TrafficClass `json:"trafficClass,omitempty" dynamodbav:"trafficClass,omitempty"`
+}
+
+// TrafficClass is the traffic class of the blue version, measured before the
+// alias moves. It mirrors telemetry.TrafficClass (same string values): model
+// cannot import telemetry because telemetry imports model.
+type TrafficClass string
+
+// Traffic classes (same values as telemetry.TrafficLow / TrafficWithTraffic).
+const (
+	TrafficLow         TrafficClass = "low"
+	TrafficWithTraffic TrafficClass = "with_traffic"
+)
+
+// AliasBaseline is what a reader (R3, R4, status) rebuilds from a FunctionRow
+// instead of recomputing it once the alias moved.
+type AliasBaseline struct {
+	// BlueVersion is the version the alias pointed to; empty for a new alias.
+	BlueVersion string
+	// Traffic is the class of BlueVersion; empty when it was not recorded. A
+	// recorded value this build does not know is read as TrafficLow.
+	Traffic TrafficClass
+}
+
+// NewAlias reports that the alias did not exist before the deploy.
+func (b AliasBaseline) NewAlias() bool { return b.BlueVersion == "" }
+
+// AliasBaseline builds the baseline from the persisted fields. Pure: no I/O and
+// no recomputation.
+func (r FunctionRow) AliasBaseline() AliasBaseline {
+	t := r.TrafficClass
+	switch t {
+	case "", TrafficLow, TrafficWithTraffic:
+	default:
+		t = TrafficLow
+	}
+	return AliasBaseline{BlueVersion: r.BlueVersion, Traffic: t}
 }
 
 // Step is the OP#<id>#STEP#<%012d> row: one AWS call, written twice (intent,

@@ -57,6 +57,16 @@ shows it (R6); R1 only refuses with a clear message.
 - **L4 (G1):** see point 3 of "Obligaciones de G1" above.
 - **Guards:** pass `lease.Guard` and the complete configuration `Baseline` to X3, and `lease.Guard` to X5 (`Steps.Guard`).
 - **X6 baseline:** persist `BlueVersion` and the traffic class of X6's Baseline and NEVER recompute it once the alias moved.
+- **Alias baseline persistence (contract-11):** `FunctionRow` (`OP#<id>#FUNCTION#<fn>`) carries the additive, omitempty fields
+  `BlueVersion` (string) and `TrafficClass` (`model.TrafficClass`: `low` | `with_traffic`, same values as
+  `telemetry.TrafficClass`; model defines its own type because telemetry imports model).
+  - Semantics: written ONCE, BEFORE the first alias movement of that function, with a condition that they do not already exist
+    (and under the lease fence); NEVER overwritten afterwards.
+  - Writer: G1-B (from X6's `Baseline.BlueVersion` / `Baseline.Traffic`). Readers: R3/R4 (rollback from the persisted baseline,
+    never recomputing it) and `status`. Read them with `FunctionRow.AliasBaseline()`.
+  - Empty `BlueVersion` = the alias is new. Empty `TrafficClass` = not recorded. An unknown non-empty `TrafficClass` is treated
+    as low traffic (`TrafficLow`).
+  - Existing rows and baselines keep their shape (omitempty); an old row decodes as "new alias, not recorded".
 - **Rollout (X6) is not resumable:** R3 resolves INTENT/UNKNOWN and continues with the rollback. R3 does NOT close
   PREFLIGHT/VALIDATE_STAGE/VALIDATE_SERVICE with a Verify (they are closed FAILED).
 - **Engine.Resolve for CREATE_FUNCTION:** ALWAYS wire X5's strict verifier (`VerifyCreate`), not X2's `Verifier.CreateFunction`.
