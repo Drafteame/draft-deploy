@@ -1,0 +1,92 @@
+// Package recovery holds the opt-in switch of the recoverable deploy mode.
+//
+// The mode only runs when both a state table and a package bucket are
+// configured. Without them `deploy` behaves exactly as it did before the
+// recovery work: no DynamoDB or S3 client is ever created.
+package recovery
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
+)
+
+// Environment variables that activate the recoverable mode.
+const (
+	EnvStateTable    = "DRAFT_DEPLOY_STATE_TABLE"
+	EnvPackageBucket = "DRAFT_DEPLOY_PACKAGE_BUCKET"
+)
+
+// ErrNotImplemented is returned by the recovery command stubs until their
+// owning task fills them in.
+var ErrNotImplemented = errors.New("not implemented")
+
+// ErrIncompleteConfig is returned when only one of the two required settings
+// is present. Half-configured is never treated as "off": it fails loudly.
+var ErrIncompleteConfig = errors.New("recoverable mode needs both a state table and a package bucket")
+
+// Config selects the recoverable mode.
+type Config struct {
+	StateTable    string
+	PackageBucket string
+}
+
+// Flags is bound to the root persistent flags --state-table and --package-bucket.
+var Flags Config
+
+// Enabled reports whether the recoverable mode is configured.
+func (c Config) Enabled() bool {
+	return c.StateTable != "" && c.PackageBucket != ""
+}
+
+// Resolve merges flag values with the environment; a non-empty flag wins.
+func Resolve(flags Config, getenv func(string) string) (Config, error) {
+	cfg := Config{
+		StateTable:    strings.TrimSpace(flags.StateTable),
+		PackageBucket: strings.TrimSpace(flags.PackageBucket),
+	}
+	if cfg.StateTable == "" {
+		cfg.StateTable = strings.TrimSpace(getenv(EnvStateTable))
+	}
+	if cfg.PackageBucket == "" {
+		cfg.PackageBucket = strings.TrimSpace(getenv(EnvPackageBucket))
+	}
+	if (cfg.StateTable == "") != (cfg.PackageBucket == "") {
+		return Config{}, fmt.Errorf("%w (state table %q, package bucket %q)", ErrIncompleteConfig, cfg.StateTable, cfg.PackageBucket)
+	}
+	return cfg, nil
+}
+
+// ClientFactory builds the AWS clients of the recoverable mode. It is only
+// ever called when the mode is enabled.
+type ClientFactory interface {
+	NewDynamoDB(ctx context.Context) (awsapi.DynamoDB, error)
+	NewS3(ctx context.Context) (awsapi.S3, error)
+}
+
+// Clients are the AWS clients that exist only in recoverable mode.
+type Clients struct {
+	DynamoDB awsapi.DynamoDB
+	S3       awsapi.S3
+}
+
+// Activate returns (nil, nil) without touching the factory when the mode is
+// disabled. This is the only way production code obtains DynamoDB or S3
+// clients, so a plain deploy can never instantiate them.
+func Activate(ctx context.Context, cfg Config, f ClientFactory) (*Clients, error) {
+	if !cfg.Enabled() {
+		return nil, nil
+	}
+	ddb, err := f.NewDynamoDB(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("creating DynamoDB client: %w", err)
+	}
+	s3c, err := f.NewS3(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("creating S3 client: %w", err)
+	}
+	return &Clients{DynamoDB: ddb, S3: s3c}, nil
+}

@@ -1,0 +1,71 @@
+package model
+
+// Key is embedded by every row: the table's PK and SK.
+type Key struct {
+	PK string `dynamodbav:"PK"`
+	SK string `dynamodbav:"SK"`
+}
+
+// State is the STATE row: one per service and stage. It says whether a deploy
+// can start and who is deploying.
+type State struct {
+	Key
+	Availability      Availability `dynamodbav:"availability"`
+	Generation        int64        `dynamodbav:"generation"` // closed deploys; +1 per close
+	BaselineRef       string       `dynamodbav:"baselineRef,omitempty"`
+	ActiveOperationID string       `dynamodbav:"activeOperationId,omitempty"`
+	LeaseOwner        string       `dynamodbav:"leaseOwner,omitempty"`
+	LeaseEpoch        int64        `dynamodbav:"leaseEpoch"`               // fencing turn; +1 per acquire/takeover
+	LeaseExpiresAt    int64        `dynamodbav:"leaseExpiresAt,omitempty"` // epoch milliseconds (UTC); compared in conditions
+	LeaseRunID        string       `dynamodbav:"leaseRunId,omitempty"`     // "<github run>/<attempt>"
+}
+
+// Request is the REQUEST#<hash> row: makes a deploy request idempotent.
+type Request struct {
+	Key
+	OperationID string `dynamodbav:"operationId"`
+}
+
+// Op is the OP#<id> row: one deploy, rollback (same op, direction ROLLBACK),
+// onboard or adopt.
+type Op struct {
+	Key
+	Kind             OpKind      `dynamodbav:"kind"`
+	Status           OpStatus    `dynamodbav:"status"`
+	Phase            Phase       `dynamodbav:"phase,omitempty"`
+	Direction        Direction   `dynamodbav:"direction"`
+	Revision         int64       `dynamodbav:"revision"` // optimistic control for this row
+	BaseGeneration   int64       `dynamodbav:"baseGeneration"`
+	PackageRef       string      `dynamodbav:"packageRef,omitempty"` // s3://.../manifest.json
+	BlockReason      BlockReason `dynamodbav:"blockReason,omitempty"`
+	BlockedStep      int64       `dynamodbav:"blockedStep,omitempty"`
+	ClosedGeneration int64       `dynamodbav:"closedGeneration,omitempty"`
+	AdoptActor       string      `dynamodbav:"adoptActor,omitempty"`
+	AdoptReason      string      `dynamodbav:"adoptReason,omitempty"`
+	ObservedRef      string      `dynamodbav:"observedRef,omitempty"` // ONBOARD: s3://.../observed-<op>.json
+}
+
+// FunctionRow is the OP#<id>#FUNCTION#<fn> row: one function of one op.
+type FunctionRow struct {
+	Key
+	Classification Classification `dynamodbav:"classification"`
+}
+
+// Step is the OP#<id>#STEP#<%012d> row: one AWS call, written twice (intent,
+// then result). Never modified once closed.
+type Step struct {
+	Key
+	Kind        StepKind   `dynamodbav:"kind"`
+	Status      StepStatus `dynamodbav:"status"`
+	Desired     string     `dynamodbav:"desired,omitempty"` // what AWS was asked; compared with AWS on resume
+	ExecutionID string     `dynamodbav:"executionId,omitempty"`
+	LeaseEpoch  int64      `dynamodbav:"leaseEpoch"` // turn under which the step was written
+	Result      string     `dynamodbav:"result,omitempty"`
+	// TAKEOVER steps.
+	PreviousOwner string `dynamodbav:"previousOwner,omitempty"`
+	ConfirmedBy   string `dynamodbav:"confirmedBy,omitempty"`
+	// ADOPT steps.
+	ObservedRef string `dynamodbav:"observedRef,omitempty"`
+	Actor       string `dynamodbav:"actor,omitempty"`
+	Reason      string `dynamodbav:"reason,omitempty"`
+}
