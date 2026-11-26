@@ -200,7 +200,6 @@ func TestBlockAndCancelAuditFieldsAreOptional(t *testing.T) {
 	}
 }
 
-
 func TestOnboardGenerationIsOne(t *testing.T) {
 	t.Parallel()
 	if OnboardGeneration != 1 {
