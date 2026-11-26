@@ -22,6 +22,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery"
 	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/pkgstore"
+	"github.com/Drafteame/draft-deploy/internal/recovery/recover"
 	"github.com/Drafteame/draft-deploy/internal/recovery/run"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
 	httpapisteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/httpapi"
@@ -56,6 +57,9 @@ type Recovery struct {
 	Package func(ctx context.Context, opts Options, req PackageRequest) (string, error)
 	// Deploy runs the recoverable deploy (run.Deploy); tests replace it.
 	Deploy func(ctx context.Context, d run.Deps, in run.Input) (run.Report, error)
+	// AdoptDrift adopts what AWS holds when it differs from the baseline
+	// (recover.AdoptDrift); tests replace it. It only runs with --adopt-drift.
+	AdoptDrift func(ctx context.Context, d recover.AdoptDeps, req recover.AdoptDriftRequest) (recover.AdoptDriftResult, error)
 }
 
 // EnvStackName optionally names the CloudFormation stack of the service that Serverless
@@ -127,6 +131,10 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 	if err != nil {
 		return err
 	}
+	adoptArgs, err := r.adoptDriftArgs(rr.opts)
+	if err != nil {
+		return err
+	}
 	requestID := recovery.ResolveRequestID(r.Flags, r.env)
 	in, err := r.input(ctx, rr, owner, attempt, requestID)
 	if err != nil {
@@ -145,6 +153,21 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 	}
 	if clients == nil {
 		return errors.New("recoverable mode resolved enabled but produced no clients")
+	}
+	if adoptArgs != nil {
+		// BEFORE the package: `prepare` reads STATE.generation, and the adoption moves
+		// it (+1), so the package is prepared against the generation the deploy will
+		// run at and needs no reauthorization.
+		//
+		// Consequences (documented decisions): the drift is adopted BEFORE anything is
+		// compiled or prepared, so if the build or `prepare` fail afterwards the drift
+		// stays adopted, irreversibly, with no deploy; a --adopt-drift with no drift
+		// leaves one CANCELLED ADOPT operation row and bumps leaseEpoch by 1 on every
+		// deploy; and the adoption is an ADOPT operation of its own, not adoptActor on
+		// the deploy's OP (K0 contract-6 imagined the latter).
+		if err := r.adoptDrift(ctx, rcfg, rr, clients, in, requestID, *adoptArgs); err != nil {
+			return r.adoptFailure(err)
+		}
 	}
 	if in.PackageHash, err = r.Package(ctx, rr.opts, PackageRequest{
 		Service: in.Service, Stage: in.Stage, Account: in.Account, Region: in.Region, RequestID: requestID,
