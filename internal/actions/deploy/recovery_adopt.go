@@ -42,6 +42,9 @@ func (r *Recovery) adoptDriftArgs(opts Options) (*adoptDriftArgs, error) {
 	if reason == "" {
 		return nil, fmt.Errorf("--adopt-drift needs --reason: what is in AWS is not adopted without saying why")
 	}
+	if err := recover.ValidateAdoptReason(opts.AdoptReason); err != nil {
+		return nil, fmt.Errorf("--adopt-drift: %w", err)
+	}
 	if actor == "" {
 		return nil, fmt.Errorf("--adopt-drift needs the actor of the CI run (GITHUB_ACTOR)")
 	}

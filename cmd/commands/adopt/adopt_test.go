@@ -261,3 +261,18 @@ func lastOp(t *testing.T, h *harness) string {
 	t.Helper()
 	return h.opID
 }
+
+// Rule: a hostile reason (line break, bidi override, zero-width character) is
+// rejected by the command before any client exists.
+func TestAdoptRejectsHostileReason(t *testing.T) {
+	h := setup(t)
+	enable(t, "octocat")
+	for _, r := range []string{"x\nINJECT", "a‮b", "a​b", "a\tb"} {
+		if _, _, err := execute(t, args("--reason", r)...); !errors.Is(err, recoverpkg.ErrAdoptInput) {
+			t.Errorf("%q: got %v", r, err)
+		}
+	}
+	if h.newDeps != 0 || h.observed != 0 {
+		t.Fatalf("a client was built (%d) or AWS observed (%d)", h.newDeps, h.observed)
+	}
+}

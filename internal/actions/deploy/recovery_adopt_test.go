@@ -108,6 +108,10 @@ func TestAdoptDriftFlagsAreValidatedBeforeAnyClient(t *testing.T) {
 		"blank reason": {nil, Options{AdoptDrift: true, AdoptReason: "   "}, "--reason"},
 		"no actor":     {map[string]string{"GITHUB_ACTOR": ""}, Options{AdoptDrift: true, AdoptReason: "x"}, "GITHUB_ACTOR"},
 		"reason alone": {nil, Options{AdoptReason: "x"}, "--adopt-drift"},
+		"newline":      {nil, Options{AdoptDrift: true, AdoptReason: "x\nINJECT"}, "single line"},
+		"bidi":         {nil, Options{AdoptDrift: true, AdoptReason: "a\u202eb"}, "formatting character"},
+		"zero width":   {nil, Options{AdoptDrift: true, AdoptReason: "a\u200bb"}, "formatting character"},
+		"tab":          {nil, Options{AdoptDrift: true, AdoptReason: "a\tb"}, "control character"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := &adoptCalls{}

@@ -95,9 +95,10 @@ func run(cmd *cobra.Command, o *options) error {
 	// workflow. From a laptop with credentials the variable can be set to anything: the
 	// signature is trustworthy in CI only.
 	reason, actor := strings.TrimSpace(o.Reason), firstNonEmpty(os.Getenv("GITHUB_TRIGGERING_ACTOR"), os.Getenv("GITHUB_ACTOR"))
+	if err := recoverpkg.ValidateAdoptReason(o.Reason); err != nil {
+		return err
+	}
 	switch {
-	case reason == "":
-		return fmt.Errorf("%w: --reason is required: an adoption is not signed without one", recoverpkg.ErrAdoptInput)
 	case actor == "":
 		return fmt.Errorf("%w: adopt needs who adopts: GITHUB_ACTOR is not set (run it from the CI workflow)", recoverpkg.ErrAdoptInput)
 	case !recoverpkg.ValidAdoptActor(actor):

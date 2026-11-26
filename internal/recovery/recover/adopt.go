@@ -74,6 +74,39 @@ func hasVisibleChar(s string) bool {
 // step: it is an audit note, not a report.
 const MaxAdoptReasonBytes = 512
 
+// ValidateAdoptReason is the single validation of an adopt reason, used by every
+// entry point (the adopt command, the deploy --adopt-drift flag, Adopt and
+// AdoptDrift). The reason is written into the audit trail, so beyond "not empty,
+// at most MaxAdoptReasonBytes, one visible character" it must be one plain line:
+// any line break (\n, \r, U+2028, U+2029, U+0085), any other control character
+// (category Cc) and any format character (category Cf: bidi overrides, isolates,
+// zero-width characters, BOM...) is rejected ANYWHERE in it, including the ends,
+// so the raw value (before trimming) must be given. Accents, emoji, CJK and normal
+// spaces are accepted.
+func ValidateAdoptReason(reason string) error {
+	trimmed := strings.TrimSpace(reason)
+	if trimmed == "" {
+		return fmt.Errorf("%w: adopt needs a reason (--reason): an adoption is not signed without one", ErrAdoptInput)
+	}
+	for _, r := range reason {
+		switch {
+		case r == '\n' || r == '\r' || r == '\u2028' || r == '\u2029' || r == '\u0085':
+			return fmt.Errorf("%w: the reason must be a single line (it has a line break)", ErrAdoptInput)
+		case unicode.Is(unicode.Cc, r):
+			return fmt.Errorf("%w: the reason has a control character (U+%04X)", ErrAdoptInput, r)
+		case unicode.Is(unicode.Cf, r):
+			return fmt.Errorf("%w: the reason has an invisible formatting character (U+%04X)", ErrAdoptInput, r)
+		}
+	}
+	if len(trimmed) > MaxAdoptReasonBytes {
+		return fmt.Errorf("%w: the reason is longer than %d bytes", ErrAdoptInput, MaxAdoptReasonBytes)
+	}
+	if !hasVisibleChar(trimmed) {
+		return fmt.Errorf("%w: the reason has no visible character (only spaces, invisible or formatting characters)", ErrAdoptInput)
+	}
+	return nil
+}
+
 func init() {
 	telemetry.RegisterClassifier(func(err error) (string, bool) {
 		switch {
@@ -221,13 +254,10 @@ func Adopt(ctx context.Context, d AdoptDeps, in AdoptInput) (res AdoptResult, er
 }
 
 func validateAdopt(d AdoptDeps, in AdoptInput, needLease bool) error {
+	if err := ValidateAdoptReason(in.Reason); err != nil {
+		return err
+	}
 	switch {
-	case strings.TrimSpace(in.Reason) == "":
-		return fmt.Errorf("%w: adopt needs a reason (--reason): an adoption is not signed without one", ErrAdoptInput)
-	case len(strings.TrimSpace(in.Reason)) > MaxAdoptReasonBytes:
-		return fmt.Errorf("%w: the reason is longer than %d bytes", ErrAdoptInput, MaxAdoptReasonBytes)
-	case !hasVisibleChar(in.Reason):
-		return fmt.Errorf("%w: the reason has no visible character (only spaces, invisible or formatting characters)", ErrAdoptInput)
 	case strings.TrimSpace(in.Actor) == "":
 		return fmt.Errorf("%w: adopt needs who adopts (the actor of the CI run, GITHUB_ACTOR)", ErrAdoptInput)
 	case !actorRE.MatchString(strings.TrimSpace(in.Actor)):
