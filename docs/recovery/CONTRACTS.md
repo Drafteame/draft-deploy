@@ -281,6 +281,142 @@ every later close of that generation with different content (another adopt/R5, G
   - **P1 / prepare / `baselineGeneration`**: unaffected. **S4 / S5**: done in this round. **S3 / contract-12 (`CloseFailed`, `RequestFailed`)**: not touched: `CloseFailed` writes no baseline and leaves `baselineRef` and `baselineSha256` as they were.
   - **Guardrails**: any test that asserts "second Put of another content for the same generation fails" or "the key is `<gen>.json`" must change; mutations that must fail a test: a `Key` without the hash, a reader that builds the key from the generation, an overwritable Put (no `If-None-Match`), a STATE without the exact key, a `Get` that does not verify the hash, an onboarding close that skips `ValidateBaselineRef`.
 
+## Step function (rd/k0-contract-14, DEV-897)
+
+Decision of Nico: the STEP row names the function it touches. Before this, R3 (`run/resume_ledger.go:193` `specProbe`) and R4
+(`recover/rollback_plan.go:117-173`, `rollback_exec.go:164-202`) matched a pending step with a function through `Step.Desired`. That is
+ambiguous when two functions share the same Desired (same package, same config), and for `UPDATE_CODE` /
+`UPDATE_PUBLISHED_CONFIG` the Desired does not even name the function (R4 rejects them). Reverting the wrong function is worse than
+blocking, so the ledger says it.
+
+- **Field**: `model.Step.Function` (`json:"function,omitempty"`, `dynamodbav:"function,omitempty"`). The plain function name (not an ARN,
+  not qualified), the same string the step type already puts in `engine.Spec.Function`.
+- **Writer**: the engine, ONLY. `Engine.Run` copies `Spec.Function` into the INTENT row (the `Create`); it is never touched again (the
+  closing update only sets status and result). Nobody else writes it. `Engine.Resolve` does not need it (it reads the row).
+- **Kinds that carry it** (the step type sets `Spec.Function`; X3, X4, X5, X6 and the X8 triggers already do):
+  `CREATE_FUNCTION`, `UPDATE_CODE`, `UPDATE_PUBLISHED_CONFIG`, `PUBLISH_VERSION`, `UPDATE_UNPUBLISHED_FIELD` (reserved and provisioned
+  concurrency, async invoke, tags), `PREFLIGHT`, `UPDATE_ALIAS`, `VALIDATE_STAGE`, `VALIDATE_SERVICE` (X6 sets it per function),
+  `SYNC_TRIGGERS`, `DELETE_FUNCTION`.
+- **Empty means**: (a) a global step that belongs to no single function: `ENSURE_IAM`, `RECONCILE_HTTP_API`, `TAKEOVER`, `ADOPT`; or
+  (b) a row written before the field existed. The engine does not enforce which kinds must carry it (it cannot tell a global
+  `VALIDATE_SERVICE` from a per-function one); the table above is the contract. A reader that needs the function of one of the
+  function kinds and finds it empty MUST block (it cannot be resolved), never derive it from `Desired`.
+- **Engine validation (X1, `Spec.validate`)**: `Spec.Function` must be a PLAIN name: a value with `:` or `/` (an ARN, `name:alias`, a path) is
+  `ErrInvalidSpec`, whatever the kind, before anything is written. It is REQUIRED (non-empty) only for `CREATE_FUNCTION`, `UPDATE_CODE`,
+  `UPDATE_PUBLISHED_CONFIG`, `PUBLISH_VERSION` and `DELETE_FUNCTION`; the other function kinds may leave it empty without ambiguity.
+  Checked against every constructor in origin/rd/* that uses the engine (see the merge tests in the PR); none passes an empty or
+  qualified Function for those kinds.
+- **Integration note**: merging the contract chain (contract-13, fbd3179) with the X1 base (8cb15a5) conflicts in `model/model_test.go`
+  (both sides append tests at the end). It does NOT come from contract-14 (its tests live in their own files); resolve it as the UNION of
+  both sides when integrating.
+- **Compatibility**: additive and `omitempty`. An old row decodes with `Function == ""`; a row with no function does not store the
+  attribute (the row keeps its shape). **No fallback for old rows**: there are none in production, and a fallback would reintroduce the
+  guess. Tests: `TestStepFunctionRoundTripOmitAndOldRow` (model, dynamodbav round trip and old row).
+- **Telemetry**: no new name. `recovery.step` already carries `Function` (`StepInfo.Function`). Nothing requested from O0.
+- **Impact by task** (listed; not implemented here):
+  - **R3 (`run/resume_ledger.go:117,125,183`, `desiredString`; `run/resume_exec.go:229`; `run/resume_ledger.go:193-215`, `specProbe`)**: the
+    places that take the function from `Desired` (`desiredString(p.Desired, "function")`) MIGRATE to `Step.Function` (or cross it with the
+    Desired and block on a mismatch). `specProbe` is STILL needed to build the `Verify` of the step type, but it no longer has to guess:
+    the Spec it records now carries `Function`, so a pending step is matched with its builder by Kind + Function + Desired. Empty
+    `Function` on a function kind: block with a clear message.
+  - **R4 (`recover/rollback_plan.go:117-173`, `rollback_exec.go:99-202`, `closePending`)**: pending `UPDATE_CODE`,
+    `UPDATE_PUBLISHED_CONFIG`, `PUBLISH_VERSION`, `CREATE_FUNCTION` (and the rest of the function kinds) are resolved and reverted by
+    `Step.Function`, no longer by unmarshalling `Desired`; `UPDATE_CODE` / `UPDATE_PUBLISHED_CONFIG` stop being rejected for lacking a
+    function in Desired. The readers that today take the function from the Desired of `UPDATE_ALIAS`, `CREATE_FUNCTION`, `DELETE_FUNCTION`
+    and `UPDATE_UNPUBLISHED_FIELD` (`readLedger`, `rollback_plan.go:96`, and the `json.Unmarshal(s.Desired, ...)` at `rollback_plan.go:117-173`)
+    MIGRATE to `Step.Function` too (or cross it with the Desired and block on a mismatch).
+  - **G1-B**: the executor already knows the function of each step it builds; it only has to keep passing it in `Spec.Function`. No new
+    parameter. (Row-level `FunctionRow` is unchanged.)
+  - **X2**: nothing (Verify closures are built per function by the step type).
+  - **X4 obligation (do not edit X4 here)**: `steps/runtime/runtime.go:530` `resourceName(arn)` returns the suffix after the LAST `:`; with a
+    qualified ARN (`...:function:name:alias`) it would return the alias, not the function. Today `TagResource` uses the unqualified ARN, so it
+    does not materialize. X4 and G1 must guarantee an UNQUALIFIED function ARN for the tag steps (the engine now refuses a `Function` with `:`,
+    so the mistake would fail loudly as `ErrInvalidSpec` before writing anything).
+  - **X3 / X4 / X5 / X6 / X8**: nothing to change if `Spec.Function` is set, and it is: X3 `steps/lambda/steps.go:177-178` (`fn`), X4
+    `steps/runtime/runtime.go:157-159` (`spec(function, ...)`, tags use `resourceName(arn)`), X5 `steps/lifecycle/create.go:167-170` and
+    `delete.go:92-94` (`in.Name`), X6 `steps/alias/steps.go:146,343,412,511` (`p.Function` / `m.Function`), X8 `steps/triggers/triggers.go:341,366`
+    (`in.Function`). `steps/iam/iam.go:207` and `steps/httpapi/httpapi.go:213,262` leave it empty on purpose (global). Anyone who adds a
+    function-scoped step must set `Spec.Function`.
+  - **Mandatory test, owed by the authors of R3 and R4** (not done here): two functions with the same Desired, a cut with an open INTENT in the
+    `UPDATE_CODE` of one: the resume / rollback acts ONLY on that function and the other is untouched. The engine half (the ledger
+    identifies the function without ambiguity) is tested in X1 (`engine` tests of contract-14).
+- **Engine and TAKEOVER rows (same round, X1)**: `Engine.Last()` and the gate ignore `TAKEOVER` rows (R2 writes a TAKEOVER CONFIRMED
+  after an INTENT/UNKNOWN step; the engine used to take it as the last step, answered "nothing to resolve" and ran a new step with the
+  INTENT still open). `New` reads the last non-TAKEOVER row. `Next()` keeps counting AFTER the TAKEOVER row (it never reuses its sequence number: R2 and R3
+  depend on that). Tested: one TAKEOVER, two in a row, only TAKEOVER rows, TAKEOVER behind a FAILED step. **The workarounds of R3 (`ledgerUpTo`) and R4 (`closePending`) are NOT neutral (found with a merge test of the new X1 into
+origin/rd/r3-resume 6685078 and origin/rd/r4-rollback 9a8fd87: both pass with X1 8cb15a5 and FAIL with the TAKEOVER fix).** They relied on the
+TAKEOVER row being the engine's last step: it made the gate pass. R3: `TestResumeTelemetry`, `TestResumeFinishesABlockedDeploy`,
+`TestResumeFencesTheOldProcess`, `TestErrResumeRequiredIsAnsweredByResume` fail with "the previous step is not CONFIRMED: step 3 is FAILED":
+after `resolvePending` closes a pending step FAILED (verify: not applied), the re-run is the "explicit retry of a step verify found not
+applied" and must set `Spec.AfterFailed` (the TAKEOVER row used to hide the FAILED). R4: `TestRollbackResolvesAnAliasMoveLeftPendingBeforeDeciding`,
+`TestRollbackClosesAValidationLeftPendingFailedNeverPassed`, `TestRollbackResolvesAPendingFieldAndDeleteAndAPI`,
+`TestClosePendingEmitsTheVerifySpanAndEvent` fail with "step N is INTENT/UNKNOWN": the engine built in `recover/rollback_kit.go:41` reads the
+ledger before `closePending` (`rollback_exec.go:114`) closes the step, so its `last` is still the pending step; with the fix R4 can drop
+`closePending` and use `Engine.Resolve` (it now finds the pending step behind the TAKEOVER row) or build the engine after closing. Owed by the
+authors of R3 and R4 when they merge the new X1; nothing is changed in R3/R4 here.
+
+## Op release SHA (rd/k0-contract-14, DEV-897, H2)
+
+Decision of Nico. **Why.** The package pins the code and the configuration of the functions. The policy that `resume` applies (IAM,
+HTTP API, healthchecks, rollout flags) comes from the checkout `resume` runs from. The manual `recover` workflow on a newer `main` would
+reconcile IAM and the HTTP API with the NEW desired state and the functions with the OLD package. So the op records the commit that
+created it, and `resume` only runs from that commit.
+
+- **Field**: `model.Op.ReleaseSHA` (`json:"releaseSha,omitempty"`, `dynamodbav:"releaseSha,omitempty"`). Name by evidence: the model already
+  spells acronyms as `baselineSha256` / `leaseRunId` (camelCase, no all-caps), and the manifest already has `releaseId` (a CI release id,
+  telemetry only: `GITHUB_SHA` today feeds `run.Input.ReleaseID`, `deploy.release.id`); `releaseSha` is explicit that it is the commit.
+- **Writer**: whoever CREATES the OP row, in the same write that reserves the service, with the value of `GITHUB_SHA`. Written once, NEVER
+  modified (no `Set("releaseSha", ...)` anywhere). Only two places create an OP row:
+  - the deploy reservation (G1): `run/session.go:397-401` (`acquire`, the `model.Op{...}` that goes in the same transaction as
+    `AcquireWrite`, origin/rd/integration-preview 8c6a0bc);
+  - the onboarding (S6/G1): `store/onboard.go:84-96` (`FinishOnboardWrites`, which creates `OP#op-0`; there is no OP at the reservation
+    `ReserveOnboardWrite` `store/onboard.go:61`). It needs a new parameter or field for the SHA; the caller is `run/onboard.go:175`, whose
+    `OnboardInput` (`run/onboard.go:62-78`) must carry it.
+- **Source and validation**: `internal/actions/deploy/recovery.go:194-212` (`owner()` / `input()`) already reads `GITHUB_RUN_ID` and
+  `GITHUB_RUN_ATTEMPT` and refuses without them ("the recoverable mode runs in CI"); today `GITHUB_SHA` is read as optional telemetry
+  (`recovery.go:212`, `cmd/commands/deploy/recovery.go:49`). Rule: `GITHUB_SHA` is REQUIRED in recoverable mode, like the other CI
+  variables. If it is missing or is not 40 lowercase hex characters (64 for a SHA-256 repository), the deploy is rejected BEFORE reserving
+  (no STATE or OP written), with the same style of message ("the recoverable mode runs in CI: GITHUB_SHA is missing or not a commit SHA").
+  Same for `onboard`.
+- **Other commands write nothing**: `resume`, `rollback` (same op, direction ROLLBACK), `cancel`, `takeover`, `adopt`, `reauthorize` do not
+  create OP rows; they update the existing one and must not touch `releaseSha`. If one ever creates an OP it states its own SHA the same way.
+- **Empty** means an op from before the field, or created without it (not possible after this contract). **No fallback**: `resume` refuses.
+- **Rule for `resume` (R3 implements it; here it is only the obligation)**: before ANY write (no lease, no row, no AWS call), compare
+  `GITHUB_SHA` with `Op.ReleaseSHA` of the active op. Different, or the op's one is empty: refuse, writing nothing, with a message that says
+  FROM WHICH SHA to run it (the op's SHA; no secret values, the SHA is not one), e.g. "this operation was created from commit <op sha>;
+  run resume from that commit (the workflow must check it out)". An empty one says that the op has no recorded commit and cannot be resumed
+  (way out: rollback R4, or adopt R5). Entry point: `run/resume.go:72` (`Resume`) / `resumeOp` (`run/resume.go:195`, origin/rd/r3-resume e5eb131).
+  Mandatory tests (R3): (1) different SHA: refused, nothing written (assert zero writes and no AWS calls) and the message names the op's
+  SHA; (2) same SHA: proceeds; (3) empty `ReleaseSHA`: refused. The check of the SHA comes BEFORE the takeover of the lease.
+- **Interrupted onboarding**: it has no OP (see "Onboarding interrumpido"), so there is no SHA to compare. `resumeOnboarding`
+  (`run/resume_onboard.go:33`) is not covered by this rule; the onboarding observes AWS and writes a baseline and applies no policy from the
+  checkout. The OP it finally creates gets the SHA of the process that finishes it.
+- **Impact by task**:
+  - **G1 / G1-B**: `run/session.go:397-401` adds `ReleaseSHA: <GITHUB_SHA>` to the `model.Op`; `run.Input` gets a (validated) `ReleaseSHA`
+    next to the telemetry-only `ReleaseID` (`run/session.go:50-51`); `internal/actions/deploy/recovery.go:194-212` validates it before reserving.
+    `run/onboard.go:62-78,175` for the onboarding.
+  - **S3 / store**: `model.Op` is not built in S3 (`ResolveRequest`); only `store/onboard.go:84-96` (S6) builds one besides G1.
+  - **R3**: the check above. **R6 / status**: shows the SHA of the op (`recover/status.go:203`, the `StatusOp` next to `PackageRef`, origin/rd/r6-status-cancel).
+  - **R4 (rollback)**: recommendation, NO. Evidence (origin/rd/r4-rollback `recover/rollback_exec.go`): it reverts from the ledger and from the
+    baseline of the op (aliases, fields, the previous deployment of the HTTP API `RestoreStage` at line 460 from `state.ActiveOperationID`,
+    deletes what the op created); it does not rebuild IAM or the HTTP API from the checkout (`rollback_exec.go:558-559`: the IAM the deploy
+    added stays). The only checkout input is the informative healthcheck after the aliases (`healthchecks`, line 55), which does not decide
+    the result. A rollback from a newer checkout is the intended way out when the SHA of the op cannot be reproduced.
+  - **R5 (adopt, `--adopt-drift`)**: NO; it accepts AWS as it is and applies nothing from the checkout.
+  - **T2 / runbooks**: document the message of `resume` and that the way out when that SHA cannot be run is rollback or adopt.
+  - **Telemetry**: no new name; optional request to O0 (not invented here): an attribute for the op SHA on `recovery.run`.
+- **Compatibility**: additive and `omitempty`; tests `TestOpReleaseSHARoundTripOmitAndOldRow` (model: dynamodbav and json round trip, omitempty, old row).
+
+## Delete plan cut at a re-executable step (rd/k0-contract-14, H3)
+
+Accepted for the MVP (Nico). A plan that deletes functions and was cut at a re-executable step whose close is FAILED (`PREFLIGHT`,
+`VALIDATE_STAGE`, `VALIDATE_SERVICE`, `ENSURE_IAM`, `RECONCILE_HTTP_API`, `SYNC_TRIGGERS`) CANNOT be finished forward: the forward delete
+and the trigger steps of X5 and X8 require every step of the ledger to be CONFIRMED (`steps/lifecycle/delete.go:115-129`,
+`steps/triggers/triggers.go:388-402`: `ErrLedgerNotClean` / `ErrValidationPending`), and a closed step is never modified, so the FAILED
+row stays. The op ends BLOCKED. The way out is rollback (R4) or adopt (R5), never a forward resume. There is NO contract change in X5 or X8
+in the MVP (relaxing the gate for a retried re-executable step is post-MVP). R3 must not try to run a delete after such a FAILED step, and
+the emergency runbook (T2, written separately) documents the exits.
+
 ## Package layout
 
 | Package | Owner | Content |
@@ -355,6 +491,7 @@ Secrets are never stored: only references (name and version in SSM or Secrets Ma
 | revision | change counter of this row; each write states the value it read and bumps it by 1 | two writes that read the same revision: only the first wins. Differs from leaseEpoch, which stops a process that is no longer the owner | 1 to 2 |
 | baseGeneration | service generation when the package was prepared | compared with STATE.generation; mismatch means stale plan and needs reauthorize | 12 |
 | packageRef | S3 link to the package | every retry uses exactly the same package, no rebuild | s3://.../manifest.json |
+| releaseSha | (contract-14) the commit (`GITHUB_SHA`) of the checkout that created the op; written once at creation, never modified; empty in an op from before the field | `resume` runs only from that same SHA, because the policy (IAM, HTTP API, healthchecks, rollout flags) comes from the checkout and not from the package | 0123456789abcdef0123456789abcdef01234567 |
 | blockReason | why it blocked, as a code | Slack and status translate it to words and a suggested command | AWS_RESULT_UNKNOWN |
 | blockedStep | step where it blocked | leads straight to the doubtful step | 2 |
 | failReason / failedStep | only if it ended FAILED: why (`VERIFIED_NOT_APPLIED`) and the ledger step to blame | tells `status` and CI why the deploy failed without changing anything; a FAILED op has no `closedGeneration` | VERIFIED_NOT_APPLIED / 9 |
@@ -378,6 +515,7 @@ ONBOARD ops additionally carry `observedRef` (`s3://.../observed-op-0.json`, the
 | kind | what the step does (update code, update config, move alias, validate, take over, adopt...) | on resume it says what to ask AWS to know if it was applied; an UPDATE_ALIAS is verified by reading the alias | UPDATE_ALIAS |
 | desired | what AWS was asked | compared with what AWS has now: if equal, the step was applied even if nobody confirmed | live: v42 100% |
 | status | INTENT (recorded before calling AWS), UNKNOWN (not known if AWS applied it), CONFIRMED (applied and verified), FAILED (AWS rejected) | the ledger; INTENT is written before the call so any cut leaves a trace; never start a step without the previous CONFIRMED | INTENT |
+| function | (contract-14) the plain name of the Lambda function the step is about; empty for a global step | R3/R4 match a pending step with its function by this field, never by guessing from `desired` (two functions can share the same desired) | api |
 | executionId | which process did the step | after a takeover, separates what each process did | exec-1 |
 | result | what a validation measured | shows with numbers why it passed or rolled back | errores v42 0.0% |
 | previousOwner / confirmedBy | on a TAKEOVER: who lost the lease and proof it had ended | records the takeover happened with the previous process finished | exec-1, run 4821/1 completed |

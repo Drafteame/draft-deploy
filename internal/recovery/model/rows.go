@@ -67,6 +67,13 @@ type Op struct {
 	CancelActor  string `dynamodbav:"cancelActor,omitempty"`
 	CancelReason string `dynamodbav:"cancelReason,omitempty"`
 	ObservedRef  string `dynamodbav:"observedRef,omitempty"` // ONBOARD: s3://.../observed-<op>.json
+	// ReleaseSHA is the commit (GITHUB_SHA) of the checkout that created the
+	// operation (contract-14), written once by whoever creates the OP row and
+	// never modified. `resume` runs only from that same SHA: the policy (IAM,
+	// HTTP API, healthchecks, rollout flags) comes from the checkout, not from
+	// the package. Empty means an OP created before the field or without it;
+	// there is NO fallback (resume refuses it).
+	ReleaseSHA string `json:"releaseSha,omitempty" dynamodbav:"releaseSha,omitempty"`
 	// Reauthorization of a package prepared against an old generation (L4,
 	// `reauthorize`). Separate from AdoptActor and AdoptReason on purpose: an op
 	// can carry an adopted drift AND a reauthorization, and each one is its own
@@ -136,12 +143,20 @@ func (r FunctionRow) AliasBaseline() AliasBaseline {
 // then result). Never modified once closed.
 type Step struct {
 	Key
-	Kind        StepKind   `dynamodbav:"kind"`
-	Status      StepStatus `dynamodbav:"status"`
-	Desired     string     `dynamodbav:"desired,omitempty"` // what AWS was asked; compared with AWS on resume
-	ExecutionID string     `dynamodbav:"executionId,omitempty"`
-	LeaseEpoch  int64      `dynamodbav:"leaseEpoch"` // turn under which the step was written
-	Result      string     `dynamodbav:"result,omitempty"`
+	Kind    StepKind   `dynamodbav:"kind"`
+	Status  StepStatus `dynamodbav:"status"`
+	Desired string     `dynamodbav:"desired,omitempty"` // what AWS was asked; compared with AWS on resume
+	// Function is the Lambda function this step is about (contract-14): the
+	// plain function name, written by the engine from Spec.Function when it
+	// writes the INTENT, and never changed. Empty means a global step that
+	// belongs to no single function (ENSURE_IAM, RECONCILE_HTTP_API, TAKEOVER,
+	// ADOPT) OR a row written before the field existed: there is NO fallback
+	// that derives the function from Desired, so a reader that needs the
+	// function of an empty-Function step must block, not guess.
+	Function    string `json:"function,omitempty" dynamodbav:"function,omitempty"`
+	ExecutionID string `dynamodbav:"executionId,omitempty"`
+	LeaseEpoch  int64  `dynamodbav:"leaseEpoch"` // turn under which the step was written
+	Result      string `dynamodbav:"result,omitempty"`
 	// TAKEOVER steps.
 	PreviousOwner string `dynamodbav:"previousOwner,omitempty"`
 	ConfirmedBy   string `dynamodbav:"confirmedBy,omitempty"`
