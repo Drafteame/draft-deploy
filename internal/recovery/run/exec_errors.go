@@ -11,6 +11,7 @@ import (
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/recover"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/iam"
 	lambdasteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/lambda"
@@ -39,7 +40,14 @@ func (e *UnsupportedPlanError) Is(t error) bool { return t == ErrUnsupportedPlan
 // order (the specific cases first):
 //
 //   - the lease could not be kept: LEASE_LOST;
-//   - a step may or may not have been applied (UNKNOWN, INTENT): AWS_RESULT_UNKNOWN;
+//   - a step may or may not have been applied (UNKNOWN, INTENT): AWS_RESULT_UNKNOWN. That includes the
+//     close of a step (CONFIRMED, FAILED, UNKNOWN) that DynamoDB would not take after the Lambda call was
+//     made, whatever the form of the failure (timeout, 5xx or throttling): engine.WriteError, not the INTENT;
+//   - a DynamoDB write that kept failing with a transient error (engine.ErrWriteRetriesExhausted) when NO
+//     Lambda call is pending: the write of the INTENT of a step (it comes before the call), the reservation,
+//     the FUNCTION rows, the alias baselines, the OP phase, the close of the operation. Nothing is unknown in
+//     AWS, the ledger or the state could not be written: AWS_ERROR (the closed catalog has no store reason;
+//     "AWS rejected a call, or the retries ran out"), whatever the form of the failure;
 //   - AWS is not what the deploy expected in the middle of it (the alias or $LATEST
 //     moved): DRIFT;
 //   - a rule of the product refuses the change (IAM removal, a role that is not
@@ -58,6 +66,9 @@ func blockReasonOf(err error) model.BlockReason {
 		return model.BlockLeaseLost
 	case errors.Is(err, engine.ErrResultUnknown):
 		return model.BlockAWSResultUnknown
+	case errors.Is(err, engine.ErrWriteRetriesExhausted):
+		r, _ := recover.BlockReasonOfWriteFailure(err) // the one rule, shared with rollback
+		return r
 	case errors.Is(err, alias.ErrAliasDrift), errors.Is(err, lambdasteps.ErrLatestMismatch):
 		return model.BlockDrift
 	case errors.Is(err, iam.ErrRemovalRejected), errors.Is(err, iam.ErrRoleNotManaged), errors.Is(err, ErrUnsupportedPlan):

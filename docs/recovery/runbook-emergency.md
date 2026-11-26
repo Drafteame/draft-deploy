@@ -535,3 +535,81 @@ has none). It only reads `STATE`/`OP` rows; it does not query AWS. Use it to kno
 **`resume` after a FAILED step.** `resume` may start with a step that has no effect (a validation) even if the previous step is FAILED
 (`engine.AllowAfterFailed`, spent once, resume only); a plan that deletes functions cut at a step `resume` closes FAILED is blocked before running
 anything (use `rollback` or `adopt`). `resume --help` lists the known limits.
+
+## 15. The operation row was deleted (`resume` says "row not found", `adopt` says "use resume")
+
+Symptom: `status` shows the service `BLOCKED` (or `BUSY`) and names an operation (`activeOperationId` in the STATE row), but the
+row `OP#<operation id>` of that operation is gone from the state table (somebody deleted it by hand). Then:
+
+- `draft-deploy resume` fails with `store: row not found: ... OP#<id>`.
+- `draft-deploy adopt` refuses: `operation <id> has no row (an interrupted onboarding?): use draft-deploy resume`.
+- A plain `deploy` answers that the service is blocked.
+
+So the three commands send you to each other and the service stays blocked. Lambda is intact and no traffic changed: nothing in
+the tool touches AWS because of a missing row. The way out is to bring the OP row back, by one of the two ways below, and then use
+`resume` or `rollback` as for any block (section 14). Do it only after the checks of section 3 (the reservation is expired or none,
+and the run named in it is completed in GitHub).
+
+**A. Restore the row from point-in-time recovery (PITR), preferred.** It only works if PITR was enabled on the state table
+**before** the row was deleted (it keeps 35 days at most).
+
+1. In the DynamoDB console (or with `aws dynamodb restore-table-to-point-in-time`), restore the state table to a point in time just
+   before the deletion into a **new, temporary table**. PITR cannot restore over the live table, and the live table holds every
+   service, so never point the pipeline at the restored table: that would discard what the other services wrote after that time.
+2. In the temporary table read the items of this service partition (`PK = SERVICE#<account>#<region>#<service>#<stage>`) whose
+   `SK` is `OP#<operation id>`, `OP#<operation id>#STEP#...` or `OP#<operation id>#FUNCTION#...` and that are missing in the live
+   table. The `OP#<operation id>` item is the one that is needed.
+3. Write each missing item into the live table with a conditional put (`attribute_not_exists(PK)`), so nothing that exists is
+   overwritten. Copy the item as it is: attribute names and types included.
+4. Delete the temporary table. Run `status`: it must show the operation again.
+
+**B. Rewrite the OP row by hand**, when PITR was not enabled or no restore point has the row. Write one item into the live table
+(console "Create item" in JSON view, or `aws dynamodb put-item` with `--condition-expression "attribute_not_exists(PK)"`). The
+shape is `model.Op` as the store encodes it (attribute names are the `dynamodbav` tags; numbers are type `N`, strings type `S`;
+an attribute with an empty value is left out, not written empty):
+
+```json
+{
+  "PK": {"S": "SERVICE#<account>#<region>#<service>#<stage>"},
+  "SK": {"S": "OP#<operation id>"},
+  "kind": {"S": "DEPLOY"},
+  "status": {"S": "BLOCKED"},
+  "phase": {"S": "ROLLING_OUT"},
+  "direction": {"S": "FORWARD"},
+  "revision": {"N": "1"},
+  "baseGeneration": {"N": "<STATE.generation>"},
+  "packageRef": {"S": "s3://<package bucket>/packages/<service>/<stage>/<package hash>/manifest.json"},
+  "releaseSha": {"S": "<40 lowercase hex characters: the commit of the original deploy>"},
+  "blockReason": {"S": "MANUAL_INTERVENTION"},
+  "blockedAt": {"N": "<epoch milliseconds, UTC>"}
+}
+```
+
+Where each value comes from:
+
+- `PK` and `<operation id>`: the STATE item of the service (`SK = STATE`): `PK` is its partition key and `activeOperationId` is the
+  operation id (`op-...`).
+- `baseGeneration`: the `generation` of the STATE item. A blocked deploy never closed, so STATE still has the generation the deploy
+  started from.
+- `packageRef`: the manifest of the package the deploy was running, `s3://<bucket>/packages/<service>/<stage>/<hash>/manifest.json`.
+  The hash and the bucket are in the log of the original GitHub run (the `package` job). `resume` verifies the package from this
+  reference; a wrong one is refused.
+- `releaseSha`: the commit (`GITHUB_SHA`) of the original run, 40 lowercase hex characters (64 for a SHA-256 repository). `resume` runs
+  only from that same commit and refuses an empty one.
+- `status`, `phase`, `direction`: `BLOCKED` with `FORWARD` and any phase of the operation (`phase` may be left out). Use
+  `ROLLBACK` only if you know the operation was already rolling back.
+- `revision`: any positive number; the store compares it with itself, it does not need to match anything else.
+- Optional: `blockedStep` (the step number the block names, if you know it), `traceParent`. Do not invent `failReason`,
+  `closedGeneration`, `adoptActor` or `cancelActor`: they belong to other final states.
+
+Then run `status`: it must show `Operation: op-<id> DEPLOY, BLOCKED`. Continue with `resume` (run it from the commit in `releaseSha`) or
+`rollback`. If the STEP rows of the operation were deleted too, `resume` plans again from what AWS holds and finishes; if the
+FUNCTION rows were deleted, `resume` refuses ("never completed its plan") and the way out is `adopt`, which starts again from what AWS
+holds. A hand-written row is a record of what you believe the operation was, not of what the ledger saw: check the alias of every
+function (section 4) before `resume`.
+
+**If the STATE row was deleted instead** (not the OP row): `adopt` refuses (`no recorded state`: there is no baseline to adopt from),
+and `resume` has nothing to resume. A plain `deploy` of a package for a service that was never deployed (a package with no base
+generation) finds no STATE and re-onboards the service as a new one: it reads what AWS holds, records it as generation 1 (`OP#op-0`,
+`ADOPTED`) and deploys over it. The history of the old operations is lost; Lambda is untouched.
+

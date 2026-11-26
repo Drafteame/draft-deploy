@@ -155,6 +155,18 @@ alias moved, below. The proof each needs is below.
   An earlier step of the same run may already have changed `$LATEST` (code, configuration, a published version): it is NOT reverted
   and the next deploy proceeds from what AWS holds (L3 does not block on it). No new contract field: the only `failReason` stays `VERIFIED_NOT_APPLIED`.
 
+- **Third case, the INTENT of a step could not be written** (G1 `executor.intentNotWritten`, no alias moved): the engine reports it
+  with `engine.WriteError{Intent: true}` wrapping `engine.ErrWriteRetriesExhausted`. A timeout does not prove that the write did not
+  land, so the ledger is read consistently (`ListSteps`) and the op closes FAILED (`store.CloseFailed`, service AVAILABLE, generation and
+  baseline unchanged, exit 1, `failedStep` 0 because no step failed) ONLY IF ALL hold: the ledger HAS NO row for that step number, and no
+  alias moved and no step is pending (the same `noAliasTouched` check as the routing rule above, taken on the same read). If the INTENT row
+  is there (the write landed and only its answers were lost), or the ledger cannot be read, or the INTENT belongs to a step after an alias
+  moved, nothing changes: the op BLOCKS (reason `AWS_ERROR`, see "DynamoDB writes") or follows the route of any failure after an alias
+  moved (restore and `ROLLED_BACK`, or `BLOCKED`). The close adds a `Check` that the STEP row is still absent
+  (`store.FailInput.RequireAbsentStep`, a store argument, not a persisted field): an INTENT that lands late, after the ledger read, makes the close fail
+  and the op BLOCKS instead of ending FAILED with an orphan INTENT row. It never closes FAILED after a lost lease or a condition that failed. The same
+  rule applies to a resumed op (`resume` shares the executor). It adds no field and no `failReason`.
+
 - **Status**: `model.OpFailed = "FAILED"`, final (`IsFinal`): nobody resumes, takes over, cancels or adopts it; a new deploy is a new op.
 - **Transition** (`model.CanFail(from, dir)`): only FORWARD, only from PENDING or RUNNING. A ROLLBACK that fails still BLOCKS
   (half restored), BLOCKED and ROLLING_BACK ops are a person's, final ops never change. The direction stays FORWARD.
@@ -586,6 +598,7 @@ None of them is a Lambda version.
   contract is in rd/k0-contract-12.
 - Fail reason (`model.FailReason`): `VERIFIED_NOT_APPLIED` (the only one).
 - Block reason: `DRIFT UNSUPPORTED_CHANGE AWS_RESULT_UNKNOWN AWS_ERROR CHECK_FAILED LEASE_LOST ARTIFACT_UNAVAILABLE INCOMPATIBLE_EXECUTOR CODE_STORAGE_QUOTA MANUAL_INTERVENTION`.
+  Which one a failed DynamoDB write gets is in "DynamoDB writes: retry and block reasons".
 - Function class: `NOOP CODE_ONLY CONFIG_ONLY CODE_AND_CONFIG CREATE DELETE DRIFT UNSUPPORTED_CHANGE`.
 - Manifest field action: `SET REMOVE (only when explicit) PRESERVE`.
 - Step kinds (`model.StepKind`): CREATE_FUNCTION, UPDATE_CODE, UPDATE_PUBLISHED_CONFIG, PUBLISH_VERSION,
@@ -642,6 +655,40 @@ INTENT --(no answer)--> UNKNOWN --(read AWS: applied)--> CONFIRMED
 - CONFIRMED and FAILED are closed: the step is never modified again; a retry is a new step.
 - A step never starts without the previous step CONFIRMED.
 - `model.StepStatus.CanTransitionTo` encodes it. If the process dies, the step stays INTENT and the lease expires by itself.
+
+## DynamoDB writes: retry and block reasons
+
+Every conditional write to the state table is retried when it fails with a transient error, with the same policy, and the
+block reason says what is really pending.
+
+- **One policy.** `engine.Policy` (the default): exponential backoff with equal jitter, base 200 ms, cap 20 s, at most 6 attempts in
+  all (`engine.DefaultMaxAttempts`). A failure is transient (`engine.RetryableWrite`) when it is throttling
+  (`ProvisionedThroughputExceeded`, or a transaction canceled with `ThrottlingError`), a transaction conflict, a timeout, a 5xx or a lost
+  response. After the last attempt the error wraps `engine.ErrWriteRetriesExhausted` and the last error (so its class is still the
+  class of the failure).
+- **Who retries.** The ledger writes (INTENT, and the write that closes a step) are retried by the engine. Every other conditional
+  write goes through ONE wrapper, `run.retryWrite` (`run/write_retry.go`), which uses `engine.Policy.RunWrite`: the reservation
+  (STATE + OP + REQUEST), the FUNCTION rows of the plan, the alias baselines and the OP status/phase before the first alias moves, the
+  close of the operation (also the one of a resumed op), and the unblock of a resumed op. The `CloseFailed` of a failed op goes through the same wrapper
+  (no exception); only the onboarding keeps `maxUnknownRetries` (re-send on a lost response only, it has no clock).
+- **Own writes.** A resend of a write that had landed and whose response was lost is safe: the store judges every resend with the
+  own-write criterion (race rule 4, `store.Transact`/`replayOfOurs`) and reports success (`WriteInfo.OwnReplay`, `db.own_write`
+  implies `db.condition_failed`), so no row is written twice and nothing blocks. The fence does not change: the `Check` on STATE is
+  still part of the same transaction, so a write of a process that lost the lease is refused. A condition that fails and is not provably
+  our own write comes back as `ErrConditionFailed` / `ErrTransactionCanceled` (for example, another deploy took the service), a lost
+  lease as `ErrLeaseLost`; neither is ever retried.
+- **When the attempts run out.** The reservation: the deploy fails (FAILED report, exit 1) having touched nothing. The INTENT of a step: see
+  "OP FAILED", third case. Any other write: the op BLOCKS and `resume` finishes it (the FUNCTION rows are the exception: the plan was never
+  completed, `resume` refuses ("never completed its plan") and the way out is `adopt`, even though the suggested command of `AWS_ERROR` is `resume`).
+- **Block reason of a failed write** (`run.blockReasonOf`; the closed catalog has no reason about the table itself, so no reason was added). The
+  rule in this order of precedence, after the lease reasons: a step that may or may not have been applied (UNKNOWN or INTENT open) is
+  `AWS_RESULT_UNKNOWN`, and that includes the write that closes a step (CONFIRMED, FAILED, UNKNOWN) when it ran out of retries, because the Lambda call was
+  made, whatever the form of the failure (timeout, 5xx or throttling: it used to be `AWS_ERROR` for throttling). When the failing call was DynamoDB itself and
+  no Lambda call is pending (the INTENT of a step, which is written before the call, the reservation, the FUNCTION rows, the baselines, the OP
+  phase, the close of the operation) the reason is `AWS_ERROR` ("AWS rejected a call, or the retries ran out") for every form of the failure,
+  not `AWS_RESULT_UNKNOWN`: nothing was sent to Lambda, so no result is unknown. The engine marks the two cases with `engine.WriteError{Seq,
+  Intent}`, which wraps the write error. The rule lives in ONE function, `recover.BlockReasonOfWriteFailure`, used by `run.blockReasonOf` (deploy and resume)
+  and by rollback.
 
 ## The five race rules (implemented by the `store` layer)
 

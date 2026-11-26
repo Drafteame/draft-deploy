@@ -435,12 +435,7 @@ func (r *runner) acquire(s *Session, state model.State, base int64) error {
 		writes = append(writes, store.CreateRequestWrite(r.pk, r.hash, r.opID))
 	}
 	actx, end := telemetry.Start(r.ctx, telemetry.SpanLeaseAcquire)
-	var info store.WriteInfo
-	for range maxUnknownRetries { // rule 4: a lost answer is resolved by sending the same write again
-		if info, err = d.Store.TransactInfo(actx, writes...); !errors.Is(err, store.ErrResultUnknown) {
-			break
-		}
-	}
+	info, err := retryWrite(actx, r.clk, func() (store.WriteInfo, error) { return d.Store.TransactInfo(actx, writes...) })
 	telemetry.Annotate(actx, dbInfo(info, err))
 	switch {
 	case err == nil:
@@ -618,7 +613,7 @@ func (r *runner) writeFunctions(ctx context.Context, class planner.ClassifyResul
 		for i, f := range part {
 			ws[i] = store.Create(model.FunctionRow{Key: model.Key{PK: r.pk, SK: model.FunctionSK(r.opID, f.Key)}, Classification: f.Class, Revision: 1})
 		}
-		info, err := r.lease.TransactInfo(ctx, ws...)
+		info, err := retryWrite(ctx, r.clk, func() (store.WriteInfo, error) { return r.lease.TransactInfo(ctx, ws...) })
 		telemetry.Annotate(ctx, dbInfo(info, err))
 		if err != nil {
 			return fmt.Errorf("run: write function rows: %w", err)

@@ -309,18 +309,13 @@ func (r *runner) unblock(ctx context.Context, state model.State) (model.Op, erro
 	opw := store.UpdateRow(model.Key{PK: r.pk, SK: model.OpSK(r.opID)}, op.Revision, []store.Change{
 		store.Set("status", model.OpRunning), store.Remove("blockReason"), store.Remove("blockedStep"), store.Remove("blockedAt"),
 	}, store.Eq("direction", model.DirectionForward), store.Or(store.Eq("status", model.OpPending), store.Eq("status", model.OpRunning), store.Eq("status", model.OpBlocked)))
-	var info store.WriteInfo
-	for range maxUnknownRetries { // rule 4: a lost answer is resolved by sending the same write again
+	info, err := retryWrite(ctx, r.clk, func() (store.WriteInfo, error) {
 		if state.Availability == model.AvailabilityBlocked {
-			info, err = r.lease.TransactStateInfo(ctx, []store.Change{store.Set("availability", model.AvailabilityBusy)},
+			return r.lease.TransactStateInfo(ctx, []store.Change{store.Set("availability", model.AvailabilityBusy)},
 				[]store.Cond{store.Eq("availability", model.AvailabilityBlocked), store.Eq("activeOperationId", r.opID)}, opw)
-		} else {
-			info, err = r.lease.TransactInfo(ctx, opw)
 		}
-		if !errors.Is(err, store.ErrResultUnknown) {
-			break
-		}
-	}
+		return r.lease.TransactInfo(ctx, opw)
+	})
 	telemetry.Annotate(ctx, dbInfo(info, err))
 	if err != nil {
 		return model.Op{}, fmt.Errorf("resume: free the operation: %w", err)

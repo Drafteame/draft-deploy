@@ -197,6 +197,26 @@ func TestInjectedLostResponseOnTheIntentWrite(t *testing.T) {
 	}
 }
 
+// DynamoDB side, before the call: the INTENT cannot be written. The error says it is the INTENT (no AWS call was
+// made for the step) and the step has no row.
+func TestInjectedDynamoDBDownOnTheIntentIsAnIntentWriteError(t *testing.T) {
+	t.Parallel()
+	var inj *faults.Injector
+	e := newEnv(t, func(db awsapi.DynamoDB) awsapi.DynamoDB {
+		inj = faults.NewInjector()
+		return faults.WrapDynamoDB(inj, db)
+	})
+	inj.Add(faults.Rule{Op: "TransactWriteItems", Call: 1, Times: 3, Kind: faults.Throttle})
+	_, err := e.engineWith(engine.Policy{MaxAttempts: 3, Rand: func() float64 { return 0 }}).Run(t.Context(), e.spec(256))
+	we := new(engine.WriteError)
+	if !errors.Is(err, engine.ErrWriteRetriesExhausted) || !errors.As(err, &we) || !we.Intent || we.Seq != 1 {
+		t.Fatalf("err = %v, want the WriteError of the INTENT of step 1", err)
+	}
+	if len(e.steps()) != 0 || e.memory() == 256 {
+		t.Fatalf("steps = %+v memory = %d: nothing may be written or sent", e.steps(), e.memory())
+	}
+}
+
 // DynamoDB side: AWS applied the change but CONFIRMED cannot be written. The step
 // stays INTENT and the engine does not advance (SPEC chaos table).
 func TestInjectedDynamoDBDownAfterTheCallLeavesIntentAndDoesNotAdvance(t *testing.T) {
@@ -212,6 +232,10 @@ func TestInjectedDynamoDBDownAfterTheCallLeavesIntentAndDoesNotAdvance(t *testin
 	_, err := en.Run(ctx, e.spec(256))
 	if !errors.Is(err, engine.ErrWriteRetriesExhausted) || telemetry.ClassifyError(err) != telemetry.ClassThrottle {
 		t.Fatalf("err = %v", err)
+	}
+	// The failed write is the close of the step, after the AWS call: the block reason depends on it.
+	if we := new(engine.WriteError); !errors.As(err, &we) || we.Intent || we.Seq != 1 {
+		t.Fatalf("err = %v, want the WriteError of the close of step 1", err)
 	}
 	if e.memory() != 256 || e.step(1).Status != model.StepIntent {
 		t.Fatalf("memory=%d step=%+v: the function has the change and the ledger says INTENT", e.memory(), e.step(1))

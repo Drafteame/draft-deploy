@@ -92,7 +92,8 @@ type OnboardResult struct {
 	Baseline baseline.Ref
 }
 
-// maxUnknownRetries bounds the retries of a write whose result is unknown.
+// maxUnknownRetries bounds the re-sends of an onboarding write whose result is unknown (the other writes go through
+// retryWrite, with a backoff).
 const maxUnknownRetries = 3
 
 // Onboard registers a service on its first deploy (SPEC, alta). Order (safe):

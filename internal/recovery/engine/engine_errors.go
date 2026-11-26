@@ -69,6 +69,25 @@ func (e *StepFailedError) Error() string {
 }
 func (e *StepFailedError) Unwrap() error { return e.Err }
 
+// WriteError: a DynamoDB write of the ledger for step Seq failed (after the retries, when it was transient).
+// Intent says which write: true for the INTENT, which is written BEFORE the AWS call, so no AWS call was made
+// for the step; false for the write that closes it (CONFIRMED, FAILED or UNKNOWN), which comes after the call, so
+// AWS may have applied it. The block reason depends on it (run.blockReasonOf). Unwrap gives the write error.
+type WriteError struct {
+	Seq    int64
+	Intent bool
+	Err    error
+}
+
+func (e *WriteError) Error() string {
+	what := "close"
+	if e.Intent {
+		what = "INTENT"
+	}
+	return fmt.Sprintf("engine: step %d: %s write: %v", e.Seq, what, e.Err)
+}
+func (e *WriteError) Unwrap() error { return e.Err }
+
 // guardError marks a refusal of the lease guard, which is neither a step result
 // nor retryable: AWS was not called and the step stays as it was.
 type guardError struct{ err error }

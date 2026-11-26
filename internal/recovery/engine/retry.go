@@ -103,6 +103,17 @@ func (p Policy) Delay(failedAttempt int) time.Duration {
 	return half + time.Duration(p.rnd()*float64(ceil-half))
 }
 
+// RunWrite sends a DynamoDB write again, with this policy, while it fails with a transient error
+// (RetryableWrite), up to MaxAttempts. op must be safe to repeat: every write of the store is, because a resend of
+// a write that had landed is recognized as our own (store: own-write criterion) and reports success. When the
+// attempts run out the error wraps ErrWriteRetriesExhausted and the last error. onRetry may be nil.
+func (p Policy) RunWrite(ctx context.Context, clk Clock, op func() error, onRetry func(failed int, wait time.Duration, err error)) error {
+	if onRetry == nil {
+		onRetry = func(int, time.Duration, error) {}
+	}
+	return p.run(ctx, clk, op, ErrWriteRetriesExhausted, retryableWrite, onRetry)
+}
+
 // ErrRetriesExhausted is wrapped by the error of an AWS CALL that kept failing
 // with throttling or a conflict until the attempts ran out. The step is FAILED,
 // unless Spec.Verify finds the change applied (see the package documentation).
@@ -110,10 +121,11 @@ func (p Policy) Delay(failedAttempt int) time.Duration {
 // telemetry shows. Compare ErrWriteRetriesExhausted.
 var ErrRetriesExhausted = errors.New("engine: AWS call retries exhausted")
 
-// ErrWriteRetriesExhausted is the same for a DynamoDB WRITE of the ledger: the
-// step is NOT closed FAILED (the ledger could not be written); it stays INTENT or
-// UNKNOWN and the process stops, and resume resolves it against AWS.
-var ErrWriteRetriesExhausted = errors.New("engine: ledger write retries exhausted")
+// ErrWriteRetriesExhausted is the same for a DynamoDB WRITE: of the ledger (the
+// step is NOT closed FAILED, the ledger could not be written; it stays INTENT or
+// UNKNOWN and the process stops, and resume resolves it against AWS) or of any other
+// row (reservation, FUNCTION rows, OP phase, close; see Policy.RunWrite).
+var ErrWriteRetriesExhausted = errors.New("engine: write retries exhausted")
 
 type exhaustedError struct {
 	kind     error

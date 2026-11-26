@@ -75,6 +75,21 @@ func execIDOf(o store.Owner) string {
 	return o.Name
 }
 
+// BlockReasonOfWriteFailure maps a DynamoDB write that ran out of retries (engine.ErrWriteRetriesExhausted) to its block
+// reason; ok is false for any other error. It is the ONE place of the rule, used by run.blockReasonOf and by rollback.
+// The close of a step (engine.WriteError with Intent false) comes after the Lambda call, so its result is unknown
+// (AWS_RESULT_UNKNOWN); every other write (the INTENT, which comes before the call, the reservation, the rows, the close of the
+// operation) leaves no Lambda call pending: AWS_ERROR.
+func BlockReasonOfWriteFailure(err error) (model.BlockReason, bool) {
+	if !errors.Is(err, engine.ErrWriteRetriesExhausted) {
+		return "", false
+	}
+	if we := (*engine.WriteError)(nil); errors.As(err, &we) && !we.Intent {
+		return model.BlockAWSResultUnknown, true
+	}
+	return model.BlockAWSError, true
+}
+
 // rollbackBlockReason maps what failed to the closed code of OP.blockReason, with
 // the same rule as run's blockReasonOf (the specific cases first).
 func rollbackBlockReason(err error) model.BlockReason {
@@ -86,6 +101,9 @@ func rollbackBlockReason(err error) model.BlockReason {
 		return model.BlockLeaseLost
 	case errors.Is(err, engine.ErrResultUnknown), errors.Is(err, engine.ErrIndeterminate):
 		return model.BlockAWSResultUnknown
+	case errors.Is(err, engine.ErrWriteRetriesExhausted):
+		r, _ := BlockReasonOfWriteFailure(err)
+		return r
 	case errors.Is(err, alias.ErrAliasDrift), errors.Is(err, lambdasteps.ErrLatestMismatch):
 		return model.BlockDrift
 	case errors.As(err, &quota):
