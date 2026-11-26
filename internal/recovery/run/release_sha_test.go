@@ -93,7 +93,7 @@ func TestReleaseSHAIsNeverChangedByCloseBlockOrRollback(t *testing.T) {
 		e.serverlessFn("a", "code-a")
 		e.seedService()
 		h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
-		e.failHealth("a", "2")
+		e.blockHealth("a", "2")
 		_, res, err := execute(t, e, e.execInput(h, "x1"))
 		var be *BlockedError
 		if !errors.As(err, &be) {

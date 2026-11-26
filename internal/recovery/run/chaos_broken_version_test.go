@@ -137,7 +137,7 @@ func (e *env) requireNoWrite(t *testing.T, before int, what string) {
 // CH-06.1, healthcheck: the new version crashes when it is invoked directly, before it
 // gets any traffic. The alias never moves, the failure is the healthcheck's (step PREFLIGHT),
 // the deploy does not report success, and STATE keeps its generation and baseline.
-// How the operation ends (free or BLOCKED) is the next test.
+// How the operation ends (FAILED, free) is the next test.
 func TestChaos_CH06_1_NewVersionFailsHealthcheckTrafficNeverMoves(t *testing.T) {
 	e, h := cbvService(t)
 	before := e.cbvState(t)
@@ -168,26 +168,24 @@ func TestChaos_CH06_1_NewVersionFailsHealthcheckTrafficNeverMoves(t *testing.T) 
 	e.requireBaselineServes(t, after, "1")
 }
 
-// CH-06.1, the level "alone": the annex says nobody has to do anything but fix and deploy
-// again. Today a PREFLIGHT that fails before any alias moved BLOCKS the service
-// (CHECK_FAILED, exit 2: executor.failStep sends "no alias moved" to fail(), and only a
-// verified UPDATE_ALIAS reaches closeFailed), so a person must `adopt` or `rollback` first.
-// The test states the annex outcome (FAILED, exit 1, the service free) and is skipped until
-// that is decided; remove the Skip to see it fail.
+// CH-06.1, the level "alone": nobody has to do anything but fix and deploy again. A PREFLIGHT
+// that fails before any alias moved is a definite rejection with nothing pending: the
+// operation closes FAILED (exit 1, VERIFIED_NOT_APPLIED), the service is AVAILABLE with its
+// generation and baseline untouched, and a plain re-deploy proceeds.
 func TestChaos_CH06_1_FailedHealthcheckLeavesTheServiceFreeToDeployAgain(t *testing.T) {
-	t.Skip("KNOWN GAP (reported with T1f): a PREFLIGHT that fails before any alias moved ends BLOCKED/CHECK_FAILED, not FAILED")
 	e, h := cbvService(t)
+	before := e.cbvState(t)
 	e.failHealth("a", "2")
 	in := e.execInput(h, "x1")
 	in.RequestID = "req-1"
 
 	rep, err := Deploy(t.Context(), e.cbvDeps(cbvTraffic(0)), in)
 
-	var failed *OperationFailedError
-	if !errors.As(err, &failed) || rep.Result != string(model.OpFailed) || rep.ExitCode != ExitFailed {
-		t.Fatalf("err = %v, report = %+v, want FAILED with exit code 1", err, rep)
+	var he *alias.HealthcheckError
+	if !errors.As(err, &he) {
+		t.Fatalf("err = %v, want the failed healthcheck as the cause", err)
 	}
-	requireFree(t, e.cbvState(t), 1)
+	e.requireFailedFreeWithoutChange(t, before, rep, err)
 
 	// Fix and deploy again (a new request id: the failed one is answered from its OP).
 	e.lam.SetInvokeHandler(e.names["a"], "2", func(string, []byte) (fakes.InvokeResult, error) { return fakes.InvokeResult{}, nil })
@@ -387,20 +385,33 @@ func TestChaos_CH06_3_LowTrafficWithoutAHealthcheckIsRejectedBeforePublishing(t 
 	if versions := e.versionsOf(t, "a"); len(versions) != 1 {
 		t.Fatalf("versions = %v: a new version was published", versions)
 	}
-	requireBlockedOrFreeWithoutChange(t, e, before, rep)
+	e.requireFailedFreeWithoutChange(t, before, rep, err)
 }
 
-// requireBlockedOrFreeWithoutChange checks a refusal before any effect: the generation and
-// the baseline are the ones before, and the service is either free or BLOCKED with a reason
-// (never BUSY: nobody holds it).
-func requireBlockedOrFreeWithoutChange(t *testing.T, e *env, before cbvState, rep Report) {
+// requireFailedFreeWithoutChange checks a definite rejection before any alias moved: the
+// operation ended FAILED (VERIFIED_NOT_APPLIED, exit 1, OperationFailedError), the service
+// is AVAILABLE with no active operation and no lease, and generation and baseline are the
+// ones before.
+func (e *env) requireFailedFreeWithoutChange(t *testing.T, before cbvState, rep Report, err error) {
 	t.Helper()
+	var failed *OperationFailedError
+	if !errors.As(err, &failed) || failed.Reason != model.FailVerifiedNotApplied {
+		t.Fatalf("err = %v, want OperationFailedError (VERIFIED_NOT_APPLIED)", err)
+	}
+	if rep.Result != string(model.OpFailed) || rep.FailReason != string(model.FailVerifiedNotApplied) || rep.ExitCode != ExitFailed || rep.Reason != "" || rep.OperationID == "" {
+		t.Fatalf("report = %+v, want FAILED / VERIFIED_NOT_APPLIED with exit code %d", rep, ExitFailed)
+	}
 	after := e.cbvState(t)
-	if after.generation != before.generation || after.baselineRef != before.baselineRef || after.baselineSHA != before.baselineSHA {
+	requireFree(t, after, before.generation)
+	if after.baselineRef != before.baselineRef || after.baselineSHA != before.baselineSHA {
 		t.Fatalf("STATE changed: %+v -> %+v", before, after)
 	}
-	if after.availability == model.AvailabilityBusy {
-		t.Fatalf("STATE is BUSY after the run ended: %+v, report %+v", after, rep)
+	if st := e.state(t); st.LeaseOwner != "" {
+		t.Fatalf("the lease is still held: %+v", st)
+	}
+	op, gerr := e.store.GetOp(t.Context(), rPK, rep.OperationID)
+	if gerr != nil || op.Status != model.OpFailed || op.FailReason != model.FailVerifiedNotApplied {
+		t.Fatalf("op = %+v (%v)", op, gerr)
 	}
 }
 
@@ -432,15 +443,12 @@ func TestChaos_CH06_4_CloudWatchDownWhenMeasuringTrafficStopsBeforePublishing(t 
 	if len(e.steps(t, rep.OperationID)) != 0 {
 		t.Fatalf("steps = %v: nothing should have run", stepKinds(e.steps(t, rep.OperationID)))
 	}
-	requireBlockedOrFreeWithoutChange(t, e, before, rep)
+	e.requireFailedFreeWithoutChange(t, before, rep, err)
 }
 
-// CH-06.4, the level "one click": the annex says to re-run when CloudWatch is back. Today
-// the failure BLOCKS the service (CHECK_FAILED, exit 2) because executor.start errors go
-// through fail(), so a plain re-run is refused until a person runs `adopt` or `rollback`.
-// Skipped until that is decided; remove the Skip to see it fail.
+// CH-06.4, the level "one click": re-run when CloudWatch is back. The failure at the
+// baseline closed FAILED (the service is free), so a plain re-run deploys.
 func TestChaos_CH06_4_AfterCloudWatchIsBackAReRunDeploys(t *testing.T) {
-	t.Skip("KNOWN GAP (reported with T1f): CloudWatch failing at the baseline ends BLOCKED/CHECK_FAILED, so a plain re-run is not enough")
 	e, h := cbvService(t)
 	down := true
 	cw := &cbvMetrics{answer: func(metric, version string) (float64, int, error) {
@@ -449,9 +457,12 @@ func TestChaos_CH06_4_AfterCloudWatchIsBackAReRunDeploys(t *testing.T) {
 		}
 		return cbvTraffic(0).answer(metric, version)
 	}}
-	if _, err := Deploy(t.Context(), e.cbvDeps(cw), withRequest(e.execInput(h, "x1"), "req-1")); !errors.Is(err, alias.ErrBaselineUnavailable) {
+	before := e.cbvState(t)
+	rep1, err := Deploy(t.Context(), e.cbvDeps(cw), withRequest(e.execInput(h, "x1"), "req-1"))
+	if !errors.Is(err, alias.ErrBaselineUnavailable) {
 		t.Fatalf("first run: %v", err)
 	}
+	e.requireFailedFreeWithoutChange(t, before, rep1, err)
 	down = false
 	rep, err := Deploy(t.Context(), e.cbvDeps(cw), withRequest(e.execInput(h, "x2"), "req-2"))
 	if err != nil || rep.ExitCode != ExitOK {

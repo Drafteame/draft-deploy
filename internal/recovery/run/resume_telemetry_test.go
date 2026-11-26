@@ -18,7 +18,7 @@ func TestResumeTelemetry(t *testing.T) {
 	e.serverlessFn("a", "code-a")
 	e.seedService()
 	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
-	e.failHealth("a", "2")
+	e.blockHealth("a", "2")
 	s, res, _ := execute(t, e, e.execInput(h, "x1"))
 	e.die(s)
 	e.lam.SetInvokeHandler(e.names["a"], "2", func(string, []byte) (fakes.InvokeResult, error) { return fakes.InvokeResult{}, nil })
@@ -73,7 +73,7 @@ func TestResumeTakeoverErrorTelemetry(t *testing.T) {
 	e.serverlessFn("a", "code-a")
 	e.seedService()
 	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
-	e.failHealth("a", "2")
+	e.blockHealth("a", "2")
 	s, _, _ := execute(t, e, e.execInput(h, "x1"))
 	e.die(s)
 

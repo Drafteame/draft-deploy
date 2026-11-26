@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 
+	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	lambdasteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/lambda"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
@@ -49,11 +50,23 @@ func assertBlocked(t *testing.T, err error) {
 	}
 }
 
-// FAILED needs the PROOF: a FAILED UPDATE_ALIAS from a definite rejection (no verify read
-// AWS) is not "verified not applied": it blocks.
-func TestFailedCloseNeedsTheVerifyProof(t *testing.T) {
+// A FAILED UPDATE_ALIAS from a DEFINITE rejection (the call was refused, nothing is pending,
+// and every alias of the run was read and found unmoved) ends the operation FAILED, like a
+// move that a verify proved not applied.
+func TestFailedCloseOfADefinitelyRejectedAliasMove(t *testing.T) {
 	_, s, x := notMoved(t)
 	serr := inject(t, s, model.StepUpdateAlias, &lambdatypes.InvalidParameterValueException{Message: ptr("no")}, nil)
+	_, err := x.failStep(serr)
+	if !errors.As(err, new(*OperationFailedError)) || errors.As(err, new(*BlockedError)) {
+		t.Fatalf("a definitely rejected move with the alias unmoved must end FAILED: %v", err)
+	}
+}
+
+// A FAILED UPDATE_ALIAS that is NOT a definite rejection (throttling that ran out: the client
+// may have applied an earlier attempt) has no proof: it blocks.
+func TestFailedCloseNeedsTheVerifyProof(t *testing.T) {
+	_, s, x := notMoved(t)
+	serr := inject(t, s, model.StepUpdateAlias, errors.Join(engine.ErrRetriesExhausted, &lambdatypes.TooManyRequestsException{Message: ptr("slow")}), nil)
 	_, err := x.failStep(serr)
 	assertBlocked(t, err)
 }

@@ -62,7 +62,7 @@ func (e *env) blockedOp(t *testing.T) (hash, opID string) {
 	e.serverlessFn("a", "code-a")
 	e.seedService()
 	hash = e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
-	e.failHealth("a", "2")
+	e.blockHealth("a", "2")
 	s, res, _ := execute(t, e, e.execInput(hash, "x1"))
 	if res.Status != model.OpBlocked {
 		t.Fatalf("setup: %+v", res)

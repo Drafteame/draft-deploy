@@ -74,7 +74,7 @@ func TestResumeBlocksOnABaselineOfAnotherGenerationInBothDirections(t *testing.T
 			e.serverlessFn("a", "code-a")
 			e.seedService()
 			h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
-			e.failHealth("a", "2")
+			e.blockHealth("a", "2")
 			s, res, _ := execute(t, e, e.execInput(h, "x1"))
 			if res.Status != model.OpBlocked {
 				t.Fatalf("setup: %+v", res)

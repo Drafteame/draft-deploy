@@ -403,16 +403,13 @@ func TestChaos_CH04_9_two_first_deploys_of_a_new_service(t *testing.T) {
 	reps, errs := e.racers(h, "", "x1", "x2")
 	win, lose := splitWinner(t, reps, errs)
 	// The loser is told the service is busy, one of two ways depending on how far it got when the winner
-	// reserved: a busy STATE (ErrBusy, exit 5) or the lost onboarding reservation (ErrOnboardBusy). FINDING
-	// (reported with T1d): Deploy maps the second one to FAILED with exit code 1, not to BUSY with exit code 5, so
-	// the same race has two exit codes. Here that case only has to be a non-success; when it becomes ExitBusy
-	// this stays green.
+	// reserved: a busy STATE (ErrBusy) or the lost onboarding reservation (ErrOnboardBusy). Both are BUSY, exit 5.
 	switch {
 	case errors.Is(errs[lose], ErrBusy):
 		requireBusy(t, reps[lose], errs[lose])
 	case errors.Is(errs[lose], ErrOnboardBusy):
-		if c := reps[lose].ExitCode; c != ExitBusy && c != ExitFailed {
-			t.Fatalf("loser exit code = %d, want %d (busy) or %d (failed)", c, ExitBusy, ExitFailed)
+		if rep := reps[lose]; rep.ExitCode != ExitBusy || rep.Result != "BUSY" {
+			t.Fatalf("loser report = %+v, want BUSY with exit code %d", rep, ExitBusy)
 		}
 	default:
 		t.Fatalf("loser = %+v, %v; want a busy answer", reps[lose], errs[lose])

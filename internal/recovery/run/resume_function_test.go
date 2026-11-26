@@ -151,7 +151,7 @@ func TestRetryIsArmedOnlyBehindAFailedStepOfAResumedOperation(t *testing.T) {
 	e.serverlessFn("a", "code-a")
 	e.seedService()
 	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
-	e.failHealth("a", "2")
+	e.blockHealth("a", "2")
 	s, res, _ := execute(t, e, e.execInput(h, "x1")) // the ledger ends at the FAILED PREFLIGHT
 	build := func(retry bool) *Kit {
 		k, err := newKit(t.Context(), kitInput{pk: rPK, opID: res.OpID, execID: "x", lease: s.Lease, store: e.store, clients: e.allClients(),

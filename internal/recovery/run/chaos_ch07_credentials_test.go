@@ -461,10 +461,10 @@ func TestChaos_CH07_1_RoleSessionExpiresMidDeploy(t *testing.T) {
 //     and the service is free; the code and the configuration of $LATEST are NOT
 //     reverted, as the Annex says;
 //   - before the alias moved (publish): the traffic never left the previous
-//     version and nothing else is changed. This DIVERGES from Annex A CH-07.2
-//     ("Sola"): the service is left BLOCKED (AWS_ERROR, exit 2) with the
-//     operation and the lease still set, not free; resume/recover is required.
-//     The test pins that current behavior.
+//     version and nothing else is changed. As the Annex says ("Sola") the operation
+//     closes FAILED (exit 1), the service is free (AVAILABLE, generation and baseline
+//     unchanged) and, with the permission back, a plain new deploy proceeds. The code of
+//     $LATEST that UPDATE_CODE already applied is NOT reverted.
 func TestChaos_CH07_2_RoleLacksAPermission(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -482,6 +482,7 @@ func TestChaos_CH07_2_RoleLacksAPermission(t *testing.T) {
 			cfg := baseConfig()
 			cfg["provisionedConcurrency"] = set(2)
 			h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2", config: cfg})
+			before := e.state(t)
 			creds := &chaos07Creds{}
 			creds.deny(tc.denied)
 			s, err := Run(t.Context(), e.chaos07Deps(creds), e.execInput(h, "x1"))
@@ -523,13 +524,14 @@ func TestChaos_CH07_2_RoleLacksAPermission(t *testing.T) {
 					t.Fatalf("the service must be free after the rollback: %+v", st)
 				}
 			} else {
-				if res.Status != model.OpBlocked || res.BlockReason != model.BlockAWSError || res.BlockStep != stepSeq(failed[0]) ||
-					rep.Result != "BLOCKED" || rep.Reason != string(model.BlockAWSError) || rep.ExitCode != ExitBlocked {
-					t.Fatalf("result %+v report %+v", res, rep)
+				var of *OperationFailedError
+				if !errors.As(execErr, &of) || res.Status != model.OpFailed || res.FailReason != model.FailVerifiedNotApplied || res.FailedStep != stepSeq(failed[0]) ||
+					rep.Result != "FAILED" || rep.FailReason != string(model.FailVerifiedNotApplied) || rep.FailedStep != stepSeq(failed[0]) || rep.ExitCode != ExitFailed {
+					t.Fatalf("err = %v result %+v report %+v", execErr, res, rep)
 				}
-				st := e.state(t)
-				if st.Availability != model.AvailabilityBlocked || st.ActiveOperationID != res.OpID || st.LeaseOwner == "" {
-					t.Fatalf("state = %+v, want BLOCKED with the operation and the lease still set", st)
+				if st := e.state(t); st.Availability != model.AvailabilityAvailable || st.ActiveOperationID != "" || st.LeaseOwner != "" ||
+					st.Generation != 1 || st.BaselineRef != before.BaselineRef || st.BaselineSHA256 != before.BaselineSHA256 {
+					t.Fatalf("state = %+v, want the service free with generation and baseline unchanged (before %+v)", st, before)
 				}
 			}
 			// $LATEST keeps the new code: the rollback moves traffic, it does not revert it.
@@ -540,6 +542,19 @@ func TestChaos_CH07_2_RoleLacksAPermission(t *testing.T) {
 			sum := sha256.Sum256([]byte("code-a2"))
 			if got := aws.ToString(out.Configuration.CodeSha256); got != base64.StdEncoding.EncodeToString(sum[:]) {
 				t.Fatalf("$LATEST code hash = %s: the new code was reverted", got)
+			}
+			if tc.moved {
+				return
+			}
+			// The permission is back: a plain new deploy of the same package proceeds (the $LATEST
+			// that was left changed does not block it).
+			creds.renew()
+			rep2, err := Deploy(t.Context(), e.chaos07Deps(creds), withRequest(e.execInput(h, "x2"), "req-2"))
+			if err != nil || rep2.ExitCode != ExitOK || rep2.Result != "SUCCEEDED" {
+				t.Fatalf("the deploy after the permission came back: %v, report %+v", err, rep2)
+			}
+			if v := e.aliasVersion(t, "a"); v == "1" {
+				t.Fatal("the alias did not move to the new version")
 			}
 		})
 	}
