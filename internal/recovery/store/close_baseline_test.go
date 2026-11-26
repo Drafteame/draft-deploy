@@ -176,3 +176,24 @@ func TestCloseRejectsABaselineRefThatIsNotThisClose(t *testing.T) {
 		})
 	}
 }
+
+// The service is compared exactly, not as a suffix of the PK: "xsvc" is not "svc".
+func TestValidateBaselineRefComparesServiceAndStageExactly(t *testing.T) {
+	t.Parallel()
+	ref := func(svc, stage string) baseline.Ref {
+		sum := strings.Repeat("ab", 32)
+		return baseline.Ref{URI: "s3://b/" + baseline.Key(svc, stage, 2, sum), SHA256: sum}
+	}
+	pk := model.PartitionKey("123456789012", "us-east-1", "xsvc", "dev")
+	if err := ValidateBaselineRef(pk, ref("xsvc", "dev"), 2); err != nil {
+		t.Fatalf("own ref refused: %v", err)
+	}
+	for name, r := range map[string]baseline.Ref{"suffix service": ref("svc", "dev"), "other stage": ref("xsvc", "de")} {
+		if err := ValidateBaselineRef(pk, r, 2); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if err := ValidateBaselineRef("SERVICE#a#b#x#svc#dev", ref("svc", "dev"), 2); err == nil {
+		t.Error("a PK with extra fields was accepted")
+	}
+}

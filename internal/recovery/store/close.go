@@ -212,23 +212,27 @@ func orStatus(v, def model.OpStatus) model.OpStatus {
 	return v
 }
 
-// checkBaselineRef pins the Ref to this close: a content-addressed key of this
-// service and stage, generation BaseGeneration+1 and the hash in Baseline.SHA256.
-// A legacy "<generation>.json" key or a key built from the generation alone is
-// refused: STATE only ever holds the key baseline.Put returned.
-func (in CloseInput) checkBaselineRef() error {
-	loc, err := baseline.ParseURI(in.Baseline.URI)
+// ValidateBaselineRef pins a baseline Ref to a service partition and a
+// generation: it must be a content-addressed key of THIS service and stage (the
+// last two fields of pk, compared exactly), of generation wantGeneration, with a
+// key hash equal to ref.SHA256. A legacy "<generation>.json" key, a key without
+// hash, or one built from the generation alone is refused. Every writer of
+// STATE.baselineRef uses it: Close/CloseWrites (wantGeneration = BaseGeneration+1)
+// and the onboarding close (wantGeneration = model.OnboardGeneration).
+func ValidateBaselineRef(pk string, ref baseline.Ref, wantGeneration int64) error {
+	loc, err := baseline.ParseURI(ref.URI)
 	if err != nil {
 		return fmt.Errorf("baseline Ref: %w", err)
 	}
-	if !strings.HasSuffix(in.PK, "#"+loc.Service+"#"+loc.Stage) {
-		return fmt.Errorf("baseline Ref %q is not of this service and stage (%s)", in.Baseline.URI, in.PK)
+	parts := strings.Split(pk, "#")
+	if len(parts) != 5 || parts[3] != loc.Service || parts[4] != loc.Stage {
+		return fmt.Errorf("baseline Ref %q is not of this service and stage (%s)", ref.URI, pk)
 	}
-	if loc.Generation != in.BaseGeneration+1 {
-		return fmt.Errorf("baseline Ref %q is generation %d, the close produces %d", in.Baseline.URI, loc.Generation, in.BaseGeneration+1)
+	if loc.Generation != wantGeneration {
+		return fmt.Errorf("baseline Ref %q is generation %d, expected %d", ref.URI, loc.Generation, wantGeneration)
 	}
-	if loc.SHA256 != in.Baseline.SHA256 {
-		return fmt.Errorf("baseline Ref %q: the key hash and Baseline.SHA256 differ", in.Baseline.URI)
+	if loc.SHA256 != ref.SHA256 {
+		return fmt.Errorf("baseline Ref %q: the key hash and Baseline.SHA256 differ", ref.URI)
 	}
 	return nil
 }
@@ -247,7 +251,7 @@ func (in CloseInput) validate() error {
 	case in.Baseline.URI == "" || in.Baseline.SHA256 == "":
 		return bad("the baseline Ref needs URI and SHA256 (put it before closing)")
 	}
-	if err := in.checkBaselineRef(); err != nil {
+	if err := ValidateBaselineRef(in.PK, in.Baseline, in.BaseGeneration+1); err != nil {
 		return bad("%v", err)
 	}
 	if in.Direction != model.DirectionForward && in.Direction != model.DirectionRollback {
