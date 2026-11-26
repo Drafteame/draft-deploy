@@ -1,0 +1,150 @@
+{
+  "scenario": "vpc-and-layers-on-new-function",
+  "calls": [
+    {
+      "service": "lambda",
+      "operation": "GetFunction",
+      "params": {
+        "FunctionName": "svc-dev-handler"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "CreateFunction",
+      "params": {
+        "Architectures": [
+          "x86_64"
+        ],
+        "Code": {
+          "ZipFile": "\u003czip:6:5734c118\u003e"
+        },
+        "Environment": {
+          "Variables": {
+            "LOG_LEVEL": "info"
+          }
+        },
+        "FunctionName": "svc-dev-handler",
+        "Handler": "bootstrap",
+        "Layers": [
+          "arn:aws:lambda:us-east-1:123456789012:layer:shared:3"
+        ],
+        "MemorySize": 256,
+        "PackageType": "Zip",
+        "Role": "arn:aws:iam::123456789012:role/svc-dev-role",
+        "Runtime": "provided.al2023",
+        "Tags": {
+          "service": "svc",
+          "stage": "dev"
+        },
+        "Timeout": 30,
+        "VpcConfig": {
+          "SecurityGroupIds": [
+            "sg-1",
+            "sg-2"
+          ],
+          "SubnetIds": [
+            "subnet-a",
+            "subnet-b"
+          ]
+        }
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "GetFunction",
+      "params": {
+        "FunctionName": "svc-dev-handler"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "GetAlias",
+      "params": {
+        "FunctionName": "svc-dev-handler",
+        "Name": "live"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "PublishVersion",
+      "params": {
+        "FunctionName": "svc-dev-handler"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "Invoke",
+      "params": {
+        "ClientContext": "eyJjdXN0b20iOnsiaXNIZWFsdGgiOiJ0cnVlIn19",
+        "FunctionName": "svc-dev-handler",
+        "InvocationType": "RequestResponse",
+        "Payload": "{}",
+        "Qualifier": "1"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "CreateAlias",
+      "params": {
+        "FunctionName": "svc-dev-handler",
+        "FunctionVersion": "1",
+        "Name": "live"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "Invoke",
+      "params": {
+        "ClientContext": "eyJjdXN0b20iOnsiaXNIZWFsdGgiOiJ0cnVlIn19",
+        "FunctionName": "svc-dev-handler",
+        "InvocationType": "RequestResponse",
+        "Payload": "{}",
+        "Qualifier": "live"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "Invoke",
+      "params": {
+        "ClientContext": "eyJjdXN0b20iOnsiaXNIZWFsdGgiOiJ0cnVlIn19",
+        "FunctionName": "svc-dev-handler",
+        "InvocationType": "RequestResponse",
+        "Payload": "{}",
+        "Qualifier": "live"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "Invoke",
+      "params": {
+        "ClientContext": "eyJjdXN0b20iOnsiaXNIZWFsdGgiOiJ0cnVlIn19",
+        "FunctionName": "svc-dev-handler",
+        "InvocationType": "RequestResponse",
+        "Payload": "{}",
+        "Qualifier": "live"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "ListAliases",
+      "params": {
+        "FunctionName": "svc-dev-handler"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "ListVersionsByFunction",
+      "params": {
+        "FunctionName": "svc-dev-handler"
+      }
+    }
+  ],
+  "result": {
+    "BlueVersion": "",
+    "Created": true,
+    "PrunedCount": 0,
+    "RollbackReason": "",
+    "Strategy": "direct",
+    "Version": "1"
+  }
+}

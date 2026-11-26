@@ -1,0 +1,30 @@
+{
+  "scenario": "role-change-is-blocked-before-deploy",
+  "preflight": "incompatible: svc-dev-handler: execution role change is not supported during gradual rollout\nAlias: live → version 1\nCurrent: arn:aws:iam::123456789012:role/svc-dev-role\nDesired: arn:aws:iam::123456789012:role/other",
+  "calls": [
+    {
+      "service": "lambda",
+      "operation": "GetFunction",
+      "params": {
+        "FunctionName": "svc-dev-handler"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "GetAlias",
+      "params": {
+        "FunctionName": "svc-dev-handler",
+        "Name": "live"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "GetFunction",
+      "params": {
+        "FunctionName": "svc-dev-handler",
+        "Qualifier": "1"
+      }
+    }
+  ],
+  "result": null
+}
