@@ -411,6 +411,14 @@ created it, and `resume` only runs from that commit.
   - **Telemetry**: no new name; optional request to O0 (not invented here): an attribute for the op SHA on `recovery.run`.
 - **Compatibility**: additive and `omitempty`; tests `TestOpReleaseSHARoundTripOmitAndOldRow` (model: dynamodbav and json round trip, omitempty, old row).
 
+## Exit code table (G1-B, reserved 6)
+
+One set of numbers for CI across deploy, resume and rollback (`run/result.go`): 0 `ExitOK`, 1 `ExitFailed`, 2 `ExitBlocked`,
+3 `ExitNotDeployed` (ROLLED_BACK, ADOPTED or CANCELLED: the package is not live), 4 `ExitInProgress`, 5 `ExitBusy`, and
+**6 `ExitRollbackUnhealthy`, reserved for `rollback`**: the rollback closed ROLLED_BACK but a restored function failed its informative
+healthcheck. `run` defines the constant so the number is never reused; no deploy or resume path returns it and `ExitCodeOf` never maps a
+status to it. `cmd/commands/rollback` (R4) defines the same constant and `TestExitCodesMatchRun` pins the parity.
+
 ## Delete plan cut at a re-executable step (rd/k0-contract-14, H3)
 
 Accepted for the MVP (Nico). A plan that deletes functions and was cut at a re-executable step whose close is FAILED (`PREFLIGHT`,
