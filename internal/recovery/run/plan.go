@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/Drafteame/draft-deploy/internal/config"
+	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
@@ -136,8 +137,14 @@ func buildPlan(pi planInput) ([]PlanStep, error) {
 	add := func(kind model.StepKind, fn, field string, spec StepSpec) {
 		steps = append(steps, PlanStep{Index: int64(len(steps) + 1), Kind: kind, Function: fn, Field: field, Spec: spec})
 	}
-	params := func(name string) alias.Params {
-		return alias.Params{Function: name, Alias: pi.in.Alias, Strategy: pi.in.Strategy, Health: pi.in.Health}
+	params := func(key, name string) alias.Params {
+		strategy := pi.in.Strategy
+		// Provisioned concurrency cannot be split between versions: a function that
+		// wants it flips directly (deployer.bluegreen does the same, and X6 says so).
+		if v, ok := cfgInt32Ptr(pi.manifest.Functions[key], planner.ClassifyKeyProvisioned); ok && v != nil {
+			strategy = deployer.RolloutStrategyDirect
+		}
+		return alias.Params{Function: name, Alias: pi.in.Alias, Strategy: strategy, Health: pi.in.healthFor(key)}
 	}
 	var rolled []alias.Params
 	for _, cs := range pi.class.Steps {
@@ -203,7 +210,7 @@ func buildPlan(pi planInput) ([]PlanStep, error) {
 				Function: name, Want: lambdasteps.Published{CodeSHA256: sha, Settings: want}, Baseline: base,
 			}})
 		case model.StepPreflight, model.StepUpdateAlias, model.StepValidateStage:
-			p := params(name)
+			p := params(cs.Function, name)
 			add(cs.Kind, cs.Function, "", StepSpec{Alias: &p})
 			if cs.Kind == model.StepUpdateAlias {
 				rolled = append(rolled, p)

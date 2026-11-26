@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/Drafteame/draft-deploy/internal/deployer"
 	apiv2 "github.com/Drafteame/draft-deploy/internal/httpapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
@@ -28,7 +29,11 @@ import (
 // every client comes from the one aws.Config of the run
 // (recovery.NewClientFactory) so the calls show up as spans of the trace.
 type Clients struct {
-	Lambda    awsapi.Lambda
+	Lambda awsapi.Lambda
+	// Reader reads Lambda for the observations and the prune listing (nil: Lambda).
+	// The production wiring gives it a client with the SDK's default retryer: a 429 on
+	// a read must not abort a plan, while Lambda (single attempt) mutates.
+	Reader    awsapi.LambdaReader
 	Invoker   awsapi.LambdaInvoker
 	Metrics   alias.Metrics
 	Aliases   awsapi.LambdaAliasLister
@@ -64,6 +69,7 @@ type kitInput struct {
 	clients          Clients
 	clock            engine.Clock
 	observed         model.Snapshot
+	rollout          deployer.RolloutConfig
 	// guard overrides lease.Guard (tests only).
 	guard func() error
 }
@@ -101,7 +107,7 @@ func newKit(ctx context.Context, k kitInput) (*Kit, error) {
 	}
 	kit.Runtime = &runtime.Steps{Lambda: k.clients.Lambda, Clock: k.clock}
 	if k.clients.Invoker != nil && k.clients.Metrics != nil {
-		kit.Alias, err = alias.New(alias.Config{Engine: eng, Steps: k.store, PK: k.pk, OpID: k.opID, Lambda: k.clients.Lambda, Invoker: k.clients.Invoker, Metrics: k.clients.Metrics, Clock: k.clock})
+		kit.Alias, err = alias.New(alias.Config{Engine: eng, Steps: k.store, PK: k.pk, OpID: k.opID, Lambda: k.clients.Lambda, Invoker: k.clients.Invoker, Metrics: k.clients.Metrics, Clock: k.clock, Rollout: k.rollout})
 		if err != nil {
 			return nil, err
 		}
@@ -127,3 +133,21 @@ func newKit(ctx context.Context, k kitInput) (*Kit, error) {
 
 // onboardCFN is the CloudFormation client Onboard needs.
 type onboardCFN = awsapi.CloudFormation
+
+// ResolveCreate closes a CREATE_FUNCTION left INTENT or UNKNOWN (a cut process, a
+// lost answer) by reading AWS. It ALWAYS uses X5's strict verifier
+// (Lifecycle.VerifyCreate: the function must exist, be Active and carry the code
+// and the settings of the input), never X2's lenient Verifier.CreateFunction, which
+// would confirm a function that merely has the same name. R3 calls it with the
+// CreateInput of the planned step.
+func (k *Kit) ResolveCreate(ctx context.Context, in lifecycle.CreateInput) (engine.Result, error) {
+	return k.Engine.Resolve(ctx, engine.ResolveSpec{Function: in.Name, Verify: k.Lifecycle.VerifyCreate(in)})
+}
+
+// reader is the client that observes: Reader, or Lambda when none was given.
+func (c Clients) reader() awsapi.LambdaReader {
+	if c.Reader != nil {
+		return c.Reader
+	}
+	return c.Lambda
+}

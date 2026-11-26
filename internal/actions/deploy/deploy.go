@@ -54,6 +54,10 @@ type Options struct {
 	MinInvocationsSet      bool
 	EvaluationSecondsSet   bool
 	MetricsDelaySecondsSet bool
+	// Reauthorize and ReauthorizeReason (--reauthorize, --reauthorize-reason) deploy a
+	// package that was prepared against an older generation (recoverable mode only).
+	Reauthorize       bool
+	ReauthorizeReason string
 }
 
 // Deps is everything Exec reaches for that lives outside the process: the AWS
@@ -76,6 +80,11 @@ type Deps struct {
 	BuildAppConfig func(ctx context.Context, serviceDir, stage, accountID string) error
 	// NewBuilder returns what compiles and zips one function.
 	NewBuilder func(sourcePath, buildTags, goarch string) Packager
+	// Recovery is the opt-in of the recoverable deploy (recovery.go). nil, the zero
+	// value, is OFF and DefaultDeps does not define it: whoever wants the mode wires
+	// it, and even then it only runs when a state table and a package bucket are
+	// configured.
+	Recovery *Recovery
 }
 
 // Packager compiles a function and zips it. The zip lives in a directory of
@@ -108,6 +117,17 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 			log.Infof("partial deploy: IAM role %s remained created=%t updated=%t after failure", roleResult.Role.Name, roleResult.Created, roleResult.Updated)
 		}
 	}()
+	// Opt-in of the recoverable mode: a pure read of the flags and the environment (no
+	// client). With no hook, or no state table and package bucket, rec is off.
+	rec, err := deps.Recovery.resolve()
+	if err != nil {
+		return err
+	}
+	// The reauthorization flags only mean something in recoverable mode: refuse them
+	// before any AWS call (evaluated only when one of them is set).
+	if (opts.Reauthorize || opts.ReauthorizeReason != "") && !rec.Enabled() {
+		return fmt.Errorf("--reauthorize needs --state-table and --package-bucket (the recoverable mode)")
+	}
 	serviceDir, err := resolveService(opts.ServiceDir, opts.ServiceName)
 	if err != nil {
 		return err
@@ -170,6 +190,10 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 	}
 	if opts.Function != "" && len(httpDesired.Routes) > 0 {
 		return fmt.Errorf("--function cannot be combined with HTTP API routes; deploy the service to reconcile the complete API")
+	}
+	if rec.Enabled() {
+		// Recoverable deploy: from here on the steps are the ledger's, not this function's.
+		return deps.Recovery.exec(ctx, rec, recoveryRun{opts: opts, cfg: cfg, accountID: accountID, serviceDir: serviceDir, svcCfg: svcCfg, funcs: funcs, policy: policy, httpAPI: httpDesired})
 	}
 	if httpDesired.Name != "" {
 		client := httpapi.NewAWSClient(cfg, accountID)

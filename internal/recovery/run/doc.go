@@ -40,45 +40,141 @@
 // stays BUSY and the OP PENDING until the lease expires (up to 5 minutes) and R2
 // takes the turn.
 //
-// # Decision pending for G1-B: how X6 and the plan fit
+// # G1-B: executing the plan
 //
-// L2's order and X6's Controller.Rollout do not match one to one:
+//	Session.Execute() -> *Result      (Deploy = Run + Execute + Finish, with a Report)
 //
-//   - Rollout runs PREFLIGHT, the UPDATE_ALIAS moves, VALIDATE_STAGE and a
-//     VALIDATE_SERVICE of ONE function as a unit; L2 plans per function PREFLIGHT,
-//     UPDATE_ALIAS, provisioned concurrency, VALIDATE_STAGE, and ONE global
-//     VALIDATE_SERVICE after RECONCILE_HTTP_API and SYNC_TRIGGERS.
-//   - Provisioned concurrency (a field of the alias) sits between UPDATE_ALIAS
-//     and VALIDATE_STAGE in the plan, but Rollout does not stop there.
+// Execute runs Plan.Steps in order through the Kit, then X9 (prune), a NEW
+// observation of AWS, the baseline of generation+1 written from that observation,
+// and the close (S5), which releases the lease in the same transaction. The OP goes
+// PENDING -> RUNNING before the first step and its phase follows the step kinds
+// (UPDATING_CODE, UPDATING_PUBLISHED_CONFIG, ROLLING_OUT, VALIDATING_SERVICE); DONE
+// is the close's.
 //
-// Options for G1-B (not decided here, X6 is not touched): (a) run Rollout per
-// function and treat L2's global VALIDATE_SERVICE as the aggregate of the
-// per-function ones (X5 needs a CONFIRMED passed VALIDATE_SERVICE), with the
-// provisioned concurrency applied with the direct strategy before Rollout; (b)
-// ask X6 for finer steps (Preflight, MoveAlias, ValidateStage, ValidateService as
-// public calls, they exist) and drive the plan step by step, which follows L2
-// exactly but must reproduce Rollout's rollback logic; (c) change L2 to the shape
-// of Rollout.
+// Order guarantees, each pinned by a test: the function steps of every class come
+// before RECONCILE_HTTP_API; every VALIDATE_SERVICE row is adjacent and after all of
+// them; DELETE_FUNCTION and then RemoveStale come after VALIDATE_SERVICE; prune
+// comes after the last step and before the close; the baseline is observed after
+// all the steps. The renewal stops right before the close (the close releases the
+// lease; a renewal after it would be refused by the fence and report a lost lease).
 //
-// Further notes for G1-B:
+// Failure, by where it came from (decided by Nico):
 //
-//   - A plan with only DELETE_FUNCTION steps, or only runtime fields, still has a
-//     VALIDATE_SERVICE step with ValidateService == [] (no function is rolled
-//     out), and X5 demands a CONFIRMED VALIDATE_SERVICE with a passed healthcheck
-//     that nobody may synthesize. How to validate (or to refuse the delete) in that
-//     case is a G1-B decision.
-//   - Option (a) above (provisioned concurrency with the direct strategy before
-//     Rollout) applies it to the OLD version, because provisioned concurrency
-//     lives on the alias; T0 must confirm that against AWS before relying on it.
-//   - --adopt-drift has no field in Input: adopting drift is R5's.
+//   - A step FAILED after the alias of a function moved (stage or service validation,
+//     provisioned concurrency or another runtime field of that function) and that
+//     function is the ONLY one whose alias moved in this run: the previous version is
+//     restored with alias.Controller.RollbackAfterFailure (the same code Rollout uses),
+//     the service is validated, the OP turns to ROLLBACK and closes ROLLED_BACK
+//     through S5 (a ROLLBACK close: generation+1 and a baseline observed after the
+//     restore). Exit code 3. Code, configuration and fields outside the version are
+//     NOT reverted.
+//   - Everything else BLOCKS for a person (R4), with recover.Block, the reason of
+//     blockReasonOf and the ledger step to blame: more than one alias moved (the failing
+//     function is still restored), a step left INTENT or UNKNOWN (RollbackAfterFailure
+//     never reverts those: resume resolves them against AWS), a rollback that failed, a
+//     failure of a step that is not about one function (RECONCILE_HTTP_API, triggers),
+//     a failure before any alias moved. When the block cannot be written (the lease is
+//     gone) the OP stays as it is and R2 takes the turn.
+//
+// An UPDATE_ALIAS left INTENT or UNKNOWN is resolved BEFORE deciding, with X2's alias
+// Verify (lease Guard, double photo, settle): applied -> the step is CONFIRMED, the
+// previous version is restored (Controller.RestoreAfterResolvedMove, the same restore
+// RollbackAfterFailure runs) and the OP closes ROLLED_BACK; not applied -> the step is
+// closed FAILED (ErrNotApplied) and the service BLOCKS for R4 (CHECK_FAILED), nothing
+// else is touched; undecidable -> the step stays and the service blocks
+// AWS_RESULT_UNKNOWN for resume. RollbackAfterFailure itself never reverts INTENT/UNKNOWN.
+//
+// Two points wait for a decision of Nico:
+//
+//  1. A failed close with no block (service AVAILABLE, generation unchanged, OP FAILED)
+//     does not exist: S5's Close always raises the generation and needs a new baseline,
+//     and the model has no OP FAILED status ("there is no FAILED"). Until it does, the
+//     "verified not applied" case above blocks. (TestPendingAliasMoveThatDidNotApply...
+//     carries the TODO.)
+//  2. Several functions: when more than one alias moved in the run and a step fails, the
+//     failing function is restored and the OP BLOCKS for R4; it does not close
+//     ROLLED_BACK, because the functions that finished their rollout stay on the new
+//     version.
+//
+// A failure of persistBaselines after its retries ran out on ErrResultUnknown blocks
+// without harm instead of resolving its own write (R3 resolves it).
+//
+// Known limits of the tests: the fake of Lambda does not move a function's RevisionId
+// on concurrency, tags or async calls, so removing the re-read after a runtime field
+// (M23) is not caught here (T0 measures it against AWS); and a publish with no Version
+// (M25) is unreachable through X3, whose own checks fail first, so that guard is
+// defensive.
+//
+// The close itself checks AWS after the steps: every function of the package exists and
+// is stable (planner.Classify's check, waited for a bounded time, Failed refuses),
+// the deleted ones are gone, the alias serves only the published version, provisioned
+// concurrency is READY and equal, reserved concurrency and tags are as requested.
+// Asynchronous invoke is not compared (its observed shape differs from the package's).
+//
+// Session.Finish goes after the close or the block, for every disposition: Deploy
+// calls it for Done and Resume sessions too.
+//
+// # Decisions for the X6/L2 mismatch (G1-B)
+//
+// L2 plans, per function, PREFLIGHT, UPDATE_ALIAS, provisioned concurrency,
+// VALIDATE_STAGE, and ONE global VALIDATE_SERVICE; X6's Controller.Rollout runs the
+// three steps and a VALIDATE_SERVICE of ONE function as a unit. Option (a) (Rollout
+// per function) cannot work: X5 and X8 refuse every step that is not a delete after
+// a VALIDATE_SERVICE in the ledger, so the second function of a plan would find its
+// PREFLIGHT "after the validation". Option (c) (change L2) was not needed. This is
+// option (b), driving the plan step by step with X6's public calls (Baseline,
+// Preflight, MoveAlias, ValidateStage, ValidateService, RollbackAlias), and
+// reproducing Rollout's sequence and rollback exactly:
+//
+//   - UPDATE_ALIAS of L2 is the whole sequence of moves of Rollout for that function,
+//     with the stage validation between the intermediate ones (10%, 50% ... then 100%);
+//     VALIDATE_STAGE of L2 is the bake after 100%. A new alias moves straight to 100%.
+//   - Provisioned concurrency lives on the alias and cannot be split: a function that
+//     wants it gets the direct strategy (as deployer.bluegreen and X6 say), so the
+//     alias is whole when the field is applied, after UPDATE_ALIAS as L2 orders. X6
+//     validates stages only for a gradual rollout: for a direct flip VALIDATE_STAGE is
+//     planned and not run (the field's own step waits until READY). The old "apply it
+//     to the OLD version" worry belongs to the option that was not taken.
+//   - The global VALIDATE_SERVICE is the aggregate of one X6 ValidateService per
+//     function that rolled out (N adjacent ledger rows, nothing between them).
+//   - The Baseline of X6 (BlueVersion, traffic class) is read ONCE per function before
+//     the first change and held for the whole run; never recomputed after an alias
+//     moved. It is persisted BEFORE any alias moves, in the FUNCTION row of the
+//     operation (model.FunctionRow.BlueVersion and TrafficClass, contract-11), once,
+//     under the lease fence and with attribute_not_exists, so it is never overwritten.
+//     R3 and R4 rebuild it with ReadAliasBaseline (no recomputation; an unknown class
+//     reads as low traffic; an empty BlueVersion is a new alias).
+//
+// A plan that only deletes, or only changes runtime fields, still has a global
+// VALIDATE_SERVICE with nothing rolled out, and X5 refuses to delete without a
+// CONFIRMED VALIDATE_SERVICE whose result is a passed healthcheck, which nobody may
+// synthesize. Decision (accepted by Nico; docs/recovery/validation-without-rollout.md): when something
+// later needs the validation (a delete, the removal of stale triggers) and nothing
+// rolled out, the functions that REMAIN are validated with a real healthcheck of
+// their alias; a function without a healthcheck is left out of that set (X6 would
+// record "skipped" and X5/X8 refuse after it). If no function can be validated, a
+// plan that deletes is refused BEFORE any change (UNSUPPORTED_CHANGE), and the removal
+// of stale triggers is skipped with a warning (never forced). Both messages carry
+// Workaround (classic path, or a validable change). With nothing to delete
+// and nothing to remove, an unchanged service has no VALIDATE_SERVICE row at all.
+//
+// # RevisionId
+//
+// A created function gets its RevisionId read after CREATE_FUNCTION (the Kit has no
+// seed for it), and the RevisionId of a function is re-read after each runtime field
+// step (reserved/provisioned concurrency, async invoke, tags): those calls carry
+// none and may move it (T0 measures which ones do). httpapi.AddAPIGatewayPermission
+// (internal/httpapi) has no RevisionId: it is a known gap of the HTTP API reconcile
+// and an OBLIGATION of whoever changes that package under a contract; G1-B does not
+// touch it.
 //
 // # Finishing a session
 //
 // Session.Finish goes AFTER the close or the block: it cancels Session.Ctx and
 // ends recovery.run. Done and Resume sessions need Finish too (they leave the
 // run span open otherwise). Finish releases nothing: the release is S5's
-// (ReleaseWrite) or recover.Block's. If G1-B dies, the lease expires and R2 takes
-// the turn.
+// (the close) or recover.Block's. If the process dies, the lease expires and R2
+// takes the turn.
 //
 // # Contract requests (not edited here)
 //
@@ -86,6 +182,7 @@
 //     Attributer; FinishRun writes deploy.block.*), and the catalog has no
 //     `drift.blocked`: drift is `drift.detected` on recovery.plan plus `blocked`
 //     on recovery.run. Request to O0.
+//   - --adopt-drift has no field in Input: adopting drift is R5's.
 //
 // # Secrets
 //

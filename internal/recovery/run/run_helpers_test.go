@@ -110,6 +110,12 @@ func (f *flakyDDB) GetItem(ctx context.Context, in *dynamodb.GetItemInput, o ...
 	if sk, ok := in.Key["SK"].(*ddbtypes.AttributeValueMemberS); ok && sk.Value == model.SKState {
 		isState = true
 	}
+	// The read happens FIRST and the barrier after it: when the barrier opens every
+	// caller already holds the STATE it read, so none can see another one's
+	// reservation. (Waiting before the read let the first caller reserve before the
+	// second one read, and the second then lost in the pre-check, not in the
+	// transaction.)
+	out, err := f.DynamoDB.GetItem(ctx, in, o...)
 	f.mu.Lock()
 	var wait chan struct{}
 	if isState && f.barrierOpen != nil && !f.barrierDone {
@@ -130,7 +136,6 @@ func (f *flakyDDB) GetItem(ctx context.Context, in *dynamodb.GetItemInput, o ...
 			return nil, errors.New("barrier timeout")
 		}
 	}
-	out, err := f.DynamoDB.GetItem(ctx, in, o...)
 	if isState {
 		f.mu.Lock()
 		after := f.after
