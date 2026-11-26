@@ -741,6 +741,17 @@ by `go get` as a consequence). No GitHub client library was added: the `GitHub` 
   configuration (resolution happens at deploy time, as it does today) or compare references with references. Drift (L3)
   compares the observed state now with the baseline, which is also observed, so it does not have this problem.
   `SnapStart` is normalized by the comparer: an empty value and `None` are the same.
+- Planner (L2) compares the manifest with the configuration of the published version the alias serves AND with `$LATEST`
+  (`FunctionSnapshot.Latest`). The publish snapshots `$LATEST`, so a `$LATEST` edited outside the deploy (console, another tool)
+  would otherwise be published as is, and the post-publish check (X3/X2) would compare `$LATEST` with itself. A field that differs
+  in `$LATEST` but not in the published version is `ClassifyFunction.LatestOnlyFields`. When the function publishes a version
+  (code or published config changed) those fields join `ConfigFields`, so `UPDATE_PUBLISHED_CONFIG` rewrites `$LATEST` with the
+  manifest before `PUBLISH_VERSION`, and the plan is unchanged when `$LATEST` already equals the manifest. When the function would
+  publish nothing (same code, published config equal to the manifest) no step is added: a publish would return the version the
+  alias already serves; the difference is only reported. `architectures` is not compared on `$LATEST` (only `UPDATE_CODE` changes
+  it). A snapshot with no `Latest` (zero value) is compared with the published version alone. The report (`Result.Warnings`) names
+  the fields, never a value: `the $LATEST configuration of <key> differs from the manifest in: <fields>; ...`. L3 still ignores
+  `$LATEST` (see its known limits). No new persisted field, telemetry event or contract type.
 
 ## Contract adjustments after the S1 review (rd/k0-contract-4)
 
