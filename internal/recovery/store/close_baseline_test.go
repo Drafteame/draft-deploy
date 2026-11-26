@@ -196,4 +196,11 @@ func TestValidateBaselineRefComparesServiceAndStageExactly(t *testing.T) {
 	if err := ValidateBaselineRef("SERVICE#a#b#x#svc#dev", ref("svc", "dev"), 2); err == nil {
 		t.Error("a PK with extra fields was accepted")
 	}
+	// Fields 3 and 4 are right (svc, dev) but there is a sixth one: it is not a service PK.
+	if err := ValidateBaselineRef("SERVICE#a#b#svc#dev#x", ref("svc", "dev"), 2); err == nil {
+		t.Error("a PK with a sixth field was accepted")
+	}
+	if err := ValidateBaselineRef("SERVICE#a#b#svc#dev", ref("svc", "dev"), 2); err != nil {
+		t.Errorf("a well-formed PK was refused: %v", err)
+	}
 }
