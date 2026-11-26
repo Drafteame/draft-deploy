@@ -410,6 +410,7 @@ func TestCloseRejectsInvalidInput(t *testing.T) {
 		"no owner":          func(in *CloseInput) { in.Fence.Owner = "" },
 		"no direction":      func(in *CloseInput) { in.Direction = "" },
 		"final not final":   func(in *CloseInput) { in.FinalStatus = model.OpRunning },
+		"final FAILED":      func(in *CloseInput) { in.FinalStatus = model.OpFailed },
 		"no op":             func(in *CloseInput) { in.OpID = "" },
 		"function no class": func(in *CloseInput) { in.Functions[0].Classification = "" },
 	}

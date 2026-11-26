@@ -319,6 +319,9 @@ None of them is a Lambda version.
   FAILED (contract-12) is the only failure that does not block: it is reserved for a forward deploy that ended with NO
   traffic change (see "OP FAILED"). Every other failure leaves the op BLOCKED until someone decides.
 - Fail reason (`model.FailReason`): `VERIFIED_NOT_APPLIED` (the only one).
+  FAILED (contract-12) is written ONLY by `store.CloseFailed` for a forward deploy that ended with no traffic change (generation
+  and baseline untouched, service AVAILABLE; `$LATEST`/configuration are not reverted). Every other failure leaves the op BLOCKED
+  until someone decides. The full contract is in rd/k0-contract-12.
 - Block reason: `DRIFT UNSUPPORTED_CHANGE AWS_RESULT_UNKNOWN AWS_ERROR CHECK_FAILED LEASE_LOST ARTIFACT_UNAVAILABLE INCOMPATIBLE_EXECUTOR CODE_STORAGE_QUOTA MANUAL_INTERVENTION`.
 - Function class: `NOOP CODE_ONLY CONFIG_ONLY CODE_AND_CONFIG CREATE DELETE DRIFT UNSUPPORTED_CHANGE`.
 - Manifest field action: `SET REMOVE (only when explicit) PRESERVE`.
