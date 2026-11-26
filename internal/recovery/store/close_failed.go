@@ -26,7 +26,9 @@ type FailInput struct {
 	// FromStatus is the status the OP has now: PENDING or RUNNING (default
 	// RUNNING). Direction is always FORWARD (model.CanFail).
 	FromStatus model.OpStatus
-	// Reason is mandatory; FailedStep is the ledger step to blame (0 = none).
+	// Reason is mandatory and the writer owes its proof (model.FailReason):
+	// every alias verified unmoved and the failed step verified not applied.
+	// The store cannot check it. FailedStep is the ledger step to blame (0 = none).
 	Reason     model.FailReason
 	FailedStep int64
 }
@@ -92,7 +94,7 @@ func FailWrites(in FailInput) ([]Write, error) {
 // returns nil without writing. Re-send only ErrResultUnknown and wrapped
 // transient errors; never ErrTransactionCanceled (the lease or the OP is no
 // longer ours: after it, read the OP before deciding) nor ErrInvalidInput. A
-// re-send with another Reason or FailedStep is a different close, not a replay.
+// re-send with another FailedStep is a different close, not a replay.
 //
 // Guards: it needs no 30 s margin. Like every DynamoDB write the fence decides
 // (GuardWrite, reading B): a caller with the lease still current may close FAILED

@@ -108,20 +108,23 @@ const (
 )
 
 // FailReason is OP.failReason: why an op ended FAILED (never set on another
-// status). Each reason is a closed claim that traffic did not change.
+// status). Each reason is a closed claim that traffic did not change, and the
+// model cannot check it: the WRITER owes the proof (see each reason). The set
+// is deliberately closed to ONE reason; a new one is a K0 change with its own
+// proof obligation.
 type FailReason string
 
 // Fail reasons.
 const (
 	// FailVerifiedNotApplied: an UPDATE_ALIAS was left INTENT or UNKNOWN and a
-	// verified read of AWS proved it was NOT applied. The step is closed FAILED.
+	// verified read of AWS proved it was NOT applied (the step is closed FAILED),
+	// AND every alias of the run was verified unmoved: no function has a moved
+	// alias that was not restored. Whoever writes it owes both facts.
 	FailVerifiedNotApplied FailReason = "VERIFIED_NOT_APPLIED"
-	// FailStepRejected: AWS rejected a step and no alias had moved in the run.
-	FailStepRejected FailReason = "STEP_REJECTED"
 )
 
 // Valid reports whether r is one of the defined reasons.
-func (r FailReason) Valid() bool { return r == FailVerifiedNotApplied || r == FailStepRejected }
+func (r FailReason) Valid() bool { return r == FailVerifiedNotApplied }
 
 // Classification is FUNCTION.classification.
 type Classification string

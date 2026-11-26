@@ -68,12 +68,12 @@ func TestCloseFailedFromPendingAndWithoutStep(t *testing.T) {
 	closeFixture(t, s, model.DirectionForward)
 	mustDo(t, s, UpdateRow(opKey("op-X"), 3, []Change{Set("status", model.OpPending)}))
 	in := failInput()
-	in.OpRevision, in.FromStatus, in.FailedStep, in.Reason = 4, model.OpPending, 0, model.FailStepRejected
+	in.OpRevision, in.FromStatus, in.FailedStep = 4, model.OpPending, 0
 	if err := s.CloseFailed(t.Context(), in); err != nil {
 		t.Fatalf("CloseFailed: %v", err)
 	}
 	op := mustGetOp(t, s, "op-X")
-	if op.Status != model.OpFailed || op.FailReason != model.FailStepRejected || op.FailedStep != 0 {
+	if op.Status != model.OpFailed || op.FailReason != model.FailVerifiedNotApplied || op.FailedStep != 0 {
 		t.Fatalf("op = %+v", op)
 	}
 }
@@ -257,8 +257,8 @@ func TestCloseFailedResendAfterLeaseReleasedElsewhereIsNotOurs(t *testing.T) {
 	}
 }
 
-// A re-send with another reason or step is a different close, not a replay.
-func TestCloseFailedResendWithOtherReasonIsNotOurs(t *testing.T) {
+// A re-send with another step is a different close, not a replay.
+func TestCloseFailedResendWithOtherStepIsNotOurs(t *testing.T) {
 	t.Parallel()
 	s, _, _ := newTestStore(t)
 	closeFixture(t, s, model.DirectionForward)
@@ -267,12 +267,12 @@ func TestCloseFailedResendWithOtherReasonIsNotOurs(t *testing.T) {
 		t.Fatal(err)
 	}
 	other := in
-	other.Reason = model.FailStepRejected
+	other.FailedStep = in.FailedStep + 1
 	if err := s.CloseFailed(t.Context(), other); !errors.Is(err, ErrTransactionCanceled) {
-		t.Fatalf("re-send with another reason = %v, want ErrTransactionCanceled", err)
+		t.Fatalf("re-send with another step = %v, want ErrTransactionCanceled", err)
 	}
-	if op := mustGetOp(t, s, "op-X"); op.FailReason != model.FailVerifiedNotApplied {
-		t.Fatalf("reason = %q: the first close must stay", op.FailReason)
+	if op := mustGetOp(t, s, "op-X"); op.FailedStep != in.FailedStep {
+		t.Fatalf("step = %d: the first close must stay", op.FailedStep)
 	}
 }
 
@@ -424,4 +424,53 @@ func TestCloseFailedSpanHasNoValues(t *testing.T) {
 	}
 	telemetrytest.AssertNoValue(t, rec, secret)
 	telemetrytest.AssertNoValue(t, rec, closeOwner)
+}
+
+// Close must never write FAILED (it would raise the generation and write a
+// baseline): CloseWrites refuses it too, for any direction.
+func TestCloseNeverWritesFailed(t *testing.T) {
+	t.Parallel()
+	for _, dir := range []model.Direction{model.DirectionForward, model.DirectionRollback} {
+		in := closeInput(dir)
+		in.FinalStatus = model.OpFailed
+		if _, err := CloseWrites(in); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("%s: CloseWrites err = %v, want ErrInvalidInput", dir, err)
+		}
+	}
+}
+
+// failedStep is written only when > 0: step 0 ("none") leaves the attribute out.
+func TestCloseFailedStepZeroIsNotWritten(t *testing.T) {
+	t.Parallel()
+	in := failInput()
+	in.FailedStep = 0
+	ws, err := FailWrites(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := UpdateRow(opKey(in.OpID), in.OpRevision, []Change{
+		Set("status", model.OpFailed), Set("phase", model.PhaseDone), Set("failReason", in.Reason),
+	}, Eq("direction", model.DirectionForward), Eq("status", model.OpRunning), Eq("baseGeneration", in.BaseGeneration))
+	if g := ws[1]; g.expr != want.expr || !reflect.DeepEqual(g.names, want.names) || !reflect.DeepEqual(g.vals, want.vals) {
+		t.Fatalf("OP write with step 0 = %+v, want %+v", g, want)
+	}
+}
+
+// An OP still PENDING (default FromStatus is RUNNING) and a STATE with another
+// revision of the world (generation moved): nothing is written.
+func TestCloseFailedDoesNotWriteWithPendingOpAndMovedState(t *testing.T) {
+	t.Parallel()
+	s, _, _ := newTestStore(t)
+	closeFixture(t, s, model.DirectionForward)
+	mustDo(t, s, UpdateRow(opKey("op-X"), 3, []Change{Set("status", model.OpPending)}))
+	mustDo(t, s, UpdateState(testPK, Fence{Owner: closeOwner, Epoch: closeEpoch}, []Change{Set("generation", closeGen+1)}))
+	before := readCloseRows(t, s)
+	in := failInput()
+	in.OpRevision = 4 // FromStatus left at the RUNNING default
+	if err := s.CloseFailed(t.Context(), in); !errors.Is(err, ErrTransactionCanceled) {
+		t.Fatalf("err = %v, want ErrTransactionCanceled", err)
+	}
+	if after := readCloseRows(t, s); fmt.Sprint(after) != fmt.Sprint(before) {
+		t.Fatalf("rows changed:\nbefore %+v\nafter  %+v", before, after)
+	}
 }
