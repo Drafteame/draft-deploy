@@ -208,7 +208,7 @@ func TestRollbackIfMovedRestoresAFunctionWhoseEarlierStageMoved(t *testing.T) {
 	if x.moveNeverApplied(aps.Function, serr) {
 		t.Fatal("an alias with a CONFIRMED move in the ledger was read as never moved")
 	}
-	x.rollbackIfMoved(aps.Function, p, b, serr)
+	_ = x.rollbackIfMoved(aps.Function, p, b, serr)
 	if !x.restored[aps.Function] {
 		t.Fatal("the moved alias was not restored in the step")
 	}
