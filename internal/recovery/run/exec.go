@@ -5,6 +5,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -19,7 +20,6 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
 	lambdasteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/lambda"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/lifecycle"
-	"github.com/Drafteame/draft-deploy/internal/recovery/steps/runtime"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
@@ -671,6 +671,12 @@ func (x *executor) noteFailed() {
 // the version are NOT reverted. A failure with no alias moved blocks as always.
 func (x *executor) failStep(err error) (*Result, error) {
 	x.noteFailed()
+	// A restoration made inside the step (the failing function's own) that was left
+	// UNKNOWN is what needs resolving: the block names it, not the original failure.
+	var pending *engine.UnknownError
+	if x.failedRow != nil && errors.As(err, &pending) && pending.Seq > stepSeq(*x.failedRow) {
+		return x.block(model.BlockAWSResultUnknown, pending.Seq, err)
+	}
 	if len(x.moveOrder) == 0 || x.ctx.Err() != nil {
 		return x.fail(err)
 	}
@@ -681,6 +687,14 @@ func (x *executor) failStep(err error) (*Result, error) {
 		return x.fail(errors.Join(err, &RestoreError{Pending: true}))
 	}
 	rerr, did := x.restoreAll()
+	if rerr != nil {
+		// A restoration left INTENT or UNKNOWN is the thing to resolve: the block names its
+		// step and says AWS_RESULT_UNKNOWN, not the original failure.
+		var un *engine.UnknownError
+		if errors.As(rerr, &un) {
+			return x.block(model.BlockAWSResultUnknown, un.Seq, errors.Join(err, rerr))
+		}
+	}
 	if rerr == nil && !did {
 		// No alias had actually moved (the pending move verified not applied): nothing was
 		// restored and there is no rollback to close. It blocks until S5 has a failed
@@ -709,8 +723,12 @@ type RestoreError struct {
 	NotRestored     map[string]string // function key -> why
 	Pending         bool              // the failing step is INTENT/UNKNOWN: nothing was tried
 	StepNotVerified bool              // everything came back, but the failed step may have applied something
+	Causes          []error           // what the restorations answered (so a pending one is seen)
 	Irreversible    []string          // earlier CONFIRMED steps that are not undone here (DELETE_FUNCTION, RECONCILE_HTTP_API)
 }
+
+// Unwrap exposes what the restorations answered.
+func (e *RestoreError) Unwrap() []error { return e.Causes }
 
 func (e *RestoreError) Error() string {
 	switch {
@@ -729,6 +747,17 @@ func (e *RestoreError) Error() string {
 	return fmt.Sprintf("alias restoration: restored and validated %v; NOT restored or not validated: %v", e.Restored, parts)
 }
 
+// stepMode reads the top-level "mode" of STEP.desired (X8's apply or remove_stale).
+func stepMode(desired string) string {
+	var d struct {
+		Mode string `json:"mode"`
+	}
+	if json.Unmarshal([]byte(desired), &d) != nil {
+		return ""
+	}
+	return d.Mode
+}
+
 // confirmedIrreversible lists the kinds of the steps of this operation that are CONFIRMED
 // and are not undone by restoring the aliases: a deleted function cannot come back, and
 // an HTTP API whose stage was already promoted is undone by R4 (RestoreStage). SYNC_TRIGGERS
@@ -740,8 +769,20 @@ func (x *executor) confirmedIrreversible() []string {
 	}
 	var out []string
 	for _, r := range rows {
-		if r.Status == model.StepConfirmed && (r.Kind == model.StepDeleteFunction || r.Kind == model.StepReconcileHTTPAPI) && !slices.Contains(out, string(r.Kind)) {
-			out = append(out, string(r.Kind))
+		label := string(r.Kind)
+		switch {
+		case r.Status != model.StepConfirmed:
+			continue
+		case r.Kind == model.StepSyncTriggers && stepMode(r.Desired) == "apply":
+			// The result does not say whether a trigger was ADDED or only left as it was:
+			// with the alias restored, the old code would receive events of a new source, so
+			// an apply is treated as possibly adding (a removal is ignored).
+			label += " (apply)"
+		case r.Kind != model.StepDeleteFunction && r.Kind != model.StepReconcileHTTPAPI:
+			continue
+		}
+		if !slices.Contains(out, label) {
+			out = append(out, label)
 		}
 	}
 	return out
@@ -775,12 +816,12 @@ func (x *executor) restoreAll() (_ *RestoreError, did bool) {
 			res.NotRestored[key] = "a new alias has nothing to restore"
 			continue
 		}
-		serves, onBlue, rerr := x.aliasState(p, b.BlueVersion)
+		serves, onBlue, found, rerr := x.aliasState(p, b.BlueVersion)
 		switch {
 		case rerr != nil:
 			res.NotRestored[key] = "the alias could not be read"
 		case !serves && !onBlue:
-			res.NotRestored[key] = "the alias serves a version that is neither the published one nor the previous one"
+			res.NotRestored[key] = fmt.Sprintf("the alias serves version %s, neither the published %s nor the previous %s: someone moved it", found, p.Version, b.BlueVersion)
 		case !serves:
 			res.Restored = append(res.Restored, key) // nothing moved or already back: nothing to restore
 		default:
@@ -791,9 +832,9 @@ func (x *executor) restoreAll() (_ *RestoreError, did bool) {
 				x.restored[key], did = true, true
 				res.Restored = append(res.Restored, key)
 			case rolledBack:
-				res.NotRestored[key] = "the alias came back but its validation failed"
+				res.NotRestored[key], res.Causes = "the alias came back but its validation failed", append(res.Causes, err)
 			default:
-				res.NotRestored[key] = "the restore failed"
+				res.NotRestored[key], res.Causes = "the restore failed", append(res.Causes, err)
 			}
 		}
 	}
@@ -815,43 +856,47 @@ func (x *executor) aliasStep(key string) (PlanStep, bool) {
 // aliasState reads the alias: serves says it still routes (part of) its traffic to the
 // version this run published (even as the additional version of a split alias whose main
 // version is the blue one); onBlue says it serves only the previous version.
-func (x *executor) aliasState(p alias.Params, blue string) (serves, onBlue bool, err error) {
+func (x *executor) aliasState(p alias.Params, blue string) (serves, onBlue bool, found string, err error) {
 	out, err := x.r.d.Clients.reader().GetAlias(x.ctx, &lambda.GetAliasInput{FunctionName: aws.String(p.Function), Name: aws.String(p.Alias)})
 	if err != nil {
-		return false, false, err
+		return false, false, "", err
 	}
 	var extra map[string]float64
 	if out.RoutingConfig != nil {
 		extra = out.RoutingConfig.AdditionalVersionWeights
 	}
-	if aws.ToString(out.FunctionVersion) == p.Version {
-		return true, false, nil
+	found = aws.ToString(out.FunctionVersion)
+	if found == p.Version {
+		return true, false, found, nil
 	}
 	if _, has := extra[p.Version]; has {
-		return true, false, nil
+		return true, false, found, nil
 	}
-	return false, aws.ToString(out.FunctionVersion) == blue && len(extra) == 0, nil
+	return false, found == blue && len(extra) == 0, found, nil
 }
 
-// stepNotApplied says whether the step that failed is known to have applied nothing.
-// Only two things prove it: the engine's verify read AWS and found the change not
-// applied (engine.ErrNotApplied), or the step FAILED with an error of the CALL itself (AWS
-// rejected the request). Several steps make the call and THEN check or wait, and the
-// engine closes those FAILED without a verify although the change is already applied:
-// UPDATE_CODE (ErrLatestMismatch, a failed settle), UPDATE_PUBLISHED_CONFIG
-// (ErrPublishedMismatch, ErrUpdateFailed), PUBLISH_VERSION (the same mismatches),
-// CREATE_FUNCTION (ErrCreateFailed). Those sentinels are never "not applied", and
-// neither is anything of a multi-call step (RECONCILE_HTTP_API, SYNC_TRIGGERS,
-// ENSURE_IAM) without a verify. A step INTENT or UNKNOWN is not known either. When in
-// doubt the answer is no and the operation blocks.
+// stepNotApplied says whether the failure of the step lets the operation close
+// ROLLED_BACK (decided by Nico: the question is whether the effect reaches traffic, the
+// API or the triggers, not whether something was applied).
 //
-// Known exception, decided by Nico (F2) and kept as parity with the default deploy
-// (bluegreen.go rolls the alias back): a provisioned concurrency that was put and did
-// not become READY (ErrProvisionedFailed or ErrProvisionedTimeout) still closes
-// ROLLED_BACK: the traffic is back and the provisioned configuration stays as it is (it
-// is not reverted). The other runtime fields (reserved concurrency, tags, async
-// invoke) are a single call each with no wait after it, so a FAILED is a rejection of
-// the call.
+//   - engine.ErrNotApplied (a verify read AWS), or the step FAILED with an error of the
+//     CALL itself (AWS rejected the request), or no step failed: nothing was applied.
+//   - UPDATE_CODE, UPDATE_PUBLISHED_CONFIG and PUBLISH_VERSION applied and then failed a
+//     check or a wait (ErrLatestMismatch, ErrPublishedMismatch, ErrUpdateFailed): the
+//     change is in $LATEST or in an unpublished version. In a normal rollback those steps
+//     are already CONFIRMED before the alias moves and $LATEST is not reverted (SPEC), so
+//     this closes ROLLED_BACK too, UNLESS a trigger or route of the plan points at $LATEST
+//     (without a qualifier): then it blocks. The next deploy does not read the changed
+//     $LATEST as drift (TestNextDeployAfterARolledBackOne...).
+//   - CREATE_FUNCTION that was created and failed afterwards (ErrCreateFailed): an orphan
+//     function outside the baseline: blocks.
+//   - Provisioned concurrency put and not READY (ErrProvisionedFailed/Timeout): still
+//     ROLLED_BACK, asked for by Nico and parity with the default deploy (bluegreen.go rolls
+//     the alias back); the provisioned configuration stays as left. Reserved concurrency,
+//     tags and async invoke are one call each with no wait after it (steps/runtime), so a
+//     FAILED there is a rejection of the call.
+//   - A step INTENT or UNKNOWN, and a multi-call step (RECONCILE_HTTP_API, SYNC_TRIGGERS,
+//     ENSURE_IAM) that FAILED without a verify: not known, it blocks.
 func (x *executor) stepNotApplied(err error) bool {
 	row := x.failedRow
 	if row == nil || row.Status == model.StepConfirmed {
@@ -863,15 +908,12 @@ func (x *executor) stepNotApplied(err error) bool {
 	if errors.Is(err, engine.ErrNotApplied) {
 		return true
 	}
-	if row.Kind == model.StepUpdateUnpublishedField && (errors.Is(err, runtime.ErrProvisionedFailed) || errors.Is(err, runtime.ErrProvisionedTimeout)) {
-		return true // the documented exception
+	if errors.Is(err, lifecycle.ErrCreateFailed) {
+		return false
 	}
-	for _, after := range []error{
-		lambdasteps.ErrLatestMismatch, lambdasteps.ErrPublishedMismatch, lambdasteps.ErrUpdateFailed,
-		lifecycle.ErrCreateFailed, runtime.ErrProvisionedFailed, runtime.ErrProvisionedTimeout,
-	} {
+	for _, after := range []error{lambdasteps.ErrLatestMismatch, lambdasteps.ErrPublishedMismatch, lambdasteps.ErrUpdateFailed} {
 		if errors.Is(err, after) {
-			return false
+			return !x.latestIsReferenced()
 		}
 	}
 	switch row.Kind {
@@ -879,6 +921,18 @@ func (x *executor) stepNotApplied(err error) bool {
 		return false
 	}
 	return true
+}
+
+// latestIsReferenced reports whether a trigger of the plan is bound to the function
+// without an alias qualifier (so to $LATEST). Routes of the HTTP API are not inspected
+// here: they are compiled to the alias by draft-deploy; documented limit.
+func (x *executor) latestIsReferenced() bool {
+	for _, ps := range x.plan.Steps {
+		if t := ps.Spec.Triggers; t != nil && (t.Alias == "" || t.AliasARN == "") {
+			return true
+		}
+	}
+	return false
 }
 
 // fail blocks the operation for err and returns the Result with *BlockedError.

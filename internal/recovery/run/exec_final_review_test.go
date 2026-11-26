@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
@@ -15,6 +16,7 @@ import (
 	lambdasteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/lambda"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/lifecycle"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/runtime"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/triggers"
 	"github.com/Drafteame/draft-deploy/internal/recovery/testkit/fakes"
 )
 
@@ -53,11 +55,14 @@ func inject(t *testing.T, s *Session, kind model.StepKind, callErr error, verify
 	return err
 }
 
-// "Applied nothing" is only a rejection of the call or a verify that read AWS: the
-// sentinels of a check or a wait AFTER the call mean the change may be applied and
-// block, even though the aliases come back. The provisioned concurrency that did not
+// The failed step closes ROLLED_BACK unless its effect touches traffic, the API or the
+// triggers: a rejected call, a verify that said not applied, and code, configuration or
+// publish applied with a later check that failed ($LATEST is never reverted: the same
+// state a normal rollback leaves) all roll back, the last ones only if no trigger points
+// at $LATEST. A function created and then found broken is an orphan, and a multi-call step
+// without a verify may have applied part: they block. Provisioned concurrency that did not
 // become READY is the documented exception (parity with the default deploy).
-func TestFailedStepClosesRolledBackOnlyWhenItAppliedNothing(t *testing.T) {
+func TestFailedStepClosesRolledBackUnlessItTouchedTrafficTheAPIOrTriggers(t *testing.T) {
 	notApplied := func(context.Context) (bool, string, error) { return false, "", nil }
 	rejected := &lambdatypes.InvalidParameterValueException{Message: ptr("rejected")}
 	for name, tc := range map[string]struct {
@@ -66,12 +71,12 @@ func TestFailedStepClosesRolledBackOnlyWhenItAppliedNothing(t *testing.T) {
 		verify  engine.VerifyFunc
 		blocked bool
 	}{
-		"UPDATE_CODE applied, $LATEST differs":       {model.StepUpdateCode, fmt.Errorf("%w: [code]", lambdasteps.ErrLatestMismatch), nil, true},
+		"UPDATE_CODE applied, $LATEST differs":       {model.StepUpdateCode, fmt.Errorf("%w: [code]", lambdasteps.ErrLatestMismatch), nil, false},
 		"UPDATE_CODE rejected by AWS":                {model.StepUpdateCode, rejected, nil, false},
-		"UPDATE_PUBLISHED_CONFIG mismatch":           {model.StepUpdatePublishedConfig, fmt.Errorf("%w: [timeout]", lambdasteps.ErrPublishedMismatch), nil, true},
-		"UPDATE_PUBLISHED_CONFIG update failed":      {model.StepUpdatePublishedConfig, lambdasteps.ErrUpdateFailed, nil, true},
+		"UPDATE_PUBLISHED_CONFIG mismatch":           {model.StepUpdatePublishedConfig, fmt.Errorf("%w: [timeout]", lambdasteps.ErrPublishedMismatch), nil, false},
+		"UPDATE_PUBLISHED_CONFIG update failed":      {model.StepUpdatePublishedConfig, lambdasteps.ErrUpdateFailed, nil, false},
 		"UPDATE_PUBLISHED_CONFIG rejected":           {model.StepUpdatePublishedConfig, rejected, nil, false},
-		"PUBLISH_VERSION mismatch":                   {model.StepPublishVersion, lambdasteps.ErrPublishedMismatch, nil, true},
+		"PUBLISH_VERSION mismatch":                   {model.StepPublishVersion, lambdasteps.ErrPublishedMismatch, nil, false},
 		"CREATE_FUNCTION created in failed state":    {model.StepCreateFunction, lifecycle.ErrCreateFailed, nil, true},
 		"provisioned FAILED (documented exception)":  {model.StepUpdateUnpublishedField, fmt.Errorf("%w: FAILED", runtime.ErrProvisionedFailed), nil, false},
 		"provisioned timeout (documented exception)": {model.StepUpdateUnpublishedField, runtime.ErrProvisionedTimeout, nil, false},
@@ -94,6 +99,39 @@ func TestFailedStepClosesRolledBackOnlyWhenItAppliedNothing(t *testing.T) {
 			}
 			if v, w := aliasOf(t, e, "a"); v != "1" || len(w) != 0 {
 				t.Fatalf("the alias did not come back: %s %v", v, w)
+			}
+		})
+	}
+}
+
+// A trigger bound to $LATEST (no alias qualifier) would receive events with the code that
+// was applied and not reverted: then the same failure BLOCKS.
+func TestAppliedCodeUpdateBlocksWhenATriggerPointsAtLatest(t *testing.T) {
+	e, s, x := movedA(t)
+	x.plan.Steps = append(x.plan.Steps, PlanStep{Kind: model.StepSyncTriggers, Function: "a", Spec: StepSpec{Triggers: &triggers.SyncInput{Function: e.names["a"]}}})
+	serr := inject(t, s, model.StepUpdateCode, fmt.Errorf("%w: [code]", lambdasteps.ErrLatestMismatch), nil)
+	_, err := x.failStep(serr)
+	var be *BlockedError
+	if !errors.As(err, &be) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// A trigger sync CONFIRMED before the failure may have added a source the old code would
+// now receive events from: it blocks. A removal (remove_stale) is ignored.
+func TestAnEarlierConfirmedTriggerApplyBlocksButARemovalDoesNot(t *testing.T) {
+	for mode, blocked := range map[string]bool{"apply": true, "remove_stale": false} {
+		t.Run(mode, func(t *testing.T) {
+			_, s, x := movedA(t)
+			if _, err := s.Kit.Engine.Run(t.Context(), engine.Spec{Kind: model.StepSyncTriggers, Function: "a", Desired: `{"mode":"` + mode + `"}`,
+				Call: func(context.Context) (string, error) { return "{}", nil }}); err != nil {
+				t.Fatal(err)
+			}
+			serr := inject(t, s, model.StepValidateStage, &lambdatypes.InvalidParameterValueException{Message: ptr("x")}, nil)
+			_, err := x.failStep(serr)
+			var be *BlockedError
+			if blocked != errors.As(err, &be) {
+				t.Fatalf("blocked=%v, err = %v", blocked, err)
 			}
 		})
 	}
@@ -124,8 +162,9 @@ func (l badShaLambda) GetFunction(ctx context.Context, in *lambda.GetFunctionInp
 }
 
 // End to end: function b's code update is applied and then its check fails, after a's
-// alias moved. a's alias is restored and the operation BLOCKS (b may have changed).
-func TestExecuteAppliedCodeUpdateWithAMismatchBlocksAfterRestoringTheAliases(t *testing.T) {
+// alias moved. a's alias is restored and, $LATEST not being reverted anyway, the
+// operation closes ROLLED_BACK.
+func TestExecuteAppliedCodeUpdateWithAMismatchRollsBackAfterRestoringTheAliases(t *testing.T) {
 	e := newEnv(t)
 	e.serverlessFn("a", "code-a")
 	e.serverlessFn("b", "code-b")
@@ -142,7 +181,7 @@ func TestExecuteAppliedCodeUpdateWithAMismatchBlocksAfterRestoringTheAliases(t *
 	res, err := s.Execute()
 	var be *BlockedError
 	var rb *RolledBackError
-	if errors.As(err, &rb) || !errors.As(err, &be) || res.Status != model.OpBlocked {
+	if !errors.As(err, &rb) || errors.As(err, &be) || res.Status != model.OpRolledBack {
 		t.Fatalf("err = %v result %+v", err, res)
 	}
 	if v, w := aliasOf(t, e, "a"); v != "1" || len(w) != 0 {
@@ -211,15 +250,15 @@ func TestAliasStateSeesASplitAliasAndAThirdVersion(t *testing.T) {
 		}
 	}
 	set("1", map[string]float64{"2": 0.5})
-	if serves, _, err := x.aliasState(p, "1"); err != nil || !serves {
+	if serves, _, _, err := x.aliasState(p, "1"); err != nil || !serves {
 		t.Fatalf("a split alias with the new version as the additional one: serves=%v err=%v", serves, err)
 	}
 	set("1", map[string]float64{})
-	if serves, onBlue, _ := x.aliasState(p, "1"); serves || !onBlue {
+	if serves, onBlue, _, _ := x.aliasState(p, "1"); serves || !onBlue {
 		t.Fatalf("whole on blue: serves=%v onBlue=%v", serves, onBlue)
 	}
 	set("3", map[string]float64{})
-	if serves, onBlue, _ := x.aliasState(p, "1"); serves || onBlue {
+	if serves, onBlue, _, _ := x.aliasState(p, "1"); serves || onBlue {
 		t.Fatalf("on a third version: serves=%v onBlue=%v", serves, onBlue)
 	}
 }
@@ -247,7 +286,7 @@ func TestFailStepWithAPendingStepRestoresNothing(t *testing.T) {
 // replace it.
 func TestNoteFailedKeepsTheFirstFailure(t *testing.T) {
 	_, s, x := movedA(t)
-	inject(t, s, model.StepSyncTriggers, &lambdatypes.InvalidParameterValueException{}, nil)
+	_ = inject(t, s, model.StepSyncTriggers, &lambdatypes.InvalidParameterValueException{}, nil)
 	x.noteFailed()
 	if x.failedRow == nil || x.failedRow.Kind != model.StepSyncTriggers {
 		t.Fatalf("failed row = %+v", x.failedRow)
@@ -308,7 +347,75 @@ func TestRestoreReportsAnAliasOnAThirdVersion(t *testing.T) {
 	if !errors.As(err, &be) || !errors.As(err, &re) {
 		t.Fatalf("err = %v", err)
 	}
-	if _, bad := re.NotRestored["a"]; !bad {
+	if msg, bad := re.NotRestored["a"]; !bad || !strings.Contains(msg, "version "+third) {
 		t.Fatalf("detail = %v", re)
 	}
+}
+
+// A restoration that is itself left UNKNOWN is what needs resolving: the block says
+// AWS_RESULT_UNKNOWN and points at THAT step, not at the original failure.
+func TestARestorationLeftUnknownBlocksOnThatStep(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.seedService()
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+	e.lam.SetRoller(func() float64 { return 0 })
+	e.lam.SetInvokeHandler(e.names["a"], "live", func(version string, _ []byte) (fakes.InvokeResult, error) {
+		if version == "2" {
+			return fakes.InvokeResult{FunctionError: "Unhandled"}, nil
+		}
+		return fakes.InvokeResult{}, nil
+	})
+	d := e.execDeps()
+	rl := &unknownRestoreLambda{shaLambda: d.Clients.Lambda.(shaLambda)}
+	d.Clients.Lambda, d.Clients.Reader = rl, rl
+	s, err := Run(t.Context(), d, e.execInput(h, "x1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Finish(nil) })
+	res, err := s.Execute()
+	var be *BlockedError
+	if !errors.As(err, &be) || be.Reason != model.BlockAWSResultUnknown {
+		t.Fatalf("err = %v result %+v", err, res)
+	}
+	rows := e.steps(t, res.OpID)
+	pending := int64(0)
+	for i, r := range rows {
+		if r.Status == model.StepUnknown {
+			pending = int64(i + 1)
+		}
+	}
+	if pending == 0 || res.BlockStep != pending {
+		t.Fatalf("block step %d, the pending restoration is step %d", res.BlockStep, pending)
+	}
+}
+
+// unknownRestoreLambda: the move back to blue is not applied and, once it was tried, no
+// read can say so (the restoration is left UNKNOWN).
+type unknownRestoreLambda struct {
+	shaLambda
+	tried bool
+}
+
+func (l *unknownRestoreLambda) UpdateAlias(ctx context.Context, in *lambda.UpdateAliasInput, o ...func(*lambda.Options)) (*lambda.UpdateAliasOutput, error) {
+	if ptrVal(in.FunctionVersion) == "1" && (in.RoutingConfig == nil || len(in.RoutingConfig.AdditionalVersionWeights) == 0) {
+		l.tried = true
+		return nil, errors.New("connection reset by peer")
+	}
+	return l.shaLambda.UpdateAlias(ctx, in, o...)
+}
+
+func (l *unknownRestoreLambda) GetAlias(ctx context.Context, in *lambda.GetAliasInput, o ...func(*lambda.Options)) (*lambda.GetAliasOutput, error) {
+	if l.tried {
+		return nil, errors.New("connection reset by peer")
+	}
+	return l.shaLambda.GetAlias(ctx, in, o...)
+}
+
+func (l *unknownRestoreLambda) GetFunction(ctx context.Context, in *lambda.GetFunctionInput, o ...func(*lambda.Options)) (*lambda.GetFunctionOutput, error) {
+	if l.tried {
+		return nil, errors.New("connection reset by peer")
+	}
+	return l.shaLambda.GetFunction(ctx, in, o...)
 }

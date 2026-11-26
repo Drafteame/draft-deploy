@@ -69,34 +69,37 @@
 // back and which did not (RestoreError). Code, configuration and the fields outside
 // the version are NOT reverted.
 //
-// "Applied nothing" is decided from the ledger, never guessed, and only two things prove
-// it: the engine's verify read AWS and found the change not applied (engine.ErrNotApplied),
-// or the step FAILED with an error of the CALL itself (AWS rejected the request), or no
-// step failed at all (a validation). Several steps make the call and THEN check or
-// wait, and the engine closes those FAILED without a verify although the change is
-// applied: UPDATE_CODE (ErrLatestMismatch, a failed settle), UPDATE_PUBLISHED_CONFIG
-// (ErrPublishedMismatch, ErrUpdateFailed), PUBLISH_VERSION, CREATE_FUNCTION
-// (ErrCreateFailed): those sentinels are never "not applied" and the operation BLOCKS,
-// with the aliases restored. Also blocking: a step INTENT or UNKNOWN (the engine refuses
-// further steps after it: nothing is restored, resume resolves it) and any FAILED
-// multi-call step (RECONCILE_HTTP_API, SYNC_TRIGGERS, ENSURE_IAM) without such a verify.
+// The failed step decides ROLLED_BACK or BLOCKED by whether its effect reaches traffic,
+// the API or the triggers (decided by Nico), read from the ledger and never guessed
+// (stepNotApplied):
 //
-// Known exception, asked for by Nico (F2) and parity with the default deploy
-// (bluegreen.go rolls the alias back): a provisioned concurrency that was put and did
-// not become READY (ErrProvisionedFailed, ErrProvisionedTimeout) still closes
-// ROLLED_BACK. The traffic is back; the provisioned configuration stays as it was left
-// (it is not reverted). The other runtime fields (reserved concurrency, tags, async
-// invoke) are one call each with no wait after it (steps/runtime), so a FAILED there is a
-// rejection of the call.
+//   - Closes ROLLED_BACK: no failing step (a validation); a rejection of the CALL (AWS refused
+//     the request); engine.ErrNotApplied (a verify read AWS); UPDATE_CODE,
+//     UPDATE_PUBLISHED_CONFIG or PUBLISH_VERSION applied and then failed by a later check
+//     or wait (ErrLatestMismatch, ErrPublishedMismatch, ErrUpdateFailed): a normal rollback
+//     leaves those steps CONFIRMED and $LATEST is not reverted (SPEC), and the next deploy
+//     does not read the changed $LATEST as drift (TestNextDeployAfterARolledBackOne...,
+//     with the real L1 and L3, code and configuration); but only if no trigger of the plan
+//     points at $LATEST (the routes of the HTTP API are not inspected: documented limit).
+//     Also provisioned concurrency that was put and did not become READY: asked for by
+//     Nico and parity with the default deploy (bluegreen.go); the traffic is back and the
+//     provisioned configuration stays as left. Reserved concurrency, tags and async invoke
+//     are one call each with no wait after it (steps/runtime): a FAILED is a rejection.
+//   - BLOCKS: CREATE_FUNCTION created and then found broken (ErrCreateFailed: an orphan
+//     function outside the baseline); a step INTENT or UNKNOWN (the engine refuses further
+//     steps after it: nothing is restored, resume resolves it); a multi-call step
+//     (RECONCILE_HTTP_API, SYNC_TRIGGERS, ENSURE_IAM) that FAILED without a verify.
 //
 // Earlier CONFIRMED steps that restoring the aliases does not undo also block: a
-// DELETE_FUNCTION (the function cannot come back) and a RECONCILE_HTTP_API (an
-// already promoted stage is undone by R4's RestoreStage). SYNC_TRIGGERS and ENSURE_IAM are
-// additive and idempotent and are ignored. A function whose alias is on a version that is
-// neither the one this run published nor the previous one is reported as not restored.
-// With no alias actually moved (a pending move verified not applied) there is nothing to
-// restore and it blocks. If a restoration itself is left INTENT or UNKNOWN the block
-// names the original failure, not the pending restoration step (documented, not fixed).
+// DELETE_FUNCTION (it cannot come back), a RECONCILE_HTTP_API (an already promoted stage
+// is undone by R4's RestoreStage) and a SYNC_TRIGGERS in mode apply (its result does not
+// say whether a source was added, and the restored old code would receive its events, so
+// it is treated as possibly adding; a removal and ENSURE_IAM are ignored). A function
+// whose alias is on a version that is neither the one this run published nor the previous
+// one (someone moved it) is not "restored": it is reported with the version found. With no
+// alias actually moved (a pending move verified not applied) there is nothing to restore
+// and it blocks. A restoration that is itself left INTENT or UNKNOWN is what the block
+// names (AWS_RESULT_UNKNOWN, its step).
 //
 // An UPDATE_ALIAS left INTENT or UNKNOWN is resolved BEFORE deciding, with X2's alias
 // Verify (lease Guard, double photo, settle): applied -> the step is CONFIRMED, the
