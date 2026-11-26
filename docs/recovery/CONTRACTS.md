@@ -329,6 +329,68 @@ blocking, so the ledger says it.
   after an INTENT/UNKNOWN step; the engine used to take it as the last step, answered "nothing to resolve" and ran a new step with the
   INTENT still open). `New` reads the last non-TAKEOVER row. The workarounds of R3 (`ledgerUpTo`) and R4 (`closePending`) stay as they are.
 
+## Op release SHA (rd/k0-contract-14, DEV-897, H2)
+
+Decision of Nico. **Why.** The package pins the code and the configuration of the functions. The policy that `resume` applies (IAM,
+HTTP API, healthchecks, rollout flags) comes from the checkout `resume` runs from. The manual `recover` workflow on a newer `main` would
+reconcile IAM and the HTTP API with the NEW desired state and the functions with the OLD package. So the op records the commit that
+created it, and `resume` only runs from that commit.
+
+- **Field**: `model.Op.ReleaseSHA` (`json:"releaseSha,omitempty"`, `dynamodbav:"releaseSha,omitempty"`). Name by evidence: the model already
+  spells acronyms as `baselineSha256` / `leaseRunId` (camelCase, no all-caps), and the manifest already has `releaseId` (a CI release id,
+  telemetry only: `GITHUB_SHA` today feeds `run.Input.ReleaseID`, `deploy.release.id`); `releaseSha` is explicit that it is the commit.
+- **Writer**: whoever CREATES the OP row, in the same write that reserves the service, with the value of `GITHUB_SHA`. Written once, NEVER
+  modified (no `Set("releaseSha", ...)` anywhere). Only two places create an OP row:
+  - the deploy reservation (G1): `run/session.go:397-401` (`acquire`, the `model.Op{...}` that goes in the same transaction as
+    `AcquireWrite`, origin/rd/integration-preview 8c6a0bc);
+  - the onboarding (S6/G1): `store/onboard.go:84-96` (`FinishOnboardWrites`, which creates `OP#op-0`; there is no OP at the reservation
+    `ReserveOnboardWrite` `store/onboard.go:61`). It needs a new parameter or field for the SHA; the caller is `run/onboard.go:175`, whose
+    `OnboardInput` (`run/onboard.go:62-78`) must carry it.
+- **Source and validation**: `internal/actions/deploy/recovery.go:194-212` (`owner()` / `input()`) already reads `GITHUB_RUN_ID` and
+  `GITHUB_RUN_ATTEMPT` and refuses without them ("the recoverable mode runs in CI"); today `GITHUB_SHA` is read as optional telemetry
+  (`recovery.go:212`, `cmd/commands/deploy/recovery.go:49`). Rule: `GITHUB_SHA` is REQUIRED in recoverable mode, like the other CI
+  variables. If it is missing or is not 40 lowercase hex characters (64 for a SHA-256 repository), the deploy is rejected BEFORE reserving
+  (no STATE or OP written), with the same style of message ("the recoverable mode runs in CI: GITHUB_SHA is missing or not a commit SHA").
+  Same for `onboard`.
+- **Other commands write nothing**: `resume`, `rollback` (same op, direction ROLLBACK), `cancel`, `takeover`, `adopt`, `reauthorize` do not
+  create OP rows; they update the existing one and must not touch `releaseSha`. If one ever creates an OP it states its own SHA the same way.
+- **Empty** means an op from before the field, or created without it (not possible after this contract). **No fallback**: `resume` refuses.
+- **Rule for `resume` (R3 implements it; here it is only the obligation)**: before ANY write (no lease, no row, no AWS call), compare
+  `GITHUB_SHA` with `Op.ReleaseSHA` of the active op. Different, or the op's one is empty: refuse, writing nothing, with a message that says
+  FROM WHICH SHA to run it (the op's SHA; no secret values, the SHA is not one), e.g. "this operation was created from commit <op sha>;
+  run resume from that commit (the workflow must check it out)". An empty one says that the op has no recorded commit and cannot be resumed
+  (way out: rollback R4, or adopt R5). Entry point: `run/resume.go:72` (`Resume`) / `resumeOp` (`run/resume.go:195`, origin/rd/r3-resume e5eb131).
+  Mandatory tests (R3): (1) different SHA: refused, nothing written (assert zero writes and no AWS calls) and the message names the op's
+  SHA; (2) same SHA: proceeds; (3) empty `ReleaseSHA`: refused. The check of the SHA comes BEFORE the takeover of the lease.
+- **Interrupted onboarding**: it has no OP (see "Onboarding interrumpido"), so there is no SHA to compare. `resumeOnboarding`
+  (`run/resume_onboard.go:33`) is not covered by this rule; the onboarding observes AWS and writes a baseline and applies no policy from the
+  checkout. The OP it finally creates gets the SHA of the process that finishes it.
+- **Impact by task**:
+  - **G1 / G1-B**: `run/session.go:397-401` adds `ReleaseSHA: <GITHUB_SHA>` to the `model.Op`; `run.Input` gets a (validated) `ReleaseSHA`
+    next to the telemetry-only `ReleaseID` (`run/session.go:50-51`); `internal/actions/deploy/recovery.go:194-212` validates it before reserving.
+    `run/onboard.go:62-78,175` for the onboarding.
+  - **S3 / store**: `model.Op` is not built in S3 (`ResolveRequest`); only `store/onboard.go:84-96` (S6) builds one besides G1.
+  - **R3**: the check above. **R6 / status**: shows the SHA of the op (`recover/status.go:203`, the `StatusOp` next to `PackageRef`, origin/rd/r6-status-cancel).
+  - **R4 (rollback)**: recommendation, NO. Evidence (origin/rd/r4-rollback `recover/rollback_exec.go`): it reverts from the ledger and from the
+    baseline of the op (aliases, fields, the previous deployment of the HTTP API `RestoreStage` at line 460 from `state.ActiveOperationID`,
+    deletes what the op created); it does not rebuild IAM or the HTTP API from the checkout (`rollback_exec.go:558-559`: the IAM the deploy
+    added stays). The only checkout input is the informative healthcheck after the aliases (`healthchecks`, line 55), which does not decide
+    the result. A rollback from a newer checkout is the intended way out when the SHA of the op cannot be reproduced.
+  - **R5 (adopt, `--adopt-drift`)**: NO; it accepts AWS as it is and applies nothing from the checkout.
+  - **T2 / runbooks**: document the message of `resume` and that the way out when that SHA cannot be run is rollback or adopt.
+  - **Telemetry**: no new name; optional request to O0 (not invented here): an attribute for the op SHA on `recovery.run`.
+- **Compatibility**: additive and `omitempty`; tests `TestOpReleaseSHARoundTripOmitAndOldRow` (model: dynamodbav and json round trip, omitempty, old row).
+
+## Delete plan cut at a re-executable step (rd/k0-contract-14, H3)
+
+Accepted for the MVP (Nico). A plan that deletes functions and was cut at a re-executable step whose close is FAILED (`PREFLIGHT`,
+`VALIDATE_STAGE`, `VALIDATE_SERVICE`, `ENSURE_IAM`, `RECONCILE_HTTP_API`, `SYNC_TRIGGERS`) CANNOT be finished forward: the forward delete
+and the trigger steps of X5 and X8 require every step of the ledger to be CONFIRMED (`steps/lifecycle/delete.go:115-129`,
+`steps/triggers/triggers.go:388-402`: `ErrLedgerNotClean` / `ErrValidationPending`), and a closed step is never modified, so the FAILED
+row stays. The op ends BLOCKED. The way out is rollback (R4) or adopt (R5), never a forward resume. There is NO contract change in X5 or X8
+in the MVP (relaxing the gate for a retried re-executable step is post-MVP). R3 must not try to run a delete after such a FAILED step, and
+the emergency runbook (T2, written separately) documents the exits.
+
 ## Package layout
 
 | Package | Owner | Content |
@@ -403,6 +465,7 @@ Secrets are never stored: only references (name and version in SSM or Secrets Ma
 | revision | change counter of this row; each write states the value it read and bumps it by 1 | two writes that read the same revision: only the first wins. Differs from leaseEpoch, which stops a process that is no longer the owner | 1 to 2 |
 | baseGeneration | service generation when the package was prepared | compared with STATE.generation; mismatch means stale plan and needs reauthorize | 12 |
 | packageRef | S3 link to the package | every retry uses exactly the same package, no rebuild | s3://.../manifest.json |
+| releaseSha | (contract-14) the commit (`GITHUB_SHA`) of the checkout that created the op; written once at creation, never modified; empty in an op from before the field | `resume` runs only from that same SHA, because the policy (IAM, HTTP API, healthchecks, rollout flags) comes from the checkout and not from the package | 0123456789abcdef0123456789abcdef01234567 |
 | blockReason | why it blocked, as a code | Slack and status translate it to words and a suggested command | AWS_RESULT_UNKNOWN |
 | blockedStep | step where it blocked | leads straight to the doubtful step | 2 |
 | failReason / failedStep | only if it ended FAILED: why (`VERIFIED_NOT_APPLIED`) and the ledger step to blame | tells `status` and CI why the deploy failed without changing anything; a FAILED op has no `closedGeneration` | VERIFIED_NOT_APPLIED / 9 |
