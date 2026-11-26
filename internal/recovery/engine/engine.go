@@ -244,7 +244,28 @@ func (s Spec) validate() error {
 	if s.Kind == "" || s.Call == nil {
 		return fmt.Errorf("%w: a step needs a kind and a call", ErrInvalidSpec)
 	}
+	// STEP.function is the plain function name (contract-14): an ARN or a
+	// name:alias would be stored and compared as if it were a name.
+	if strings.ContainsAny(s.Function, ":/") {
+		return fmt.Errorf("%w: Function must be a plain function name, not an ARN, a qualified name or a path", ErrInvalidSpec)
+	}
+	if s.Function == "" && needsFunction(s.Kind) {
+		return fmt.Errorf("%w: a %s step needs the function it is about (Spec.Function)", ErrInvalidSpec, s.Kind)
+	}
 	return nil
+}
+
+// needsFunction: the kinds where a step is about exactly one function, so an
+// empty STEP.function could only be a mistake. The others (UPDATE_ALIAS,
+// UPDATE_UNPUBLISHED_FIELD, PREFLIGHT, VALIDATE_*, SYNC_TRIGGERS) may leave it
+// empty without ambiguity for the reader, and the global ones (ENSURE_IAM,
+// RECONCILE_HTTP_API) always do.
+func needsFunction(k model.StepKind) bool {
+	switch k {
+	case model.StepCreateFunction, model.StepUpdateCode, model.StepUpdatePublishedConfig, model.StepPublishVersion, model.StepDeleteFunction:
+		return true
+	}
+	return false
 }
 
 // stepState is what one Run accumulates.

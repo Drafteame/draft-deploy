@@ -11,6 +11,8 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry/telemetrytest"
 )
 
 const otherFn = "svc-dev-other"
@@ -246,5 +248,114 @@ func TestRowWithoutFunctionDecodesAndTheEngineKeepsWorking(t *testing.T) {
 	}
 	if got := e.step(1); got.Function != "" || got.Status != model.StepConfirmed {
 		t.Fatalf("row = %+v", got)
+	}
+}
+
+// Spec.Function is a PLAIN function name (no ARN, no name:alias, no path); and the
+// kinds where a step is about exactly one function need it.
+func TestSpecFunctionIsValidated(t *testing.T) {
+	t.Parallel()
+	call := func(context.Context) (string, error) { return "", nil }
+	cases := map[string]struct {
+		kind model.StepKind
+		fn   string
+		ok   bool
+	}{
+		"plain":                   {model.StepUpdateCode, "svc-dev-api", true},
+		"arn":                     {model.StepUpdateCode, "arn:aws:lambda:us-east-1:123456789012:function:svc-dev-api", false},
+		"name and alias":          {model.StepUpdateCode, "svc-dev-api:live", false},
+		"path":                    {model.StepUpdateAlias, "functions/api", false},
+		"arn on an optional kind": {model.StepSyncTriggers, "arn:aws:lambda:us-east-1:123456789012:function:f", false},
+		"create without":          {model.StepCreateFunction, "", false},
+		"code without":            {model.StepUpdateCode, "", false},
+		"config without":          {model.StepUpdatePublishedConfig, "", false},
+		"publish without":         {model.StepPublishVersion, "", false},
+		"delete without":          {model.StepDeleteFunction, "", false},
+		"alias without":           {model.StepUpdateAlias, "", true},
+		"field without":           {model.StepUpdateUnpublishedField, "", true},
+		"preflight without":       {model.StepPreflight, "", true},
+		"validate without":        {model.StepValidateService, "", true},
+		"triggers without":        {model.StepSyncTriggers, "", true},
+		"iam global":              {model.StepEnsureIAM, "", true},
+		"http api global":         {model.StepReconcileHTTPAPI, "", true},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t, nil)
+			_, err := e.engine().Run(t.Context(), engine.Spec{Kind: c.kind, Function: c.fn, Desired: `{}`, Call: call})
+			if c.ok {
+				if err != nil {
+					t.Fatalf("Run = %v", err)
+				}
+				return
+			}
+			if !errors.Is(err, engine.ErrInvalidSpec) {
+				t.Fatalf("Run = %v, want ErrInvalidSpec", err)
+			}
+			if n := len(e.steps()); n != 0 {
+				t.Fatalf("an invalid spec wrote %d rows", n)
+			}
+		})
+	}
+}
+
+// Resolve puts the function of the step row on its span when the caller gives none,
+// and the caller's value wins when it gives one.
+func TestResolveSpanCarriesTheFunctionOfTheStepRow(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct{ given, want string }{"from the row": {"", otherFn}, "explicit": {"explicit-fn", "explicit-fn"}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t, nil)
+			cctx, cancel := context.WithCancel(t.Context())
+			if _, err := e.engine().Run(cctx, cutSpec(otherFn, `{"n":1}`, cancel)); err == nil {
+				t.Fatal("cut expected")
+			}
+			rec, ctx := telemetrytest.NewRecorder(t)
+			if _, err := e.engine().Resolve(ctx, engine.ResolveSpec{Function: tc.given, Verify: applied}); err != nil {
+				t.Fatal(err)
+			}
+			rec.One(t, telemetry.SpanStep).RequireAttr(t, "step.function", tc.want)
+		})
+	}
+}
+
+// Last() after a CONFIRMED step is that step; two TAKEOVER rows in a row behind an
+// open INTENT change nothing and the numbers keep counting after them.
+func TestLastAfterConfirmedAndTwoTakeoverRowsInARow(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, nil)
+	en := e.engine()
+	if _, err := en.Run(t.Context(), okSpec(fnName, `{"n":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	if last, ok := e.engine().Last(); !ok || last.Status != model.StepConfirmed || last.Function != fnName || e.engine().Next() != 2 {
+		t.Fatalf("Last after CONFIRMED = %+v (%t)", last, ok)
+	}
+	cctx, cancel := context.WithCancel(t.Context())
+	if _, err := e.engine().Run(cctx, cutSpec(otherFn, `{"n":2}`, cancel)); err == nil {
+		t.Fatal("cut expected")
+	}
+	e.writeTakeover(3)
+	e.writeTakeover(4)
+
+	en = e.engine()
+	if last, ok := en.Last(); !ok || last.Status != model.StepIntent || last.Function != otherFn || en.Next() != 5 {
+		t.Fatalf("Last = %+v (%t), Next = %d", last, ok, en.Next())
+	}
+	var pe *engine.PreviousNotConfirmedError
+	if _, err := en.Run(t.Context(), okSpec(fnName, `{"n":3}`)); !errors.As(err, &pe) || pe.Seq != 2 {
+		t.Fatalf("Run = %v", err)
+	}
+	if _, err := en.Resolve(t.Context(), engine.ResolveSpec{Verify: applied}); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := en.Run(t.Context(), okSpec(fnName, `{"n":3}`)); err != nil || res.Seq != 5 {
+		t.Fatalf("Run = %+v, %v", res, err)
+	}
+	en = e.engine()
+	if last, ok := en.Last(); !ok || last.Kind != model.StepUpdateCode || last.Function != fnName || en.Next() != 6 {
+		t.Fatalf("new engine: Last = %+v (%t), Next = %d", last, ok, en.Next())
 	}
 }
