@@ -1,9 +1,15 @@
 package alias_test
 
 import (
+	"context"
 	"errors"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
+
+	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
+	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
@@ -61,4 +67,93 @@ func TestRollbackAfterFailureWithNoStepsDoesNothing(t *testing.T) {
 	if rb, err := e.ctl.RollbackAfterFailure(t.Context(), e.params(true), alias.Baseline{BlueVersion: e.blue}, true, cause); rb || err != cause {
 		t.Fatalf("rolledBack=%v err=%v", rb, err)
 	}
+}
+
+// moveToGreen moves the alias to 50% green through X6 (a CONFIRMED UPDATE_ALIAS).
+func moveToGreen(t *testing.T, e *env) (alias.Params, alias.Baseline) {
+	t.Helper()
+	e.cw.set(e.blue, 0, 10)
+	p := e.params(true)
+	b, err := e.ctl.Baseline(t.Context(), p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ctl.Preflight(t.Context(), p, b); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ctl.MoveAlias(t.Context(), alias.Move{Function: fnName, Alias: live, Version: e.green, GreenPercent: 50, Blue: e.blue, From: e.blue}); err != nil {
+		t.Fatal(err)
+	}
+	return p, b
+}
+
+// A step left INTENT (the context was canceled mid call) or UNKNOWN (an answer
+// nobody can classify) is NOT rolled back: resume resolves it against AWS. Nothing is
+// written and the alias stays where it is.
+func TestRollbackAfterFailureLeavesIntentAndUnknownAlone(t *testing.T) {
+	t.Parallel()
+	for name, leave := range map[string]func(t *testing.T, e *env){
+		"INTENT": func(t *testing.T, e *env) {
+			ctx, cancel := context.WithCancel(t.Context())
+			_, err := e.eng.Run(ctx, engine.Spec{Kind: model.StepValidateStage, Function: fnName, Desired: `{"x":1}`,
+				Call: func(context.Context) (string, error) { cancel(); return "", ctx.Err() }})
+			if err == nil {
+				t.Fatal("the step must not close")
+			}
+		},
+		"UNKNOWN": func(t *testing.T, e *env) {
+			_, err := e.eng.Run(t.Context(), engine.Spec{Kind: model.StepValidateStage, Function: fnName, Desired: `{"x":1}`,
+				Call: func(context.Context) (string, error) { return "", errors.New("connection reset by peer") }})
+			if err == nil {
+				t.Fatal("the step must not close")
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t, false)
+			p, b := moveToGreen(t, e)
+			leave(t, e)
+			if last, _ := e.eng.Last(); string(last.Status) != name {
+				t.Fatalf("last step is %s, want %s", last.Status, name)
+			}
+			before, vBefore := kinds(e.steps()), e.green
+			cause := errors.New("cause")
+			rb, err := e.ctl.RollbackAfterFailure(context.Background(), p, b, true, cause)
+			if rb || err != cause || kinds(e.steps()) != before {
+				t.Fatalf("rolledBack=%v err=%v steps=%s", rb, err, kinds(e.steps()))
+			}
+			if v, _ := e.aliasState(); v != vBefore {
+				t.Fatalf("the alias moved to %s", v)
+			}
+		})
+	}
+}
+
+// If RollbackAlias itself fails the alias was not restored: rolledBack is false and
+// the error carries both causes.
+func TestRollbackAfterFailureReportsNotRolledBackWhenTheMoveFails(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, false)
+	p, b := moveToGreen(t, e)
+	// A failed step, so the rollback is allowed, then the rollback move is refused.
+	cause := e.failStep(t)
+	e.lam.RejectNext("UpdateAlias", &lambdatypes.InvalidParameterValueException{Message: aws.String("no")})
+	rb, err := e.ctl.RollbackAfterFailure(t.Context(), p, b, true, cause)
+	if rb || !errors.Is(err, cause) || err == cause {
+		t.Fatalf("rolledBack=%v err=%v", rb, err)
+	}
+}
+
+// failStep closes a step FAILED through the engine and returns its error.
+func (e *env) failStep(t *testing.T) error {
+	t.Helper()
+	_, err := e.eng.Run(t.Context(), engine.Spec{Kind: model.StepValidateStage, Function: fnName, Desired: `{"x":2}`,
+		Call: func(context.Context) (string, error) {
+			return "", &lambdatypes.InvalidParameterValueException{Message: aws.String("bad")}
+		}})
+	if err == nil {
+		t.Fatal("the step must fail")
+	}
+	return err
 }
