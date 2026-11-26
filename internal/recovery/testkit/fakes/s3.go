@@ -66,6 +66,25 @@ func (s *S3) Versions(bucket, key string) []S3Object {
 	return append([]S3Object(nil), b.objects[key]...)
 }
 
+// ObjectCount returns the number of keys that hold at least one version in a
+// bucket (0 for an unknown bucket). Tests that cannot compute a content-addressed
+// key in advance use it to assert "nothing was written".
+func (s *S3) ObjectCount(bucket string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.buckets[bucket]
+	if !ok {
+		return 0
+	}
+	n := 0
+	for _, v := range b.objects {
+		if len(v) > 0 {
+			n++
+		}
+	}
+	return n
+}
+
 func apiError(code, msg string) error {
 	return &smithy.GenericAPIError{Code: code, Message: msg, Fault: smithy.FaultClient}
 }

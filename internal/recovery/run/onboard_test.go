@@ -175,8 +175,17 @@ func TestTwoFirstDeploysOneOnboards(t *testing.T) {
 	if got := e.lam.CallCount("CreateAlias"); got != 2 {
 		t.Fatalf("CreateAlias calls = %d, want 2", got)
 	}
-	if got := len(e.s3.Versions(onbBucket, baseline.Key(onbService, onbStage, model.OnboardGeneration))); got != 1 {
-		t.Fatalf("baseline objects = %d, want 1", got)
+	// The key is content-addressed: the object is the one STATE references.
+	st, err := e.store.GetState(t.Context(), onbPK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loc, err := baseline.ParseURI(st.BaselineRef)
+	if err != nil {
+		t.Fatalf("STATE.baselineRef: %v", err)
+	}
+	if got := len(e.s3.Versions(onbBucket, loc.Key)); got != 1 || loc.Generation != model.OnboardGeneration || loc.SHA256 != st.BaselineSHA256 {
+		t.Fatalf("baseline objects at %s = %d, key %+v, STATE sha %s, want 1 object of generation 1 and the STATE hash", loc.Key, got, loc, st.BaselineSHA256)
 	}
 	e.requireOnboarded(t)
 }
@@ -243,7 +252,7 @@ func TestFirstDeployRollbackReturnsToServerlessState(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			doc, err := e.bl.Get(t.Context(), onbService, onbStage, model.OnboardGeneration, st.BaselineSHA256)
+			doc, err := e.bl.Get(t.Context(), onbService, onbStage, baseline.Ref{URI: st.BaselineRef, SHA256: st.BaselineSHA256})
 			if err != nil {
 				t.Fatalf("baseline.Get: %v", err)
 			}
@@ -398,8 +407,9 @@ func (e *onbEnv) requireUntouched(t *testing.T) {
 	if n := e.lambdaWrites() - e.created(); n != 0 {
 		t.Fatalf("%d Lambda write(s) after the setup", n)
 	}
-	if len(e.s3.Versions(onbBucket, baseline.Key(onbService, onbStage, model.OnboardGeneration))) != 0 {
-		t.Fatal("a baseline was written")
+	// The baseline key is content-addressed, so it cannot be computed here: no object at all in the bucket.
+	if n := e.s3.ObjectCount(onbBucket); n != 0 {
+		t.Fatalf("the bucket holds %d object(s), want none (a baseline was written)", n)
 	}
 }
 
@@ -638,4 +648,33 @@ func (o *onbLoseFirstPut) PutItem(ctx context.Context, in *dynamodb.PutItemInput
 		return nil, context.DeadlineExceeded
 	}
 	return out, err
+}
+
+// badRefBaseline returns a Ref that is not baseline 1 of this service (a legacy key).
+type badRefBaseline struct{ baseline.Baseline }
+
+func (b badRefBaseline) Put(ctx context.Context, service, stage string, generation int64, snap model.Snapshot) (baseline.Ref, error) {
+	ref, err := b.Baseline.Put(ctx, service, stage, generation, snap)
+	ref.URI = "s3://" + onbBucket + "/baselines/" + service + "/" + stage + "/1.json"
+	return ref, err
+}
+
+// contract-13: the onboarding does not close with a Ref that fails ValidateBaselineRef:
+// the error surfaces, OP#op-0 is not written and STATE keeps the reservation (generation 0).
+func TestOnboardRefusesAnInvalidBaselineRef(t *testing.T) {
+	t.Parallel()
+	e := newOnbEnv(t, "api")
+	d := e.deps()
+	d.Baseline = badRefBaseline{e.bl}
+	_, err := Onboard(t.Context(), d, e.input("exec-1"))
+	if !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("Onboard = %v, want store.ErrInvalidInput", err)
+	}
+	st, gerr := e.store.GetState(t.Context(), onbPK)
+	if gerr != nil || st.Generation != 0 || st.Availability != model.AvailabilityBusy || st.BaselineRef != "" {
+		t.Fatalf("STATE = %+v, %v: the onboarding must not close", st, gerr)
+	}
+	if _, oerr := e.store.GetOp(t.Context(), onbPK, store.OnboardOpID); !errors.Is(oerr, store.ErrNotFound) {
+		t.Fatalf("OP#op-0 must not exist: %v", oerr)
+	}
 }

@@ -111,7 +111,7 @@ const maxUnknownRetries = 3
 // activeOperationId=op-0, generation 0 and there is no OP#op-0. Nothing is
 // compensated (the STATE is not deleted: decision of the orchestrator, pending
 // review by the owner); resume/takeover (R3) resolves it, and it must adopt an
-// existing baseline 1 with baseline.Get and the sha because Put is write-once.
+// existing baseline 1 (contract-13: R3 re-puts it; STATE has no baselineRef yet).
 //
 // OP#op-0.observedRef points to baseline 1 (the same photo): an explicit
 // decision, accepted instead of a separate observed-op-0.json unless the G1
@@ -172,7 +172,10 @@ func Onboard(ctx context.Context, d OnboardDeps, in OnboardInput) (res OnboardRe
 	}
 
 	// 4. OP#op-0 and STATE released, in one transaction.
-	ws := store.FinishOnboardWrites(in.PK, reservation, ref.URI, ref.SHA256, ref.URI)
+	ws, err := store.FinishOnboardWrites(in.PK, reservation, ref, ref.URI)
+	if err != nil {
+		return OnboardResult{}, fmt.Errorf("onboard: close onboarding: %w", err)
+	}
 	if err := writeRetry(ctx, &db, func() (store.WriteInfo, error) { return d.Store.TransactInfo(ctx, ws...) }); err != nil {
 		return OnboardResult{}, fmt.Errorf("onboard: close onboarding: %w", err)
 	}

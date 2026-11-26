@@ -4,6 +4,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 )
 
@@ -66,6 +67,13 @@ func TestReserveOnboardRejectsEmptyOwner(t *testing.T) {
 	}
 }
 
+// onboardRef is the Ref baseline.Put would return for baseline 1 of platform-test/dev.
+func onboardRef(label string) baseline.Ref {
+	r := testRef(model.OnboardGeneration, label)
+	r.URI = "s3://b/" + baseline.Key("platform-test", "dev", model.OnboardGeneration, r.SHA256)
+	return r
+}
+
 func TestFinishOnboardWritesOpAndReleasesStateAtomically(t *testing.T) {
 	t.Parallel()
 	s, _, _ := newTestStore(t)
@@ -73,12 +81,12 @@ func TestFinishOnboardWritesOpAndReleasesStateAtomically(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	info, err := s.FinishOnboard(t.Context(), testPK, res, "s3://b/baselines/svc/dev/1.json", "abc123", "s3://b/baselines/svc/dev/1.json")
+	info, err := s.FinishOnboard(t.Context(), testPK, res, onboardRef("b1"), onboardRef("b1").URI)
 	if err != nil || info.Items != 2 {
 		t.Fatalf("FinishOnboard: %+v %v", info, err)
 	}
 	st := mustGetState(t, s)
-	if st.Availability != model.AvailabilityAvailable || st.Generation != model.OnboardGeneration || st.BaselineRef == "" || st.BaselineSHA256 != "abc123" ||
+	if st.Availability != model.AvailabilityAvailable || st.Generation != model.OnboardGeneration || st.BaselineRef != onboardRef("b1").URI || st.BaselineSHA256 != onboardRef("b1").SHA256 ||
 		st.LeaseOwner != "" || st.ActiveOperationID != "" || st.LeaseRunID != "" || st.LeaseEpoch != 1 {
 		t.Fatalf("STATE = %+v", st)
 	}
@@ -87,7 +95,7 @@ func TestFinishOnboardWritesOpAndReleasesStateAtomically(t *testing.T) {
 		t.Fatalf("op-0 = %+v", op)
 	}
 	// A replay of the same transaction (lost response) is recognised as ours.
-	info, err = s.FinishOnboard(t.Context(), testPK, res, "s3://b/baselines/svc/dev/1.json", "abc123", "s3://b/baselines/svc/dev/1.json")
+	info, err = s.FinishOnboard(t.Context(), testPK, res, onboardRef("b1"), onboardRef("b1").URI)
 	if err != nil || !info.OwnReplay {
 		t.Fatalf("replay: %+v %v", info, err)
 	}
@@ -102,7 +110,7 @@ func TestFinishOnboardWithWrongFenceChangesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := fake.Len()
-	_, err := s.FinishOnboard(t.Context(), testPK, OnboardReservation{Owner: "exec-2", Epoch: 1}, "s3://b/1.json", "abc", "s3://b/1.json")
+	_, err := s.FinishOnboard(t.Context(), testPK, OnboardReservation{Owner: "exec-2", Epoch: 1}, onboardRef("b1"), onboardRef("b1").URI)
 	if !errors.Is(err, ErrTransactionCanceled) {
 		t.Fatalf("err = %v, want ErrTransactionCanceled", err)
 	}
@@ -114,5 +122,44 @@ func TestFinishOnboardWithWrongFenceChangesNothing(t *testing.T) {
 	}
 	if _, err := s.GetOp(t.Context(), testPK, OnboardOpID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("op-0 must not exist: %v", err)
+	}
+}
+
+// contract-13: the onboarding close validates the Ref like Close does. A key of
+// another generation, a legacy key, a hash that differs or another service is
+// refused before DynamoDB.
+func TestFinishOnboardRefusesABaselineRefThatIsNotBaselineOne(t *testing.T) {
+	t.Parallel()
+	good := onboardRef("b1")
+	other := func(svc string, gen int64) baseline.Ref {
+		return baseline.Ref{URI: "s3://b/" + baseline.Key(svc, "dev", gen, good.SHA256), SHA256: good.SHA256}
+	}
+	cases := map[string]baseline.Ref{
+		"legacy key":      {URI: "s3://b/baselines/platform-test/dev/1.json", SHA256: good.SHA256},
+		"generation 2":    other("platform-test", 2),
+		"other service":   other("other-svc", model.OnboardGeneration),
+		"hash differs":    {URI: good.URI, SHA256: onboardRef("b2").SHA256},
+		"empty":           {},
+		"sentinel values": {URI: "s3://b/1.json", SHA256: "abc"},
+	}
+	for name, ref := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s, fake, _ := newTestStore(t)
+			res, _, err := s.ReserveOnboard(t.Context(), testPK, "exec-1", "1/1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := fake.Len()
+			if _, err := FinishOnboardWrites(testPK, res, ref, ref.URI); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("FinishOnboardWrites = %v, want ErrInvalidInput", err)
+			}
+			if _, err := s.FinishOnboard(t.Context(), testPK, res, ref, ref.URI); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("FinishOnboard = %v, want ErrInvalidInput", err)
+			}
+			if fake.Len() != before || mustGetState(t, s).Generation != 0 {
+				t.Fatal("a refused Ref must not write anything")
+			}
+		})
 	}
 }
