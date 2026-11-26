@@ -329,6 +329,8 @@ func TestResolveRequestPackage(t *testing.T) {
 		{"done same package", model.OpSucceeded, old, []ResolveOption{WithExpectedPackage(old)}, RequestDone},
 		{"no option open", model.OpRunning, old, nil, RequestResume},
 		{"no option done", model.OpSucceeded, old, nil, RequestDone},
+		{"failed same package", model.OpFailed, old, []ResolveOption{WithExpectedPackage(old)}, RequestFailed},
+		{"failed other package", model.OpFailed, old, []ResolveOption{WithExpectedPackage(fresh)}, RequestPackageMismatch},
 		{"empty packageRef", model.OpPending, "", []ResolveOption{WithExpectedPackage(fresh)}, RequestResume},
 	}
 	for _, tt := range tests {
@@ -375,5 +377,35 @@ func TestResolveRequestBlockedOpWithLiveLeaseIsInProgress(t *testing.T) {
 	got, err := s.ResolveRequest(t.Context(), testPK, hash)
 	if err != nil || got.Class != RequestInProgress {
 		t.Fatalf("resolve = %+v, %v; want RequestInProgress", got, err)
+	}
+}
+
+// contract-12: an OP FAILED + the same request is RequestFailed, NEVER RequestDone
+// (a re-run must not exit 0 when the deploy was not applied). It carries the
+// original reason and step, writes nothing and ignores a live lease elsewhere.
+func TestResolveRequestFailedOpIsNeverDone(t *testing.T) {
+	t.Parallel()
+	s, fake, _ := newTestStore(t)
+	hash := RequestHash("run-1")
+	op := testOp("op-X", 4, model.OpFailed)
+	op.FailReason, op.FailedStep = model.FailVerifiedNotApplied, 9
+	mustDo(t, s, Create(op))
+	mustDo(t, s, CreateRequestWrite(testPK, hash, "op-X"))
+	seedState(t, s, "op-other", testNow.UnixMilli()+1000)
+	rows := fake.Len()
+
+	got, err := s.ResolveRequest(t.Context(), testPK, hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Class == RequestDone {
+		t.Fatal("a FAILED op must never resolve as RequestDone (exit 0)")
+	}
+	if got.Class != RequestFailed || got.OperationID != "op-X" || got.Op.Status != model.OpFailed ||
+		got.FailReason != model.FailVerifiedNotApplied || got.FailedStep != 9 {
+		t.Fatalf("resolve = %+v; want RequestFailed with reason and step", got)
+	}
+	if got.Class.String() != "FAILED" || fake.Len() != rows {
+		t.Fatalf("string %q, rows %d -> %d", got.Class, rows, fake.Len())
 	}
 }
