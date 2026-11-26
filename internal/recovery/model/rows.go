@@ -34,19 +34,29 @@ type Request struct {
 // onboard or adopt.
 type Op struct {
 	Key
-	Kind             OpKind      `dynamodbav:"kind"`
-	Status           OpStatus    `dynamodbav:"status"`
-	Phase            Phase       `dynamodbav:"phase,omitempty"`
-	Direction        Direction   `dynamodbav:"direction"`
-	Revision         int64       `dynamodbav:"revision"` // optimistic control for this row
-	BaseGeneration   int64       `dynamodbav:"baseGeneration"`
-	PackageRef       string      `dynamodbav:"packageRef,omitempty"` // s3://.../manifest.json
-	BlockReason      BlockReason `dynamodbav:"blockReason,omitempty"`
-	BlockedStep      int64       `dynamodbav:"blockedStep,omitempty"`
-	ClosedGeneration int64       `dynamodbav:"closedGeneration,omitempty"`
-	AdoptActor       string      `dynamodbav:"adoptActor,omitempty"`
-	AdoptReason      string      `dynamodbav:"adoptReason,omitempty"`
-	ObservedRef      string      `dynamodbav:"observedRef,omitempty"` // ONBOARD: s3://.../observed-<op>.json
+	Kind           OpKind      `dynamodbav:"kind"`
+	Status         OpStatus    `dynamodbav:"status"`
+	Phase          Phase       `dynamodbav:"phase,omitempty"`
+	Direction      Direction   `dynamodbav:"direction"`
+	Revision       int64       `dynamodbav:"revision"` // optimistic control for this row
+	BaseGeneration int64       `dynamodbav:"baseGeneration"`
+	PackageRef     string      `dynamodbav:"packageRef,omitempty"` // s3://.../manifest.json
+	BlockReason    BlockReason `dynamodbav:"blockReason,omitempty"`
+	BlockedStep    int64       `dynamodbav:"blockedStep,omitempty"`
+	// BlockedAt is when the op was blocked, epoch milliseconds (UTC), written
+	// together with BlockReason. `status --blocked` (R6, C4) reports it as
+	// `since`. Zero (attribute absent) means "not recorded": rows written
+	// before the field existed.
+	BlockedAt        int64  `dynamodbav:"blockedAt,omitempty"`
+	ClosedGeneration int64  `dynamodbav:"closedGeneration,omitempty"`
+	AdoptActor       string `dynamodbav:"adoptActor,omitempty"`
+	AdoptReason      string `dynamodbav:"adoptReason,omitempty"`
+	// Cancel audit (R6, `cancel`): only when the op ended CANCELLED. CancelActor
+	// is a hash or a role, never a name or an email; CancelReason is the short
+	// operational reason, without PII (telemetry bounds it to 128 bytes).
+	CancelActor  string `dynamodbav:"cancelActor,omitempty"`
+	CancelReason string `dynamodbav:"cancelReason,omitempty"`
+	ObservedRef  string `dynamodbav:"observedRef,omitempty"` // ONBOARD: s3://.../observed-<op>.json
 	// Reauthorization of a package prepared against an old generation (L4,
 	// `reauthorize`). Separate from AdoptActor and AdoptReason on purpose: an op
 	// can carry an adopted drift AND a reauthorization, and each one is its own
