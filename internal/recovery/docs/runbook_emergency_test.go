@@ -22,10 +22,11 @@ import (
 const runbook = "../../../docs/recovery/runbook-emergency.md"
 
 var (
-	fence    = regexp.MustCompile("(?s)```([a-z]*)\\n(.*?)```")
-	shellVar = regexp.MustCompile(`\$\{?[A-Za-z_][A-Za-z0-9_]*\}?`)
-	quoted   = regexp.MustCompile(`"[^"]*"|'[^']*'`)
-	embedded = regexp.MustCompile("(?:^|[\\s(`;|&=])(aws|draft-deploy)\\s")
+	fence       = regexp.MustCompile("(?s)(?:```|~~~)([A-Za-z]*)\\n(.*?)(?:```|~~~)")
+	baselineKey = regexp.MustCompile(`^baselines/[^/]+/[^/]+/(<N\+1>|[0-9]+)\.json$`)
+	shellVar    = regexp.MustCompile(`\$\{?[A-Za-z_][A-Za-z0-9_]*\}?`)
+	quoted      = regexp.MustCompile(`"[^"]*"|'[^']*'`)
+	embedded    = regexp.MustCompile("(?:^|[\\s(`;|&=])(aws|draft-deploy)\\s")
 )
 
 // awsFlags is the closed list of aws commands and the flags each may carry.
@@ -120,7 +121,7 @@ func checkDoc(doc string) []string {
 	seenDD, seenAWS := map[string]bool{}, map[string]bool{}
 
 	for _, m := range fence.FindAllStringSubmatch(doc, -1) {
-		lang, body := m[1], m[2]
+		lang, body := strings.ToLower(m[1]), m[2]
 		switch lang {
 		case "bash", "sh":
 		case "text", "json": // sample output or data: never a command to type
@@ -145,17 +146,26 @@ func checkDoc(doc string) []string {
 			if i := strings.Index(bare, " #"); i >= 0 {
 				bare = bare[:i]
 			}
-			if loc := embedded.FindStringSubmatchIndex(bare); loc != nil && loc[2] != 0 {
-				bad("command is not at the start of the line (prefix, assignment or substitution): %q", line)
+			hidden := false
+			for _, loc := range embedded.FindAllStringSubmatchIndex(bare, -1) {
+				if loc[2] != 0 {
+					hidden = true
+				}
+			}
+			if hidden {
+				bad("command is not at the start of the line (prefix, assignment, substitution or chain): %q", line)
 				continue
 			}
 			if len(w) == 0 {
 				continue
 			}
-			switch w[0] {
+			switch strings.TrimPrefix(w[0], "./") {
 			case "aws":
 				checkAWS(line, w, seenAWS, bad)
 			case "draft-deploy":
+				if w[0] != "draft-deploy" {
+					bad("draft-deploy must be invoked as `draft-deploy`, not %q", w[0])
+				}
 				checkDD(r, line, w, seenDD, bad)
 			}
 		}
@@ -209,6 +219,12 @@ func checkAWS(line string, w []string, seen map[string]bool, bad func(string, ..
 	}
 	if q, ok := have["query"]; ok && strings.Contains(strings.ToLower(q), "environment") {
 		bad("%s: --query projects the environment (secrets): %q", key, line)
+	}
+	if q, ok := have["query"]; ok && slices.Contains([]string{"@", "*", "[*]", "@[*]"}, strings.TrimSpace(q)) {
+		bad("%s: --query %q returns the whole configuration (environment values): %q", key, q, line)
+	}
+	if key == "s3api delete-object" && !baselineKey.MatchString(shellVar.ReplaceAllString(have["key"], "x")) {
+		bad("s3api delete-object: --key %q is not baselines/<service>/<stage>/<N+1>.json: %q", have["key"], line)
 	}
 	if key == "lambda update-alias" && strings.Contains(strings.ToUpper(have["function-version"]), "LATEST") {
 		bad("update-alias must not point the alias at $LATEST: %q", line)
@@ -272,38 +288,54 @@ func TestRunbookIsConsistentWithTheCommandTree(t *testing.T) {
 // the check must flag every one of them.
 func TestRunbookCheckCatchesMutations(t *testing.T) {
 	doc := readRunbook(t)
-	appendFence := func(lang, body string) string { return doc + "\n```" + lang + "\n" + body + "\n```\n" }
-	const get = `aws lambda get-alias --region r --function-name f --name live`
-	cases := map[string]string{
-		"invented draft-deploy flag":  strings.ReplaceAll(doc, "--adopt-drift", "--adopt-drifts"),
-		"invented subcommand":         strings.ReplaceAll(doc, "draft-deploy adopt --service-name", "draft-deploy adpt --service-name"),
-		"adopt without reason":        strings.Replace(doc, `--reason "alias moved by hand to v$GOOD_VERSION after <incident>, see <ticket>"`, `--profile x`, 1),
-		"status without service-name": appendFence("bash", `draft-deploy status --stage dev --region r --state-table t --package-bucket b`),
-		"status without region":       appendFence("bash", `draft-deploy status --service-name s --stage dev --state-table t --package-bucket b`),
-		"invented aws flag":           appendFence("bash", get+` --nope x`),
-		"update-alias lost revision":  strings.Replace(doc, `--revision-id "$ALIAS_REVISION_ID"`, `--revison-id "$ALIAS_REVISION_ID"`, 1),
-		"update-alias lost routing":   strings.Replace(doc, `--routing-config '{"AdditionalVersionWeights":{}}' \`, `\`, 1),
-		"update-alias to $LATEST":     strings.Replace(doc, `--function-version "$GOOD_VERSION"`, `--function-version '$LATEST'`, 1),
-		"aws in a console fence":      appendFence("console", get),
-		"command in a text fence":     appendFence("text", get),
-		"assignment prefix":           appendFence("bash", `X=$(`+get+`)`),
-		"export of a substitution":    appendFence("bash", `export X=$(aws lambda get-function --region r --function-name f)`),
-		"env prefix":                  appendFence("bash", `AWS_PROFILE=x `+get),
-		"sudo prefix":                 appendFence("bash", `sudo `+get),
-		"environment in query":        appendFence("bash", `aws lambda get-function-configuration --region r --function-name f --query 'Environment'`),
-		"whole configuration":         appendFence("bash", `aws lambda get-function-configuration --region r --function-name f`),
-		"unlisted aws command":        appendFence("bash", `aws lambda delete-function --region r --function-name f`),
-		"short aws line (no panic)":   appendFence("bash", `aws configure`),
-		"bare aws (no panic)":         appendFence("bash", `aws`),
-		"aws without region":          appendFence("bash", `aws lambda get-alias --function-name f --name live`),
+	appendFence := func(lang, body string) string {
+		mark := "```"
+		if strings.HasPrefix(lang, "~~~") {
+			mark, lang = "~~~", strings.TrimPrefix(lang, "~~~")
+		}
+		return doc + "\n" + mark + lang + "\n" + body + "\n" + mark + "\n"
 	}
-	for name, mutated := range cases {
-		if mutated == doc {
+	const get = `aws lambda get-alias --region r --function-name f --name live`
+	type mutation struct{ doc, want string }
+	cases := map[string]mutation{
+		"invented draft-deploy flag":  {strings.ReplaceAll(doc, "--adopt-drift", "--adopt-drifts"), "unknown flag"},
+		"invented subcommand":         {strings.ReplaceAll(doc, "draft-deploy adopt --service-name", "draft-deploy adpt --service-name"), "no such draft-deploy subcommand"},
+		"adopt without reason":        {strings.Replace(doc, `--reason "alias moved by hand to v$GOOD_VERSION after <incident>, see <ticket>"`, `--profile x`, 1), "--reason"},
+		"status without service-name": {appendFence("bash", `draft-deploy status --stage dev --region r --state-table t --package-bucket b`), "must show --service-name"},
+		"status without region":       {appendFence("bash", `draft-deploy status --service-name s --stage dev --state-table t --package-bucket b`), "must show --region"},
+		"invented aws flag":           {appendFence("bash", get+` --nope x`), "flag --nope is not valid"},
+		"update-alias lost revision":  {strings.Replace(doc, `--revision-id "$ALIAS_REVISION_ID"`, `--revison-id "$ALIAS_REVISION_ID"`, 1), "flag --revison-id is not valid"},
+		"update-alias lost routing":   {strings.Replace(doc, `--routing-config '{"AdditionalVersionWeights":{}}' \`, `\`, 1), "missing --routing-config"},
+		"update-alias to $LATEST":     {strings.Replace(doc, `--function-version "$GOOD_VERSION"`, `--function-version '$LATEST'`, 1), "$LATEST"},
+		"aws in a console fence":      {appendFence("console", get), `fence with language "console"`},
+		"command in a text fence":     {appendFence("text", get), "command in an output fence"},
+		"assignment prefix":           {appendFence("bash", `X=$(`+get+`)`), "not at the start of the line"},
+		"export of a substitution":    {appendFence("bash", `export X=$(aws lambda get-function --region r --function-name f)`), "not at the start of the line"},
+		"env prefix":                  {appendFence("bash", `AWS_PROFILE=x `+get), "not at the start of the line"},
+		"sudo prefix":                 {appendFence("bash", `sudo `+get), "not at the start of the line"},
+		"chained second command":      {appendFence("bash", get+` && aws lambda delete-function --region r --function-name f`), "not at the start of the line"},
+		"environment in query":        {appendFence("bash", `aws lambda get-function-configuration --region r --function-name f --query 'Environment'`), "projects the environment"},
+		"query @":                     {appendFence("bash", `aws lambda get-function-configuration --region r --function-name f --query '@'`), "whole configuration"},
+		"query *":                     {appendFence("bash", `aws lambda get-function-configuration --region r --function-name f --query '*'`), "whole configuration"},
+		"whole configuration":         {appendFence("bash", `aws lambda get-function-configuration --region r --function-name f`), "missing --query"},
+		"unlisted aws command":        {appendFence("bash", `aws lambda delete-function --region r --function-name f`), "aws command not allowed"},
+		"short aws line (no panic)":   {appendFence("bash", `aws configure`), "aws command not allowed"},
+		"bare aws (no panic)":         {appendFence("bash", `aws`), "aws command not allowed"},
+		"aws without region":          {appendFence("bash", `aws lambda get-alias --function-name f --name live`), "missing --region"},
+		"delete-object wrong key":     {appendFence("bash", `aws s3api delete-object --region r --bucket b --key "baselines/$SERVICE/$STAGE/3.json.bak/../../x"`), "is not baselines/"},
+		"delete-object whole prefix":  {appendFence("bash", `aws s3api delete-object --region r --bucket b --key "baselines/"`), "is not baselines/"},
+		"./draft-deploy":              {appendFence("bash", `./draft-deploy adpt --service-name s`), "must be invoked as"},
+		"tilde fence":                 {appendFence("~~~bash", `draft-deploy adpt --service-name s`), "no such draft-deploy subcommand"},
+		"upper case fence":            {appendFence("BASH", `draft-deploy adpt --service-name s`), "no such draft-deploy subcommand"},
+	}
+	for name, m := range cases {
+		if m.doc == doc {
 			t.Errorf("%s: the mutation did not change the document (the runbook text moved: update the case)", name)
 			continue
 		}
-		if probs := checkDoc(mutated); len(probs) == 0 {
-			t.Errorf("%s: not detected", name)
+		probs := strings.Join(checkDoc(m.doc), "\n")
+		if !strings.Contains(probs, m.want) {
+			t.Errorf("%s: want a problem containing %q, got:\n%s", name, m.want, probs)
 		}
 	}
 }

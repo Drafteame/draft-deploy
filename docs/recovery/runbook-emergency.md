@@ -25,7 +25,10 @@ Prefer, in this order:
 
 1. `draft-deploy rollback` (R4, a stub today) when the service is BLOCKED by a deploy and the baseline is still good: it
    goes back with the ledger, the lease and the telemetry. See its runbook when it is available.
-2. `draft-deploy resume` (R3, a stub today) when the block says the deploy can continue (`AWS_ERROR`, `AWS_RESULT_UNKNOWN`...).
+2. `draft-deploy resume` (R3, a stub today, not merged: PR #77) when the block says the deploy can continue (`AWS_ERROR`,
+   `AWS_RESULT_UNKNOWN`...). With contract-14 (PR #80, `Op.ReleaseSHA`, decision H2) `resume` will **refuse without writing anything** if
+   `GITHUB_SHA` differs from the operation's `ReleaseSHA`, and its message says from which SHA to run it. If that SHA cannot be
+   reproduced, the way out is `rollback` (R4) or `adopt` (R5, this runbook). This arrives with #77/#80; it is not in this tree.
 3. `draft-deploy deploy --adopt-drift --reason "..."` when the service is free, AWS has drift and what AWS holds is what you
    want to keep. It is the same adoption plus a deploy in one run (section 8).
 
@@ -35,7 +38,8 @@ counts).
 
 MVP decision (Nico): a plan whose `DELETE` was cut at a re-executable step and whose close is FAILED (`PREFLIGHT`,
 `VALIDATE_*`, `ENSURE_IAM`, `RECONCILE_HTTP_API`, `SYNC_TRIGGERS`) leaves the service **BLOCKED**, not FAILED. The way out is
-`rollback` (R4) or `adopt` (this runbook, R5): there is no automatic close. Moving an alias by hand is a change outside the ledger: `adopt` is what makes draft-deploy aware of it afterwards.
+`rollback` (R4) or `adopt` (this runbook, R5): there is no automatic close. This comes with contract-14 (PR #80, 9b15eaf),
+which is **not merged yet**. Moving an alias by hand is a change outside the ledger: `adopt` is what makes draft-deploy aware of it afterwards.
 
 ## 2. Hard rules
 
@@ -68,7 +72,8 @@ export PKG_BUCKET=<package-bucket>         # DRAFT_DEPLOY_PACKAGE_BUCKET of the 
 
 Every `aws` command carries `--region "$REGION"`: a wrong region answers "not found" for something that is alive elsewhere.
 `draft-deploy` does not read `$REGION`: `status`, `adopt` and `deploy` take the region of the AWS config (`AWS_REGION` or the
-profile). That is why `AWS_REGION` is exported above and why they carry `--region "$REGION"` too. In `adopt`, `--region`
+profile). That is why `AWS_REGION` is exported above and why `status` and `adopt` carry `--region "$REGION"` too (`deploy` has no
+`--region` flag: it relies on `AWS_REGION`). In `adopt`, `--region`
 only changes which state row (partition key) is read: the Lambda, DynamoDB and S3 clients still use the region of the AWS config.
 
 Permissions the operator needs (a role that lacks one fails with `AccessDenied`; read the error, do not retry blindly):
@@ -77,8 +82,10 @@ Permissions the operator needs (a role that lacks one fails with `AccessDenied`;
   alias). For `adopt` (it observes): `GetFunction`, `GetFunctionConcurrency`, `GetProvisionedConcurrencyConfig`,
   `GetFunctionEventInvokeConfig`, `ListTags`, plus the Lambda reads above.
 - DynamoDB on the state table: reads, writes and transactions (`GetItem`, `Query`, `PutItem`, `UpdateItem`, `TransactWriteItems`).
-- S3 on the package bucket: `GetObject` and `PutObject` on `baselines/*`, `GetObject` on `packages/*`; for section 11 also
-  `ListBucketVersions`, `DeleteObject` and `DeleteObjectVersion`.
+- S3 on the package bucket: `GetObject` and `PutObject` on `baselines/*`, `GetObject` on `packages/*`, and `s3:ListBucket` on the
+  bucket (without it a missing object answers `AccessDenied` instead of `NotFound` and adopt degrades to "the baseline cannot be
+  read"); for section 11 also `ListBucketVersions`, `DeleteObject` and `DeleteObjectVersion`.
+- KMS (`Decrypt`, `GenerateDataKey`) on the key, if the state table or the bucket uses a customer managed key.
 - STS `GetCallerIdentity` (needs no policy).
 - GitHub token (BLOCKED service only): `actions: write`, because adopt may **cancel** the blocked run (section 7).
 
@@ -116,7 +123,7 @@ Permissions the operator needs (a role that lacks one fails with `AccessDenied`;
    | `BLOCKED` | `expired at ...` | Safe to move the alias. `adopt` will take the reservation over (needs `GITHUB_TOKEN`, section 7). |
    | `BLOCKED` | `expires at ...` (future) | **Wait.** The run that blocked it may still be alive. Re-run `status` until it says `expired`. |
    | `BUSY` | `expires at ...` (future) | A deploy is running. `adopt` refuses a BUSY service. Do **not** move the alias: wait for it. |
-| `BUSY` | `expired at ...` | The deploy probably died holding the service. In this tree **nothing closes it**: `adopt` only starts from BLOCKED or AVAILABLE and refuses BUSY (exit 3) however old the lease is. The way out is `takeover` and then `resume` or `rollback` (R3/R4, stubs today). Until they exist: escalate. If the damage is live, you may move the alias (section 5) only after verifying in GitHub that the run named in `Reservation:` is completed; the service then **stays BUSY** and is closed later by `resume`/`rollback`. |
+   | `BUSY` | `expired at ...` | The deploy probably died holding the service. In this tree **nothing closes it**: `adopt` only starts from BLOCKED or AVAILABLE and refuses BUSY (exit 3) however old the lease is. The way out is `takeover` and then `resume` or `rollback` (R3/R4, stubs today). Until they exist: escalate. If the damage is live, you may move the alias (section 5) only after verifying in GitHub that the run named in `Reservation:` is completed; the service then **stays BUSY** and is closed later by `resume`/`rollback`. |
    | `not registered` | none | The service was never deployed in recoverable mode: there is nothing to adopt. |
 
    `status` does not check AWS. For the real alias, use section 4.
@@ -313,7 +320,8 @@ Then re-run 5.3 and 6: the alias must still point at `GOOD_VERSION` (adopt does 
 
 ## 8. The same thing, with a deploy: `deploy --adopt-drift --reason`
 
-When the alias is already where you want it, the service is **free**, and the next thing is a deploy (a fix), one run does
+Run it from the checkout of the service repository: `--service-name` is resolved by searching the git root for the `service.pkl`
+that declares it. When the alias is already where you want it, the service is **free**, and the next thing is a deploy (a fix), one run does
 both: it observes AWS, and **only if AWS differs from the baseline** adopts it (an ADOPT operation of its own) and deploys on
 top.
 
@@ -365,6 +373,10 @@ package prepared before the adoption carries the old generation and is stale (`r
 
 ## 11. If `adopt` says the baseline of the next generation already exists
 
+> **WARNING: THIS SECTION IS REPLACED** when R5 is adapted to contract-13 (PR #78). Today (R5 at a98731c, `ErrAdoptBaselineExists`)
+> the orphan blocks adoption and is deleted by hand as below. After contract-13 it is **FORBIDDEN** to delete a baseline that
+> `STATE` references, and the orphan no longer blocks.
+
 ```text
 recover: the baseline of the next generation already exists with other content (generation 4): s3://<bucket>/baselines/<service>/<stage>/4.json holds other content and is NOT referenced by STATE ...
 ```
@@ -393,7 +405,8 @@ the baseline is write-once, so every new adoption with other content fails. Manu
 
 > **See contract-13 (DEV-896, PR #78).** It changes how baselines are keyed (by content). When it lands: this section is
 > replaced (an orphan is no longer deleted by hand and stops blocking), the `.../<N+1>.json` URIs shown in sections 7, 9 and
-> 11 change, and deleting a baseline that `STATE` references is **forbidden**. Until then the procedure above is the only way.
+> 11 change, and deleting a baseline that `STATE` references is **forbidden**. contract-13 has no reader for the old `<generation>.json`
+> key, so services already onboarded in dev are **re-onboarded**. Until then the procedure above is the only way.
 
 ## 12. Errors and exit codes
 
@@ -403,10 +416,10 @@ else). `deploy` (and `deploy --adopt-drift`) uses the exit codes of the recovera
 | Exit | Meaning | What to do |
 |---|---|---|
 | 0 | Done (adopt: adopted; deploy: SUCCEEDED). | Section 7 check. |
-| 1 | Failed or invalid input: missing `--reason` / actor / run id / token, unstable AWS, an alias that splits traffic, a FAILED or final operation, a lost reservation. Nothing was written (for adopt). | Read the message and use sections 6 and 7. `adopt` with a lost reservation (`the reservation is not ours`): run `status` and start again. |
+| 1 | Failed or invalid input: missing `--reason` / actor / run id / token, unstable AWS, an alias that splits traffic, a FAILED or final operation, a lost reservation. Nothing was written, except after a BLOCKED takeover (section 7): then the TAKEOVER step and the reservation in the name of your run id stay written. | Read the message and use sections 6 and 7. `adopt` with a lost reservation (`the reservation is not ours`): run `status` and start again. |
 | 2 | BLOCKED. For `deploy --adopt-drift`: the service is blocked by a previous deploy. | `status`, then `adopt` (this runbook) or `rollback`. |
 | 3 | `adopt`: another process holds the service, its lease has not expired, the blocked run is still running after the cancel, GitHub does not confirm its run ended (`run attempt not found`: wrong run id or repository), or the lease belongs to your own run id (use another completed run). `deploy`: the request ended without making this package live (ROLLED_BACK, ADOPTED, CANCELLED). | `adopt`: wait for `expired` and retry. `deploy`: use a new request id (section 10). |
-| 4 | `deploy` only: an operation is still open and nobody runs it. | `status`, then `takeover` and `resume` (R3). |
+| 4 | `deploy` only: an operation is still open and nobody runs it. | `status`, then `takeover` and `resume` (R3, a stub today). When `resume` ships (#77/#80) it refuses without writing if `GITHUB_SHA` is not the operation's `ReleaseSHA`: run it from the SHA its message names, or use `rollback` (R4) / `adopt` (R5) if that SHA cannot be reproduced. |
 | 5 | `deploy` only: BUSY, another run holds the service. | Wait. Never move the alias meanwhile (section 2). |
 
 ## 13. Checklist for the person who follows this
