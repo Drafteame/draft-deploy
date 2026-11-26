@@ -321,12 +321,17 @@ func classifyExisting(key string, d model.ManifestFunction, o model.FunctionSnap
 // Global steps are always present, even if every function is NOOP: IAM, HTTP
 // API and triggers are compared with AWS when the step runs.
 //
-// Per function with a new version: [CREATE_FUNCTION | UPDATE_CODE,
-// UPDATE_PUBLISHED_CONFIG], reserved concurrency, async invoke and tags (as
-// main does, before the version), PUBLISH_VERSION, PREFLIGHT, UPDATE_ALIAS,
+// Per EXISTING function with a new version: UPDATE_CODE,
+// UPDATE_PUBLISHED_CONFIG, reserved concurrency, async invoke and tags (as main
+// does, before the version), PUBLISH_VERSION, PREFLIGHT, UPDATE_ALIAS,
 // provisioned concurrency (it lives on the alias, and the validation waits for
-// it to be ready), and, for an existing function, VALIDATE_STAGE. Code and
-// published config together need ONE version.
+// it to be ready), VALIDATE_STAGE. Code and published config together need ONE
+// version.
+//
+// Per CREATE function: CREATE_FUNCTION, reserved concurrency and tags,
+// PUBLISH_VERSION, PREFLIGHT, UPDATE_ALIAS, then provisioned concurrency and
+// async invoke (both need the alias, which does not exist before), with no
+// VALIDATE_STAGE (there is no previous version to compare with).
 //
 // A function that only changes out-of-version fields publishes nothing and does
 // not touch the alias: its field steps, in the order reserved, async, tags,
@@ -336,24 +341,34 @@ func classifyPlan(fns []ClassifyFunction) []ClassifyStep {
 	add := func(kind model.StepKind, fn, field string) {
 		steps = append(steps, ClassifyStep{Number: int64(len(steps) + 1), Kind: kind, Function: fn, Field: field})
 	}
-	fields := func(f ClassifyFunction, provisioned bool) {
+	// fields emits the out-of-version steps of a function that satisfy keep,
+	// in the fixed field order.
+	fields := func(f ClassifyFunction, keep func(field string) bool) {
 		for _, field := range f.OutOfVersionFields {
-			if (field == ClassifyFieldProvisioned) == provisioned {
+			if keep(field) {
 				add(model.StepUpdateUnpublishedField, f.Key, field)
 			}
 		}
 	}
+	// Provisioned concurrency lives on the alias. Async invoke config is
+	// addressed by the alias qualifier. Both need the alias to exist, so for a
+	// CREATE they go after UPDATE_ALIAS; reserved concurrency and tags use the
+	// function and go before the version.
+	onAlias := func(field string) bool { return field == ClassifyFieldProvisioned || field == ClassifyFieldAsync }
+	beforeAlias := func(field string) bool { return !onAlias(field) }
+	existingBefore := func(field string) bool { return field != ClassifyFieldProvisioned } // the alias already exists
+	existingAfter := func(field string) bool { return field == ClassifyFieldProvisioned }
 	add(model.StepEnsureIAM, "", "")
 	for _, f := range fns {
 		if f.Class != model.ClassCreate {
 			continue
 		}
 		add(model.StepCreateFunction, f.Key, "")
-		fields(f, false)
+		fields(f, beforeAlias)
 		add(model.StepPublishVersion, f.Key, "")
 		add(model.StepPreflight, f.Key, "")
 		add(model.StepUpdateAlias, f.Key, "")
-		fields(f, true)
+		fields(f, onAlias)
 	}
 	for _, f := range fns {
 		switch f.Class {
@@ -362,8 +377,8 @@ func classifyPlan(fns []ClassifyFunction) []ClassifyStep {
 			continue
 		}
 		if f.OutOfVersionOnly {
-			fields(f, false)
-			fields(f, true)
+			fields(f, existingBefore)
+			fields(f, existingAfter)
 			if slices.Contains(f.OutOfVersionFields, ClassifyFieldProvisioned) {
 				add(model.StepValidateStage, f.Key, "")
 			}
@@ -375,11 +390,11 @@ func classifyPlan(fns []ClassifyFunction) []ClassifyStep {
 		if len(f.ConfigFields) > 0 {
 			add(model.StepUpdatePublishedConfig, f.Key, "")
 		}
-		fields(f, false)
+		fields(f, existingBefore)
 		add(model.StepPublishVersion, f.Key, "")
 		add(model.StepPreflight, f.Key, "")
 		add(model.StepUpdateAlias, f.Key, "")
-		fields(f, true)
+		fields(f, existingAfter)
 		add(model.StepValidateStage, f.Key, "")
 	}
 	add(model.StepReconcileHTTPAPI, "", "")

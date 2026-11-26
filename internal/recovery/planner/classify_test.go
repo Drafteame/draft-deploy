@@ -140,11 +140,48 @@ func TestClassifyNewFunction(t *testing.T) {
 	}
 	classifyWantKinds(t, classifyKinds(res, "a"), []model.StepKind{
 		model.StepCreateFunction,
-		model.StepUpdateUnpublishedField, model.StepUpdateUnpublishedField, model.StepUpdateUnpublishedField, // reserved, async, tags
+		model.StepUpdateUnpublishedField, model.StepUpdateUnpublishedField, // reserved, tags: need only the function
 		model.StepPublishVersion, model.StepPreflight, model.StepUpdateAlias,
-		model.StepUpdateUnpublishedField, // provisioned, after the alias
+		model.StepUpdateUnpublishedField, model.StepUpdateUnpublishedField, // provisioned, async: need the alias
 	})
-	classifyWantFields(t, res, "a", []string{ClassifyFieldReserved, ClassifyFieldAsync, ClassifyFieldTags, ClassifyFieldProvisioned})
+	classifyWantFields(t, res, "a", []string{ClassifyFieldReserved, ClassifyFieldTags, ClassifyFieldProvisioned, ClassifyFieldAsync})
+	// Exact order, field by field: nothing on the alias before UPDATE_ALIAS.
+	var seq []string
+	for _, s := range res.Steps {
+		seq = append(seq, string(s.Kind)+":"+s.Field)
+	}
+	want := []string{
+		"ENSURE_IAM:", "CREATE_FUNCTION:", "UPDATE_UNPUBLISHED_FIELD:reservedConcurrency", "UPDATE_UNPUBLISHED_FIELD:tags",
+		"PUBLISH_VERSION:", "PREFLIGHT:", "UPDATE_ALIAS:",
+		"UPDATE_UNPUBLISHED_FIELD:provisionedConcurrency", "UPDATE_UNPUBLISHED_FIELD:asyncInvoke",
+		"RECONCILE_HTTP_API:", "SYNC_TRIGGERS:", "VALIDATE_SERVICE:",
+	}
+	if !slices.Equal(seq, want) {
+		t.Fatalf("seq = %v\nwant %v", seq, want)
+	}
+}
+
+func TestClassifyExistingFunctionKeepsAsyncBeforeTheVersion(t *testing.T) {
+	t.Parallel()
+	res := classifyOne(t, classifyDesired("code-2", func(c map[string]model.ManifestField) {
+		c["asyncInvoke"] = classifySet(map[string]string{"maxRetryAttempts": "0"})
+		c["tags"] = classifySet(map[string]string{"t": "n"})
+		c["concurrency"] = classifySet(11)
+		c["provisionedConcurrency"] = classifySet(7)
+	}), classifyBaseObserved())
+	var seq []string
+	for _, s := range res.Steps {
+		if s.Function == "a" {
+			seq = append(seq, string(s.Kind)+":"+s.Field)
+		}
+	}
+	want := []string{
+		"UPDATE_CODE:", "UPDATE_UNPUBLISHED_FIELD:reservedConcurrency", "UPDATE_UNPUBLISHED_FIELD:asyncInvoke", "UPDATE_UNPUBLISHED_FIELD:tags",
+		"PUBLISH_VERSION:", "PREFLIGHT:", "UPDATE_ALIAS:", "UPDATE_UNPUBLISHED_FIELD:provisionedConcurrency", "VALIDATE_STAGE:",
+	}
+	if !slices.Equal(seq, want) {
+		t.Fatalf("seq = %v\nwant %v", seq, want)
+	}
 }
 
 func TestClassifyCodeChange(t *testing.T) {
