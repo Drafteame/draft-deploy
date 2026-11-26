@@ -26,6 +26,15 @@
 // explicit retry of a step verify found not applied. A closed step is never
 // modified: the retry of a FAILED step is a new step.
 //
+// TAKEOVER rows (written by R2 CONFIRMED after the step a dead process left open)
+// are not steps for the engine: Last, the gate and Resolve skip them, so an open
+// INTENT behind a TAKEOVER still blocks Run and is still what Resolve closes. The
+// next step number does follow the TAKEOVER row.
+//
+// Each step row records the function it is about (STEP.function, contract-14), from
+// Spec.Function, so a reader can tell which function an open step belongs to even
+// when two functions share the same Desired.
+//
 // # Results
 //
 //   - The call answers: CONFIRMED.
@@ -138,15 +147,33 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 	}
 	e := &Engine{cfg: cfg, next: 1}
 	if n := len(steps); n > 0 {
-		last := steps[n-1]
-		seq, err := e.seqOf(last)
+		// The next number follows the very last row, TAKEOVER included: R2 writes
+		// its row at the next number and nothing may reuse it.
+		seq, err := e.seqOf(steps[n-1])
 		if err != nil {
 			return nil, err
 		}
-		e.last, e.next = &last, seq+1
+		e.next = seq + 1
+		// But the last STEP of the ledger, the one the gate and Resolve look at,
+		// ignores TAKEOVER rows (see isLedgerStep).
+		for i := n - 1; i >= 0; i-- {
+			if isLedgerStep(steps[i]) {
+				last := steps[i]
+				e.last = &last
+				break
+			}
+		}
 	}
 	return e, nil
 }
+
+// isLedgerStep says whether a row is a step the engine runs and gates on. A
+// TAKEOVER row is written by R2 (recover.Takeover) CONFIRMED, after whatever step
+// the dead process left, INTENT or UNKNOWN included: it records who took the turn,
+// it does not close that step. Taking it as the last step would hide the open one
+// (Last, the gate and Resolve would all see "CONFIRMED") and let Run start a new
+// step with the INTENT still open.
+func isLedgerStep(s model.Step) bool { return s.Kind != model.StepTakeover }
 
 func (e *Engine) seqOf(s model.Step) (int64, error) {
 	n, err := strconv.ParseInt(strings.TrimPrefix(s.SK, model.StepPrefix(e.cfg.OpID)), 10, 64)
@@ -163,7 +190,8 @@ func (e *Engine) Next() int64 {
 	return e.next
 }
 
-// Last returns the last step of the ledger as this process knows it.
+// Last returns the last step of the ledger as this process knows it. TAKEOVER
+// rows are not steps for this purpose: they are skipped.
 func (e *Engine) Last() (model.Step, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -180,8 +208,14 @@ type VerifyFunc func(ctx context.Context) (applied bool, result string, err erro
 
 // Spec describes one step.
 type Spec struct {
-	Kind     model.StepKind
-	Function string // function the step is about (telemetry only)
+	Kind model.StepKind
+	// Function is the plain name of the function the step is about (no ARN, no
+	// name:alias, no path: Run refuses it); empty for a global step (ENSURE_IAM,
+	// RECONCILE_HTTP_API) and allowed empty for some kinds; required for
+	// CREATE_FUNCTION, UPDATE_CODE, UPDATE_PUBLISHED_CONFIG, PUBLISH_VERSION and
+	// DELETE_FUNCTION. The engine stores it in STEP.function (contract-14) and in
+	// the span.
+	Function string
 	// Desired is what AWS is asked, canonical JSON (CONTRACTS, Conventions).
 	Desired string
 	// Call performs the AWS call. The engine runs Lease.Guard right before it, on
@@ -213,7 +247,28 @@ func (s Spec) validate() error {
 	if s.Kind == "" || s.Call == nil {
 		return fmt.Errorf("%w: a step needs a kind and a call", ErrInvalidSpec)
 	}
+	// STEP.function is the plain function name (contract-14): an ARN or a
+	// name:alias would be stored and compared as if it were a name.
+	if strings.ContainsAny(s.Function, ":/") {
+		return fmt.Errorf("%w: Function must be a plain function name, not an ARN, a qualified name or a path", ErrInvalidSpec)
+	}
+	if s.Function == "" && needsFunction(s.Kind) {
+		return fmt.Errorf("%w: a %s step needs the function it is about (Spec.Function)", ErrInvalidSpec, s.Kind)
+	}
 	return nil
+}
+
+// needsFunction: the kinds where a step is about exactly one function, so an
+// empty STEP.function could only be a mistake. The others (UPDATE_ALIAS,
+// UPDATE_UNPUBLISHED_FIELD, PREFLIGHT, VALIDATE_*, SYNC_TRIGGERS) may leave it
+// empty without ambiguity for the reader, and the global ones (ENSURE_IAM,
+// RECONCILE_HTTP_API) always do.
+func needsFunction(k model.StepKind) bool {
+	switch k {
+	case model.StepCreateFunction, model.StepUpdateCode, model.StepUpdatePublishedConfig, model.StepPublishVersion, model.StepDeleteFunction:
+		return true
+	}
+	return false
 }
 
 // stepState is what one Run accumulates.
@@ -292,6 +347,7 @@ func (e *Engine) Run(ctx context.Context, spec Spec) (res Result, err error) {
 		Kind:        spec.Kind,
 		Status:      model.StepIntent,
 		Desired:     spec.Desired,
+		Function:    spec.Function,
 		ExecutionID: e.cfg.ExecutionID,
 		LeaseEpoch:  e.cfg.Lease.Fence().Epoch,
 	}
@@ -345,7 +401,7 @@ func (e *Engine) Run(ctx context.Context, spec Spec) (res Result, err error) {
 
 // ResolveSpec resolves the pending step of a resumed operation.
 type ResolveSpec struct {
-	Function string // telemetry only
+	Function string // telemetry only; empty: the function stored in the step row
 	Verify   VerifyFunc
 }
 
@@ -367,7 +423,11 @@ func (e *Engine) Resolve(ctx context.Context, rs ResolveSpec) (res Result, err e
 		return Result{}, err
 	}
 	st := &stepState{e: e, seq: seq, res: Result{Seq: seq, Status: e.last.Status}, started: true}
-	sctx, end := telemetry.StartStep(ctx, telemetry.StepInfo{Seq: seq, Kind: e.last.Kind, Function: rs.Function})
+	fn := rs.Function
+	if fn == "" {
+		fn = e.last.Function
+	}
+	sctx, end := telemetry.StartStep(ctx, telemetry.StepInfo{Seq: seq, Kind: e.last.Kind, Function: fn})
 	defer telemetry.EndWith(end, &err)()
 	sctx = context.WithValue(sctx, stateKey{}, st)
 	st.sctx = sctx
