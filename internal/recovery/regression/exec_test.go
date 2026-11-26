@@ -258,7 +258,9 @@ func TestEnabledRecoveryRunsTheHookInsteadOfTheDefaultDeploy(t *testing.T) {
 			Flags:      recovery.Config{StateTable: "state", PackageBucket: "bucket", RequestID: "req-7"},
 			Getenv:     func(k string) string { return env[k] },
 			NewFactory: c.newFactory,
-			Package:    func(context.Context, deployaction.Options) (string, error) { return "hash-1", nil },
+			Package: func(context.Context, deployaction.Options, deployaction.PackageRequest) (string, error) {
+				return "hash-1", nil
+			},
 			Deploy: func(_ context.Context, rd runpkg.Deps, in runpkg.Input) (runpkg.Report, error) {
 				got, gotDeps = in, rd
 				return runpkg.Report{Result: "BLOCKED", Reason: "DRIFT", OperationID: "op-1", TraceID: "t", ExitCode: runpkg.ExitBlocked}, errors.New("blocked")
@@ -311,7 +313,9 @@ func TestExitErrorNeverCarriesCodeZero(t *testing.T) {
 	run, _, why := runExecScenario(t, sc, func(d *deployaction.Deps) {
 		d.Recovery = &deployaction.Recovery{
 			Flags: recovery.Config{StateTable: "state", PackageBucket: "bucket"}, Getenv: func(k string) string { return env[k] }, NewFactory: c.newFactory,
-			Package: func(context.Context, deployaction.Options) (string, error) { return "h", nil },
+			Package: func(context.Context, deployaction.Options, deployaction.PackageRequest) (string, error) {
+				return "h", nil
+			},
 			Deploy: func(context.Context, runpkg.Deps, runpkg.Input) (runpkg.Report, error) {
 				return runpkg.Report{Result: "FAILED", ExitCode: 0}, errors.New("failed")
 			},
@@ -340,7 +344,10 @@ func TestRecoveryRefusesOutsideCI(t *testing.T) {
 	run, _, why := runExecScenario(t, sc, func(d *deployaction.Deps) {
 		d.Recovery = &deployaction.Recovery{
 			Flags: recovery.Config{StateTable: "state", PackageBucket: "bucket"}, Getenv: blankEnv, NewFactory: c.newFactory,
-			Package: func(context.Context, deployaction.Options) (string, error) { prepared = true; return "h", nil },
+			Package: func(context.Context, deployaction.Options, deployaction.PackageRequest) (string, error) {
+				prepared = true
+				return "h", nil
+			},
 		}
 	})
 	if why != "" {

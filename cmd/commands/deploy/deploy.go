@@ -60,6 +60,9 @@ func init() {
 	f.IntVar(&opts.EvaluationSeconds, "rollout-evaluation-seconds", 0, "CloudWatch evaluation window in seconds")
 	f.IntVar(&opts.MetricsDelaySeconds, "rollout-metrics-delay-seconds", 0, "CloudWatch metrics delay in seconds")
 
+	f.BoolVar(&opts.Reauthorize, "reauthorize", false, "Recoverable mode: deploy a package prepared against an older generation (records who and why)")
+	f.StringVar(&opts.ReauthorizeReason, "reauthorize-reason", "", "Reason recorded by --reauthorize")
+
 	deployCmd.MarkFlagsOneRequired("service-dir", "service-name")
 	deployCmd.MarkFlagsMutuallyExclusive("service-dir", "service-name")
 }

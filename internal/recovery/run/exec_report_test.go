@@ -18,6 +18,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/planner"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/iam"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/lifecycle"
@@ -346,5 +347,25 @@ func TestExecuteNeverWritesEnvValuesAnywhere(t *testing.T) {
 			}
 			telemetrytest.AssertNoValue(t, rec, rSecret)
 		})
+	}
+}
+
+// A package prepared against an older generation stops with StalePackageError (exit 1,
+// nothing changed) and the same package deploys with --reauthorize (who and why).
+func TestDeployStalePackageNeedsReauthorize(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.onboard() // generation 1
+	h := e.uploadPkg(i64(0), pkgFn{key: "a", code: "code-a2"})
+	rep, err := Deploy(t.Context(), e.execDeps(), e.execInput(h, "x1"))
+	var stale *planner.StalePackageError
+	if !errors.As(err, &stale) || rep.ExitCode != ExitFailed || rep.Result != "FAILED" {
+		t.Fatalf("rep %+v err %v", rep, err)
+	}
+	in := e.execInput(h, "x2")
+	in.Reauthorize = &Reauthorization{Actor: "octocat", Reason: "hotfix"}
+	rep, err = Deploy(t.Context(), e.execDeps(), in)
+	if err != nil || rep.Result == "FAILED" {
+		t.Fatalf("with the flag: rep %+v err %v", rep, err)
 	}
 }

@@ -53,7 +53,7 @@ type Recovery struct {
 	// compiles and uploads; the deploy of the recoverable mode compiles nothing
 	// (it verifies and applies what prepare uploaded). It cannot be called from
 	// here (actions/prepare imports this package), so the wiring injects it.
-	Package func(ctx context.Context, opts Options) (string, error)
+	Package func(ctx context.Context, opts Options, req PackageRequest) (string, error)
 	// Deploy runs the recoverable deploy (run.Deploy); tests replace it.
 	Deploy func(ctx context.Context, d run.Deps, in run.Input) (run.Report, error)
 }
@@ -62,6 +62,18 @@ type Recovery struct {
 // deployed, for the safe onboarding of a service that has no STATE yet (S6). Empty
 // falls back to <service>-<stage>.
 const EnvStackName = "DRAFT_DEPLOY_STACK_NAME"
+
+// PackageRequest is what the package step needs to tell whether this request already
+// has a package in the bucket (a re-run must verify and use it, never compile again).
+type PackageRequest struct {
+	Service, Stage, Account, Region string
+	// RequestID is the idempotency id of the deploy (empty: none).
+	RequestID string
+	// StateTable and Bucket are the recovery settings; Clients are the DynamoDB and
+	// S3 clients of the mode.
+	StateTable, Bucket string
+	Clients            *recovery.Clients
+}
 
 // ExitError carries the exit code of a recoverable deploy (run.Exit*): CI and the
 // result file need to tell "blocked" from "failed" from "rolled back". Exec returns
@@ -123,9 +135,6 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 	if r.Package == nil {
 		return fmt.Errorf("the recoverable mode needs the package of `prepare`, and none was wired")
 	}
-	if in.PackageHash, err = r.Package(ctx, rr.opts); err != nil {
-		return fmt.Errorf("preparing the package: %w", err)
-	}
 	factory := r.NewFactory
 	if factory == nil {
 		factory = productionFactory
@@ -136,6 +145,12 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 	}
 	if clients == nil {
 		return errors.New("recoverable mode resolved enabled but produced no clients")
+	}
+	if in.PackageHash, err = r.Package(ctx, rr.opts, PackageRequest{
+		Service: in.Service, Stage: in.Stage, Account: in.Account, Region: in.Region, RequestID: requestID,
+		StateTable: rcfg.StateTable, Bucket: rcfg.PackageBucket, Clients: clients,
+	}); err != nil {
+		return fmt.Errorf("preparing the package: %w", err)
 	}
 	st, err := store.New(clients.DynamoDB, rcfg.StateTable)
 	if err != nil {
@@ -197,6 +212,15 @@ func (r *Recovery) input(ctx context.Context, rr recoveryRun, owner store.Owner,
 		StackName: r.env(EnvStackName), RequestID: requestID, Owner: owner, ReleaseID: r.env("GITHUB_SHA"), RunAttempt: attempt,
 		Strategy: rolloutStrategy(rr.opts.Rollout), Rollout: *rr.policy, KeepVersions: rr.opts.KeepVersions,
 		FunctionHealth: map[string]alias.Health{},
+	}
+	if rr.opts.Reauthorize {
+		actor, reason := strings.TrimSpace(r.env("GITHUB_ACTOR")), strings.TrimSpace(rr.opts.ReauthorizeReason)
+		if actor == "" || reason == "" {
+			return run.Input{}, fmt.Errorf("--reauthorize needs --reauthorize-reason and the actor of the CI run (GITHUB_ACTOR)")
+		}
+		in.Reauthorize = &run.Reauthorization{Actor: actor, Reason: reason}
+	} else if strings.TrimSpace(rr.opts.ReauthorizeReason) != "" {
+		return run.Input{}, fmt.Errorf("--reauthorize-reason needs --reauthorize")
 	}
 	for _, key := range rr.funcs {
 		resolved, err := svc.ResolveFunction(key)

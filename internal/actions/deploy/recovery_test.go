@@ -8,7 +8,11 @@ import (
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 
+	"github.com/Drafteame/draft-deploy/internal/config"
+	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/recovery"
+	"github.com/Drafteame/draft-deploy/internal/recovery/run"
+	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 )
 
 // The client that mutates and invokes makes ONE attempt (the engine owns the retries
@@ -45,9 +49,53 @@ func TestProductionClientsSplitTheSingleAttemptMutatorFromTheRetryingReader(t *t
 // before anything is prepared or any client is made.
 func TestRecoveryRefusesFunction(t *testing.T) {
 	prepared := false
-	r := &Recovery{Package: func(context.Context, Options) (string, error) { prepared = true; return "h", nil }}
+	r := &Recovery{Package: func(context.Context, Options, PackageRequest) (string, error) { prepared = true; return "h", nil }}
 	err := r.exec(t.Context(), recovery.Config{StateTable: "t", PackageBucket: "b"}, recoveryRun{opts: Options{Function: "one"}})
 	if err == nil || !strings.Contains(err.Error(), "--function") || prepared {
 		t.Fatalf("err %v prepared %v", err, prepared)
+	}
+}
+
+func inputFor(t *testing.T, env map[string]string, opts Options) (run.Input, error) {
+	t.Helper()
+	r := &Recovery{Getenv: func(k string) string { return env[k] }}
+	rr := recoveryRun{opts: opts, svcCfg: &config.ServiceConfig{Name: "svc", Stage: "dev"}, policy: &deployer.RolloutConfig{}}
+	return r.input(t.Context(), rr, store.Owner{Name: "1/1/x", RunID: "1/1"}, 1, "req")
+}
+
+// Input.StackName comes from DRAFT_DEPLOY_STACK_NAME (S6): the explicit stack of the service.
+func TestInputCarriesTheStackName(t *testing.T) {
+	in, err := inputFor(t, map[string]string{EnvStackName: "legacy-stack"}, Options{})
+	if err != nil || in.StackName != "legacy-stack" {
+		t.Fatalf("stack %q err %v", in.StackName, err)
+	}
+	if in, _ = inputFor(t, nil, Options{}); in.StackName != "" {
+		t.Fatalf("stack %q, want the empty fallback", in.StackName)
+	}
+}
+
+// --reauthorize reaches Input.Reauthorize with who (the CI actor) and why; without the
+// flag there is none (so a stale package stops with StalePackageError in run.Run), and
+// the reason alone, or the flag without actor or reason, is refused.
+func TestInputCarriesTheReauthorization(t *testing.T) {
+	env := map[string]string{"GITHUB_ACTOR": "octocat"}
+	in, err := inputFor(t, env, Options{Reauthorize: true, ReauthorizeReason: "hotfix"})
+	if err != nil || in.Reauthorize == nil || in.Reauthorize.Actor != "octocat" || in.Reauthorize.Reason != "hotfix" {
+		t.Fatalf("input %+v err %v", in.Reauthorize, err)
+	}
+	if in, err = inputFor(t, env, Options{}); err != nil || in.Reauthorize != nil {
+		t.Fatalf("no flag: %+v %v", in.Reauthorize, err)
+	}
+	for name, tc := range map[string]struct {
+		env  map[string]string
+		opts Options
+	}{
+		"no reason":    {env, Options{Reauthorize: true}},
+		"no actor":     {nil, Options{Reauthorize: true, ReauthorizeReason: "x"}},
+		"reason alone": {env, Options{ReauthorizeReason: "x"}},
+	} {
+		if _, err := inputFor(t, tc.env, tc.opts); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
 	}
 }

@@ -54,6 +54,10 @@ type Options struct {
 	MinInvocationsSet      bool
 	EvaluationSecondsSet   bool
 	MetricsDelaySecondsSet bool
+	// Reauthorize and ReauthorizeReason (--reauthorize, --reauthorize-reason) deploy a
+	// package that was prepared against an older generation (recoverable mode only).
+	Reauthorize       bool
+	ReauthorizeReason string
 }
 
 // Deps is everything Exec reaches for that lives outside the process: the AWS
