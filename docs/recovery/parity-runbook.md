@@ -1,0 +1,137 @@
+# Runbook: suite de paridad del fake de Lambda (T0, DEV-892)
+
+La suite `internal/recovery/testkit/parity` (etiqueta de build `parity`) ejecuta las mismas llamadas de Lambda contra el fake de B1 (`testkit/fakes`) y, solo si se pide, contra una funcion Lambda descartable en una cuenta de dev. Compara codigos de error, estado HTTP y los campos relevantes de cada respuesta, y escribe un reporte. Cada diferencia es una correccion del fake de B1 o del codigo que asumio ese comportamiento.
+
+Quien escribio la suite no la ejecuto contra AWS. La corre Nico y devuelve el reporte.
+
+## 1. Que hace y que no hace
+
+- Sin `DRAFT_DEPLOY_PARITY_AWS=1` solo corre el fake (la mitad AWS se salta con `t.Skip`) y compara el fake contra el "esperado" documentado en cada escenario.
+- Con `DRAFT_DEPLOY_PARITY_AWS=1` crea funciones `draft-deploy-parity-<run>-<escenario>` con el tag `draft-deploy-parity=<run>`, las usa y las borra (`t.Cleanup`). Un guard sobre el cliente rechaza, antes de enviar nada, cualquier llamada sobre una funcion que no se haya creado en esa corrida o que no tenga el prefijo, y solo permite una lista cerrada de operaciones de Lambda. Antes de borrar verifica el prefijo y el tag.
+- No toca otras funciones, ni IAM, ni S3, ni API Gateway, ni produccion. La unica llamada que no es de Lambda es `sts:GetCallerIdentity`, para comprobar que el perfil es la cuenta que se declaro.
+- No se fuerza el 429 (`too_many_requests_429`) ni `ResourceInUseException`, ni los estados `Inactive` y `Failed`: esos escenarios son "solo fake" y el reporte lo dice.
+
+## 2. Prerrequisitos
+
+1. Una cuenta de dev descartable (o un sandbox) donde sea aceptable crear unas 25 funciones Lambda pequenas durante unos minutos. No usar produccion ni una cuenta compartida con trafico real.
+2. Un perfil de AWS CLI para esa cuenta (`AWS_PROFILE`). No usar claves estaticas en variables de entorno: la suite se niega si `AWS_ACCESS_KEY_ID` o `AWS_SESSION_TOKEN` estan definidas, y si el nombre del perfil contiene `prod`.
+3. Un rol de ejecucion para las funciones (solo necesita ser asumible por `lambda.amazonaws.com`; no necesita ningun permiso, ni siquiera logs). Ejemplo de trust policy:
+   `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}`
+4. Permisos minimos del perfil sobre `arn:aws:lambda:<region>:<cuenta>:function:draft-deploy-parity-*` (y sus versiones y alias):
+   `lambda:CreateFunction`, `lambda:DeleteFunction`, `lambda:GetFunction`, `lambda:GetFunctionConfiguration`, `lambda:UpdateFunctionCode`, `lambda:UpdateFunctionConfiguration`, `lambda:PublishVersion`, `lambda:ListVersionsByFunction`, `lambda:CreateAlias`, `lambda:UpdateAlias`, `lambda:GetAlias`, `lambda:PutFunctionConcurrency`, `lambda:DeleteFunctionConcurrency`, `lambda:GetFunctionConcurrency`, `lambda:PutProvisionedConcurrencyConfig`, `lambda:DeleteProvisionedConcurrencyConfig`, `lambda:GetProvisionedConcurrencyConfig`, `lambda:GetFunctionEventInvokeConfig`, `lambda:AddPermission`, `lambda:RemovePermission`, `lambda:GetPolicy`, `lambda:TagResource`, `lambda:UntagResource`, `lambda:ListTags`.
+   Mas `lambda:ListFunctions` (recurso `*`, solo para la limpieza), `iam:PassRole` sobre el rol de ejecucion (condicion `iam:PassedToService=lambda.amazonaws.com`) y `sts:GetCallerIdentity` (no requiere permiso).
+5. Go y el repo en esta rama. Para compilar la suite sin ejecutarla: `go vet -tags parity ./internal/recovery/testkit/parity/...`.
+
+## 3. Variables de entorno
+
+| Variable | Obligatoria con AWS | Para que |
+|---|---|---|
+| `DRAFT_DEPLOY_PARITY_AWS` | si, exactamente `1` | Activa la mitad AWS. Cualquier otro valor no vacio falla. |
+| `AWS_PROFILE` | si | Perfil de la cuenta de dev. |
+| `AWS_REGION` | si | Region de las funciones. |
+| `DRAFT_DEPLOY_PARITY_ROLE_ARN` | si | Rol de ejecucion (debe ser de la misma cuenta). |
+| `DRAFT_DEPLOY_PARITY_ACCOUNT_ID` | si | Id de 12 digitos de la cuenta de dev; se compara con STS antes de crear nada. |
+| `DRAFT_DEPLOY_PARITY_REPORT_DIR` | no | Carpeta del reporte (por defecto `parity-report/` junto a los tests, ignorada por git). |
+| `DRAFT_DEPLOY_PARITY_SWEEP` | no | Con `1` (y `..._AWS=1`) `TestParitySweep` borra restos de corridas interrumpidas. |
+
+Si falta una variable, la suite falla con un mensaje que lista todo lo que falta, sin llamar a AWS.
+
+## 4. Comando exacto
+
+Solo el fake (lo que corre CI, sin AWS):
+
+```
+go test -tags parity -run TestParity -v ./internal/recovery/testkit/parity/...
+```
+
+Fake y AWS:
+
+```
+DRAFT_DEPLOY_PARITY_AWS=1 AWS_PROFILE=<perfil-dev> AWS_REGION=<region> \
+  DRAFT_DEPLOY_PARITY_ROLE_ARN=arn:aws:iam::<cuenta>:role/<rol-de-ejecucion> \
+  DRAFT_DEPLOY_PARITY_ACCOUNT_ID=<cuenta> \
+  go test -tags parity -run TestParity -v ./internal/recovery/testkit/parity/...
+```
+
+Para una sola area: `-run 'TestParity/permissions'` (el filtro es por nombre de escenario; ver `scenarios.go`).
+
+Duracion estimada: 5 a 12 minutos (esperas de Pending y de provisioned concurrency).
+
+## 5. Costos
+
+Despreciables: unas 25 funciones de 128 MB que casi no se invocan (la suite no invoca ninguna), y una configuracion de provisioned concurrency de 1 unidad sobre una version que dura unos minutos y se borra dentro del escenario (centavos como mucho). Lambda no cobra por funciones sin invocar.
+
+## 6. Como leer el reporte
+
+Se escribe en `parity-report/parity-report.md` y `.json` (tambien sin AWS). Una fila por hecho:
+
+| Columna | Significado |
+|---|---|
+| Escenario | Nombre del escenario (`Scenarios()` en `scenarios.go`). |
+| Supuesto que sostiene | Supuesto no verificado de otra tarea (X3, X5, X7, X8) que el escenario confirma o refuta. |
+| Hecho | `paso.campo`. `.err` es el codigo de error de smithy (`ok` si no hubo), `.http` el estado HTTP. Los valores volatiles (ids, fechas, ARNs con cuenta, hashes) no se guardan: solo `changed`/`same`/`set` o el valor estable. |
+| Fake / AWS | Lo observado en cada lado. `<missing>` = el hecho no se registro en ese lado. `NOT_MODELED` = el fake no implementa la llamada. |
+| Esperado | Lo que se cree de Lambda real; `(no verificado)` si es creencia y no hecho comprobado. |
+| Estado | `IGUAL`, `DIFERENTE (conocida)` (el fake esta declarado como distinto, con la razon en Nota), `DIFERENTE (NUEVA)` (falla el test), `SIN AWS`, `SOLO FAKE`. |
+
+Una `DIFERENTE (NUEVA)` hace fallar el test: es un descubrimiento. Una `conocida` no falla pero es una deuda: el fake devuelve algo distinto de AWS. Si la Nota dice que AWS devolvio algo distinto del "esperado", hay que corregir `Expect` en el escenario.
+
+## 7. Como anotar divergencias
+
+Por cada fila `DIFERENTE` (conocida o nueva), una entrada con: escenario y hecho, valor del fake, valor de AWS, y la decision:
+
+1. Corregir el fake de B1 (`testkit/fakes/lambda.go`), en un PR de B1, cuando el codigo de produccion se apoya en ese comportamiento.
+2. Corregir el codigo que asumio el comportamiento (X3, X5, X7, X8...), cuando AWS contradice el supuesto.
+3. Dejar la divergencia declarada (`KnownFake` del escenario) cuando no importa para el producto.
+
+Despues de corregir, volver a correr la suite: la fila debe pasar a `IGUAL` y se borra la entrada de `KnownFake`. Pegar el reporte en STATUS.md o en el PR.
+
+## 8. Limpieza si algo quedo
+
+La suite borra al terminar cada escenario y al final de la corrida. Si se interrumpio (Ctrl-C, corte de red) o el reporte dice `cleanup ... delete it by hand`:
+
+1. Listar por prefijo (solo lectura):
+   `aws lambda list-functions --profile <perfil-dev> --region <region> --query "Functions[?starts_with(FunctionName, 'draft-deploy-parity-')].FunctionName" --output text`
+2. Borrado automatico (solo funciones con prefijo Y tag `draft-deploy-parity`):
+   `DRAFT_DEPLOY_PARITY_SWEEP=1 DRAFT_DEPLOY_PARITY_AWS=1 AWS_PROFILE=<perfil-dev> AWS_REGION=<region> DRAFT_DEPLOY_PARITY_ROLE_ARN=<rol> DRAFT_DEPLOY_PARITY_ACCOUNT_ID=<cuenta> go test -tags parity -run TestParitySweep -v ./internal/recovery/testkit/parity/...`
+3. A mano, si hace falta: `aws lambda delete-function --function-name <nombre>` solo para nombres que empiecen con `draft-deploy-parity-`. Borrar una funcion borra sus versiones, alias, concurrencia y permisos.
+
+## 9. Escenarios
+
+| Escenario | Que comprueba | Supuesto |
+|---|---|---|
+| `create_function_state` | CreateFunction, Pending -> Active, LastUpdateStatus, defaults de la respuesta | |
+| `create_duplicate_409` | 409 al crear una funcion que existe | |
+| `defaults_normalization` | Defaults que AWS devuelve: ephemeral 512, tracing PassThrough, SnapStart None | X3 |
+| `update_code` | UpdateFunctionCode: CodeSha256, RevisionId, InProgress, Publish | |
+| `update_config` | UpdateFunctionConfiguration: campos pedidos cambian, el resto se conserva | |
+| `update_in_progress_409` | Funcion ocupada: 409 ResourceConflictException | |
+| `publish_version` | Publicar con y sin cambios: sin cambios no crea version; RevisionId; CodeSha256 | |
+| `publish_stale_revision_412`, `stale_revision_412` | 412 con RevisionId viejo | |
+| `version_immutable` | Las versiones publicadas no cambian | |
+| `alias_lifecycle`, `alias_routing`, `alias_errors` | Alias, RoutingConfig, RevisionId del alias, 404/412 | |
+| `reserved_concurrency`, `provisioned_concurrency` | Concurrencia y estado IN_PROGRESS -> READY | |
+| `permissions_revision` | Un cambio de permisos mueve el RevisionId de la funcion | X7 |
+| `permissions_qualifier_revision` | De donde sale el RevisionId aceptado con Qualifier (a: GetFunction sin qualifier, b: GetFunction con Qualifier, c: GetPolicy, d: GetAlias, e: viejo) y si un permiso calificado mueve el de $LATEST | X7/X8 |
+| `permissions_duplicate_vs_stale` | AddPermission repetido: 409; con RevisionId viejo, 412 o 409 primero | X7/X8 |
+| `tags` | Tag/Untag/ListTags, RevisionId no se mueve | |
+| `delete_function` | Borrar version, version en uso por alias, qualifier invalido, funcion; 404 despues | |
+| `list_versions_paging` | MaxItems, Marker, NextMarker | |
+| `not_found_404` | 404 en cada llamada sobre funcion o version inexistente | |
+| `validation_errors` | ValidationException / InvalidParameterValueException | |
+| `too_many_requests_429`, `resource_in_use` | Solo fake (no se provocan en AWS) | |
+| `states_inactive_failed` | Solo fake: el fake no puede representar Inactive ni Failed | X3/X5 |
+
+## 10. Divergencias del fake ya sospechadas (sin AWS)
+
+Estas salen de leer `testkit/fakes/lambda.go` y de lo que se sabe de Lambda; estan declaradas en `KnownFake` y la corrida de Nico las confirma o refuta:
+
+- Estados asincronos: el fake crea la funcion en `Active` y nunca informa `Pending` ni `LastUpdateStatus=InProgress/Successful`; AWS si. El codigo que espera la transicion no la ejercita con el fake.
+- Funcion ocupada: AWS responde 409 `ResourceConflictException` a un segundo cambio mientras el primero esta `InProgress`; el fake no (solo con `RejectNext`).
+- Defaults: el fake no completa MemorySize 128, Timeout 3, PackageType Zip, arquitectura x86_64, ephemeral 512, tracing PassThrough, SnapStart None, LoggingConfig.
+- Permisos: el fake no implementa `AddPermission`, `RemovePermission` ni `GetPolicy`, asi que X7 usa un fake local y ningun test comprueba que un permiso mueva el RevisionId.
+- Paginacion: `ListVersionsByFunction` ignora `MaxItems` y no devuelve `NextMarker`.
+- Validaciones: el fake acepta MemorySize, Timeout, Runtime, Role, nombres y concurrencia fuera de rango; AWS responde `ValidationException` o `InvalidParameterValueException`.
+- Provisioned concurrency: el fake responde `READY` al instante.
+- Routing con una version que no existe: el fake responde 404, AWS probablemente 400 (no verificado).
+- Errores: el fake devuelve los tipos del SDK sin envolver y sin estado HTTP; la suite lo deriva de la tabla `docStatus` (documentada en la referencia de la API).
