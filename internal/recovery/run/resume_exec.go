@@ -1,0 +1,451 @@
+package run
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
+
+	"github.com/Drafteame/draft-deploy/internal/deployer"
+	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
+	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
+	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/planner"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/lifecycle"
+	"github.com/Drafteame/draft-deploy/internal/recovery/store"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
+)
+
+// BaselineLostError: a function's alias baseline (BlueVersion and traffic class) was not recorded
+// and the ledger shows an alias already moved, so it cannot be known any more. It is never
+// recomputed (it would read the alias after the move): a person decides (rollback, adopt).
+type BaselineLostError struct{ Function string }
+
+func (e *BaselineLostError) Error() string {
+	return fmt.Sprintf("run: the alias baseline of %q was not recorded and an alias already moved: it cannot be rebuilt", e.Function)
+}
+
+// ResumeConflictError: AWS holds something that is not what the package asks and that the operation did
+// not create (a function that exists with other code or settings where the plan creates one). It is
+// drift: the same family as an alias that is not where the baseline says.
+type ResumeConflictError struct {
+	Function string
+	What     string
+}
+
+func (e *ResumeConflictError) Error() string {
+	return fmt.Sprintf("run: %q %s", e.Function, e.What)
+}
+
+// Is makes errors.Is(err, alias.ErrAliasDrift) true, so it blocks as DRIFT.
+func (e *ResumeConflictError) Is(t error) bool { return t == alias.ErrAliasDrift }
+
+// executeResume is Execute for a resumed operation (see Resume). It is the executor of G1-B with
+// what a second pass must change:
+//
+//   - the alias baselines are the ones of the FUNCTION rows, never recomputed (ReadAliasBaseline);
+//     only a function whose baseline was never recorded, with no alias moved in the ledger, gets one
+//     now and persists it;
+//   - a step whose change AWS verifiably has (UPDATE_CODE, UPDATE_PUBLISHED_CONFIG, CREATE_FUNCTION)
+//     is not sent again; PUBLISH_VERSION reuses the version it already made (X3);
+//   - an alias that already moved continues from where it is (resumeUpdateAlias), and the
+//     validations run again (X5 and X8 only go on after a validation of this operation);
+//   - once the ledger shows the service validation started, the steps before it are not repeated: the
+//     executor orders them before it, so they were CONFIRMED, and X5 refuses a delete behind a ledger
+//     where a step came after the validation;
+//   - a baseline of the next generation that an earlier attempt already stored is adopted when AWS still
+//     matches it, never written again (baseline.Put is write-once).
+func (x *executor) executeResume() (*Result, error) {
+	rows, err := x.r.d.Store.ListSteps(x.ctx, x.s.PK, x.opID)
+	if err != nil {
+		return x.fail(fmt.Errorf("resume: read the ledger: %w", err))
+	}
+	validating := slices.ContainsFunc(rows, func(r model.Step) bool { return r.Kind == model.StepValidateService })
+	if err := x.checkLedger(rows); err != nil {
+		var nc *LedgerNotCleanError
+		errors.As(err, &nc)
+		return x.block(blockReasonOf(err), nc.Step, err)
+	}
+	if err := x.startResume(rows, validating); err != nil {
+		var lost *BaselineLostError
+		if errors.As(err, &lost) {
+			return x.block(model.BlockManualIntervention, 0, err) // a person decides: rollback or adopt
+		}
+		return x.fail(err)
+	}
+	skip := validating
+	for _, ps := range x.plan.Steps {
+		if err := x.ctx.Err(); err != nil {
+			return x.fail(err)
+		}
+		if skip {
+			if ps.Kind != model.StepValidateService {
+				continue
+			}
+			skip = false
+			if x.validationComplete(rows) {
+				continue
+			}
+		}
+		if err := x.enterPhase(ps.Kind); err != nil {
+			return x.fail(err)
+		}
+		if err := x.resumeStep(ps); err != nil {
+			return x.failStep(err)
+		}
+	}
+	if skip {
+		return x.fail(errors.New("resume: the ledger shows a service validation but the plan has none"))
+	}
+	if err := x.ctx.Err(); err != nil {
+		return x.fail(err)
+	}
+	x.prune()
+	return x.closeResume()
+}
+
+// LedgerNotCleanError: the plan deletes functions (or removes stale triggers) and the ledger has a step that
+// ended FAILED. X5 and X8 delete only behind a ledger where every step is CONFIRMED, so the operation cannot be
+// finished forward; it is refused BEFORE any step runs (a replay would reach the delete, be refused there and
+// restore the aliases of a deploy that had been validated).
+type LedgerNotCleanError struct {
+	Step int64 // the first FAILED step
+}
+
+func (e *LedgerNotCleanError) Error() string {
+	return fmt.Sprintf("run: step %d of the ledger ended FAILED and the plan deletes functions or removes triggers, which X5 and X8 do only behind a ledger "+
+		"where every step is CONFIRMED: this operation cannot be continued. Use `rollback`, or `adopt` after checking AWS", e.Step)
+}
+
+// Is makes errors.Is(err, lifecycle.ErrLedgerNotClean) true: a check refused (CHECK_FAILED).
+func (e *LedgerNotCleanError) Is(t error) bool { return t == lifecycle.ErrLedgerNotClean }
+
+// checkLedger refuses, before anything runs, a plan whose delete the ledger already forbids.
+func (x *executor) checkLedger(rows []model.Step) error {
+	if !x.needsValidation() {
+		return nil
+	}
+	for _, r := range rows {
+		if r.Status == model.StepFailed {
+			return &LedgerNotCleanError{Step: stepSeq(r)}
+		}
+	}
+	return nil
+}
+
+// startResume is start for a resumed operation: it loads what the first run recorded and moves the OP
+// to RUNNING in the phase of the first step that will run.
+func (x *executor) startResume(_ []model.Step, validating bool) error {
+	if err := x.checkPlan(); err != nil {
+		return err
+	}
+	computed := map[string]alias.Baseline{}
+	for _, ps := range x.plan.Steps {
+		if ps.Spec.Alias == nil {
+			continue
+		}
+		if _, done := x.baselines[ps.Function]; done {
+			continue
+		}
+		if x.classOf(ps.Function) == model.ClassCreate {
+			x.baselines[ps.Function] = alias.Baseline{} // a new alias: nothing to roll back to
+			continue
+		}
+		b, err := ReadAliasBaseline(x.ctx, x.r.d.Store, x.s.PK, x.opID, ps.Function)
+		if err != nil {
+			return err
+		}
+		if b.BlueVersion != "" {
+			x.baselines[ps.Function] = b
+			continue
+		}
+		// Not recorded. The baseline is persisted BEFORE the first alias moves, and resumePlan has already refused a function
+		// whose alias moved in the ledger, so here the alias is where it was and it can still be read.
+		if x.kit.Alias == nil {
+			return &MissingClientError{Kind: ps.Kind, Client: "Lambda invoker and CloudWatch"}
+		}
+		nb, err := x.kit.Alias.Baseline(x.ctx, *ps.Spec.Alias)
+		if err != nil {
+			return err
+		}
+		computed[ps.Function], x.baselines[ps.Function] = nb, nb
+	}
+	if len(computed) > 0 {
+		all := x.baselines
+		x.baselines = computed
+		err := x.persistBaselines() // only the new ones: the others are written and never overwritten
+		x.baselines = all
+		if err != nil {
+			return err
+		}
+	}
+	phase := x.firstPhase()
+	if validating {
+		x.adoptRolledOut()
+		phase = model.PhaseValidatingService
+	}
+	return x.writeOp(model.OpRunning, phase)
+}
+
+// classOf is the class of a function of the plan.
+func (x *executor) classOf(key string) model.Classification {
+	for _, f := range x.plan.Functions {
+		if f.Key == key {
+			return f.Class
+		}
+	}
+	return ""
+}
+
+// adoptRolledOut is what the steps before the validation leave in memory, rebuilt from AWS when the
+// validation already started: the version each function's alias serves is the one this operation
+// published, and the alias moved (so a failure restores it).
+func (x *executor) adoptRolledOut() {
+	for _, ps := range x.plan.Steps {
+		if ps.Kind != model.StepUpdateAlias {
+			continue
+		}
+		cur, err := x.readAlias(x.nameOf(ps.Function))
+		b := x.baselines[ps.Function]
+		if err != nil || !cur.exists || len(cur.weights) > 0 || cur.version == b.BlueVersion {
+			continue // validation will fail on it and say why
+		}
+		x.versions[ps.Function] = cur.version
+		x.markAttempt(ps.Function)
+	}
+}
+
+// validationComplete: every function the service validation covers has a CONFIRMED VALIDATE_SERVICE
+// with a passed healthcheck in the ledger, so it is not run again.
+func (x *executor) validationComplete(rows []model.Step) bool {
+	passed := map[string]bool{}
+	for _, r := range rows {
+		if r.Kind == model.StepValidateService && r.Status == model.StepConfirmed && validationPassedResult(r.Result) {
+			passed[desiredString(r.Desired, "function")] = true
+		}
+	}
+	set := x.validationSet()
+	if len(set) == 0 {
+		return true
+	}
+	for _, kp := range set {
+		if !passed[kp.p.Function] {
+			return false
+		}
+	}
+	x.validatedPassed = len(passed) > 0
+	return true
+}
+
+func validationPassedResult(result string) bool {
+	var r struct {
+		Healthcheck string `json:"healthcheck"`
+	}
+	return json.Unmarshal([]byte(result), &r) == nil && r.Healthcheck == "passed"
+}
+
+// resumeStep runs one planned step of a resumed operation.
+func (x *executor) resumeStep(ps PlanStep) error {
+	k := x.kit
+	switch ps.Kind {
+	case model.StepCreateFunction:
+		return x.resumeCreate(ps)
+	case model.StepUpdateCode:
+		if done, err := x.alreadyApplied(k.Lambda.VerifyCode(*ps.Spec.Code)); done || err != nil {
+			return err
+		}
+	case model.StepUpdatePublishedConfig:
+		if done, err := x.alreadyApplied(k.Lambda.VerifySettings(*ps.Spec.Settings)); done || err != nil {
+			return err
+		}
+	case model.StepUpdateAlias:
+		return x.resumeUpdateAlias(ps)
+	}
+	return x.step(ps)
+}
+
+// alreadyApplied reads AWS: true means the change is there and the step is not sent. A read that cannot
+// decide (a function that is still updating) is an error: it is never read as "not applied".
+func (x *executor) alreadyApplied(verify engine.VerifyFunc) (bool, error) {
+	applied, _, err := verify(x.ctx)
+	if err != nil {
+		return false, fmt.Errorf("%w: %w", engine.ErrIndeterminate, err)
+	}
+	return applied, nil
+}
+
+// resumeCreate: a function the operation already created is left as it is (CREATE_FUNCTION would fail
+// with a conflict); one that exists with something else is drift; one that does not exist is created.
+func (x *executor) resumeCreate(ps PlanStep) error {
+	in := *ps.Spec.Create
+	done, err := x.alreadyApplied(x.kit.Lifecycle.VerifyCreate(in)) // X5's strict verifier
+	if err != nil {
+		return err
+	}
+	if done {
+		_, err := x.kit.Revisions.Observe(x.ctx, in.Name)
+		return err
+	}
+	if _, gerr := x.r.d.Clients.reader().GetFunction(x.ctx, &lambda.GetFunctionInput{FunctionName: aws.String(in.Name)}); gerr == nil {
+		return &ResumeConflictError{Function: in.Name, What: "exists and is not what the package asks to create"}
+	} else if telemetry.ClassifyError(gerr) != telemetry.ClassNotFound {
+		return gerr
+	}
+	return x.step(ps)
+}
+
+type aliasNow struct {
+	exists  bool
+	version string
+	weights map[string]float64
+}
+
+func (x *executor) readAlias(name string) (aliasNow, error) {
+	out, err := x.r.d.Clients.reader().GetAlias(x.ctx, &lambda.GetAliasInput{FunctionName: aws.String(name), Name: aws.String(x.r.in.Alias)})
+	if err != nil {
+		if telemetry.ClassifyError(err) == telemetry.ClassNotFound {
+			return aliasNow{}, nil
+		}
+		return aliasNow{}, err
+	}
+	cur := aliasNow{exists: true, version: aws.ToString(out.FunctionVersion)}
+	if out.RoutingConfig != nil {
+		cur.weights = out.RoutingConfig.AdditionalVersionWeights
+	}
+	return cur, nil
+}
+
+// resumeUpdateAlias is updateAlias for an alias that may already be on its way: the moves that are
+// done are not repeated (X6 refuses a move whose From is no longer live), the stage that is current is
+// validated again, and the rest goes as in the first run.
+func (x *executor) resumeUpdateAlias(ps PlanStep) error {
+	p, b, err := x.params(ps)
+	if err != nil {
+		return err
+	}
+	cur, err := x.readAlias(p.Function)
+	if err != nil {
+		return err
+	}
+	green := 0.0 // percent of traffic on the new version now
+	switch {
+	case !cur.exists || (b.BlueVersion != "" && cur.version == b.BlueVersion && len(cur.weights) == 0):
+		return x.updateAlias(ps) // not moved
+	case cur.version == p.Version && len(cur.weights) == 0:
+		x.markAttempt(ps.Function) // already on the new version: nothing to move
+		return nil
+	case cur.version == p.Version && b.BlueVersion != "" && len(cur.weights) == 1:
+		green = 100 - 100*cur.weights[b.BlueVersion]
+	default:
+		return fmt.Errorf("%w: alias %s of %q serves %s (%v), neither the baseline version %q nor the published %q", alias.ErrAliasDrift, x.r.in.Alias, p.Function, cur.version, cur.weights, b.BlueVersion, p.Version)
+	}
+	x.markAttempt(ps.Function)
+	cfg := x.r.in.rolloutPolicy()
+	move := func(percent int) error {
+		m := alias.Move{Function: p.Function, Alias: p.Alias, Version: p.Version, GreenPercent: percent, From: b.BlueVersion, NoHealthcheck: !p.Health.Enabled}
+		if percent < 100 {
+			m.Blue = b.BlueVersion
+		}
+		x.lastMove[ps.Function] = m
+		_, merr := x.kit.Alias.MoveAlias(x.ctx, m)
+		return merr
+	}
+	if p.Strategy == deployer.RolloutStrategyDirect {
+		return x.rollbackIfMoved(ps.Function, p, b, move(100))
+	}
+	for _, percent := range cfg.Steps {
+		if percent == 100 {
+			break
+		}
+		switch {
+		case float64(percent) < green-1e-9:
+			continue // behind the alias: done
+		case math.Abs(float64(percent)-green) < 1e-9:
+			// The alias is at this stage: validate it again before going on.
+		default:
+			if err := move(percent); err != nil {
+				return x.rollbackIfMoved(ps.Function, p, b, err)
+			}
+		}
+		if err := x.kit.Alias.ValidateStage(x.ctx, p, b, cfg.Interval); err != nil {
+			return x.rollbackIfMoved(ps.Function, p, b, err)
+		}
+	}
+	return x.rollbackIfMoved(ps.Function, p, b, move(100))
+}
+
+// closeResume is closeWith for a forward operation that was resumed. The only difference is the
+// baseline: one that an earlier attempt stored for this generation (it died before the close) is
+// adopted, when AWS still matches it, instead of written again.
+func (x *executor) closeResume() (*Result, error) {
+	final, err := x.observeFinal()
+	if err != nil {
+		return x.fail(fmt.Errorf("observing AWS after the steps: %w", err))
+	}
+	if err := x.checkFinal(final, true); err != nil {
+		return x.fail(err)
+	}
+	for _, f := range x.plan.Functions { // deleted: gone from AWS, so gone from the baseline
+		if fs := final.Functions[f.Key]; f.Class == model.ClassDelete && !fs.Exists {
+			delete(final.Functions, f.Key)
+		}
+	}
+	op, err := x.r.d.Store.GetOp(x.ctx, x.s.PK, x.opID)
+	if err != nil {
+		return x.fail(fmt.Errorf("run: read OP before closing: %w", err))
+	}
+	next := op.BaseGeneration + 1
+	ref, err := x.putOrAdoptBaseline(next, final)
+	if err != nil {
+		return x.fail(err)
+	}
+	if x.s.renewer != nil {
+		x.s.renewer.Stop() // the close releases the lease
+	}
+	cin := store.CloseInput{
+		PK: x.s.PK, OpID: x.opID, OpRevision: op.Revision, Fence: x.s.Lease.Fence(), BaseGeneration: op.BaseGeneration,
+		Baseline: ref, Direction: model.DirectionForward,
+	}
+	for range maxUnknownRetries {
+		if err = x.r.d.Store.Close(x.ctx, cin); !errors.Is(err, store.ErrResultUnknown) {
+			break
+		}
+	}
+	if err != nil {
+		return x.fail(fmt.Errorf("run: close the operation: %w", err))
+	}
+	telemetry.UpdateRun(x.s.Ctx, telemetry.RunInfo{ClosedGeneration: next})
+	res := x.result()
+	res.ClosedGeneration = next
+	telemetry.FinishRun(x.s.Ctx, telemetry.RunResult{Outcome: telemetry.OutcomeClosed})
+	res.Status = model.OpSucceeded
+	return res, nil
+}
+
+// putOrAdoptBaseline writes the baseline of generation next. If an earlier attempt already stored one
+// (it died between the write and the close), that document is the one the STATE will point at, but
+// only if AWS still matches it: otherwise somebody changed AWS since, and a person decides.
+func (x *executor) putOrAdoptBaseline(next int64, final model.Snapshot) (baseline.Ref, error) {
+	d := x.r.d
+	ref, err := d.Baseline.Put(x.ctx, x.r.in.Service, x.r.in.Stage, next, final)
+	var exists *baseline.AlreadyExistsError
+	if err == nil || !errors.As(err, &exists) {
+		if err != nil {
+			err = fmt.Errorf("run: write the baseline of generation %d: %w", next, err)
+		}
+		return ref, err
+	}
+	doc, gerr := d.Baseline.Get(x.ctx, x.r.in.Service, x.r.in.Stage, next, exists.FoundSHA256)
+	if gerr != nil {
+		return baseline.Ref{}, fmt.Errorf("run: the baseline of generation %d exists and cannot be read: %w", next, errors.Join(err, gerr))
+	}
+	if drift := planner.DetectDrift(&doc.Snapshot, final); drift.Drifted() || drift.Status != planner.DriftStatusClean {
+		return baseline.Ref{}, fmt.Errorf("%w: the baseline of generation %d was stored by an earlier attempt and AWS no longer matches it", alias.ErrAliasDrift, next)
+	}
+	return baseline.Ref{URI: exists.URI, SHA256: exists.FoundSHA256}, nil
+}
