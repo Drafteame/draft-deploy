@@ -38,7 +38,10 @@ func (e *HTTPError) HTTPStatusCode() int { return e.Status }
 
 var _ awsapi.GitHub = (*GitHubREST)(nil)
 
-func (g *GitHubREST) do(ctx context.Context, method, path, op string) ([]byte, error) {
+func (g *GitHubREST) do(ctx context.Context, method, repo, path, op string) ([]byte, error) {
+	if !ValidRepo(repo) {
+		return nil, fmt.Errorf("github %s: %w: repository must be owner/name", op, ErrTakeoverInput)
+	}
 	base := strings.TrimRight(g.BaseURL, "/")
 	if base == "" {
 		base = DefaultGitHubAPI
@@ -84,7 +87,7 @@ func redactURL(err error) error {
 // "completed" (queued, in_progress, waiting, pending, requested, an unknown
 // value) is reported as a run that is not finished: the safe reading.
 func (g *GitHubREST) RunAttemptStatus(ctx context.Context, repo string, runID int64, attempt int) (awsapi.RunStatus, error) {
-	body, err := g.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/actions/runs/%d/attempts/%d", repo, runID, attempt), "run attempt")
+	body, err := g.do(ctx, http.MethodGet, repo, fmt.Sprintf("/repos/%s/actions/runs/%d/attempts/%d", repo, runID, attempt), "run attempt")
 	if err != nil {
 		return "", err
 	}
@@ -107,6 +110,6 @@ func (g *GitHubREST) RunAttemptStatus(ctx context.Context, repo string, runID in
 // attempt: the endpoint cancels the latest attempt, and takeover only asks it
 // for the attempt that holds the lease, which is the latest one while it runs.
 func (g *GitHubREST) CancelRunAttempt(ctx context.Context, repo string, runID int64, _ int) error {
-	_, err := g.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/actions/runs/%d/cancel", repo, runID), "cancel run")
+	_, err := g.do(ctx, http.MethodPost, repo, fmt.Sprintf("/repos/%s/actions/runs/%d/cancel", repo, runID), "cancel run")
 	return err
 }

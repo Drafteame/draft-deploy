@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -35,6 +36,9 @@ var (
 	// read and the write (another takeover, a renewal that got in first, a close).
 	// Nothing was written; read again and decide. Class conflict.
 	ErrTakeoverConflict = errors.New("recover: state changed during takeover")
+	// ErrMalformedRunRef: STATE.leaseRunId is not "<run>/<attempt>" (also
+	// ErrCannotConfirm). Class validation.
+	ErrMalformedRunRef = errors.New("recover: malformed lease run id")
 	// ErrTakeoverOwnRun: the lease run id is the run attempt of this very process
 	// (an earlier process of the same job). GitHub cannot say that process ended,
 	// and takeover would end up asking GitHub to cancel itself: refused.
@@ -192,12 +196,25 @@ func validateTakeover(in TakeoverInput) error {
 	switch {
 	case strings.TrimSpace(in.PK) == "":
 		return fmt.Errorf("%w: %w: takeover needs the service partition", ErrTakeoverInput, store.ErrInvalidInput)
-	case strings.TrimSpace(in.Repo) == "":
-		return fmt.Errorf("%w: %w: takeover needs the GitHub repository (owner/name)", ErrTakeoverInput, store.ErrInvalidInput)
+	case !ValidRepo(in.Repo):
+		return fmt.Errorf("%w: %w: takeover needs the GitHub repository as owner/name", ErrTakeoverInput, store.ErrInvalidInput)
 	case in.Owner.Name == "" || in.Owner.RunID == "":
 		return fmt.Errorf("%w: %w: takeover needs the new owner (store.NewOwner)", ErrTakeoverInput, store.ErrInvalidInput)
 	}
 	return nil
+}
+
+var repoRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+
+// ValidRepo reports whether repo is exactly "owner/name" with GitHub's name
+// characters: no extra slashes and no "." or ".." component, so it can be put
+// in a URL path.
+func ValidRepo(repo string) bool {
+	if !repoRE.MatchString(repo) {
+		return false
+	}
+	owner, name, _ := strings.Cut(repo, "/")
+	return owner != "." && owner != ".." && name != "." && name != ".."
 }
 
 // ParseRunRef splits STATE.leaseRunId ("<run>/<attempt>").
@@ -210,7 +227,7 @@ func ParseRunRef(ref string) (runID int64, attempt int, err error) {
 		}
 	}
 	if !ok || err != nil || runID < 1 || attempt < 1 {
-		return 0, 0, fmt.Errorf("%w: lease run id %q is not <run>/<attempt>", ErrCannotConfirm, ref)
+		return 0, 0, fmt.Errorf("%w: %w: lease run id %q is not <run>/<attempt>", ErrCannotConfirm, ErrMalformedRunRef, ref)
 	}
 	return runID, attempt, nil
 }
@@ -229,9 +246,6 @@ func confirmEnded(ctx context.Context, gh awsapi.GitHub, in TakeoverInput, ref s
 	if status == awsapi.RunCompleted {
 		return false, nil
 	}
-	if err := gh.CancelRunAttempt(ctx, in.Repo, runID, attempt); err != nil {
-		return true, fmt.Errorf("%w: cancel: %w", ErrCannotConfirm, err)
-	}
 	poll, wait, sleep := in.PollEvery, in.WaitMax, in.Sleep
 	if poll <= 0 {
 		poll = DefaultTakeoverPoll
@@ -242,19 +256,44 @@ func confirmEnded(ctx context.Context, gh awsapi.GitHub, in TakeoverInput, ref s
 	if sleep == nil {
 		sleep = sleepCtx
 	}
+	// WaitMax is real time (it also bounds slow GitHub calls), and the loop is
+	// bounded by iterations too, for an injected Sleep that does not wait.
+	wctx, stop := context.WithTimeout(ctx, wait)
+	defer stop()
+	timedOut := func() bool { return wctx.Err() != nil && ctx.Err() == nil }
+	stillActive := func(st awsapi.RunStatus) error {
+		return fmt.Errorf("%w: run %s is %s after cancel and %s of waiting", ErrRunStillActive, ref, st, wait)
+	}
+	if err := gh.CancelRunAttempt(wctx, in.Repo, runID, attempt); err != nil {
+		// GitHub refuses to cancel a run that has just ended (409): the status decides.
+		st, serr := gh.RunAttemptStatus(wctx, in.Repo, runID, attempt)
+		switch {
+		case serr == nil && st == awsapi.RunCompleted:
+			return true, nil
+		case timedOut():
+			return true, stillActive(status)
+		}
+		return true, fmt.Errorf("%w: cancel: %w", ErrCannotConfirm, err)
+	}
 	for waited := time.Duration(0); waited < wait; waited += poll {
-		if err := sleep(ctx, poll); err != nil {
+		if err := sleep(wctx, poll); err != nil {
+			if timedOut() {
+				return true, stillActive(status)
+			}
 			return true, err
 		}
-		status, err = gh.RunAttemptStatus(ctx, in.Repo, runID, attempt)
+		status, err = gh.RunAttemptStatus(wctx, in.Repo, runID, attempt)
 		if err != nil {
+			if timedOut() {
+				return true, stillActive(status)
+			}
 			return true, fmt.Errorf("%w: %w", ErrCannotConfirm, err)
 		}
 		if status == awsapi.RunCompleted {
 			return true, nil
 		}
 	}
-	return true, fmt.Errorf("%w: run %s is %s after cancel and %s of waiting", ErrRunStillActive, ref, status, wait)
+	return true, stillActive(status)
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {
@@ -296,9 +335,14 @@ func annotateTakeoverDB(ctx context.Context, info store.WriteInfo, err error) {
 
 func init() {
 	telemetry.RegisterClassifier(func(err error) (string, bool) {
+		var he *HTTPError
 		switch {
-		case errors.Is(err, ErrTakeoverInput):
+		case errors.Is(err, ErrTakeoverInput), errors.Is(err, ErrMalformedRunRef):
 			return telemetry.ClassValidation, true
+		case errors.Is(err, ErrCannotConfirm) && errors.As(err, &he):
+			return "", false // the HTTP status of GitHub says more (403, 429, 5xx)
+		case errors.Is(err, ErrCannotConfirm):
+			return telemetry.ClassConflict, true
 		case errors.Is(err, ErrNothingToTakeOver), errors.Is(err, ErrLeaseNotExpired), errors.Is(err, ErrRunStillActive),
 			errors.Is(err, ErrTakeoverConflict), errors.Is(err, ErrNotTakeable), errors.Is(err, ErrTakeoverOwnRun):
 			return telemetry.ClassConflict, true

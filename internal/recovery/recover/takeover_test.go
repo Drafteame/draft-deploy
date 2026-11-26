@@ -504,3 +504,89 @@ func TestTakeoverRefusesALeaseOfItsOwnRunAttempt(t *testing.T) {
 	}
 	f.requireUntouched(t)
 }
+
+// cancelFailingGitHub refuses every cancel (GitHub answers 409 for a run that
+// has just ended or cannot be canceled); ends makes the run complete meanwhile.
+type cancelFailingGitHub struct {
+	*countingGitHub
+	ends bool
+}
+
+func (g *cancelFailingGitHub) CancelRunAttempt(ctx context.Context, repo string, id int64, att int) error {
+	g.cancel.Add(1)
+	if g.ends {
+		g.SetRun(repo, id, att, awsapi.RunCompleted)
+	}
+	return &HTTPError{Op: "cancel run", Status: 409}
+}
+
+func TestTakeoverCancelRefusedButRunEndedIsOK(t *testing.T) {
+	t.Parallel()
+	f := newTakeoverFixture(t, awsapi.RunInProgress)
+	gh := &cancelFailingGitHub{countingGitHub: f.gh, ends: true}
+	res, err := Takeover(t.Context(), f.st, gh, f.in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Canceled || f.state(t).LeaseEpoch != 2 {
+		t.Fatalf("res = %+v", res)
+	}
+}
+
+func TestTakeoverCancelRefusedWhileRunStillActiveTakesNothing(t *testing.T) {
+	t.Parallel()
+	f := newTakeoverFixture(t, awsapi.RunInProgress)
+	gh := &cancelFailingGitHub{countingGitHub: f.gh}
+	_, err := Takeover(t.Context(), f.st, gh, f.in)
+	if !errors.Is(err, ErrCannotConfirm) || errors.Is(err, ErrRunStillActive) {
+		t.Fatalf("err = %v, want ErrCannotConfirm", err)
+	}
+	f.requireUntouched(t)
+}
+
+// slowGitHub answers the first status and then blocks until ctx ends, like a
+// GitHub that takes long on every call.
+type slowGitHub struct {
+	*countingGitHub
+	calls atomic.Int64
+}
+
+func (g *slowGitHub) RunAttemptStatus(ctx context.Context, repo string, id int64, att int) (awsapi.RunStatus, error) {
+	if g.calls.Add(1) == 1 {
+		return awsapi.RunInProgress, nil
+	}
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+// WaitMax is real time: a slow GitHub cannot stretch it past the bound.
+func TestTakeoverWaitIsBoundedInRealTime(t *testing.T) {
+	t.Parallel()
+	f := newTakeoverFixture(t, awsapi.RunInProgress)
+	f.gh.SetCancelCompletes(false)
+	f.in.WaitMax = 20 * time.Millisecond
+	f.in.PollEvery = time.Millisecond
+	gh := &slowGitHub{countingGitHub: f.gh}
+	start := time.Now()
+	_, err := Takeover(t.Context(), f.st, gh, f.in)
+	if !errors.Is(err, ErrRunStillActive) {
+		t.Fatalf("err = %v, want ErrRunStillActive", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("took %s", d)
+	}
+	f.requireUntouched(t)
+}
+
+func TestValidRepo(t *testing.T) {
+	t.Parallel()
+	for repo, want := range map[string]bool{
+		"Drafteame/platform-test": true, "a/b": true, "o/r.go_x-1": true,
+		"": false, "a": false, "a/b/c": false, "/b": false, "a/": false, "../b": false, "a/..": false, "./b": false,
+		"a/b?x=1": false, "a/b#": false, "a b/c": false, "a/b%2f": false, "a/../b": false,
+	} {
+		if ValidRepo(repo) != want {
+			t.Fatalf("ValidRepo(%q) = %v", repo, !want)
+		}
+	}
+}

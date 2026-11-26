@@ -61,8 +61,10 @@ func seed(t *testing.T, run awsapi.RunStatus) (*store.Store, *fakes.GitHub) {
 
 func execute(t *testing.T, st *store.Store, gh awsapi.GitHub, args ...string) (string, error) {
 	t.Helper()
-	old, oldWait := newDeps, wait
-	t.Cleanup(func() { newDeps, wait = old, oldWait })
+	old, oldWait, oldExit := newDeps, wait, exit
+	t.Cleanup(func() { newDeps, wait, exit = old, oldWait, oldExit })
+	exitCode = 0
+	exit = func(c int) { exitCode = c }
 	wait.poll, wait.max = time.Millisecond, 3*time.Millisecond
 	newDeps = func(context.Context, options) (deps, error) { return deps{Store: st, GitHub: gh, PK: pk}, nil }
 	cmd := newCmd()
@@ -73,6 +75,8 @@ func execute(t *testing.T, st *store.Store, gh awsapi.GitHub, args ...string) (s
 	err := cmd.ExecuteContext(t.Context())
 	return out.String(), err
 }
+
+var exitCode int
 
 var base = []string{"--service-name", "svc", "--stage", "dev", "--repo", repo, "--run-id", "4822", "--run-attempt", "1"}
 
@@ -95,8 +99,8 @@ func TestTakeoverCommandDoesNotTakeOverWhileTheRunIsRunning(t *testing.T) {
 	st, gh := seed(t, awsapi.RunInProgress)
 	gh.SetCancelCompletes(false)
 	_, err := execute(t, st, gh, base...)
-	if err == nil {
-		t.Fatal("took over a running run")
+	if err == nil || exitCode != ExitNotConfirmed {
+		t.Fatalf("err = %v, exit = %d, want exit %d", err, exitCode, ExitNotConfirmed)
 	}
 	if s, _ := st.GetState(t.Context(), pk); s.LeaseEpoch != 1 {
 		t.Fatalf("STATE = %+v", s)
@@ -106,8 +110,8 @@ func TestTakeoverCommandDoesNotTakeOverWhileTheRunIsRunning(t *testing.T) {
 func TestTakeoverCommandDoesNotTakeOverWhenGitHubDoesNotAnswer(t *testing.T) {
 	st, gh := seed(t, awsapi.RunCompleted)
 	gh.SetError(errors.New("down"))
-	if _, err := execute(t, st, gh, base...); err == nil {
-		t.Fatal("took over without confirmation")
+	if _, err := execute(t, st, gh, base...); err == nil || exitCode != ExitNotConfirmed {
+		t.Fatalf("err = %v, exit = %d", err, exitCode)
 	}
 	if s, _ := st.GetState(t.Context(), pk); s.LeaseEpoch != 1 {
 		t.Fatalf("STATE = %+v", s)
@@ -124,5 +128,17 @@ func TestTakeoverCommandNeedsToKnowWhoItIs(t *testing.T) {
 	}
 	if _, err := execute(t, st, gh); err == nil {
 		t.Fatal("--service-name is required")
+	}
+	if exitCode != 0 {
+		t.Fatalf("a usage error must not use the busy exit code: %d", exitCode)
+	}
+}
+
+func TestTakeoverCommandDoesNotNeedThePackageBucket(t *testing.T) {
+	t.Setenv("DRAFT_DEPLOY_STATE_TABLE", "")
+	t.Setenv("DRAFT_DEPLOY_PACKAGE_BUCKET", "")
+	_, err := newDeps(t.Context(), options{Service: "svc", Stage: "dev"})
+	if err == nil || !strings.Contains(err.Error(), "--state-table") || strings.Contains(err.Error(), "package-bucket") {
+		t.Fatalf("err = %v", err)
 	}
 }

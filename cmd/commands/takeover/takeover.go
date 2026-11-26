@@ -40,12 +40,11 @@ type deps struct {
 }
 
 var newDeps = func(ctx context.Context, o options) (deps, error) {
-	cfg, err := recovery.Resolve(recovery.Flags, os.Getenv)
-	if err != nil {
-		return deps{}, err
-	}
-	if !cfg.Enabled() {
-		return deps{}, errors.New("takeover needs --state-table and --package-bucket (or their environment variables)")
+	// takeover only uses DynamoDB and GitHub, never S3: it asks for the state
+	// table alone (recovery.Resolve would also demand the package bucket).
+	table := firstNonEmpty(recovery.Flags.StateTable, os.Getenv(recovery.EnvStateTable))
+	if table == "" {
+		return deps{}, errors.New("takeover needs --state-table (or DRAFT_DEPLOY_STATE_TABLE)")
 	}
 	awscfg, err := pkgaws.LoadConfig(ctx, o.Profile)
 	if err != nil {
@@ -64,7 +63,7 @@ var newDeps = func(ctx context.Context, o options) (deps, error) {
 	if err != nil {
 		return deps{}, err
 	}
-	st, err := store.New(ddb, cfg.StateTable)
+	st, err := store.New(ddb, table)
 	if err != nil {
 		return deps{}, err
 	}
@@ -110,8 +109,12 @@ this command: resume and rollback take over by themselves, in the same process
 that then continues the work.
 
 This process is identified by --run-id and --run-attempt (default
-GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT). It needs --state-table and
---package-bucket (or their environment variables) and GITHUB_TOKEN.`,
+GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT). It needs --state-table (or
+DRAFT_DEPLOY_STATE_TABLE) and GITHUB_TOKEN; it does not use the package bucket.
+
+Exit codes: 0 taken over, 3 nothing taken because the previous run is not
+confirmed ended (still running, not confirmed, reservation not expired, lost a
+race): retry later; 1 any other error.`,
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: false,
@@ -155,6 +158,10 @@ func run(cmd *cobra.Command, o *options) error {
 		recoverpkg.TakeoverInput{PK: d.PK, Repo: o.Repo, Owner: owner, PollEvery: wait.poll, WaitMax: wait.max},
 		telemetry.RunInfo{Service: o.Service, Stage: o.Stage})
 	if err != nil {
+		if busy(err) {
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Error: %v\n", err)
+			exit(ExitNotConfirmed)
+		}
 		return err
 	}
 	out := cmd.OutOrStdout()
@@ -169,6 +176,22 @@ func run(cmd *cobra.Command, o *options) error {
 	_, _ = fmt.Fprintf(out, ".\nOperation %s, reservation turn %d, step %d recorded. The reservation lasts 5 minutes and this command does not renew it.\n",
 		res.OpID, res.Lease.Epoch, res.StepSeq)
 	return nil
+}
+
+// ExitNotConfirmed is the exit code when nothing was taken because the previous
+// run is not confirmed ended (or the lease is alive, or a race was lost): the
+// caller can retry. Other errors exit 1 (through main). A single exit-code
+// table for all commands would belong to main and the contracts; until then it
+// is local to this command.
+const ExitNotConfirmed = 3
+
+// exit ends the process; tests replace it.
+var exit = os.Exit
+
+func busy(err error) bool {
+	return errors.Is(err, recoverpkg.ErrRunStillActive) || errors.Is(err, recoverpkg.ErrCannotConfirm) ||
+		errors.Is(err, recoverpkg.ErrLeaseNotExpired) || errors.Is(err, recoverpkg.ErrTakeoverConflict) ||
+		errors.Is(err, recoverpkg.ErrTakeoverOwnRun)
 }
 
 // wait bounds the wait for a canceled run to end; zero means the defaults of

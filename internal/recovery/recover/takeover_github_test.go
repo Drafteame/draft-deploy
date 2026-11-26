@@ -99,3 +99,19 @@ func TestGitHubRESTCancel(t *testing.T) {
 		t.Fatal("409 (cannot cancel) must be an error")
 	}
 }
+
+func TestGitHubRESTRejectsABadRepoBeforeAnyRequest(t *testing.T) {
+	t.Parallel()
+	g, calls := fakeGitHubAPI(t, 200, `{"status":"completed"}`)
+	for _, repo := range []string{"../../x", "a/b/c", "a/b?x", ""} {
+		if _, err := g.RunAttemptStatus(t.Context(), repo, 1, 1); !errors.Is(err, ErrTakeoverInput) {
+			t.Fatalf("%q: %v", repo, err)
+		}
+		if err := g.CancelRunAttempt(t.Context(), repo, 1, 1); !errors.Is(err, ErrTakeoverInput) {
+			t.Fatalf("cancel %q: %v", repo, err)
+		}
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("%d request(s) sent", len(*calls))
+	}
+}

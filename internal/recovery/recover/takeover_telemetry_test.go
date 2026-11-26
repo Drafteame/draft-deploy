@@ -119,3 +119,18 @@ func TestRunTakeoverNeverPutsSecretsInTheTrace(t *testing.T) {
 	rec.One(t, telemetry.SpanRun).RequireAttr(t, "deploy.command", "takeover")
 	telemetrytest.AssertNoValue(t, rec, takeoverSecret)
 }
+
+func TestTakeoverErrorClassesOfCannotConfirm(t *testing.T) {
+	t.Parallel()
+	if got := telemetry.ClassifyError(ErrCannotConfirm); got != telemetry.ClassConflict {
+		t.Fatalf("plain ErrCannotConfirm = %q", got)
+	}
+	_, _, err := ParseRunRef("manual")
+	if got := telemetry.ClassifyError(err); got != telemetry.ClassValidation {
+		t.Fatalf("malformed run id = %q", got)
+	}
+	cause := errors.Join(ErrCannotConfirm, &HTTPError{Op: "x", Status: 503})
+	if got := telemetry.ClassifyError(cause); got != telemetry.ClassServer5xx {
+		t.Fatalf("503 cause = %q", got)
+	}
+}
