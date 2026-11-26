@@ -119,6 +119,16 @@ func (e *NotDeployedError) Error() string {
 	return fmt.Sprintf("run: operation %q ended %s: this package is not the one in AWS", e.OpID, e.Status)
 }
 
+func init() {
+	telemetry.RegisterClassifier(func(err error) (string, bool) {
+		var nd *NotDeployedError
+		if errors.Is(err, ErrResumeRequired) || errors.As(err, &nd) {
+			return telemetry.ClassConflict, true
+		}
+		return "", false
+	})
+}
+
 // Deploy is the whole recoverable deploy: Run (reserve, observe, plan), Execute
 // (steps, validation, prune, close, release) and Finish, in that order, for every
 // disposition: a session that is Done or Resume also ends its recovery.run span.

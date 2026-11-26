@@ -540,3 +540,31 @@ func TestExecuteStopsTheRenewalBeforeTheClose(t *testing.T) {
 		t.Fatalf("lease marked lost after a clean close: %v", err)
 	}
 }
+
+// The OP is RUNNING before the first step, whatever that step is (ENSURE_IAM and
+// a plan whose first steps have no phase of their own included): the block and the
+// status of an interrupted deploy depend on it.
+func TestExecuteMovesTheOpToRunningBeforeAnyStep(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.seedService()
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+	s, err := Run(t.Context(), e.execDeps(), e.execInput(h, "x1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Finish(nil) })
+	if s.Op.Status != model.OpPending {
+		t.Fatalf("op = %+v", s.Op)
+	}
+	if err := newExecutor(s).start(); err != nil {
+		t.Fatal(err)
+	}
+	op, _ := e.store.GetOp(t.Context(), rPK, s.Op.SK[len("OP#"):])
+	if op.Status != model.OpRunning || op.Revision != s.Op.Revision+1 {
+		t.Fatalf("op after start = %+v", op)
+	}
+	if n := len(e.steps(t, s.Op.SK[len("OP#"):])); n != 0 {
+		t.Fatalf("%d steps ran before the first", n)
+	}
+}

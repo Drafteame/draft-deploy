@@ -51,6 +51,10 @@ func (s *Session) Execute() (*Result, error) {
 	if s == nil || s.Disposition != DispositionProceed || s.Plan == nil || s.Kit == nil || s.Lease == nil || s.r == nil {
 		return nil, fmt.Errorf("%w: only a session that Run left in DispositionProceed can be executed", ErrInvalidInput)
 	}
+	return newExecutor(s).execute()
+}
+
+func newExecutor(s *Session) *executor {
 	x := &executor{
 		s: s, r: s.r, kit: s.Kit, plan: s.Plan, ctx: s.Ctx, opID: s.r.opID,
 		baselines: map[string]alias.Baseline{}, versions: map[string]string{}, attempted: map[string]bool{},
@@ -59,7 +63,7 @@ func (s *Session) Execute() (*Result, error) {
 	for _, f := range s.Plan.Functions {
 		x.keyOfName[f.Name] = f.Key
 	}
-	return x.execute()
+	return x
 }
 
 // executor carries the state of one Execute. Steps run one at a time.
@@ -81,12 +85,9 @@ type executor struct {
 	attempted map[string]bool // the alias of the function was asked to move
 	keyOfName map[string]string
 
-	opRev  int64
-	status model.OpStatus
-	phase  model.Phase
-	// blockStep is the ledger step to blame, noted when the first error arrives
-	// and before any rollback adds steps after it.
-	blockStep       int64
+	opRev           int64
+	status          model.OpStatus
+	phase           model.Phase
 	validatedPassed bool
 	warnings        []string
 }
@@ -103,7 +104,6 @@ func (x *executor) execute() (*Result, error) {
 			return x.fail(err)
 		}
 		if err := x.step(ps); err != nil {
-			x.noteFailure(err)
 			return x.fail(err)
 		}
 	}
@@ -263,13 +263,6 @@ func (x *executor) writeOp(status model.OpStatus, phase model.Phase) error {
 	x.opRev++
 	x.status, x.phase = status, phase
 	return nil
-}
-
-// noteFailure records which ledger step to blame, before a rollback adds more.
-func (x *executor) noteFailure(err error) {
-	if x.blockStep == 0 {
-		x.blockStep = x.failedStep(err)
-	}
 }
 
 // step runs one planned step through the Kit.
@@ -456,7 +449,6 @@ func (x *executor) rollbackIfMoved(key string, p alias.Params, b alias.Baseline,
 	if cause == nil {
 		return nil
 	}
-	x.noteFailure(cause)
 	last, ok := x.kit.Engine.Last()
 	if !x.attempted[key] || b.BlueVersion == "" || !ok || last.Status != model.StepFailed {
 		return cause
@@ -521,12 +513,7 @@ func (x *executor) fail(err error) (*Result, error) {
 	if cause := context.Cause(x.ctx); x.ctx.Err() != nil && cause != nil && !errors.Is(err, cause) {
 		err = errors.Join(err, cause) // the work context was canceled: say why (lease)
 	}
-	reason := blockReasonOf(err)
-	step := x.blockStep
-	if step == 0 {
-		step = x.failedStep(err)
-	}
-	return x.block(reason, step, err)
+	return x.block(blockReasonOf(err), x.failedStep(err), err)
 }
 
 // block writes the block with a context of its own: the work context is often

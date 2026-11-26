@@ -5,13 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/service/lambda/types"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 
+	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
@@ -268,5 +272,79 @@ func TestRemoveStaleIsSkippedWithoutAPassedValidation(t *testing.T) {
 	var mc *MissingClientError
 	if !errors.As(err, &mc) {
 		t.Fatalf("with a passed validation the removal must go to the Kit (and find it unwired here): %v", err)
+	}
+}
+
+// Every error of this package lands in a class of the closed enum, and the ones that
+// mean "someone else holds this" or "this plan cannot run" are not "unknown".
+func TestErrorClassesOfTheExecutionAreInTheClosedEnum(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err  error
+		want string
+	}{
+		"resume required":  {fmt.Errorf("%w (operation x)", ErrResumeRequired), telemetry.ClassConflict},
+		"not deployed":     {&NotDeployedError{OpID: "op", Status: model.OpRolledBack}, telemetry.ClassConflict},
+		"unsupported plan": {&UnsupportedPlanError{Reason: "x"}, telemetry.ClassValidation},
+		"alias mismatch":   {ErrAliasMismatch, telemetry.ClassValidation},
+		"not comparable":   {&IncompleteBaselineError{Function: "a"}, telemetry.ClassValidation},
+		"blocked":          {&BlockedError{OpID: "op", Reason: model.BlockDrift, Cause: ErrAliasMismatch}, telemetry.ClassValidation},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := telemetry.ClassifyError(tc.err)
+			if !telemetry.IsClass(got) || got != tc.want {
+				t.Fatalf("class = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// No environment value reaches the ledger, the baseline document in S3, a span or
+// an error, in a deploy that changes the environment and in one that is blocked.
+func TestExecuteNeverWritesEnvValuesAnywhere(t *testing.T) {
+	for name, blocked := range map[string]bool{"closed": false, "blocked": true} {
+		t.Run(name, func(t *testing.T) {
+			rec, ctx := telemetrytest.NewRecorder(t)
+			e := newEnv(t)
+			e.serverlessFn("a", "code-a")
+			e.seedService()
+			cfg := baseConfig()
+			cfg["environment"] = set(map[string]string{"API_KEY": rSecret + "-new"})
+			h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2", config: cfg})
+			if blocked {
+				e.failHealth("a", "2")
+			}
+			d := e.execDeps()
+			d.ResolveEnv = func(context.Context, map[string]string) error { return nil }
+			rep, err := Deploy(ctx, d, e.execInput(h, "x1"))
+			if blocked == (err == nil) {
+				t.Fatalf("err = %v", err)
+			}
+			if err != nil && strings.Contains(err.Error(), rSecret) {
+				t.Fatalf("the error leaks a value: %v", err)
+			}
+			rows := e.steps(t, rep.OperationID)
+			if !slices.Contains(stepKinds(rows), model.StepUpdatePublishedConfig) {
+				t.Fatalf("the deploy never sent the environment (steps %v): the check would pass vacuously", stepKinds(rows))
+			}
+			for _, r := range rows {
+				if strings.Contains(r.Desired, rSecret) || strings.Contains(r.Result, rSecret) {
+					t.Fatalf("step %s carries a value: %+v", r.SK, r)
+				}
+			}
+			if !blocked {
+				out, err := e.s3.GetObject(t.Context(), &s3.GetObjectInput{Bucket: ptr(rBucket), Key: ptr(baseline.Key(rService, rStage, 2))})
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw, _ := io.ReadAll(out.Body)
+				if strings.Contains(string(raw), rSecret) {
+					t.Fatal("the baseline document carries a value")
+				}
+			}
+			if strings.Contains(fmt.Sprint(rep), rSecret) {
+				t.Fatal("the report carries a value")
+			}
+			telemetrytest.AssertNoValue(t, rec, rSecret)
+		})
 	}
 }
