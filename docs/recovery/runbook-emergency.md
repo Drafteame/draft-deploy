@@ -427,12 +427,33 @@ same set plus **6** (the table below; `rollback` never returns 3):
 | Exit | Meaning | What to do |
 |---|---|---|
 | 0 | Done (adopt: adopted; deploy: SUCCEEDED). | Section 7 check. |
-| 1 | Failed or invalid input: missing `--reason` / actor / run id / token, unstable AWS, an alias that splits traffic, a FAILED or final operation, a lost reservation. Nothing was written, except after a BLOCKED takeover (section 7): then the TAKEOVER step and the reservation in the name of your run id stay written. | Read the message and use sections 6 and 7. `adopt` with a lost reservation (`the reservation is not ours`): run `status` and start again. |
+| 1 | Failed or invalid input: missing `--reason` / actor / run id / token, unstable AWS, an alias that splits traffic, a FAILED or final operation (a `deploy` that was definitely rejected before any alias moved ends FAILED with exit 1 and the service free: section 12.1), a lost reservation. Nothing was written, except after a BLOCKED takeover (section 7): then the TAKEOVER step and the reservation in the name of your run id stay written. | Read the message and use sections 6 and 7. `adopt` with a lost reservation (`the reservation is not ours`): run `status` and start again. |
 | 2 | BLOCKED. For `deploy --adopt-drift`: the service is blocked by a previous deploy. | `status`, then `adopt` (this runbook) or `rollback`. |
 | 3 | `resume`: the interrupted onboarding was finished but the package was not deployed. `adopt`: another process holds the service, its lease has not expired, the blocked run is still running after the cancel, GitHub does not confirm its run ended (`run attempt not found`: wrong run id or repository), or the lease belongs to your own run id (use another completed run). `deploy`: the request ended without making this package live (ROLLED_BACK, ADOPTED, CANCELLED). | `adopt`: wait for `expired` and retry. `deploy`: use a new request id (section 10). |
 | 4 | `deploy` and `resume`: an operation is still open and nobody runs it. `rollback`: the lease was lost before the block could be written; the operation is still open. | `status`, then `takeover` and `resume`, or `rollback`. `resume` refuses without writing if `GITHUB_SHA` is not the operation's `releaseSha`: run it from the SHA its message names, or use `rollback` / `adopt` if that SHA cannot be reproduced (section 14). |
-| 5 | `deploy` and `resume`: BUSY, another run holds the service (or the previous run is not confirmed ended). `rollback`: the service is busy, nothing changed. | Wait. Never move the alias meanwhile (section 2). |
+| 5 | `deploy` and `resume`: BUSY, another run holds the service (or the previous run is not confirmed ended). This includes the loser of two first deploys of a just-migrated service (`onboarding: the service is already being onboarded by another run`): same answer as a busy STATE, re-run it. `rollback`: the service is busy, nothing changed. | Wait. Never move the alias meanwhile (section 2). |
 | 6 | **`rollback` only**: the rollback closed `ROLLED_BACK` (every alias is back on its previous version) but at least one restored function failed its informative healthcheck. Nothing was moved again; the report names the functions. No deploy or resume path returns 6. | The service is rolled back and free. Look at the functions named, they are unhealthy on the previous version too. `--skip-healthcheck` (section 14) turns the check off. |
+
+### 12.1 A deploy that fails before any alias moved
+
+The Annex rows CH-06.1 (healthcheck), CH-06.3 (no healthcheck), CH-06.4 (CloudWatch down while measuring) and CH-07.2 (missing
+permission) say "Sola"/"Un clic": nothing to do but fix the cause and deploy again. The code matches that for the **definite**
+failures below, when no `UPDATE_ALIAS` is CONFIRMED, INTENT or UNKNOWN in the ledger:
+
+- the healthcheck of the new version failed (`PREFLIGHT`), or the service has low traffic and no healthcheck configured;
+- CloudWatch could not be read while measuring the baseline, before anything was published;
+- AWS rejected a call outright (`AccessDenied` or an invalid request) and the step is a single call.
+
+The operation ends **FAILED** (`failReason` `VERIFIED_NOT_APPLIED`, exit **1**), the service is **AVAILABLE** and free, and the
+generation and the baseline do not change. Fix the cause (permission, healthcheck, CloudWatch) and run a **plain new deploy**
+(a new request id; the same request id answers with the stored FAILED result). Nothing to `adopt` or `rollback`. What an earlier
+step of that run already applied is **not reverted**: the code and configuration of `$LATEST` and a published version may stay
+changed, and the next deploy proceeds from what AWS holds.
+
+What still **BLOCKS** (section 2 onwards): any uncertain result of a mutating step (UNKNOWN, lost answer, timeout, 5xx, throttling
+that ran out), a multi-call step (`SYNC_TRIGGERS`, `RECONCILE_HTTP_API`, `ENSURE_IAM`) that failed, a function created and left broken,
+an event source delivering to `$LATEST`, and any failure while an `UPDATE_ALIAS` is pending. An alias move that AWS rejects still
+closes `ROLLED_BACK` (exit 3), as before.
 
 ## 13. Checklist for the person who follows this
 
