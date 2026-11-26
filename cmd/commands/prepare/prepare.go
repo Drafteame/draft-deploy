@@ -4,6 +4,7 @@ package prepare
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -24,12 +25,16 @@ function plus manifest.json with the sha256 of each ZIP.
 
 The same code and configuration always give the same hash, and uploading the
 same package twice changes nothing. prepare does not touch Lambda or DynamoDB;
-it only needs the package bucket (--package-bucket or DRAFT_DEPLOY_PACKAGE_BUCKET).
+it needs the package bucket (--package-bucket or DRAFT_DEPLOY_PACKAGE_BUCKET).
+If a state table is configured (--state-table or DRAFT_DEPLOY_STATE_TABLE) it also
+reads STATE.generation once (read-only) and records it as baseGeneration in the
+manifest; the generation is not part of the package hash.
 
   draft-deploy prepare --service-name igaming --stage dev --package-bucket draft-deploy-packages-dev`,
 	RunE: func(cmd *cobra.Command, _ []string) error {
 		common.ChDir(cmd)
 		opts.Bucket = recovery.ResolveBucket(recovery.Flags, os.Getenv)
+		opts.StateTable = stateTable(recovery.Flags.StateTable, os.Getenv)
 		if opts.Bucket == "" {
 			return fmt.Errorf("prepare: package bucket is required (--package-bucket or %s)", recovery.EnvPackageBucket)
 		}
@@ -40,6 +45,17 @@ it only needs the package bucket (--package-bucket or DRAFT_DEPLOY_PACKAGE_BUCKE
 		_, err = fmt.Fprintf(cmd.OutOrStdout(), "hash: %s\nmanifest: %s\n", res.Manifest.Hash, res.ManifestURI)
 		return err
 	},
+}
+
+// stateTable returns the optional state table (flag, then env). It is only
+// used to record the base generation in the manifest; without it prepare
+// behaves as before. recovery.Resolve is not used: it rejects a bucket
+// without a table, which is valid here.
+func stateTable(flag string, getenv func(string) string) string {
+	if t := strings.TrimSpace(flag); t != "" {
+		return t
+	}
+	return strings.TrimSpace(getenv(recovery.EnvStateTable))
 }
 
 func init() {

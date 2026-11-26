@@ -4,8 +4,13 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	ddbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -344,5 +349,162 @@ func TestPrepareEmitsTagsAsDesiredSet(t *testing.T) {
 	none := runWith(t, testService()).Manifest.Functions["api"].Config["tags"]
 	if none.Action != model.FieldSet || fmt.Sprint(none.Value) != "map[]" {
 		t.Fatalf("no tags must be an empty SET, got %+v", none)
+	}
+}
+
+type fakeDDB struct {
+	gen   int64
+	found bool
+	err   error
+	calls int
+	in    *dynamodb.GetItemInput
+}
+
+func (f *fakeDDB) GetItem(_ context.Context, in *dynamodb.GetItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	f.calls++
+	f.in = in
+	if f.err != nil {
+		return nil, f.err
+	}
+	if !f.found {
+		return &dynamodb.GetItemOutput{}, nil
+	}
+	item, err := attributevalue.MarshalMap(model.State{Generation: f.gen})
+	return &dynamodb.GetItemOutput{Item: item}, err
+}
+
+func runGen(t *testing.T, table string, ddb prepare.StateReader) (*prepare.Result, error) {
+	t.Helper()
+	build, _ := builder(map[string]string{"bootstrap": "x"})
+	d := deps(s3fake.New(), build)
+	d.DynamoDB = ddb
+	return prepare.Run(t.Context(), prepare.Options{Bucket: "b", StateTable: table}, d)
+}
+
+func TestPrepareStoresBaseGenerationWithTable(t *testing.T) {
+	t.Parallel()
+	ddb := &fakeDDB{gen: 12, found: true}
+	res, err := runGen(t, "tbl", ddb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g := res.Manifest.BaseGeneration; g == nil || *g != 12 {
+		t.Fatalf("BaseGeneration = %v", g)
+	}
+	if ddb.calls != 1 {
+		t.Fatalf("GetItem calls = %d", ddb.calls)
+	}
+	in := ddb.in
+	if aws.ToString(in.TableName) != "tbl" || !aws.ToBool(in.ConsistentRead) {
+		t.Fatalf("table=%q consistent=%v", aws.ToString(in.TableName), aws.ToBool(in.ConsistentRead))
+	}
+	pk, _ := in.Key["PK"].(*ddbtypes.AttributeValueMemberS)
+	sk, _ := in.Key["SK"].(*ddbtypes.AttributeValueMemberS)
+	if len(in.Key) != 2 || pk == nil || sk == nil ||
+		pk.Value != model.PartitionKey("1", "r", "svc", "dev") || sk.Value != model.SKState {
+		t.Fatalf("key = %v", in.Key)
+	}
+}
+
+func TestPrepareMissingStateIsOnboardGeneration(t *testing.T) {
+	t.Parallel()
+	res, err := runGen(t, "tbl", &fakeDDB{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g := res.Manifest.BaseGeneration; g == nil || *g != model.OnboardGeneration {
+		t.Fatalf("BaseGeneration = %v, want OnboardGeneration", g)
+	}
+}
+
+func TestPrepareWithoutTableLeavesBaseGenerationNil(t *testing.T) {
+	t.Parallel()
+	ddb := &fakeDDB{gen: 5, found: true}
+	res, err := runGen(t, "", ddb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Manifest.BaseGeneration != nil || ddb.calls != 0 {
+		t.Fatalf("gen=%v calls=%d", res.Manifest.BaseGeneration, ddb.calls)
+	}
+}
+
+func TestPrepareHashIgnoresBaseGeneration(t *testing.T) {
+	t.Parallel()
+	a, _ := runGen(t, "", nil)
+	b, _ := runGen(t, "tbl", &fakeDDB{gen: 3, found: true})
+	c, _ := runGen(t, "tbl", &fakeDDB{gen: 99, found: true})
+	if a.Manifest.Hash != b.Manifest.Hash || b.Manifest.Hash != c.Manifest.Hash {
+		t.Fatalf("hashes differ: %s %s %s", a.Manifest.Hash, b.Manifest.Hash, c.Manifest.Hash)
+	}
+}
+
+func TestPrepareGetItemFailureIsAClearError(t *testing.T) {
+	t.Parallel()
+	s3c := s3fake.New()
+	build, _ := builder(map[string]string{"bootstrap": "x"})
+	d := deps(s3c, build)
+	d.DynamoDB = &fakeDDB{err: errors.New("throttled")}
+	_, err := prepare.Run(t.Context(), prepare.Options{Bucket: "b", StateTable: "tbl"}, d)
+	if err == nil || !strings.Contains(err.Error(), "reading state generation") || s3c.Len() != 0 {
+		t.Fatalf("err=%v objects=%d", err, s3c.Len())
+	}
+}
+
+func TestPrepareTableWithoutClientIsAnError(t *testing.T) {
+	t.Parallel()
+	if _, err := runGen(t, "tbl", nil); err == nil {
+		t.Fatal("expected error")
+	}
+}
+
+func TestManifestBaseGenerationJSONRoundTrip(t *testing.T) {
+	t.Parallel()
+	nilGen, _ := json.MarshalIndent(model.Manifest{Version: 1}, "", "  ")
+	if strings.Contains(string(nilGen), "baseGeneration") {
+		t.Fatalf("nil must be omitted: %s", nilGen)
+	}
+	var back model.Manifest
+	if err := json.Unmarshal(nilGen, &back); err != nil || back.BaseGeneration != nil {
+		t.Fatalf("err=%v gen=%v", err, back.BaseGeneration)
+	}
+	zero := int64(0)
+	withZero, _ := json.MarshalIndent(model.Manifest{Version: 1, BaseGeneration: &zero}, "", "  ")
+	if !strings.Contains(string(withZero), `"baseGeneration": 0`) {
+		t.Fatalf("0 must serialize: %s", withZero)
+	}
+	back = model.Manifest{}
+	if err := json.Unmarshal(withZero, &back); err != nil || back.BaseGeneration == nil || *back.BaseGeneration != 0 {
+		t.Fatalf("err=%v gen=%v", err, back.BaseGeneration)
+	}
+}
+
+func TestRepeatedPrepareKeepsFirstBaseGeneration(t *testing.T) {
+	t.Parallel()
+	s3c := s3fake.New()
+	build, _ := builder(map[string]string{"bootstrap": "x"})
+	prep := func(gen int64) *prepare.Result {
+		d := deps(s3c, build)
+		d.DynamoDB = &fakeDDB{gen: gen, found: true}
+		res, err := prepare.Run(t.Context(), prepare.Options{Bucket: "b", StateTable: "tbl"}, d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	first, second := prep(4), prep(9)
+	if *second.Manifest.BaseGeneration != 9 {
+		t.Fatalf("result carries this run's generation, got %d", *second.Manifest.BaseGeneration)
+	}
+	raw, ok := s3c.Object(first.ManifestKey)
+	if !ok {
+		t.Fatal("manifest missing")
+	}
+	var stored model.Manifest
+	if err := json.Unmarshal(raw, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.BaseGeneration == nil || *stored.BaseGeneration != 4 {
+		t.Fatalf("stored generation = %v, want first writer's 4", stored.BaseGeneration)
 	}
 }
