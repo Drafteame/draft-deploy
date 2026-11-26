@@ -1,0 +1,408 @@
+package triggers_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
+	ebtypes "github.com/aws/aws-sdk-go-v2/service/eventbridge/types"
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
+
+	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
+	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/triggers"
+	"github.com/Drafteame/draft-deploy/internal/recovery/store"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
+	"github.com/Drafteame/draft-deploy/internal/recovery/testkit/fakes"
+	fakeddb "github.com/Drafteame/draft-deploy/internal/recovery/testkit/fault"
+)
+
+const (
+	table = "recovery-test"
+	opID  = "op-1"
+	// secret is a sentinel (a schedule payload): it must reach AWS and nothing else.
+	secret   = "sentinel-7f3a9c1e"
+	fn       = "svc-dev-users"
+	aliasARN = "arn:aws:lambda:us-east-1:123456789012:function:svc-dev-users:live"
+	queue    = "arn:aws:sqs:us-east-1:123456789012:q1"
+)
+
+var pk = model.PartitionKey("123456789012", "us-east-1", "svc", "dev")
+
+func init() { telemetry.RegisterLostResponse(fakes.ErrResponseLost) }
+
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Sleep(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+	return nil
+}
+
+// eventLog is one shared order for guards and AWS calls.
+type eventLog struct {
+	mu sync.Mutex
+	ev []string
+}
+
+func (l *eventLog) add(s string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ev = append(l.ev, s)
+}
+
+func (l *eventLog) get() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.ev...)
+}
+
+// recLease logs the guard; the engine and the step both call it.
+type recLease struct {
+	*store.Lease
+	log *eventLog
+}
+
+func (l *recLease) Guard() error {
+	l.log.add("guard")
+	return l.Lease.Guard()
+}
+
+type env struct {
+	t     *testing.T
+	clock *fakeClock
+	store *store.Store
+	lease *recLease
+	log   *eventLog
+	aws   *fakeAWS
+}
+
+func newEnv(t *testing.T) *env {
+	t.Helper()
+	e := &env{t: t, clock: &fakeClock{now: time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)}, log: &eventLog{}}
+	ddb := fakeddb.NewDynamoDB(table)
+	ddb.Now = e.clock.Now
+	s, err := store.New(ddb, table, store.WithClock(e.clock.Now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.store = s
+	if err := s.Do(t.Context(), store.Create(model.State{
+		Key: model.Key{PK: pk, SK: model.SKState}, Availability: model.AvailabilityAvailable, Generation: 12, LeaseEpoch: 3,
+	})); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := store.NewOwner(4801, 1, "exec-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := s.Acquire(t.Context(), pk, owner, 12, opID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.lease = &recLease{Lease: l, log: e.log}
+	e.aws = newFakeAWS(e.log)
+	return e
+}
+
+func (e *env) engine() *engine.Engine {
+	e.t.Helper()
+	en, err := engine.New(e.t.Context(), engine.Config{
+		PK: pk, OpID: opID, ExecutionID: "exec-a", Lease: e.lease, Steps: e.store, Clock: e.clock,
+		Retry: engine.Policy{Rand: func() float64 { return 0 }},
+	})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return en
+}
+
+func (e *env) steps(en triggers.Runner) *triggers.Steps {
+	e.t.Helper()
+	s, err := triggers.New(triggers.Config{Engine: en, Lambda: e.aws, EventBridge: e.aws, Ledger: e.store, PK: pk, OpID: opID, Guard: e.lease.Guard})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return s
+}
+
+func (e *env) ledger() []model.Step {
+	e.t.Helper()
+	rows, err := e.store.ListSteps(e.t.Context(), pk, opID)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return rows
+}
+
+// fakeAWS is Lambda (mappings, policy) and EventBridge (rules, targets) in memory.
+type fakeAWS struct {
+	mu        sync.Mutex
+	log       *eventLog
+	failOn    map[string]error
+	failAfter map[string]int
+	calls     map[string]int
+
+	mappings   map[string]*lambdatypes.EventSourceMappingConfiguration // by uuid
+	rules      map[string]*eventbridge.DescribeRuleOutput
+	targets    map[string][]ebtypes.Target
+	statements map[string]string // sid -> rule ARN
+	next       int
+}
+
+func newFakeAWS(log *eventLog) *fakeAWS {
+	return &fakeAWS{log: log, calls: map[string]int{}, mappings: map[string]*lambdatypes.EventSourceMappingConfiguration{},
+		rules: map[string]*eventbridge.DescribeRuleOutput{}, targets: map[string][]ebtypes.Target{}, statements: map[string]string{}}
+}
+
+func (f *fakeAWS) hit(name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls[name]++
+	f.log.add(name)
+	if n := f.failAfter[name]; n > 0 {
+		f.failAfter[name]--
+		return nil
+	}
+	if err := f.failOn[name]; err != nil {
+		delete(f.failOn, name)
+		return err
+	}
+	return nil
+}
+
+func (f *fakeAWS) count(name string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[name]
+}
+
+func (f *fakeAWS) seedMapping(arn string, batch int32) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.next++
+	id := fmt.Sprintf("uuid-%d", f.next)
+	f.mappings[id] = &lambdatypes.EventSourceMappingConfiguration{UUID: aws.String(id), EventSourceArn: aws.String(arn), BatchSize: aws.Int32(batch)}
+}
+
+func (f *fakeAWS) seedRule(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	arn := "arn:aws:events:us-east-1:123456789012:rule/" + name
+	f.rules[name] = &eventbridge.DescribeRuleOutput{Name: aws.String(name), State: ebtypes.RuleStateEnabled, ScheduleExpression: aws.String("rate(1 hour)")}
+	f.targets[name] = []ebtypes.Target{{Id: aws.String(name + "-target"), Arn: aws.String(aliasARN)}}
+	f.statements["eb-"+name] = arn
+}
+
+func (f *fakeAWS) mappingArns() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, m := range f.mappings {
+		out = append(out, aws.ToString(m.EventSourceArn))
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (f *fakeAWS) ruleNames() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for n := range f.rules {
+		out = append(out, n)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (f *fakeAWS) ListEventSourceMappings(_ context.Context, in *lambda.ListEventSourceMappingsInput, _ ...func(*lambda.Options)) (*lambda.ListEventSourceMappingsOutput, error) {
+	if err := f.hit("ListEventSourceMappings"); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := &lambda.ListEventSourceMappingsOutput{}
+	for _, m := range f.mappings {
+		if in.EventSourceArn == nil || *in.EventSourceArn == aws.ToString(m.EventSourceArn) {
+			out.EventSourceMappings = append(out.EventSourceMappings, *m)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeAWS) CreateEventSourceMapping(_ context.Context, in *lambda.CreateEventSourceMappingInput, _ ...func(*lambda.Options)) (*lambda.CreateEventSourceMappingOutput, error) {
+	if err := f.hit("CreateEventSourceMapping"); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.next++
+	id := fmt.Sprintf("uuid-%d", f.next)
+	f.mappings[id] = &lambdatypes.EventSourceMappingConfiguration{UUID: aws.String(id), EventSourceArn: in.EventSourceArn, BatchSize: in.BatchSize,
+		MaximumBatchingWindowInSeconds: in.MaximumBatchingWindowInSeconds}
+	return &lambda.CreateEventSourceMappingOutput{}, nil
+}
+
+func (f *fakeAWS) UpdateEventSourceMapping(_ context.Context, in *lambda.UpdateEventSourceMappingInput, _ ...func(*lambda.Options)) (*lambda.UpdateEventSourceMappingOutput, error) {
+	if err := f.hit("UpdateEventSourceMapping"); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	m := f.mappings[aws.ToString(in.UUID)]
+	m.BatchSize, m.MaximumBatchingWindowInSeconds = in.BatchSize, in.MaximumBatchingWindowInSeconds
+	return &lambda.UpdateEventSourceMappingOutput{}, nil
+}
+
+func (f *fakeAWS) DeleteEventSourceMapping(_ context.Context, in *lambda.DeleteEventSourceMappingInput, _ ...func(*lambda.Options)) (*lambda.DeleteEventSourceMappingOutput, error) {
+	if err := f.hit("DeleteEventSourceMapping"); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.mappings, aws.ToString(in.UUID))
+	return &lambda.DeleteEventSourceMappingOutput{}, nil
+}
+
+func (f *fakeAWS) GetPolicy(context.Context, *lambda.GetPolicyInput, ...func(*lambda.Options)) (*lambda.GetPolicyOutput, error) {
+	if err := f.hit("GetPolicy"); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var st []map[string]any
+	for sid, arn := range f.statements {
+		st = append(st, map[string]any{"Sid": sid, "Condition": map[string]any{"ArnLike": map[string]any{"AWS:SourceArn": arn}}})
+	}
+	b, _ := json.Marshal(map[string]any{"Statement": st})
+	return &lambda.GetPolicyOutput{Policy: aws.String(string(b))}, nil
+}
+
+func (f *fakeAWS) AddPermission(_ context.Context, in *lambda.AddPermissionInput, _ ...func(*lambda.Options)) (*lambda.AddPermissionOutput, error) {
+	if err := f.hit("AddPermission"); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.statements[aws.ToString(in.StatementId)]; ok {
+		return nil, &lambdatypes.ResourceConflictException{Message: aws.String("exists")}
+	}
+	f.statements[aws.ToString(in.StatementId)] = aws.ToString(in.SourceArn)
+	return &lambda.AddPermissionOutput{}, nil
+}
+
+func (f *fakeAWS) RemovePermission(_ context.Context, in *lambda.RemovePermissionInput, _ ...func(*lambda.Options)) (*lambda.RemovePermissionOutput, error) {
+	if err := f.hit("RemovePermission"); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.statements, aws.ToString(in.StatementId))
+	return &lambda.RemovePermissionOutput{}, nil
+}
+
+func (f *fakeAWS) PutRule(_ context.Context, in *eventbridge.PutRuleInput, _ ...func(*eventbridge.Options)) (*eventbridge.PutRuleOutput, error) {
+	if err := f.hit("PutRule"); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	name := aws.ToString(in.Name)
+	f.rules[name] = &eventbridge.DescribeRuleOutput{Name: in.Name, State: in.State, EventPattern: in.EventPattern, ScheduleExpression: in.ScheduleExpression}
+	return &eventbridge.PutRuleOutput{RuleArn: aws.String("arn:aws:events:us-east-1:123456789012:rule/" + name)}, nil
+}
+
+func (f *fakeAWS) DescribeRule(_ context.Context, in *eventbridge.DescribeRuleInput, _ ...func(*eventbridge.Options)) (*eventbridge.DescribeRuleOutput, error) {
+	if err := f.hit("DescribeRule"); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r, ok := f.rules[aws.ToString(in.Name)]
+	if !ok {
+		return nil, &ebtypes.ResourceNotFoundException{Message: aws.String("no rule")}
+	}
+	return r, nil
+}
+
+func (f *fakeAWS) PutTargets(_ context.Context, in *eventbridge.PutTargetsInput, _ ...func(*eventbridge.Options)) (*eventbridge.PutTargetsOutput, error) {
+	if err := f.hit("PutTargets"); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.targets[aws.ToString(in.Rule)] = in.Targets
+	return &eventbridge.PutTargetsOutput{}, nil
+}
+
+func (f *fakeAWS) ListTargetsByRule(_ context.Context, in *eventbridge.ListTargetsByRuleInput, _ ...func(*eventbridge.Options)) (*eventbridge.ListTargetsByRuleOutput, error) {
+	if err := f.hit("ListTargetsByRule"); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return &eventbridge.ListTargetsByRuleOutput{Targets: f.targets[aws.ToString(in.Rule)]}, nil
+}
+
+func (f *fakeAWS) RemoveTargets(_ context.Context, in *eventbridge.RemoveTargetsInput, _ ...func(*eventbridge.Options)) (*eventbridge.RemoveTargetsOutput, error) {
+	if err := f.hit("RemoveTargets"); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.targets, aws.ToString(in.Rule))
+	return &eventbridge.RemoveTargetsOutput{}, nil
+}
+
+func (f *fakeAWS) DeleteRule(_ context.Context, in *eventbridge.DeleteRuleInput, _ ...func(*eventbridge.Options)) (*eventbridge.DeleteRuleOutput, error) {
+	if err := f.hit("DeleteRule"); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.rules, aws.ToString(in.Name))
+	return &eventbridge.DeleteRuleOutput{}, nil
+}
+
+func events() []map[string]any {
+	return []map[string]any{
+		{"sqs": map[string]any{"arn": queue, "batchSize": 5}},
+		{"schedule": map[string]any{"name": "nightly", "rate": "rate(1 day)", "input": map[string]any{"token": secret}}},
+		{"eventBridge": map[string]any{"name": "orders", "pattern": map[string]any{"source": []any{"orders"}}}},
+	}
+}
+
+func syncInput() triggers.SyncInput {
+	return triggers.SyncInput{Function: fn, Alias: "live", AliasARN: aliasARN, Events: events()}
+}
+
+// confirmed writes a CONFIRMED step of kind into the ledger by running it.
+func (e *env) validate(en *engine.Engine, result string) {
+	e.t.Helper()
+	_, err := en.Run(e.t.Context(), engine.Spec{Kind: model.StepValidateService, Desired: "{}",
+		Call: func(context.Context) (string, error) { return result, nil }})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+}
