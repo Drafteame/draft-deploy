@@ -69,6 +69,11 @@
 // back and which did not (RestoreError). Code, configuration and the fields outside
 // the version are NOT reverted.
 //
+// Final-state rule: if NO alias moved (every UPDATE_ALIAS was verified not applied, rejected
+// outright or never attempted) the operation ends FAILED instead (CloseFailed, see below), so
+// an UPDATE_ALIAS verified not applied or rejected is never restored (moveNeverApplied) and the
+// outcome does not depend on whether the verify read worked inside the step or later.
+//
 // The failed step decides ROLLED_BACK or BLOCKED by whether its effect reaches traffic,
 // the API or the triggers (decided by Nico), read from the ledger and never guessed
 // (stepNotApplied):

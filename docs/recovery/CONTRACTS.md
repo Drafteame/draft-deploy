@@ -151,7 +151,13 @@ alias moved, below. The proof each needs is below.
   because AWS rejected the call (`ClassPermission` or `ClassValidation`, not after exhausted retries, not a verified-not-applied read);
   (3) the failed step is not a multi-call step without a verify (`stepNotApplied`: SYNC_TRIGGERS, RECONCILE_HTTP_API, ENSURE_IAM) and nothing
   delivers events to `$LATEST` (`closeFailed`). Anything else BLOCKS as before: UNKNOWN or lost results, throttling or 5xx on a
-  mutation, timeouts, a pending `UPDATE_ALIAS`. An alias move rejected by AWS keeps closing ROLLED_BACK (the step restores itself).
+  mutation, timeouts, a pending `UPDATE_ALIAS`.
+  **Single outcome rule, by final state and not by path**: if NO alias moved (every `UPDATE_ALIAS` was verified not applied, rejected by AWS
+  outright, or never attempted, judged from AWS and the verified outcomes and never from the restore rows the run itself writes), the op closes FAILED; if at
+  least one alias moved (applied) and was restored, it closes ROLLED_BACK (exit 3, generation + 1). An `UPDATE_ALIAS` verified not applied, or rejected
+  outright (`AccessDenied`), with no earlier `UPDATE_ALIAS` of that function CONFIRMED, INTENT or UNKNOWN in the ledger is not restored (`moveNeverApplied`:
+  there is nothing to restore, so no CONFIRMED restore row is written) and the same fact ends the same way whether the verify read worked inside the step
+  or failed and was resolved later. With two functions, one moved and restored plus one not applied is ROLLED_BACK. A new alias (no baseline) still blocks.
   An earlier step of the same run may already have changed `$LATEST` (code, configuration, a published version): it is NOT reverted
   and the next deploy proceeds from what AWS holds (L3 does not block on it). No new contract field: the only `failReason` stays `VERIFIED_NOT_APPLIED`.
 
@@ -201,6 +207,14 @@ alias moved, below. The proof each needs is below.
   - **Guardrails**: any test or check that enumerates `OpStatus` or lists the final statuses (`TestOpStatusFinal` list,
     exhaustive switches over `model.OpStatus`, the "final statuses" in Slack/status text, the "there is no FAILED" docs) must add
     FAILED; `CanFail` is pinned by `TestCanFailOnlyForwardFromPendingOrRunning`.
+
+## Onboarding lease guard
+
+`ensureLive` (first-deploy onboarding and resumed onboarding) calls the lease guard (rule 5, `Lease.Guard`) immediately before each mutating
+call: before `PublishVersion` and before `CreateAlias`, with nothing in between. The first-deploy `Onboard` holds only its STATE reservation (no
+`*store.Lease`, no renewer), so its guard reads STATE and refuses unless the reservation is still held by this owner at this epoch with at least
+`store.StopWritingUnder` left (`ErrLeaseLost`, `ErrLeaseExpired`, `ErrLeaseTooShort`; a STATE that cannot be read refuses). The resumed onboarding uses its `*store.Lease`. A lost
+or expired lease sends neither call and writes nothing (no OP#op-0, no release); the STATE stays reserved for takeover/resume.
 
 ## Re-run of a FAILED op (rd/k0-contract-12)
 

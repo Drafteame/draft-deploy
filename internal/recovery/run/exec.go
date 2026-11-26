@@ -839,8 +839,10 @@ func definiteRejection(err error) bool {
 // every restoration was validated AND the step that failed is verified not applied
 // (see stepNotApplied). Otherwise it BLOCKS for a person (R4), with the detail of which
 // functions came back and which did not. Code, configuration and the fields outside
-// the version are NOT reverted. A failure with no alias moved closes FAILED when it is a definite rejection and blocks
-// otherwise (failBeforeAlias).
+// the version are NOT reverted. A failure with no alias moved closes FAILED when it is a verified-not-applied UPDATE_ALIAS or a
+// definite rejection and blocks otherwise (failBeforeAlias). Which of the two follows the FINAL state: a
+// move that was verified not applied or rejected is not restored (moveNeverApplied), so only a function
+// that really moved (and was restored here) makes the run ROLLED_BACK.
 func (x *executor) failStep(err error) (*Result, error) {
 	x.noteFailed()
 	// A restoration made inside the step (the failing function's own) that was left
