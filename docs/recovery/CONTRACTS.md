@@ -303,20 +303,37 @@ blocking, so the ledger says it.
   (b) a row written before the field existed. The engine does not enforce which kinds must carry it (it cannot tell a global
   `VALIDATE_SERVICE` from a per-function one); the table above is the contract. A reader that needs the function of one of the
   function kinds and finds it empty MUST block (it cannot be resolved), never derive it from `Desired`.
+- **Engine validation (X1, `Spec.validate`)**: `Spec.Function` must be a PLAIN name: a value with `:` or `/` (an ARN, `name:alias`, a path) is
+  `ErrInvalidSpec`, whatever the kind, before anything is written. It is REQUIRED (non-empty) only for `CREATE_FUNCTION`, `UPDATE_CODE`,
+  `UPDATE_PUBLISHED_CONFIG`, `PUBLISH_VERSION` and `DELETE_FUNCTION`; the other function kinds may leave it empty without ambiguity.
+  Checked against every constructor in origin/rd/* that uses the engine (see the merge tests in the PR); none passes an empty or
+  qualified Function for those kinds.
+- **Integration note**: merging the contract chain (contract-13, fbd3179) with the X1 base (8cb15a5) conflicts in `model/model_test.go`
+  (both sides append tests at the end). It does NOT come from contract-14 (its tests live in their own files); resolve it as the UNION of
+  both sides when integrating.
 - **Compatibility**: additive and `omitempty`. An old row decodes with `Function == ""`; a row with no function does not store the
   attribute (the row keeps its shape). **No fallback for old rows**: there are none in production, and a fallback would reintroduce the
   guess. Tests: `TestStepFunctionRoundTripOmitAndOldRow` (model, dynamodbav round trip and old row).
 - **Telemetry**: no new name. `recovery.step` already carries `Function` (`StepInfo.Function`). Nothing requested from O0.
 - **Impact by task** (listed; not implemented here):
-  - **R3 (`run/resume_ledger.go:193-215`, `specProbe`)**: stop probing the builder spec to find the function; read `Step.Function` of the
-    pending step and pick that function's builder. Empty on a function kind: block with a clear message.
+  - **R3 (`run/resume_ledger.go:117,125,183`, `desiredString`; `run/resume_exec.go:229`; `run/resume_ledger.go:193-215`, `specProbe`)**: the
+    places that take the function from `Desired` (`desiredString(p.Desired, "function")`) MIGRATE to `Step.Function` (or cross it with the
+    Desired and block on a mismatch). `specProbe` is STILL needed to build the `Verify` of the step type, but it no longer has to guess:
+    the Spec it records now carries `Function`, so a pending step is matched with its builder by Kind + Function + Desired. Empty
+    `Function` on a function kind: block with a clear message.
   - **R4 (`recover/rollback_plan.go:117-173`, `rollback_exec.go:99-202`, `closePending`)**: pending `UPDATE_CODE`,
     `UPDATE_PUBLISHED_CONFIG`, `PUBLISH_VERSION`, `CREATE_FUNCTION` (and the rest of the function kinds) are resolved and reverted by
     `Step.Function`, no longer by unmarshalling `Desired`; `UPDATE_CODE` / `UPDATE_PUBLISHED_CONFIG` stop being rejected for lacking a
-    function in Desired.
+    function in Desired. The readers that today take the function from the Desired of `UPDATE_ALIAS`, `CREATE_FUNCTION`, `DELETE_FUNCTION`
+    and `UPDATE_UNPUBLISHED_FIELD` (`readLedger`, `rollback_plan.go:96`, and the `json.Unmarshal(s.Desired, ...)` at `rollback_plan.go:117-173`)
+    MIGRATE to `Step.Function` too (or cross it with the Desired and block on a mismatch).
   - **G1-B**: the executor already knows the function of each step it builds; it only has to keep passing it in `Spec.Function`. No new
     parameter. (Row-level `FunctionRow` is unchanged.)
   - **X2**: nothing (Verify closures are built per function by the step type).
+  - **X4 obligation (do not edit X4 here)**: `steps/runtime/runtime.go:530` `resourceName(arn)` returns the suffix after the LAST `:`; with a
+    qualified ARN (`...:function:name:alias`) it would return the alias, not the function. Today `TagResource` uses the unqualified ARN, so it
+    does not materialize. X4 and G1 must guarantee an UNQUALIFIED function ARN for the tag steps (the engine now refuses a `Function` with `:`,
+    so the mistake would fail loudly as `ErrInvalidSpec` before writing anything).
   - **X3 / X4 / X5 / X6 / X8**: nothing to change if `Spec.Function` is set, and it is: X3 `steps/lambda/steps.go:177-178` (`fn`), X4
     `steps/runtime/runtime.go:157-159` (`spec(function, ...)`, tags use `resourceName(arn)`), X5 `steps/lifecycle/create.go:167-170` and
     `delete.go:92-94` (`in.Name`), X6 `steps/alias/steps.go:146,343,412,511` (`p.Function` / `m.Function`), X8 `steps/triggers/triggers.go:341,366`
@@ -327,7 +344,18 @@ blocking, so the ledger says it.
     identifies the function without ambiguity) is tested in X1 (`engine` tests of contract-14).
 - **Engine and TAKEOVER rows (same round, X1)**: `Engine.Last()` and the gate ignore `TAKEOVER` rows (R2 writes a TAKEOVER CONFIRMED
   after an INTENT/UNKNOWN step; the engine used to take it as the last step, answered "nothing to resolve" and ran a new step with the
-  INTENT still open). `New` reads the last non-TAKEOVER row. The workarounds of R3 (`ledgerUpTo`) and R4 (`closePending`) stay as they are.
+  INTENT still open). `New` reads the last non-TAKEOVER row. `Next()` keeps counting AFTER the TAKEOVER row (it never reuses its sequence number: R2 and R3
+  depend on that). Tested: one TAKEOVER, two in a row, only TAKEOVER rows, TAKEOVER behind a FAILED step. **The workarounds of R3 (`ledgerUpTo`) and R4 (`closePending`) are NOT neutral (found with a merge test of the new X1 into
+origin/rd/r3-resume 6685078 and origin/rd/r4-rollback 9a8fd87: both pass with X1 8cb15a5 and FAIL with the TAKEOVER fix).** They relied on the
+TAKEOVER row being the engine's last step: it made the gate pass. R3: `TestResumeTelemetry`, `TestResumeFinishesABlockedDeploy`,
+`TestResumeFencesTheOldProcess`, `TestErrResumeRequiredIsAnsweredByResume` fail with "the previous step is not CONFIRMED: step 3 is FAILED":
+after `resolvePending` closes a pending step FAILED (verify: not applied), the re-run is the "explicit retry of a step verify found not
+applied" and must set `Spec.AfterFailed` (the TAKEOVER row used to hide the FAILED). R4: `TestRollbackResolvesAnAliasMoveLeftPendingBeforeDeciding`,
+`TestRollbackClosesAValidationLeftPendingFailedNeverPassed`, `TestRollbackResolvesAPendingFieldAndDeleteAndAPI`,
+`TestClosePendingEmitsTheVerifySpanAndEvent` fail with "step N is INTENT/UNKNOWN": the engine built in `recover/rollback_kit.go:41` reads the
+ledger before `closePending` (`rollback_exec.go:114`) closes the step, so its `last` is still the pending step; with the fix R4 can drop
+`closePending` and use `Engine.Resolve` (it now finds the pending step behind the TAKEOVER row) or build the engine after closing. Owed by the
+authors of R3 and R4 when they merge the new X1; nothing is changed in R3/R4 here.
 
 ## Op release SHA (rd/k0-contract-14, DEV-897, H2)
 
