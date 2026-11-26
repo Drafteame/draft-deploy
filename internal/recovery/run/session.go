@@ -358,6 +358,17 @@ func (r *runner) proceed(s *Session) error {
 	}
 	base, gerr := planner.CheckManifestGeneration(pkg.Manifest, state.Generation)
 	stale := errors.Is(gerr, planner.ErrStalePackage)
+	if stale {
+		// A re-run of the same package right after its own ROLLED_BACK is not stale:
+		// the OP is created at the current generation (see planner.IsRerunAfterRollback).
+		ok, rerr := r.isRerunAfterRollback(s, base, state.Generation)
+		switch {
+		case rerr != nil:
+			return errors.Join(gerr, fmt.Errorf("run: check whether this is a re-run after a rollback: %w", rerr))
+		case ok:
+			base, gerr, stale = state.Generation, nil, false
+		}
+	}
 	telemetry.UpdateRun(r.rctx, telemetry.RunInfo{BaseGeneration: base})
 	if gerr != nil && !(stale && in.Reauthorize != nil) {
 		return gerr
@@ -387,6 +398,19 @@ func (r *runner) proceed(s *Session) error {
 	s.Op, s.Disposition = op, DispositionProceed
 	telemetry.UpdateRun(r.rctx, telemetry.RunInfo{FunctionsCount: int64(len(s.Plan.Functions)), StepsCount: int64(len(s.Plan.Steps))})
 	return nil
+}
+
+// isRerunAfterRollback reads the OP that closed the service into current and
+// applies planner.IsRerunAfterRollback to it.
+func (r *runner) isRerunAfterRollback(s *Session, base, current int64) (bool, error) {
+	if current != base+1 {
+		return false, nil // not one close behind: no need to read anything
+	}
+	ops, err := r.d.Store.ListOpsClosedAt(r.ctx, r.pk, current)
+	if err != nil || len(ops) != 1 {
+		return false, err // more than one closer is a corrupted ledger: stay stale
+	}
+	return planner.IsRerunAfterRollback(base, current, &ops[0], r.d.Packages.URI(s.Package.ManifestKey)), nil
 }
 
 // acquire writes the reservation. The write is conditional on STATE being

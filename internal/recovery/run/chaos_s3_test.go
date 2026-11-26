@@ -30,7 +30,6 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/pkgstore"
-	"github.com/Drafteame/draft-deploy/internal/recovery/planner"
 	"github.com/Drafteame/draft-deploy/internal/recovery/recover"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 	"github.com/Drafteame/draft-deploy/internal/recovery/testkit/fakes"
@@ -378,27 +377,25 @@ func TestChaos_CH02_2_LambdaCannotReadTheCodeMidDeployTrafficGoesBackBySelf(t *t
 		t.Fatalf("the lease is still held: %+v", st)
 	}
 
-	// S3 is back. DIVERGES from Annex A CH02.2: the annex says nothing has to be done but re-running when S3 is
-	// back. The rollback closed generation 1 -> 2, and the package of the re-run is the same one (prepare gives
-	// the same hash for the same code and keeps the base generation of the first upload), so it is refused as
-	// stale before anything is touched: the person has to change the code (a new package) or `reauthorize`.
+	// S3 is back. The rollback closed generation 1 -> 2 and the package of the re-run is the same one (same
+	// hash, same base generation 1). A re-run of the same package right after its own ROLLED_BACK is not stale:
+	// the live state is the content of generation 1, the plan is recomputed against the current baseline
+	// (generation 2) and the new operation is based on generation 2. So, as the annex says, re-running is all
+	// that has to be done.
 	mu.Lock()
 	deps.Clients.Lambda.(cs3Lambda).refuse[e.names["b"]] = nil
 	mu.Unlock()
-	mutations := e.mutations()
 	rep, err = Deploy(t.Context(), deps, withRequest(e.execInput(h, "x2"), "req-2"))
-	if !errors.Is(err, planner.ErrStalePackage) || rep.ExitCode == ExitOK {
-		t.Fatalf("the re-run of the same package: %v, %+v, want ErrStalePackage and a non-zero exit code", err, rep)
+	if err != nil || rep.ExitCode != ExitOK || rep.Result != string(model.OpSucceeded) {
+		t.Fatalf("the re-run of the same package: %v, %+v, want SUCCEEDED with exit code 0", err, rep)
 	}
-	e.requireNoWrite(t, mutations, "the re-run of a stale package")
-	requireFree(t, e.cbvState(t), before.generation+1)
-	// A package prepared against the new generation (new code) deploys.
-	h2 := e.uploadPkg(i64(2), pkgFn{key: "a", code: "code-a3"}, pkgFn{key: "b", code: "code-b3"})
-	rep, err = Deploy(t.Context(), deps, withRequest(e.execInput(h2, "x3"), "req-3"))
-	if err != nil || rep.ExitCode != ExitOK {
-		t.Fatalf("the deploy of a package prepared after the rollback: %v, %+v", err, rep)
+	op := e.op(t, rep.OperationID)
+	if op.BaseGeneration != before.generation+1 || op.ClosedGeneration != before.generation+2 {
+		t.Fatalf("the re-run OP base/closed generation = %d/%d, want %d/%d", op.BaseGeneration, op.ClosedGeneration, before.generation+1, before.generation+2)
 	}
-	e.cs3RequireAliases(t, map[string]string{"a": "3", "b": "2"})
+	requireFree(t, e.cbvState(t), before.generation+2)
+	e.requireBaselineServes(t, e.cbvState(t), "2")
+	e.cs3RequireAliases(t, map[string]string{"a": "2", "b": "2"})
 }
 
 // CH-02.2, the first function: Lambda cannot read the code of the very first step. Nothing was applied, so the
