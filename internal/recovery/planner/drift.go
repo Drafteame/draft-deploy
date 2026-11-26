@@ -379,8 +379,8 @@ func driftNewFields(key string, b, o model.FunctionSnapshot) []Drift {
 		}
 	}
 	bp, op := b.Published, o.Published
-	add("ephemeralStorageMb", strconv.Itoa(int(bp.EphemeralStorageMB)), strconv.Itoa(int(op.EphemeralStorageMB)))
-	add("tracing", bp.Tracing, op.Tracing)
+	add("ephemeralStorageMb", strconv.Itoa(int(driftEphemeral(bp.EphemeralStorageMB))), strconv.Itoa(int(driftEphemeral(op.EphemeralStorageMB))))
+	add("tracing", driftTracing(bp.Tracing), driftTracing(op.Tracing))
 	add("deadLetter", bp.DeadLetter, op.DeadLetter)
 	add("kmsKeyArn", bp.KMSKeyArn, op.KMSKeyArn)
 	add("vpc.ipv6AllowedForDualStack", strconv.FormatBool(bp.VPCIPv6AllowedForDualStack), strconv.FormatBool(op.VPCIPv6AllowedForDualStack))
@@ -398,9 +398,33 @@ func driftFileSystems(in []model.FileSystemConfig) string {
 	return "[" + strings.Join(parts, ",") + "]"
 }
 
+// AWS defaults, applied on both sides: a field a producer left empty means the
+// default (L1 configFrom normalizes the same way), so an unset value never
+// reads as a change against its default. SnapStart "" is None (driftSnapStart).
+
+func driftEphemeral(mb int32) int32 {
+	if mb == 0 {
+		return 512
+	}
+	return mb
+}
+
+func driftTracing(s string) string {
+	if s == "" {
+		return "PassThrough"
+	}
+	return s
+}
+
+// driftLogging: nil and an empty format are the default (Text).
 func driftLogging(l *model.LoggingConfig) string {
 	if l == nil {
-		return driftUnset
+		l = &model.LoggingConfig{}
+	}
+	if l.LogFormat == "" {
+		c := *l
+		c.LogFormat = "Text"
+		l = &c
 	}
 	return fmt.Sprintf("format=%s group=%s app=%s system=%s", l.LogFormat, l.LogGroup, l.ApplicationLogLevel, l.SystemLogLevel)
 }

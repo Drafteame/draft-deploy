@@ -512,3 +512,67 @@ func TestEnvKeysFallBackToEnvWhenObservedHasNoEnvKeys(t *testing.T) {
 		t.Fatalf("fields = %v", got)
 	}
 }
+
+// An unset field means the AWS default on both sides: never a false drift.
+func TestNewFieldDefaultsAreNormalizedOnBothSides(t *testing.T) {
+	t.Parallel()
+	cases := map[string]func(base, obs *model.FunctionSnapshot){
+		"ephemeral 0 vs 512": func(b, o *model.FunctionSnapshot) {
+			b.Published.EphemeralStorageMB, o.Published.EphemeralStorageMB = 0, 512
+		},
+		"ephemeral 512 vs 0": func(b, o *model.FunctionSnapshot) {
+			b.Published.EphemeralStorageMB, o.Published.EphemeralStorageMB = 512, 0
+		},
+		"tracing empty vs default": func(b, o *model.FunctionSnapshot) { b.Published.Tracing, o.Published.Tracing = "", "PassThrough" },
+		"tracing default vs empty": func(b, o *model.FunctionSnapshot) { b.Published.Tracing, o.Published.Tracing = "PassThrough", "" },
+		"snapstart empty vs None":  func(b, o *model.FunctionSnapshot) { b.Published.SnapStart, o.Published.SnapStart = "", "None" },
+		"logging nil vs Text": func(b, o *model.FunctionSnapshot) {
+			b.Published.Logging, o.Published.Logging = nil, &model.LoggingConfig{LogFormat: "Text"}
+		},
+		"logging Text vs nil": func(b, o *model.FunctionSnapshot) {
+			b.Published.Logging, o.Published.Logging = &model.LoggingConfig{LogFormat: "Text"}, nil
+		},
+		"logging empty vs nil": func(b, o *model.FunctionSnapshot) {
+			b.Published.Logging, o.Published.Logging = &model.LoggingConfig{}, nil
+		},
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			base := driftClone(driftBase())
+			obs := driftClone(driftBase())
+			mutate(&base, &obs)
+			b := driftSnap(base)
+			if rep := DetectDrift(&b, driftSnap(obs)); rep.Status != DriftStatusClean {
+				t.Fatalf("report = %+v, want clean", rep)
+			}
+		})
+	}
+}
+
+func TestNewFieldRealChangesAgainstDefaultsAreDrift(t *testing.T) {
+	t.Parallel()
+	cases := map[string]struct {
+		field  string
+		mutate func(o *model.FunctionSnapshot)
+	}{
+		"ephemeral": {"ephemeralStorageMb", func(o *model.FunctionSnapshot) { o.Published.EphemeralStorageMB = 1024 }},
+		"tracing":   {"tracing", func(o *model.FunctionSnapshot) { o.Published.Tracing = "Active" }},
+		"logging":   {"logging", func(o *model.FunctionSnapshot) { o.Published.Logging = &model.LoggingConfig{LogFormat: "JSON"} }},
+		"log level": {"logging", func(o *model.FunctionSnapshot) {
+			o.Published.Logging = &model.LoggingConfig{ApplicationLogLevel: "DEBUG"}
+		}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			base := driftClone(driftBase()) // defaults left unset
+			obs := driftClone(driftBase())
+			tc.mutate(&obs)
+			b := driftSnap(base)
+			if got := driftFields(DetectDrift(&b, driftSnap(obs))); !reflect.DeepEqual(got, []string{"a/" + tc.field}) {
+				t.Fatalf("fields = %v", got)
+			}
+		})
+	}
+}
