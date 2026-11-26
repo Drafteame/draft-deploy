@@ -33,6 +33,38 @@ The recoverable mode runs only when BOTH are configured:
    `Activate` returns nil the deploy must continue exactly as today.
 2. Harden `TestDeployWithoutStateTableIsUnchanged`: inject a counting client factory into `deploy.Exec` (no DynamoDB or
    S3 client built when disabled) and compare the deploy output against a golden file captured before the change.
+3. L4 obligation (`planner.CheckManifestGeneration`): before ANY effect (no AWS write, no row written), G1 calls
+   `planner.CheckManifestGeneration(manifest, current)` with the `STATE.generation` it read. It then creates the OP with
+   `baseGeneration=base` (`planner.ManifestBase`) and the condition `STATE.generation==current`. It stops with
+   `*StalePackageError` unless `--reauthorize` was used (then `recovery.reauthorize` records who and why). The G1 test uses a
+   `Manifest.BaseGeneration` that is not nil and goes through the real path; no path ignores the manifest (a nil base means
+   "the current generation", an explicit 0 counts). Known nit: a repeated `prepare` does not refresh `baseGeneration`.
+
+## Onboarding interrumpido
+
+An onboarding that dies after reserving leaves STATE `BUSY` with `activeOperationId=op-0`, `generation=0` and NO `OP#op-0` row.
+`status` and R1 show it as "onboarding interrumpido"; detection: `GetOp(activeOperationId)` returns `ErrNotFound` and
+`generation=0`. R3 owns `TestResumeInterruptedOnboarding` (row CH-04.10 of Annex A of the PLAN): it takes the turn through R2,
+re-runs the idempotent steps 2-4, ADOPTS the existing baseline 1 (Get + sha; `baseline.Put` is write-once) and closes with the
+new fence.
+
+## Obligaciones de G1/R3/R4 (accumulated)
+
+- **L4 (G1):** see point 3 of "Obligaciones de G1" above.
+- **Guards:** pass `lease.Guard` and the complete configuration `Baseline` to X3, and `lease.Guard` to X5 (`Steps.Guard`).
+- **X6 baseline:** persist `BlueVersion` and the traffic class of X6's Baseline and NEVER recompute it once the alias moved.
+- **Rollout (X6) is not resumable:** R3 resolves INTENT/UNKNOWN and continues with the rollback. R3 does NOT close
+  PREFLIGHT/VALIDATE_STAGE/VALIDATE_SERVICE with a Verify (they are closed FAILED).
+- **Engine.Resolve for CREATE_FUNCTION:** ALWAYS wire X5's strict verifier (`VerifyCreate`), not X2's `Verifier.CreateFunction`.
+- **VALIDATE_SERVICE:** `CONFIRMED` implies the result `{"healthcheck":"passed"}` (X5 requires it; `skipped` blocks the forward delete).
+- **AfterFailed:** only on rollback steps. State-machine exception: only FAILED is skipped, never INTENT/UNKNOWN.
+- **Lambda client:** the production client is built with `RetryMaxAttempts=1`.
+- **Lease and context:** G1 must cancel the ctx before the lease expires: some reads have no Guard (CloudWatch, GetFunction/GetAlias).
+- **Step.result:** PUBLISH_VERSION `{"version":"<n>"}`, UPDATE_CODE `{"codeSha256":"..."}`. The ledger never stores env values (keys only).
+- **S6:** `OnboardInput.StackName` is passed by G1; Onboard must take `store.Owner` and `store.LeaseDuration` when S2 is integrated and
+  `ReserveOnboard` must return `*Lease`.
+- **DBInfo:** `db.own_write` implies `db.condition_failed` (= error `conditional_failed` || OwnReplay) in everything that annotates
+  `DBInfo` (S2, S5, S6, X1, G1).
 
 ## Package layout
 
@@ -111,6 +143,8 @@ Secrets are never stored: only references (name and version in SSM or Secrets Ma
 | blockReason | why it blocked, as a code | Slack and status translate it to words and a suggested command | AWS_RESULT_UNKNOWN |
 | blockedStep | step where it blocked | leads straight to the doubtful step | 2 |
 | closedGeneration | generation left at close | ties each deploy to the baseline it produced, for audit | 13 |
+| blockedAt | when it blocked, epoch milliseconds (UTC), written with blockReason; absent in rows from before the field (`status --blocked` shows it as `since`) | tells how long a service has been blocked (C4 alert age) | 1700000000123 |
+| cancelActor / cancelReason | who canceled and why; only if it ended CANCELLED. The actor is a hash or a role, never a name or email; the reason is short and without PII | cancel signs the closure for audit (R6) | sha256:0123456789abcdef / stuck deploy |
 | adoptActor / adoptReason | who adopted and why; only if it ended ADOPTED | adopt accepts AWS as is; this signs it for audit | role/platform-oncall |
 
 ONBOARD ops additionally carry `observedRef` (`s3://.../observed-op-0.json`, the photo of AWS).
@@ -253,6 +287,21 @@ by `go get` as a consequence). No GitHub client library was added: the `GitHub` 
 - `recovery.ResolveBucket` (see Opt-in) lets `prepare` resolve the bucket without a state table.
 - `awsapi.LambdaInvoker` adds `Invoke` for the VALIDATE_STAGE / VALIDATE_SERVICE healthchecks. It is not part of
   `awsapi.Lambda`, so fakes written against `Lambda` keep compiling.
+- `awsapi.DynamoDBScanner` adds `Scan` for `status --blocked` (R6, C4). It is not part of `awsapi.DynamoDB`, so existing
+  fakes keep compiling; the production `*dynamodb.Client` satisfies both.
+- `recovery.IdentityResolver` / `recovery.IdentityClientFactory` (contract-8): a `ClientFactory` that also returns
+  `Identity(ctx) (account, region, err)`, the pair that forms the partition key (R6's `StatusAWS` has this method). The
+  interface is separate, so factories that do not resolve the identity stay `ClientFactory`; no production factory is
+  changed here.
+- `model.Op` gains `BlockedAt` (epoch ms, with `blockReason`) and `CancelActor`/`CancelReason` (R6); all `omitempty`, so old
+  rows read as before. Nobody writes them yet: `BlockedAt` is written by R1 (`recover.Block`) together with `blockReason`; the
+  `CancelActor`/`CancelReason` pair is written by R6.
+- contract-9: `model.OnboardGeneration = 1`; `model.FunctionSnapshot.Latest` (config of `$LATEST`) and `VersionCodeSHA256`
+  (code hash per version); `model.PublishedConfig` gains `EphemeralStorageMB`, `Tracing`, `DeadLetter`, `KMSKeyArn`,
+  `FileSystemConfigs`, `Logging` and `VPCIPv6AllowedForDualStack` (all `omitempty`). Nobody fills them yet: L1 reads them in a
+  later round (obligation of L1: fill `Latest`, `VersionCodeSHA256` and the new `PublishedConfig` fields, and L2/L3 must then
+  compare them). `awsapi.CloudWatch` (`GetMetricStatistics`, what X6 uses in `steps/alias`) and `awsapi.LambdaTriggerLister`
+  (`ListEventSourceMappings`, X5) are separate interfaces; fakes of the existing ones keep compiling.
 - `fault.Install(Hook)` exists only with the `faultinject` build tag (`internal/recovery/fault/install.go`). The
   faultinject implementation in `internal/recovery/testkit/fault` uses it instead of linkname.
 
@@ -553,3 +602,12 @@ and S1 emits the `own_write_recognized` event itself. S1 also registers its sent
   could hold personal data. On success `deploy.outcome` is left unset (the catalog has no `canceled` outcome); busy and failed are
   written. Sentinels are registered as classes: `ErrCancelInput` validation, `ErrNothingToCancel` not_found, `ErrCancelConflict`
   conditional_failed, `ErrCancelBusy` and `ErrCannotCancel` conflict. The busy error message names the holder (opaque lease owner and run id, not secrets) and is therefore also the `error.message` of the span; the reason is never recorded.
+
+## Contract adjustment: package base generation (rd/k0-contract-7)
+Closes the L4 hole (DEV-821): a package prepared before another deploy must be rejected unless reauthorized.
+
+- `model.Manifest.BaseGeneration *int64` (`baseGeneration`, omitempty). `prepare` (P1), only when `--state-table` is set, reads `STATE.generation` with a read-only `GetItem` and stores it. When the STATE row is missing, `prepare` stores `model.OnboardGeneration` (= 1, the generation the onboarding will leave), NOT 0, so the first deploy after the onboarding is not stale. G1 runs Onboard BEFORE acquiring. Mandatory test in G1/G2: `prepare` without STATE -> Onboard -> `deploy` WITHOUT `--reauthorize`.
+- A repeated `prepare` of a package that already exists in S3 does NOT refresh `baseGeneration`: the manifest is never overwritten. If the service moved on, the deploy comes out stale until `--reauthorize` or a code change (new hash). This is safe and deliberate.
+- It is **not** part of `Manifest.Hash`: same code and config keep the same hash.
+- The new OP takes `baseGeneration` from the manifest (G1/L4). If the generation moved (another deploy committed in between), L4 returns `StalePackageError`; it passes with `--reauthorize`. A second reauthorization of the same OP returns `ErrAuthorizationRecorded`.
+- Without table or without the field (older prepare): current behavior, the OP takes the generation current at its start. Documented limitation.
