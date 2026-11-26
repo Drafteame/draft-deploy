@@ -107,7 +107,7 @@ type Locator struct {
 
 var keyPattern = regexp.MustCompile(`^baselines/([^/]+)/([^/]+)/([1-9][0-9]*)-([0-9a-f]{64})\.json$`)
 
-var bucketPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
+var bucketPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]*$`)
 
 var legacyKeyPattern = regexp.MustCompile(`^baselines/[^/]+/[^/]+/[0-9]+\.json$`)
 
