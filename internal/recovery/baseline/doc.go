@@ -1,8 +1,12 @@
 // Package baseline stores and reads the last good state (baseline) in S3.
 //
-// A baseline is written once per generation at
-// baselines/<service>/<stage>/<generation>.json with an If-None-Match: *
-// condition, so it is never overwritten. The document is canonical JSON (map
+// A baseline is written at a content-addressed key,
+// baselines/<service>/<stage>/<generation>-<sha256>.json (contract-13), with an
+// If-None-Match: * condition, so it is never overwritten and never collides:
+// the same content is the same key (an idempotent retry), other content is
+// another key (an orphan of a failed close is harmless). The close stores the
+// exact key and the hash in STATE; every reader gets the key from STATE
+// (Get takes the Ref), never from a generation. The document is canonical JSON (map
 // keys sorted, integers without decimals), so the same state always gives the
 // same bytes and the same SHA-256. Shared types come from
 // internal/recovery/model and the S3 client from internal/recovery/awsapi. See

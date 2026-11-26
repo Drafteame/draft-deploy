@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -25,38 +27,22 @@ const FormatVersion = 1
 
 // Typed errors callers distinguish with errors.Is.
 var (
-	// ErrAlreadyExists means a baseline with different content is already
-	// stored for that generation. It is never overwritten. Use errors.As with
-	// *AlreadyExistsError to read the hash found.
-	ErrAlreadyExists = errors.New("baseline already exists")
 	// ErrConcurrentWrite means S3 answered 409 ConditionalRequestConflict: a
 	// concurrent write of the same key is in flight and the outcome is unknown.
 	// It is retryable: wait and read again (or Put again).
 	ErrConcurrentWrite = errors.New("baseline concurrent write in flight")
-	// ErrNotFound means no baseline is stored for that generation.
+	// ErrNotFound means no baseline is stored at that key.
 	ErrNotFound = errors.New("baseline not found")
 	// ErrIntegrity means the stored bytes are corrupt, do not match the
-	// expected hash, or describe another service, stage or generation.
+	// expected hash, or describe another service, stage or generation than the
+	// key that led to them (or the Ref's key and hash disagree).
 	ErrIntegrity = errors.New("baseline integrity check failed")
 	// ErrIncompatible means the document has a format version this build does not know.
 	ErrIncompatible = errors.New("baseline format version not supported")
-	// ErrInvalidInput means service, stage or generation are not valid; S3 was not touched.
+	// ErrInvalidInput means service, stage, generation or the Ref (URI or hash)
+	// are not valid, including a legacy "<generation>.json" key; S3 was not touched.
 	ErrInvalidInput = errors.New("invalid baseline input")
 )
-
-// AlreadyExistsError is returned by Put when the stored baseline differs from
-// the one being written. It matches ErrAlreadyExists with errors.Is.
-type AlreadyExistsError struct {
-	URI         string
-	FoundSHA256 string // hash of the object already stored
-}
-
-func (e *AlreadyExistsError) Error() string {
-	return fmt.Sprintf("%s: %s (stored sha256 %s)", ErrAlreadyExists, e.URI, e.FoundSHA256)
-}
-
-// Is makes errors.Is(err, ErrAlreadyExists) true.
-func (e *AlreadyExistsError) Is(target error) bool { return target == ErrAlreadyExists }
 
 // Doc is the baseline document: enough to rebuild the state of every function.
 type Doc struct {
@@ -67,31 +53,87 @@ type Doc struct {
 	Snapshot   model.Snapshot `json:"snapshot"`
 }
 
-// Ref points at a stored baseline.
+// Ref points at a stored baseline. It is exactly what the close writes to
+// STATE (baselineRef = URI, baselineSha256 = SHA256) and what every reader
+// passes back to Get.
 type Ref struct {
-	URI    string // s3://<bucket>/baselines/<service>/<stage>/<generation>.json
-	SHA256 string // hex SHA-256 of the stored bytes
+	// URI is s3://<bucket>/baselines/<service>/<stage>/<generation>-<sha256>.json.
+	// The key is content-addressed: it contains the SHA-256 of the bytes.
+	URI    string
+	SHA256 string // hex SHA-256 of the stored bytes (also inside the key)
 	ETag   string // S3 ETag of the stored object, when S3 returned one
 }
 
 // Baseline stores and reads baselines.
 type Baseline interface {
-	// Put stores the baseline of one generation. It is idempotent: when the
-	// generation already holds the same content (same SHA-256), Put succeeds
-	// and returns the existing object's Ref, so a retry after a lost response
-	// works. Different content fails with ErrAlreadyExists and changes
-	// nothing. A concurrent write in flight fails with ErrConcurrentWrite.
+	// Put stores the baseline of one generation at the key derived from the
+	// generation AND the SHA-256 of the content (contract-13). It never
+	// overwrites (If-None-Match: *) and it never collides: the same content is
+	// the same key, so a retry after a lost response (or after a failed close)
+	// succeeds and returns the existing object's Ref; other content goes to
+	// another key, so an orphan left by a failed close never blocks a later
+	// close of the same generation. A concurrent write in flight fails with
+	// ErrConcurrentWrite. Hand the returned Ref to the close (S5): it is the
+	// only way to locate the baseline later.
 	Put(ctx context.Context, service, stage string, generation int64, snap model.Snapshot) (Ref, error)
-	// Get reads one generation. A missing one fails with ErrNotFound. When
-	// wantSHA256 is not empty the bytes must match it (ErrIntegrity), checked
-	// before parsing. Corrupt JSON or a document whose service, stage or
-	// generation differ from the request is ErrIntegrity.
-	Get(ctx context.Context, service, stage string, generation int64, wantSHA256 string) (Doc, error)
+	// Get reads the baseline that ref (taken from STATE: baselineRef and
+	// baselineSha256) points to. Nobody builds the key from a generation. ref.SHA256
+	// is mandatory: an empty or malformed one is ErrInvalidInput, so a reader
+	// cannot skip the check. The key must be a content-addressed key of this
+	// service and stage in this store's bucket and its embedded hash must equal
+	// ref.SHA256 (ErrIntegrity otherwise); the bytes must hash to ref.SHA256
+	// (ErrIntegrity), checked before parsing. A missing object is ErrNotFound.
+	// Corrupt JSON, or a document whose service, stage or generation differ
+	// from the key, is ErrIntegrity. The caller compares Doc.Generation with the
+	// generation it expects (STATE.generation for the current baseline).
+	Get(ctx context.Context, service, stage string, ref Ref) (Doc, error)
 }
 
-// Key returns baselines/<service>/<stage>/<generation>.json.
-func Key(service, stage string, generation int64) string {
-	return fmt.Sprintf("baselines/%s/%s/%d.json", service, stage, generation)
+// Key returns baselines/<service>/<stage>/<generation>-<sha256>.json, where
+// sha256 is the hex SHA-256 of the document bytes (see Encode).
+func Key(service, stage string, generation int64, sha256Hex string) string {
+	return fmt.Sprintf("baselines/%s/%s/%d-%s.json", service, stage, generation, sha256Hex)
+}
+
+// Locator is a parsed baseline URI.
+type Locator struct {
+	Bucket     string
+	Key        string
+	Service    string
+	Stage      string
+	Generation int64
+	SHA256     string
+}
+
+var keyPattern = regexp.MustCompile(`^baselines/([^/]+)/([^/]+)/([1-9][0-9]*)-([0-9a-f]{64})\.json$`)
+
+var legacyKeyPattern = regexp.MustCompile(`^baselines/[^/]+/[^/]+/[0-9]+\.json$`)
+
+// ParseURI splits a baselineRef into bucket, key, service, stage, generation and
+// hash. It fails with ErrInvalidInput for anything that is not a
+// content-addressed baseline URI; the old "<generation>.json" key (before
+// contract-13) is rejected explicitly: no reader exists for it (see CONTRACTS.md).
+func ParseURI(uri string) (Locator, error) {
+	rest, ok := strings.CutPrefix(uri, "s3://")
+	if !ok {
+		return Locator{}, fmt.Errorf("%w: baseline ref %q is not an s3:// URI", ErrInvalidInput, uri)
+	}
+	bucket, key, ok := strings.Cut(rest, "/")
+	if !ok || bucket == "" {
+		return Locator{}, fmt.Errorf("%w: baseline ref %q has no bucket or key", ErrInvalidInput, uri)
+	}
+	m := keyPattern.FindStringSubmatch(key)
+	if m == nil {
+		if legacyKeyPattern.MatchString(key) {
+			return Locator{}, fmt.Errorf("%w: %q is a legacy baseline key (<generation>.json), not supported since contract-13", ErrInvalidInput, uri)
+		}
+		return Locator{}, fmt.Errorf("%w: %q is not a baseline key", ErrInvalidInput, uri)
+	}
+	gen, err := strconv.ParseInt(m[3], 10, 64)
+	if err != nil {
+		return Locator{}, fmt.Errorf("%w: generation in %q: %w", ErrInvalidInput, uri, err)
+	}
+	return Locator{Bucket: bucket, Key: key, Service: m[1], Stage: m[2], Generation: gen, SHA256: m[4]}, nil
 }
 
 // Encode returns the canonical bytes of a document and their hex SHA-256.
@@ -117,18 +159,19 @@ func NewS3(client awsapi.S3, bucket string) *S3Baseline {
 	return &S3Baseline{client: client, bucket: bucket}
 }
 
-// Put implements Baseline. The equality criterion on a retry is the SHA-256 of
-// the content, not the ETag (which is not an MD5 with SSE-KMS).
+// Put implements Baseline. The key carries the SHA-256 of the content, so an
+// existing object at the key is the same content by construction; the bytes
+// are read back and hashed anyway, because the name alone proves nothing.
 func (s *S3Baseline) Put(ctx context.Context, service, stage string, generation int64, snap model.Snapshot) (Ref, error) {
 	if err := validate(service, stage, generation); err != nil {
 		return Ref{}, err
 	}
-	key := Key(service, stage, generation)
-	uri := "s3://" + s.bucket + "/" + key
 	body, sum, err := Encode(Doc{Version: FormatVersion, Service: service, Stage: stage, Generation: generation, Snapshot: snap})
 	if err != nil {
 		return Ref{}, err
 	}
+	key := Key(service, stage, generation, sum)
+	uri := "s3://" + s.bucket + "/" + key
 	out, err := s.client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket:            aws.String(s.bucket),
 		Key:               aws.String(key),
@@ -148,9 +191,9 @@ func (s *S3Baseline) Put(ctx context.Context, service, stage string, generation 
 		if rerr != nil {
 			return Ref{}, fmt.Errorf("baseline exists but cannot be read back: %w", rerr)
 		}
-		foundSum := sha256Hex(found)
-		if foundSum != sum {
-			return Ref{}, &AlreadyExistsError{URI: uri, FoundSHA256: foundSum}
+		if foundSum := sha256Hex(found); foundSum != sum {
+			// Same name, other bytes: the object was altered or is corrupt. Never overwritten.
+			return Ref{}, fmt.Errorf("%w: %s does not hash to its own name (found sha256 %s)", ErrIntegrity, uri, foundSum)
 		}
 		return Ref{URI: uri, SHA256: sum, ETag: etag}, nil
 	}
@@ -158,28 +201,42 @@ func (s *S3Baseline) Put(ctx context.Context, service, stage string, generation 
 }
 
 // Get implements Baseline.
-func (s *S3Baseline) Get(ctx context.Context, service, stage string, generation int64, wantSHA256 string) (Doc, error) {
-	if err := validate(service, stage, generation); err != nil {
+func (s *S3Baseline) Get(ctx context.Context, service, stage string, ref Ref) (Doc, error) {
+	if err := validate(service, stage, 1); err != nil {
 		return Doc{}, err
 	}
-	key := Key(service, stage, generation)
-	uri := "s3://" + s.bucket + "/" + key
-	b, _, err := s.readRaw(ctx, key)
+	if !sha256Pattern.MatchString(ref.SHA256) {
+		return Doc{}, fmt.Errorf("%w: the baseline hash (STATE.baselineSha256) is required and must be 64 hex characters", ErrInvalidInput)
+	}
+	loc, err := ParseURI(ref.URI)
 	if err != nil {
 		return Doc{}, err
 	}
-	if wantSHA256 != "" && sha256Hex(b) != wantSHA256 {
-		return Doc{}, fmt.Errorf("%w: hash mismatch: %s", ErrIntegrity, uri)
+	if loc.Bucket != s.bucket {
+		return Doc{}, fmt.Errorf("%w: %q is not in bucket %q", ErrInvalidInput, ref.URI, s.bucket)
+	}
+	if loc.Service != service || loc.Stage != stage {
+		return Doc{}, fmt.Errorf("%w: %s belongs to %s/%s, not %s/%s", ErrIntegrity, ref.URI, loc.Service, loc.Stage, service, stage)
+	}
+	if loc.SHA256 != ref.SHA256 {
+		return Doc{}, fmt.Errorf("%w: key hash %s differs from the expected hash %s: %s", ErrIntegrity, loc.SHA256, ref.SHA256, ref.URI)
+	}
+	b, _, err := s.readRaw(ctx, loc.Key)
+	if err != nil {
+		return Doc{}, err
+	}
+	if sha256Hex(b) != ref.SHA256 {
+		return Doc{}, fmt.Errorf("%w: hash mismatch: %s", ErrIntegrity, ref.URI)
 	}
 	var d Doc
 	if err := json.Unmarshal(b, &d); err != nil {
-		return Doc{}, fmt.Errorf("%w: decode %s: %w", ErrIntegrity, uri, err)
+		return Doc{}, fmt.Errorf("%w: decode %s: %w", ErrIntegrity, ref.URI, err)
 	}
 	if d.Version != FormatVersion {
-		return Doc{}, fmt.Errorf("%w: %s has version %d", ErrIncompatible, uri, d.Version)
+		return Doc{}, fmt.Errorf("%w: %s has version %d", ErrIncompatible, ref.URI, d.Version)
 	}
-	if d.Service != service || d.Stage != stage || d.Generation != generation {
-		return Doc{}, fmt.Errorf("%w: %s holds %s/%s/%d", ErrIntegrity, uri, d.Service, d.Stage, d.Generation)
+	if d.Service != service || d.Stage != stage || d.Generation != loc.Generation {
+		return Doc{}, fmt.Errorf("%w: %s holds %s/%s/%d", ErrIntegrity, ref.URI, d.Service, d.Stage, d.Generation)
 	}
 	return d, nil
 }
@@ -213,6 +270,8 @@ func validate(service, stage string, generation int64) error {
 	}
 	return nil
 }
+
+var sha256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 func sha256Hex(b []byte) string {
 	sum := sha256.Sum256(b)
