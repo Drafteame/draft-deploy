@@ -76,14 +76,34 @@
 //     a failure before any alias moved. When the block cannot be written (the lease is
 //     gone) the OP stays as it is and R2 takes the turn.
 //
-// NOT DONE yet (asked for, open): resolving an UPDATE_ALIAS left INTENT/UNKNOWN with
-// X2's alias Verify before deciding (moved: confirm and restore; not moved: FAILED
-// verified_not_applied; undecidable: AWS_RESULT_UNKNOWN), and closing an operation whose
-// alias verified not applied as FAILED and AVAILABLE. S5 has no such close: Close always
-// raises the generation and needs a new baseline, and there is no OP FAILED status
-// (the SPEC says "there is no FAILED"); today those cases block. Also a failure of
-// persistBaselines after its retries ran out on ErrResultUnknown blocks without harm
-// instead of resolving its own write (R3 resolves it).
+// An UPDATE_ALIAS left INTENT or UNKNOWN is resolved BEFORE deciding, with X2's alias
+// Verify (lease Guard, double photo, settle): applied -> the step is CONFIRMED, the
+// previous version is restored (Controller.RestoreAfterResolvedMove, the same restore
+// RollbackAfterFailure runs) and the OP closes ROLLED_BACK; not applied -> the step is
+// closed FAILED (ErrNotApplied) and the service BLOCKS for R4 (CHECK_FAILED), nothing
+// else is touched; undecidable -> the step stays and the service blocks
+// AWS_RESULT_UNKNOWN for resume. RollbackAfterFailure itself never reverts INTENT/UNKNOWN.
+//
+// Two points wait for a decision of Nico:
+//
+//  1. A failed close with no block (service AVAILABLE, generation unchanged, OP FAILED)
+//     does not exist: S5's Close always raises the generation and needs a new baseline,
+//     and the model has no OP FAILED status ("there is no FAILED"). Until it does, the
+//     "verified not applied" case above blocks. (TestPendingAliasMoveThatDidNotApply...
+//     carries the TODO.)
+//  2. Several functions: when more than one alias moved in the run and a step fails, the
+//     failing function is restored and the OP BLOCKS for R4; it does not close
+//     ROLLED_BACK, because the functions that finished their rollout stay on the new
+//     version.
+//
+// A failure of persistBaselines after its retries ran out on ErrResultUnknown blocks
+// without harm instead of resolving its own write (R3 resolves it).
+//
+// Known limits of the tests: the fake of Lambda does not move a function's RevisionId
+// on concurrency, tags or async calls, so removing the re-read after a runtime field
+// (M23) is not caught here (T0 measures it against AWS); and a publish with no Version
+// (M25) is unreachable through X3, whose own checks fail first, so that guard is
+// defensive.
 //
 // The close itself checks AWS after the steps: every function of the package exists and
 // is stable (planner.Classify's check, waited for a bounded time, Failed refuses),

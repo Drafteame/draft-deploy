@@ -86,4 +86,26 @@
 //     ListTags/TagResource/UntagResource only partly.
 //   - Error-rate boundary: only the values listed above; no case exercises
 //     a mix of Errors and Invocations datapoints from several periods.
+//
+// # Not covered by the Exec-level check (G1-B)
+//
+//   - R03: with the recovery hook wired but off, the DynamoDB client is never asked of
+//     the factory (counted) and no request reaches the service, but a client that is
+//     built and never used cannot be seen: the AWS SDK has no construction hook, so the
+//     test cannot tell "created" from "not created" beyond the factory's counters.
+//   - M01: the SSM resolution of the default deploy is not exercised: the golden of
+//     REG-1 has no ssm: references, and adding one would mean regenerating the golden
+//     from origin/main (4d77f5f), which this change does not do. A deploy that stops
+//     resolving SSM references would not be caught by this package.
+//
+// # Not covered by the Exec-level check (G1-B)
+//
+//   - R03: with the recovery hook wired but off, the DynamoDB client is never asked of
+//     the factory (counted) and no request reaches the service, but a client that is
+//     built and never used cannot be seen: the AWS SDK has no construction hook, so the
+//     test cannot tell "created" from "not created" beyond the factory's counters.
+//   - M01: the SSM resolution of the default deploy is not exercised: the golden of
+//     REG-1 has no ssm: references, and adding one would mean regenerating the golden
+//     from origin/main (4d77f5f), which this change does not do. A deploy that stops
+//     resolving SSM references would not be caught by this package.
 package regression

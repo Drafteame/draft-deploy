@@ -3,6 +3,7 @@ package run
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
@@ -254,4 +255,23 @@ func (h honorCtx) UpdateItem(ctx context.Context, in *dynamodb.UpdateItemInput, 
 		return nil, err
 	}
 	return h.DynamoDB.UpdateItem(ctx, in, o...)
+}
+
+// A runtime field (reserved concurrency) between the code update and the publish
+// may move the RevisionId of the function; the Kit re-reads it, so the publish does
+// not fail with a 412 of our own making (M23).
+func TestExecuteRereadsTheRevisionAfterARuntimeField(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.seedService()
+	cfg := baseConfig()
+	cfg["concurrency"] = set(5)
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2", config: cfg})
+	_, res, err := execute(t, e, e.execInput(h, "x1"))
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if !slices.Contains(stepKinds(e.steps(t, res.OpID)), model.StepUpdateUnpublishedField) {
+		t.Fatal("no runtime field step ran: the check would be vacuous")
+	}
 }
