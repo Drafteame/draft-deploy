@@ -135,6 +135,10 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 	if err != nil {
 		return err
 	}
+	// Before anything is reserved or adopted: no STATE or OP is written without it.
+	if _, err = r.releaseSHA(); err != nil {
+		return err
+	}
 	requestID := recovery.ResolveRequestID(r.Flags, r.env)
 	in, err := r.input(ctx, rr, owner, attempt, requestID)
 	if err != nil {
@@ -226,13 +230,26 @@ func (r *Recovery) owner() (store.Owner, int64, error) {
 	return o, int64(attempt), err
 }
 
+// releaseSHA reads GITHUB_SHA, the commit the operation will record
+// (model.Op.ReleaseSHA, contract-14). Like the run id and the attempt it is
+// required in the recoverable mode: missing, or not 40 lowercase hex characters
+// (64 for a SHA-256 repository), the deploy is refused before anything is
+// reserved, written or built.
+func (r *Recovery) releaseSHA() (string, error) {
+	sha := strings.TrimSpace(r.env("GITHUB_SHA"))
+	if store.ValidateReleaseSHA(sha) != nil {
+		return "", fmt.Errorf("the recoverable mode runs in CI: GITHUB_SHA is missing or not a commit SHA")
+	}
+	return sha, nil
+}
+
 // input assembles the run.Input from what Exec resolved. PackageHash is filled by
 // the caller once `prepare` ran.
 func (r *Recovery) input(ctx context.Context, rr recoveryRun, owner store.Owner, attempt int64, requestID string) (run.Input, error) {
 	svc := rr.svcCfg
 	in := run.Input{
 		Service: svc.Name, Stage: svc.Stage, Account: rr.accountID, Region: rr.cfg.Region,
-		StackName: r.env(EnvStackName), RequestID: requestID, Owner: owner, ReleaseID: r.env("GITHUB_SHA"), RunAttempt: attempt,
+		StackName: r.env(EnvStackName), RequestID: requestID, Owner: owner, ReleaseID: r.env("GITHUB_SHA"), ReleaseSHA: strings.TrimSpace(r.env("GITHUB_SHA")), RunAttempt: attempt,
 		Strategy: rolloutStrategy(rr.opts.Rollout), Rollout: *rr.policy, KeepVersions: rr.opts.KeepVersions,
 		FunctionHealth: map[string]alias.Health{},
 	}

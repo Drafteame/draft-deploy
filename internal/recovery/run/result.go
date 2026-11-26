@@ -37,6 +37,12 @@ const (
 	ExitInProgress = 4
 	// ExitBusy: another run holds the service.
 	ExitBusy = 5
+	// ExitRollbackUnhealthy is RESERVED for `rollback`: the rollback closed
+	// ROLLED_BACK (every alias back on its previous version) but a restored
+	// function failed its informative healthcheck. No deploy or resume path returns
+	// it and ExitCodeOf never maps a status to it; cmd/commands/rollback defines the
+	// same constant and TestExitCodesMatchRun pins the parity.
+	ExitRollbackUnhealthy = 6
 )
 
 // ExitCodeOf is the exit code for the status an operation ended with.

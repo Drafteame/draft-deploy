@@ -76,6 +76,9 @@ type OnboardInput struct {
 	// execution id); RunID is "<github run>/<attempt>".
 	Owner string
 	RunID string
+	// ReleaseSHA is the GITHUB_SHA of this process; OP#op-0 records it once
+	// (contract-14, model.Op.ReleaseSHA). Validated before anything is reserved.
+	ReleaseSHA string
 }
 
 // OnboardResult says what Onboard did.
@@ -172,7 +175,7 @@ func Onboard(ctx context.Context, d OnboardDeps, in OnboardInput) (res OnboardRe
 	}
 
 	// 4. OP#op-0 and STATE released, in one transaction.
-	ws, err := store.FinishOnboardWrites(in.PK, reservation, ref, ref.URI)
+	ws, err := store.FinishOnboardWrites(in.PK, reservation, ref, ref.URI, in.ReleaseSHA)
 	if err != nil {
 		return OnboardResult{}, fmt.Errorf("onboard: close onboarding: %w", err)
 	}
@@ -190,6 +193,8 @@ func (in OnboardInput) validate(d OnboardDeps) error {
 		return errors.New("onboard: partition key, service, stage, alias and lease owner are required")
 	case len(in.Functions) == 0:
 		return errors.New("onboard: at least one function is required")
+	case store.ValidateReleaseSHA(in.ReleaseSHA) != nil:
+		return fmt.Errorf("%w: onboard: a release SHA is required (GITHUB_SHA: 40 or 64 lowercase hex characters)", ErrInvalidInput)
 	}
 	return nil
 }

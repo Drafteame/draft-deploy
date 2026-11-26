@@ -87,9 +87,16 @@ func (s *Store) ReserveOnboardWrite(pk, owner, runID string) (Write, OnboardRese
 // with ValidateBaselineRef (content-addressed key of this service and stage,
 // generation model.OnboardGeneration, key hash equal to ref.SHA256); an invalid
 // one is ErrInvalidInput and nothing is built.
-func FinishOnboardWrites(pk string, res OnboardReservation, ref baseline.Ref, observedRef string) ([]Write, error) {
+//
+// contract-14: releaseSHA is the GITHUB_SHA of the process that creates OP#op-0
+// (model.Op.ReleaseSHA). It is written here, once, and never modified; an invalid
+// one (see ValidateReleaseSHA) is ErrInvalidInput and nothing is built.
+func FinishOnboardWrites(pk string, res OnboardReservation, ref baseline.Ref, observedRef, releaseSHA string) ([]Write, error) {
 	if err := ValidateBaselineRef(pk, ref, model.OnboardGeneration); err != nil {
 		return nil, fmt.Errorf("%w: onboard: %v", ErrInvalidInput, err)
+	}
+	if err := ValidateReleaseSHA(releaseSHA); err != nil {
+		return nil, err
 	}
 	op := model.Op{
 		Key:              model.Key{PK: pk, SK: model.OpSK(OnboardOpID)},
@@ -101,6 +108,7 @@ func FinishOnboardWrites(pk string, res OnboardReservation, ref baseline.Ref, ob
 		BaseGeneration:   model.OnboardGeneration,
 		ClosedGeneration: model.OnboardGeneration,
 		ObservedRef:      observedRef,
+		ReleaseSHA:       releaseSHA,
 	}
 	return []Write{
 		UpdateState(pk, res.Fence(), []Change{
@@ -118,8 +126,8 @@ func FinishOnboardWrites(pk string, res OnboardReservation, ref baseline.Ref, ob
 }
 
 // FinishOnboard runs FinishOnboardWrites as one transaction.
-func (s *Store) FinishOnboard(ctx context.Context, pk string, res OnboardReservation, ref baseline.Ref, observedRef string) (WriteInfo, error) {
-	ws, err := FinishOnboardWrites(pk, res, ref, observedRef)
+func (s *Store) FinishOnboard(ctx context.Context, pk string, res OnboardReservation, ref baseline.Ref, observedRef, releaseSHA string) (WriteInfo, error) {
+	ws, err := FinishOnboardWrites(pk, res, ref, observedRef, releaseSHA)
 	if err != nil {
 		return WriteInfo{}, err
 	}

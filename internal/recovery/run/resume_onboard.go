@@ -83,7 +83,7 @@ func (r *runner) finishOnboarding(targets []observe.Target, state model.State) (
 	d, in := r.d, r.in
 	ctx, end := telemetry.Start(r.ctx, telemetry.SpanOnboard)
 	defer telemetry.EndWith(end, &err)()
-	oin := OnboardInput{PK: r.pk, Service: in.Service, Stage: in.Stage, StackName: in.StackName, Alias: in.Alias, Functions: targets, Owner: in.Owner.Name, RunID: in.Owner.RunID}
+	oin := OnboardInput{PK: r.pk, Service: in.Service, Stage: in.Stage, StackName: in.StackName, Alias: in.Alias, Functions: targets, Owner: in.Owner.Name, RunID: in.Owner.RunID, ReleaseSHA: in.ReleaseSHA}
 	if d.CFN != nil {
 		if err := oin.checkNoStack(ctx, OnboardDeps{Store: d.Store, Lambda: d.Clients.Lambda, CFN: d.CFN, Baseline: d.Baseline}); err != nil {
 			return nil, err
@@ -118,7 +118,7 @@ func (r *runner) finishOnboarding(targets []observe.Target, state model.State) (
 	if r.renewer != nil {
 		r.renewer.Stop() // the closing write releases the lease
 	}
-	ws, err := store.FinishOnboardWrites(r.pk, store.OnboardReservation{Owner: r.lease.Owner, Epoch: r.lease.Epoch}, ref, ref.URI)
+	ws, err := store.FinishOnboardWrites(r.pk, store.OnboardReservation{Owner: r.lease.Owner, Epoch: r.lease.Epoch}, ref, ref.URI, r.in.ReleaseSHA)
 	if err != nil {
 		return nil, fmt.Errorf("resume: close the onboarding: %w", err)
 	}
