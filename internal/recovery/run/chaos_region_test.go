@@ -2,11 +2,14 @@ package run
 
 import (
 	"context"
+	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	dbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
@@ -21,24 +24,59 @@ import (
 
 // crgOutage stands for the whole AWS region going down (CH-11.1). While it is
 // down, every call of the clients wired to it (Lambda, DynamoDB, S3 and the
-// observation) fails with 503 ServiceUnavailable and does NOT reach the fake. The
-// other clients of the run (metrics, alias lister, triggers, permissions,
+// observation) fails with 503 ServiceUnavailable and does NOT reach the fake.
+// NOTE: in the scenarios below the run stops at its first DynamoDB or Lambda call
+// after the outage, so S3 and the observation are wired but never reached; the
+// test does not claim they were refused. The other clients of the run (metrics, alias lister, triggers, permissions,
 // EventBridge, IAM, API) stay the stubs of the harness and do not fail.
 type crgOutage struct {
 	mu     sync.Mutex
 	code   string // error code AWS answers while the region is down; "" = it is up
 	denied []string
-	only   map[string]bool // only these operations are refused (nil = all of them)
+	armed  bool // the region dies at the next Lambda mutation
+	atStep bool // the region dies at the next write that creates a ledger step (an INTENT)
 }
 
-func (c *crgOutage) down() { c.set("ServiceUnavailable", nil) }
+func (c *crgOutage) down() { c.set("ServiceUnavailable") }
 
-func (c *crgOutage) up() { c.set("", nil) }
+func (c *crgOutage) up() { c.set("") }
 
-func (c *crgOutage) set(code string, only map[string]bool) {
+func (c *crgOutage) set(code string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.code, c.only = code, only
+	c.code, c.armed, c.atStep = code, false, false
+}
+
+// dieAtNextLambdaWrite makes the region die just before the next Lambda mutation:
+// every ledger write up to that step (its INTENT included) succeeded and that call
+// is the first one refused, so it never reaches the fake.
+func (c *crgOutage) dieAtNextLambdaWrite() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.armed = true
+}
+
+// dieAtNextIntent makes the region die just before the next ledger step is created:
+// the previous step is CONFIRMED and the next INTENT is the first write refused.
+func (c *crgOutage) dieAtNextIntent() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.atStep = true
+}
+
+// crgCreatesStep tells whether the transaction creates a ledger step row.
+func crgCreatesStep(in *dynamodb.TransactWriteItemsInput) bool {
+	for _, it := range in.TransactItems {
+		if it.Put == nil {
+			continue
+		}
+		for _, v := range it.Put.Item {
+			if sv, ok := v.(*dbtypes.AttributeValueMemberS); ok && strings.Contains(sv.Value, "#STEP#") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // deniedCalls lists the operations AWS refused, in order.
@@ -51,13 +89,19 @@ func (c *crgOutage) deniedCalls() []string {
 func (c *crgOutage) check(op string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.code == "" || (c.only != nil && !c.only[op]) {
+	if c.code == "" && c.armed && slices.Contains(crgLambdaWrites, op) {
+		c.code = "ServiceUnavailable"
+	}
+	if c.code == "" {
 		return nil
 	}
 	c.denied = append(c.denied, op)
 	return &smithy.OperationError{ServiceID: "AWS", OperationName: op,
 		Err: &smithy.GenericAPIError{Code: c.code, Message: "chaos: the region is down, " + op + " unreachable", Fault: smithy.FaultServer}}
 }
+
+// crgDDBOps are the DynamoDB operations, to tell them apart from the Lambda calls in the refused list.
+var crgDDBOps = []string{"GetItem", "Query", "PutItem", "UpdateItem", "DeleteItem", "TransactWriteItems"}
 
 type crgLambda struct {
 	creds *crgOutage
@@ -306,6 +350,11 @@ func (g *crgDDB) Query(ctx context.Context, in *dynamodb.QueryInput, opts ...fun
 }
 
 func (g *crgDDB) TransactWriteItems(ctx context.Context, in *dynamodb.TransactWriteItemsInput, opts ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+	g.creds.mu.Lock()
+	if g.creds.atStep && g.creds.code == "" && crgCreatesStep(in) {
+		g.creds.code = "ServiceUnavailable"
+	}
+	g.creds.mu.Unlock()
 	if err := g.creds.check("TransactWriteItems"); err != nil {
 		return nil, err
 	}
@@ -333,26 +382,19 @@ func (g *crgS3) HeadObject(ctx context.Context, in *s3.HeadObjectInput, opts ...
 	return g.in.HeadObject(ctx, in, opts...)
 }
 
-// The role session expires in the middle of a deploy of two functions: the first
-// is already on the new version, the second is in its preflight. From then on
-// every call of the wired clients fails with an expired token (Lambda, DynamoDB,
-// S3, the observation; the stubbed clients of the harness keep answering).
-// Expected (Annex A CH-07.1, "like losing AWS: it stops"): no call mutates AWS
-// after the expiry; the run cannot even write its block, so the operation stays
-// RUNNING and the service BUSY under the old lease (the report says IN_PROGRESS,
-// exit 4); the ledger keeps its last write (the preflight INTENT) and the traffic
-// is mixed (a on the new version, b on the old one). A re-run with fresh
-// credentials ("one click": resume, once the lease expired) takes the turn,
-// resolves the INTENT and finishes the deploy: SUCCEEDED, both aliases on the new
-// version, the service free.
-
-// The whole region goes down during a deploy of two functions. Two moments:
+// The whole region goes down during a deploy of two functions. Four moments:
 //
-//   - "mid-deploy": a is already on the new version and b is in its preflight;
+//   - "mid-deploy": a is already on the new version and b is in its preflight; the
+//     first thing that fails is a DynamoDB write (the confirm of that preflight);
 //   - "before the first step": the region dies right after the session opened,
-//     before any step of the ledger.
+//     before any step of the ledger;
+//   - "right before an intent": b's preflight is CONFIRMED and the INTENT of the
+//     next step is the first write refused;
+//   - "right before a Lambda call": the INTENT of the next step is written and the
+//     Lambda mutation that follows is the first call refused.
 //
-// From then on every call to Lambda, DynamoDB and S3 fails with 503.
+// From then on every call to DynamoDB and Lambda fails with 503 (S3 and the
+// observation are wired but no scenario reaches them).
 // Expected (Annex A CH-11.1: "no tool can deploy; out of scope; when it comes
 // back: re-run"): the system does not try anything against the dead region (no
 // Lambda write after the outage, no AWS mutation), it cannot close or block its
@@ -365,12 +407,27 @@ func TestChaos_CH11_1_WholeRegionDown(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		atStart      bool
+		atIntent     bool // the outage lands just before the next ledger INTENT is written
+		atLambdaCall bool // the outage lands just before the next Lambda mutation, after its INTENT
 		wantA, wantB string
 		wantStatus   model.OpStatus
+		wantReason   model.BlockReason // what the run would have written as the block
+		wantLambda   bool              // the first call after the outage is a Lambda one
 	}{
-		{name: "mid-deploy", wantA: "2", wantB: "1", wantStatus: model.OpRunning},
-		// The operation never got to write RUNNING: it is still PENDING.
-		{name: "before-the-first-step", atStart: true, wantA: "1", wantB: "1", wantStatus: model.OpPending},
+		// DynamoDB is the first thing that fails: the CONFIRMED write of b's preflight.
+		{name: "mid-deploy", wantA: "2", wantB: "1", wantStatus: model.OpRunning, wantReason: model.BlockAWSError},
+		// The operation never got to write RUNNING: it is still PENDING (the outage
+		// hits before Execute writes it).
+		{name: "before-the-first-step", atStart: true, wantA: "1", wantB: "1", wantStatus: model.OpPending, wantReason: model.BlockAWSError},
+		// The outage lands right before the first Lambda mutation after b's preflight,
+		// when that step's INTENT is already written: the first call that fails is the
+		// Lambda mutation. It is refused and nothing reaches the fake. A 503 on a mutation
+		// whose INTENT is written may or may not have been applied, so the reason the run
+		// would have written is AWS_RESULT_UNKNOWN (and resume must read AWS to resolve it).
+		// The outage lands between two steps: b's preflight is CONFIRMED and the INTENT of
+		// the next one is the first write refused, so the run never calls Lambda again.
+		{name: "right-before-an-intent", atIntent: true, wantA: "2", wantB: "1", wantStatus: model.OpRunning, wantReason: model.BlockAWSError},
+		{name: "right-before-a-lambda-call", atLambdaCall: true, wantA: "2", wantB: "1", wantStatus: model.OpRunning, wantReason: model.BlockAWSResultUnknown, wantLambda: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t)
@@ -394,7 +451,13 @@ func TestChaos_CH11_1_WholeRegionDown(t *testing.T) {
 				// The region dies while b's new version is being preflighted.
 				e.lam.SetInvokeHandler(e.names["b"], "2", func(string, []byte) (fakes.InvokeResult, error) {
 					mutationsAtOutage = e.mutations()
-					out.down()
+					if tc.atIntent {
+						out.dieAtNextIntent()
+					} else if tc.atLambdaCall {
+						out.dieAtNextLambdaWrite()
+					} else {
+						out.down()
+					}
 					return fakes.InvokeResult{}, nil
 				})
 			}
@@ -411,35 +474,53 @@ func TestChaos_CH11_1_WholeRegionDown(t *testing.T) {
 			if len(refused) == 0 {
 				t.Fatal("no call was refused after the outage")
 			}
-			for _, op := range refused {
-				if slices.Contains(crgLambdaWrites, op) {
-					t.Fatalf("the run tried %s against a dead region (refused calls: %v)", op, refused)
-				}
+			lambdaRefused := slices.ContainsFunc(refused, func(op string) bool { return !slices.Contains(crgDDBOps, op) })
+			lambdaWriteRefused := slices.ContainsFunc(refused, func(op string) bool { return slices.Contains(crgLambdaWrites, op) })
+			if tc.wantLambda && !lambdaRefused {
+				t.Fatalf("the run never got to call Lambda after the outage (refused: %v)", refused)
 			}
+			if !tc.wantLambda && lambdaWriteRefused {
+				t.Fatalf("the run tried a Lambda mutation although DynamoDB failed first (refused: %v)", refused)
+			}
+			// Whatever it tried, no Lambda mutation reached the fake (the mutation counter
+			// below) and the attempts are not counted: DynamoDB retries may change.
 			if got := e.mutations(); got != mutationsAtOutage {
 				t.Fatalf("AWS was mutated after the outage: %d -> %d (refused: %v)", mutationsAtOutage, got, refused)
 			}
 			rep := reportOfError(execErr, res, "")
-			if rep.Result != "IN_PROGRESS" || rep.ExitCode != ExitInProgress || rep.Reason != string(model.BlockAWSError) {
+			if rep.Result != "IN_PROGRESS" || rep.ExitCode != ExitInProgress || rep.Reason != string(tc.wantReason) {
 				t.Fatalf("report = %+v", rep)
 			}
-			if res.Status != tc.wantStatus || res.BlockReason != model.BlockAWSError {
+			var blocked *BlockedError
+			if errors.As(execErr, &blocked) || !strings.Contains(execErr.Error(), "could not write the block") {
+				t.Fatalf("a block that could not be written must not look written: %v", execErr)
+			}
+			if res.Status != tc.wantStatus || res.BlockReason != tc.wantReason {
 				t.Fatalf("result = %+v", res)
 			}
 			st, op := e.state(t), e.op(t, res.OpID)
+			leaseBefore := [2]any{st.LeaseOwner, st.LeaseEpoch}
+			opBefore := op.Status
 			if st.Availability != model.AvailabilityBusy || st.ActiveOperationID != res.OpID || st.LeaseOwner == "" || op.Status != tc.wantStatus {
 				t.Fatalf("a region outage must leave the service BUSY under its operation: state %+v op %+v", st, op)
 			}
 			rows := e.steps(t, res.OpID)
 			for i, r := range rows {
-				if r.Status != model.StepConfirmed && !(i == len(rows)-1 && !tc.atStart) {
+				if r.Status != model.StepConfirmed && !(i == len(rows)-1 && !tc.atStart && !tc.atIntent) {
 					t.Fatalf("step %s (%s) is %s, only the last one may be open", r.SK, r.Kind, r.Status)
 				}
 			}
-			if !tc.atStart {
+			if tc.atIntent {
+				if last := rows[len(rows)-1]; last.Kind != model.StepPreflight || last.Status != model.StepConfirmed {
+					t.Fatalf("ledger tail = %s %s, want b's preflight CONFIRMED and no INTENT after it", last.Kind, last.Status)
+				}
+			} else if !tc.atStart {
 				last := rows[len(rows)-1]
-				if last.Kind != model.StepPreflight || last.Status != model.StepIntent {
-					t.Fatalf("ledger tail = %s %s, want the preflight of b left as INTENT", last.Kind, last.Status)
+				if last.Status != model.StepIntent {
+					t.Fatalf("ledger tail = %s %s, want an INTENT", last.Kind, last.Status)
+				}
+				if tc.wantLambda == (last.Kind == model.StepPreflight) {
+					t.Fatalf("ledger tail is %s, wantLambda=%v", last.Kind, tc.wantLambda)
 				}
 			}
 			if a, b := e.aliasVersion(t, "a"), e.aliasVersion(t, "b"); a != tc.wantA || b != tc.wantB {
@@ -457,11 +538,16 @@ func TestChaos_CH11_1_WholeRegionDown(t *testing.T) {
 			if rerr == nil {
 				t.Fatalf("a re-run succeeded with the region still down: %+v", rrep)
 			}
+			var rblocked *BlockedError
+			if errors.As(rerr, &rblocked) {
+				t.Fatalf("a re-run that could not write its block must not look blocked: %v", rerr)
+			}
 			if got := e.mutations(); got != before {
 				t.Fatalf("a re-run during the outage mutated AWS: %d -> %d", before, got)
 			}
-			if st := e.state(t); st.Availability != model.AvailabilityBusy || st.ActiveOperationID != res.OpID {
-				t.Fatalf("state after the failed re-run = %+v", st)
+			if st := e.state(t); st.Availability != model.AvailabilityBusy || st.ActiveOperationID != res.OpID ||
+				[2]any{st.LeaseOwner, st.LeaseEpoch} != leaseBefore || e.op(t, res.OpID).Status != opBefore {
+				t.Fatalf("state after the failed re-run = %+v (lease before %v, op %s)", st, leaseBefore, opBefore)
 			}
 
 			// The region is back: re-run.
