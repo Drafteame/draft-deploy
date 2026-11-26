@@ -50,6 +50,10 @@ type Input struct {
 	// ReleaseID and RunAttempt are only telemetry.
 	ReleaseID  string
 	RunAttempt int64
+	// ReleaseSHA is the GITHUB_SHA of this process (40 or 64 lowercase hex). Run
+	// writes it once into Op.ReleaseSHA when it creates the OP, in the same
+	// transaction as the reservation (contract-14); it is never modified. Required.
+	ReleaseSHA string
 	// Reauthorize is set by --reauthorize.
 	Reauthorize *Reauthorization
 	// IAM is the managed role of the service; nil when there is none.
@@ -98,6 +102,8 @@ func (in Input) validate() error {
 		return fmt.Errorf("%w: a package hash is required", ErrInvalidInput)
 	case in.Owner.Name == "" || in.Owner.RunID == "":
 		return fmt.Errorf("%w: a lease owner is required (store.NewOwner)", ErrInvalidInput)
+	case store.ValidateReleaseSHA(in.ReleaseSHA) != nil:
+		return fmt.Errorf("%w: a release SHA is required (GITHUB_SHA: 40 or 64 lowercase hex characters)", ErrInvalidInput)
 	case in.Reauthorize != nil && (strings.TrimSpace(in.Reauthorize.Actor) == "" || strings.TrimSpace(in.Reauthorize.Reason) == ""):
 		return fmt.Errorf("%w: --reauthorize needs an actor and a reason", ErrInvalidInput)
 	}
@@ -330,6 +336,7 @@ func (r *runner) proceed(s *Session) error {
 		if _, err = Onboard(r.ctx, OnboardDeps{Store: d.Store, Lambda: d.Clients.Lambda, CFN: d.CFN, Baseline: d.Baseline}, OnboardInput{
 			PK: r.pk, Service: in.Service, Stage: in.Stage, StackName: in.StackName, Alias: in.Alias,
 			Functions: targetsFor(pkg.Manifest, nil), Owner: in.Owner.Name, RunID: in.Owner.RunID,
+			ReleaseSHA: in.ReleaseSHA,
 		}); err != nil {
 			return err
 		}
@@ -397,7 +404,7 @@ func (r *runner) acquire(s *Session, state model.State, base int64) error {
 	op := model.Op{
 		Key: model.Key{PK: r.pk, SK: model.OpSK(r.opID)}, Kind: model.OpKindDeploy, Status: model.OpPending, Phase: model.PhaseObserving,
 		Direction: model.DirectionForward, Revision: 1, BaseGeneration: base, PackageRef: d.Packages.URI(s.Package.ManifestKey),
-		TraceParent: telemetry.TraceParent(r.rctx),
+		TraceParent: telemetry.TraceParent(r.rctx), ReleaseSHA: r.in.ReleaseSHA,
 	}
 	writes := []store.Write{w, store.Create(op)}
 	if r.hash != "" && s.Resolution.Class == store.RequestNew {

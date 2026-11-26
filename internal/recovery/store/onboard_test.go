@@ -81,7 +81,7 @@ func TestFinishOnboardWritesOpAndReleasesStateAtomically(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	info, err := s.FinishOnboard(t.Context(), testPK, res, onboardRef("b1"), onboardRef("b1").URI)
+	info, err := s.FinishOnboard(t.Context(), testPK, res, onboardRef("b1"), onboardRef("b1").URI, testSHA)
 	if err != nil || info.Items != 2 {
 		t.Fatalf("FinishOnboard: %+v %v", info, err)
 	}
@@ -95,7 +95,7 @@ func TestFinishOnboardWritesOpAndReleasesStateAtomically(t *testing.T) {
 		t.Fatalf("op-0 = %+v", op)
 	}
 	// A replay of the same transaction (lost response) is recognised as ours.
-	info, err = s.FinishOnboard(t.Context(), testPK, res, onboardRef("b1"), onboardRef("b1").URI)
+	info, err = s.FinishOnboard(t.Context(), testPK, res, onboardRef("b1"), onboardRef("b1").URI, testSHA)
 	if err != nil || !info.OwnReplay {
 		t.Fatalf("replay: %+v %v", info, err)
 	}
@@ -110,7 +110,7 @@ func TestFinishOnboardWithWrongFenceChangesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := fake.Len()
-	_, err := s.FinishOnboard(t.Context(), testPK, OnboardReservation{Owner: "exec-2", Epoch: 1}, onboardRef("b1"), onboardRef("b1").URI)
+	_, err := s.FinishOnboard(t.Context(), testPK, OnboardReservation{Owner: "exec-2", Epoch: 1}, onboardRef("b1"), onboardRef("b1").URI, testSHA)
 	if !errors.Is(err, ErrTransactionCanceled) {
 		t.Fatalf("err = %v, want ErrTransactionCanceled", err)
 	}
@@ -151,10 +151,10 @@ func TestFinishOnboardRefusesABaselineRefThatIsNotBaselineOne(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := fake.Len()
-			if _, err := FinishOnboardWrites(testPK, res, ref, ref.URI); !errors.Is(err, ErrInvalidInput) {
+			if _, err := FinishOnboardWrites(testPK, res, ref, ref.URI, testSHA); !errors.Is(err, ErrInvalidInput) {
 				t.Fatalf("FinishOnboardWrites = %v, want ErrInvalidInput", err)
 			}
-			if _, err := s.FinishOnboard(t.Context(), testPK, res, ref, ref.URI); !errors.Is(err, ErrInvalidInput) {
+			if _, err := s.FinishOnboard(t.Context(), testPK, res, ref, ref.URI, testSHA); !errors.Is(err, ErrInvalidInput) {
 				t.Fatalf("FinishOnboard = %v, want ErrInvalidInput", err)
 			}
 			if fake.Len() != before || mustGetState(t, s).Generation != 0 {

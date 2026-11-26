@@ -34,6 +34,8 @@ const (
 	rTable   = "recovery"
 	rBucket  = "pkg-bucket"
 	rSecret  = "S3CR3T-run-do-not-leak"
+	// rSHA is a valid GITHUB_SHA for Op.ReleaseSHA (contract-14).
+	rSHA = "0123456789abcdef0123456789abcdef01234567"
 )
 
 var rPK = model.PartitionKey(rAccount, rRegion, rService, rStage)
@@ -250,7 +252,7 @@ func (e *env) owner(id string) store.Owner {
 func (e *env) onboard() {
 	e.t.Helper()
 	_, err := Onboard(e.t.Context(), OnboardDeps{Store: e.store, Lambda: e.lam, CFN: fakes.NewCloudFormation(), Baseline: e.bl}, OnboardInput{
-		PK: rPK, Service: rService, Stage: rStage, Alias: "live", Functions: e.targets(), Owner: "onb", RunID: "1/1",
+		PK: rPK, Service: rService, Stage: rStage, Alias: "live", Functions: e.targets(), Owner: "onb", RunID: "1/1", ReleaseSHA: rSHA,
 	})
 	if err != nil {
 		e.t.Fatalf("onboard: %v", err)
@@ -333,7 +335,7 @@ func (e *env) observe(ctx context.Context, aliasName string, targets []observe.T
 }
 
 func (e *env) input(hash string, owner string) Input {
-	return Input{Service: rService, Stage: rStage, Account: rAccount, Region: rRegion, PackageHash: hash, Owner: e.owner(owner), RunAttempt: 1}
+	return Input{Service: rService, Stage: rStage, Account: rAccount, Region: rRegion, PackageHash: hash, Owner: e.owner(owner), RunAttempt: 1, ReleaseSHA: rSHA}
 }
 
 func i64(v int64) *int64 { return &v }

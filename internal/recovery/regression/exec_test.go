@@ -236,6 +236,9 @@ func TestHalfConfiguredRecoveryFailsBeforeAnyAWSCall(t *testing.T) {
 	}
 }
 
+// testGitSHA is a valid GITHUB_SHA: it is required in the recoverable mode (contract-14).
+const testGitSHA = "0123456789abcdef0123456789abcdef01234567"
+
 // TestEnabledRecoveryRunsTheHookInsteadOfTheDefaultDeploy: with both settings the
 // hook takes over at its insertion point: the factory gives the two clients, the
 // package comes from `prepare`, run.Deploy gets an Input with the owner of the CI
@@ -246,7 +249,7 @@ func TestEnabledRecoveryRunsTheHookInsteadOfTheDefaultDeploy(t *testing.T) {
 	var got runpkg.Input
 	var gotDeps runpkg.Deps
 	resultFile := filepath.Join(t.TempDir(), "result.json")
-	env := map[string]string{"GITHUB_RUN_ID": "4821", "GITHUB_RUN_ATTEMPT": "2", runpkg.EnvResultFile: resultFile}
+	env := map[string]string{"GITHUB_RUN_ID": "4821", "GITHUB_RUN_ATTEMPT": "2", "GITHUB_SHA": testGitSHA, runpkg.EnvResultFile: resultFile}
 	var sc scenario
 	for _, s := range scenarios {
 		if s.name == "new-function-creates-alias" {
@@ -277,7 +280,7 @@ func TestEnabledRecoveryRunsTheHookInsteadOfTheDefaultDeploy(t *testing.T) {
 	if c.factories != 1 || c.ddb != 1 || c.s3 != 1 {
 		t.Fatalf("factories=%d dynamodb=%d s3=%d, want one of each", c.factories, c.ddb, c.s3)
 	}
-	if got.PackageHash != "hash-1" || got.RequestID != "req-7" || got.Owner.RunID != "4821/2" || got.RunAttempt != 2 || got.Service == "" || got.Alias == "" {
+	if got.PackageHash != "hash-1" || got.ReleaseSHA != testGitSHA || got.RequestID != "req-7" || got.Owner.RunID != "4821/2" || got.RunAttempt != 2 || got.Service == "" || got.Alias == "" {
 		t.Fatalf("input = %+v", got)
 	}
 	if gotDeps.Bucket != "bucket" || gotDeps.ResolveEnv == nil || gotDeps.Clients.Lambda == nil || gotDeps.Clients.API == nil {
@@ -303,7 +306,7 @@ func TestEnabledRecoveryRunsTheHookInsteadOfTheDefaultDeploy(t *testing.T) {
 // report whose exit code is 0 must still exit non-zero (cmd would Exitf(0) with an error).
 func TestExitErrorNeverCarriesCodeZero(t *testing.T) {
 	var c countingFactory
-	env := map[string]string{"GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "1"}
+	env := map[string]string{"GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": testGitSHA}
 	var sc scenario
 	for _, s := range scenarios {
 		if s.name == "new-function-creates-alias" {
