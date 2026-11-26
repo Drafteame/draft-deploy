@@ -215,24 +215,24 @@ func (b BlockedReport) WriteJSON(w io.Writer) error {
 
 // WriteText writes the report for people, one block per service.
 func (b BlockedReport) WriteText(w io.Writer) error {
-	var sb strings.Builder
+	var sb statusBuf
 	if b.Count == 0 {
-		sb.WriteString("No blocked services.\n")
+		sb.s("No blocked services.\n")
 	} else {
-		fmt.Fprintf(&sb, "%d blocked service(s):\n", b.Count)
+		sb.f("%d blocked service(s):\n", b.Count)
 	}
 	for _, s := range b.Blocked {
-		fmt.Fprintf(&sb, "\n%s (stage %s, account %s, %s)\n", s.Service, s.Stage, s.Account, s.Region)
-		fmt.Fprintf(&sb, "  reason:  %s\n", s.Message)
+		sb.f("\n%s (stage %s, account %s, %s)\n", s.Service, s.Stage, s.Account, s.Region)
+		sb.f("  reason:  %s\n", s.Message)
 		if s.Step != 0 {
-			fmt.Fprintf(&sb, "  step:    %d\n", s.Step)
+			sb.f("  step:    %d\n", s.Step)
 		}
-		fmt.Fprintf(&sb, "  next:    %s\n", s.SuggestedCommand)
+		sb.f("  next:    %s\n", s.SuggestedCommand)
 	}
 	if len(b.Unreadable) > 0 {
-		fmt.Fprintf(&sb, "\nWARNING: %d blocked row(s) could not be read and are not listed above:\n", len(b.Unreadable))
+		sb.f("\nWARNING: %d blocked row(s) could not be read and are not listed above:\n", len(b.Unreadable))
 		for _, u := range b.Unreadable {
-			fmt.Fprintf(&sb, "  %s: %s\n", statusOr(u.PK, "(no key)"), u.Error)
+			sb.f("  %s: %s\n", statusOr(u.PK, "(no key)"), u.Error)
 		}
 	}
 	return statusWrite(w, sb.String())
