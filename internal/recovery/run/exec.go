@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"github.com/Drafteame/draft-deploy/internal/deployer"
+	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
 	"github.com/Drafteame/draft-deploy/internal/recovery/recover"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
@@ -63,7 +65,7 @@ func (s *Session) Execute() (*Result, error) {
 func newExecutor(s *Session) *executor {
 	x := &executor{
 		s: s, r: s.r, kit: s.Kit, plan: s.Plan, ctx: s.Ctx, opID: s.r.opID,
-		baselines: map[string]alias.Baseline{}, versions: map[string]string{}, attempted: map[string]bool{}, restored: map[string]bool{},
+		baselines: map[string]alias.Baseline{}, versions: map[string]string{}, attempted: map[string]bool{}, restored: map[string]bool{}, lastMove: map[string]alias.Move{},
 		keyOfName: map[string]string{}, opRev: s.Op.Revision, status: s.Op.Status, phase: s.Op.Phase,
 	}
 	for _, f := range s.Plan.Functions {
@@ -92,7 +94,8 @@ type executor struct {
 	// restored are the functions whose previous version was put back (and validated)
 	// after a failure.
 	restored     map[string]bool
-	justRestored string // the function restored by the step that is failing
+	lastMove     map[string]alias.Move // the move being attempted, by function key
+	justRestored string                // the function restored by the step that is failing
 	keyOfName    map[string]string
 
 	opRev           int64
@@ -441,7 +444,9 @@ func (x *executor) updateAlias(ps PlanStep) error {
 	}
 	move := func(percent int) error {
 		x.attempted[ps.Function] = true
-		_, merr := x.kit.Alias.MoveAlias(x.ctx, forward(percent, b.BlueVersion))
+		m := forward(percent, b.BlueVersion)
+		x.lastMove[ps.Function] = m
+		_, merr := x.kit.Alias.MoveAlias(x.ctx, m)
 		return merr
 	}
 	switch {
@@ -502,7 +507,23 @@ func (x *executor) rollbackIfMoved(key string, p alias.Params, b alias.Baseline,
 	// The cause travels in a box so that "the rollback and its validation went
 	// through" is a pointer comparison (errors of any type are not always comparable).
 	box := &causeBox{err: cause}
-	rolledBack, err := x.kit.Alias.RollbackAfterFailure(x.ctx, p, b, x.attempted[key], box)
+	var rolledBack bool
+	var err error
+	switch outcome, rerr := x.resolvePendingMove(key); outcome {
+	case moveConfirmed:
+		// A move left INTENT/UNKNOWN that AWS shows applied: it is CONFIRMED now, and
+		// the restore is the same one RollbackAfterFailure does.
+		rolledBack, err = x.kit.Alias.RestoreAfterResolvedMove(x.ctx, p, b, box)
+	case moveNotApplied:
+		// The step is FAILED (verified not applied): nothing moved, nothing to restore.
+		// The error is the verified one, not the lost answer, so it blocks as a failed
+		// check and not as an unknown result.
+		return fmt.Errorf("the alias move was verified not applied: %w", rerr)
+	case moveIndeterminate:
+		return errors.Join(cause, rerr)
+	default:
+		rolledBack, err = x.kit.Alias.RollbackAfterFailure(x.ctx, p, b, x.attempted[key], box)
+	}
 	if rolledBack && err == error(box) {
 		x.restored[key], x.justRestored = true, key
 		return cause
@@ -511,6 +532,43 @@ func (x *executor) rollbackIfMoved(key string, p alias.Params, b alias.Baseline,
 		return cause
 	}
 	return err
+}
+
+type moveOutcome int
+
+const (
+	moveNothingPending moveOutcome = iota // the last step is not a pending UPDATE_ALIAS
+	moveConfirmed
+	moveNotApplied
+	moveIndeterminate
+)
+
+// resolvePendingMove reads AWS (X2's alias Verify, with the lease Guard, the double
+// photo and the settle wait) when the last step of the ledger is an UPDATE_ALIAS left
+// INTENT or UNKNOWN, and closes it: applied -> CONFIRMED, not applied -> FAILED
+// (ErrNotApplied), and a read that cannot decide leaves it and says so
+// (engine.ErrIndeterminate, surfaced as AWS_RESULT_UNKNOWN for resume).
+func (x *executor) resolvePendingMove(key string) (moveOutcome, error) {
+	last, ok := x.kit.Engine.Last()
+	m, moved := x.lastMove[key]
+	if !ok || !moved || last.Kind != model.StepUpdateAlias || (last.Status != model.StepIntent && last.Status != model.StepUnknown) {
+		return moveNothingPending, nil
+	}
+	routing := map[string]float64{m.Version: 1}
+	if m.GreenPercent < 100 {
+		blue := float64(100-m.GreenPercent) / 100
+		routing = map[string]float64{m.Blue: blue, m.Version: 1 - blue}
+	}
+	v := engine.NewVerifier(x.r.d.Clients.reader(), x.r.in.Alias, engine.WithGuard(x.s.Lease.Guard), engine.WithSettle(engine.DefaultSettle, x.r.clk.Sleep))
+	_, err := x.kit.Engine.Resolve(x.ctx, engine.ResolveSpec{Function: m.Function, Verify: v.UpdateAlias(observe.Target{Key: key, Name: m.Function}, routing)})
+	var failed *engine.StepFailedError
+	switch {
+	case err == nil:
+		return moveConfirmed, nil
+	case errors.As(err, &failed) && errors.Is(err, engine.ErrNotApplied):
+		return moveNotApplied, err
+	}
+	return moveIndeterminate, err
 }
 
 // causeBox carries an error through RollbackAfterFailure.
