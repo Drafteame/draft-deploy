@@ -199,3 +199,42 @@ func TestBlockAndCancelAuditFieldsAreOptional(t *testing.T) {
 		t.Fatalf("old row: %+v %v", old, err)
 	}
 }
+
+func TestOnboardGenerationIsOne(t *testing.T) {
+	t.Parallel()
+	if OnboardGeneration != 1 {
+		t.Fatalf("OnboardGeneration = %d, want 1 (the generation the onboarding leaves)", OnboardGeneration)
+	}
+}
+
+// The snapshot additions are optional: a snapshot without them marshals as
+// before, and they round-trip when set.
+func TestSnapshotContract9FieldsAreOptionalAndRoundTrip(t *testing.T) {
+	t.Parallel()
+	old, err := json.Marshal(FunctionSnapshot{Name: "f", Exists: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"versionCodeSha256", "ephemeralStorageMb", "tracing", "deadLetter", "kmsKeyArn", "fileSystemConfigs", "logging", "vpcIpv6AllowedForDualStack"} {
+		if strings.Contains(string(old), k) {
+			t.Fatalf("an empty snapshot must not write %s: %s", k, old)
+		}
+	}
+	in := FunctionSnapshot{Name: "f", Exists: true,
+		VersionCodeSHA256: map[string]string{"3": "abc"},
+		Latest: PublishedConfig{MemoryMB: 256, EphemeralStorageMB: 1024, Tracing: "Active", DeadLetter: "arn:dlq", KMSKeyArn: "arn:kms",
+			VPCIPv6AllowedForDualStack: true,
+			FileSystemConfigs:          []FileSystemConfig{{ARN: "arn:efs", LocalMountPath: "/mnt/x"}},
+			Logging:                    &LoggingConfig{LogFormat: "JSON", LogGroup: "/g", ApplicationLogLevel: "INFO", SystemLogLevel: "WARN"}}}
+	b, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back FunctionSnapshot
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(in, back) {
+		t.Fatalf("round trip:\n%+v\n%+v", in, back)
+	}
+}
