@@ -122,10 +122,14 @@ func TestReservedConcurrencyRollbackKeepsTheHigherValue(t *testing.T) {
 		{"deploy raised it", i32(20), i32(100), i32(100)},
 		{"deploy lowered it", i32(100), i32(20), i32(100)},
 		{"equal", i32(20), i32(20), i32(20)},
-		{"deploy removed the reservation", i32(20), nil, i32(20)},
-		{"deploy created the reservation", nil, i32(100), i32(100)},
-		{"never reserved", nil, nil, nil},
 		{"zero deployed", i32(5), i32(0), i32(5)},
+		{"both zero", i32(0), i32(0), i32(0)},
+		// nil is NO LIMIT: the target is never a cap that did not exist, never 0.
+		{"previous had no limit, deploy capped it at 20", nil, i32(20), nil},
+		{"previous had no limit, deploy set 0 (dead function)", nil, i32(0), nil},
+		{"previous capped at 100, deploy lifted the cap", i32(100), nil, nil},
+		{"previous capped at 0, deploy lifted the cap", i32(0), nil, nil},
+		{"never reserved", nil, nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -349,36 +353,62 @@ func TestTagsAreAppliedAndRemovedAndVerified(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	spec := must(e.steps.Tags(arn, map[string]string{"team": "payments", "env": "dev"}, []string{"stale"}))
-	if verify(t, spec) {
+	specs, err := e.steps.TagSteps(arn, map[string]string{"team": "payments", "env": "dev"}, []string{"stale"})
+	if err != nil || len(specs) != 2 {
+		t.Fatalf("TagSteps = %d specs, %v; want set then remove", len(specs), err)
+	}
+	set, rm := specs[0], specs[1]
+	if verify(t, set) || verify(t, rm) {
 		t.Fatal("nothing applied yet")
 	}
-	runOK(t, e, spec)
+	en := e.engine()
+	for _, sp := range specs {
+		if res, err := en.Run(t.Context(), sp); err != nil || res.Status != model.StepConfirmed {
+			t.Fatalf("run: %+v %v", res, err)
+		}
+	}
 	want := map[string]string{"team": "payments", "env": "dev", "keep": "x"}
 	if got := e.tags(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("tags = %v, want %v", got, want)
 	}
-	if !verify(t, spec) {
+	if !verify(t, set) || !verify(t, rm) {
 		t.Fatal("verify must find them")
 	}
-	// Half applied is not applied: a wanted tag with another value.
+	// A wanted tag with another value is not applied.
 	if _, err := e.lam.TagResource(t.Context(), &lambda.TagResourceInput{Resource: aws.String(arn), Tags: map[string]string{"team": "other"}}); err != nil {
 		t.Fatal(err)
 	}
-	if verify(t, spec) {
+	if verify(t, set) {
 		t.Fatal("a changed value is not applied")
 	}
-	// Only removals, only additions.
-	runOK(t, e, must(e.steps.Tags(arn, nil, []string{"env"})))
-	if _, ok := e.tags()["env"]; ok {
-		t.Fatal("env must be removed")
+	// A removed tag that came back is not applied.
+	if _, err := e.lam.TagResource(t.Context(), &lambda.TagResourceInput{Resource: aws.String(arn), Tags: map[string]string{"stale": "1"}}); err != nil {
+		t.Fatal(err)
 	}
-	runOK(t, e, must(e.steps.Tags(arn, map[string]string{"a": "b"}, nil)))
+	if verify(t, rm) {
+		t.Fatal("a tag to remove is still there")
+	}
+	// Removing a tag that is not there is not an error.
+	runOK(t, e, must(e.steps.TagsRemove(arn, []string{"never-existed"})))
+	// Only additions.
+	runOK(t, e, must(e.steps.TagsSet(arn, map[string]string{"a": "b"})))
 	if e.tags()["a"] != "b" {
 		t.Fatal("a must be set")
 	}
-	// Removing a tag that is not there is not an error.
-	runOK(t, e, must(e.steps.Tags(arn, nil, []string{"never-existed"})))
+}
+
+func TestTagStepsOrderAndSplit(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	arn := fakes.FunctionARN(fnName)
+	only, err := e.steps.TagSteps(arn, map[string]string{"a": "1"}, nil)
+	if err != nil || len(only) != 1 || only[0].Desired != `{"field":"tags_set","function":"svc-dev-handler","set":{"a":"1"}}` {
+		t.Fatalf("set only: %+v %v", only, err)
+	}
+	only, err = e.steps.TagSteps(arn, nil, []string{"z"})
+	if err != nil || len(only) != 1 || only[0].Desired != `{"field":"tags_remove","function":"svc-dev-handler","remove":["z"]}` {
+		t.Fatalf("remove only: %+v %v", only, err)
+	}
 }
 
 func TestTagsRejectBadInput(t *testing.T) {
@@ -397,9 +427,18 @@ func TestTagsRejectBadInput(t *testing.T) {
 		"set and remove key": {arn, map[string]string{"a": "b"}, []string{"a"}},
 		"aws reserved":       {arn, map[string]string{"aws:thing": "b"}, nil},
 	} {
-		if _, err := e.steps.Tags(tc.arn, tc.set, tc.remove); !errors.Is(err, runtime.ErrInvalid) {
-			t.Errorf("%s: err = %v", name, err)
+		if _, err := e.steps.TagSteps(tc.arn, tc.set, tc.remove); !errors.Is(err, runtime.ErrInvalid) {
+			t.Errorf("TagSteps %s: err = %v", name, err)
 		}
+	}
+	if _, err := e.steps.TagsSet(arn, nil); !errors.Is(err, runtime.ErrInvalid) {
+		t.Errorf("TagsSet empty: %v", err)
+	}
+	if _, err := e.steps.TagsRemove(arn, nil); !errors.Is(err, runtime.ErrInvalid) {
+		t.Errorf("TagsRemove empty: %v", err)
+	}
+	if _, err := e.steps.TagsRemove("", []string{"a"}); !errors.Is(err, runtime.ErrInvalid) {
+		t.Errorf("TagsRemove no arn: %v", err)
 	}
 }
 
@@ -423,7 +462,8 @@ func TestLostResponseIsResolvedByVerifyForEveryField(t *testing.T) {
 		{"async", "PutFunctionEventInvokeConfig", func(e *env) (engine.Spec, error) {
 			return e.steps.AsyncInvoke(fnName, aliasName, map[string]string{runtime.AsyncMaxRetryAttempts: "1"})
 		}},
-		{"tags", "TagResource", func(e *env) (engine.Spec, error) { return e.steps.Tags(arn, map[string]string{"a": "b"}, nil) }},
+		{"tags set", "TagResource", func(e *env) (engine.Spec, error) { return e.steps.TagsSet(arn, map[string]string{"a": "b"}) }},
+		{"tags remove", "UntagResource", func(e *env) (engine.Spec, error) { return e.steps.TagsRemove(arn, []string{"gone"}) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -463,7 +503,7 @@ func TestThrottledCallsAreRetried(t *testing.T) {
 	for range 2 {
 		e.lam.RejectNext("TagResource", &lambdatypes.TooManyRequestsException{Message: aws.String("Rate exceeded")})
 	}
-	res := runOK(t, e, must(e.steps.Tags(fakes.FunctionARN(fnName), map[string]string{"a": "b"}, nil)))
+	res := runOK(t, e, must(e.steps.TagsSet(fakes.FunctionARN(fnName), map[string]string{"a": "b"})))
 	if res.Attempts != 3 || res.ThrottledCount != 2 {
 		t.Fatalf("result = %+v", res)
 	}
@@ -487,9 +527,12 @@ func TestDesiredIsCanonicalJSON(t *testing.T) {
 		"async": {func() (engine.Spec, error) {
 			return e.steps.AsyncInvoke(fnName, aliasName, map[string]string{runtime.AsyncMaxRetryAttempts: "1", runtime.AsyncOnFailure: "arn:x"})
 		}, `{"alias":"live","config":{"maxRetryAttempts":"1","onFailure":"arn:x"},"field":"async_invoke","function":"svc-dev-handler"}`},
-		"tags": {func() (engine.Spec, error) {
-			return e.steps.Tags(arn, map[string]string{"b": "2", "a": "1"}, []string{"z", "y"})
-		}, `{"field":"tags","function":"svc-dev-handler","remove":["y","z"],"set":{"a":"1","b":"2"}}`},
+		"tags set": {func() (engine.Spec, error) {
+			return e.steps.TagsSet(arn, map[string]string{"b": "2", "a": "1"})
+		}, `{"field":"tags_set","function":"svc-dev-handler","set":{"a":"1","b":"2"}}`},
+		"tags remove": {func() (engine.Spec, error) {
+			return e.steps.TagsRemove(arn, []string{"z", "y", "z"})
+		}, `{"field":"tags_remove","function":"svc-dev-handler","remove":["y","z"]}`},
 	} {
 		spec, err := tc.build()
 		if err != nil {
@@ -509,7 +552,7 @@ func TestSpecsDoNotTouchAWSUntilCalled(t *testing.T) {
 	_ = must(e.steps.ReservedConcurrency(fnName, i32(1)))
 	_ = must(e.steps.ProvisionedConcurrency(fnName, aliasName, i32(1)))
 	_ = must(e.steps.AsyncInvoke(fnName, aliasName, map[string]string{runtime.AsyncMaxRetryAttempts: "1"}))
-	_ = must(e.steps.Tags(fakes.FunctionARN(fnName), map[string]string{"a": "b"}, nil))
+	_ = must(e.steps.TagsSet(fakes.FunctionARN(fnName), map[string]string{"a": "b"}))
 	for _, m := range []string{
 		"PutFunctionConcurrency", "DeleteFunctionConcurrency", "PutProvisionedConcurrencyConfig", "DeleteProvisionedConcurrencyConfig",
 		"PutFunctionEventInvokeConfig", "DeleteFunctionEventInvokeConfig", "TagResource", "UntagResource",
@@ -534,7 +577,7 @@ func TestStepSpansCarryTheLambdaAttributes(t *testing.T) {
 		must(e.steps.ReservedConcurrency(fnName, i32(100))),
 		must(e.steps.ProvisionedConcurrency(fnName, aliasName, i32(5))),
 		must(e.steps.AsyncInvoke(fnName, aliasName, map[string]string{runtime.AsyncOnFailure: "arn:aws:sqs:us-east-1:1:" + secret})),
-		must(e.steps.Tags(arn, map[string]string{"owner": secret}, nil)),
+		must(e.steps.TagsSet(arn, map[string]string{"owner": secret})),
 	} {
 		if _, err := en.Run(ctx, spec); err != nil {
 			t.Fatal(err)
@@ -590,7 +633,7 @@ func TestFailedStepsEndWithTheErrorClass(t *testing.T) {
 			e.lam.RejectNext("PutFunctionConcurrency", &lambdatypes.InvalidParameterValueException{Message: aws.String("bad " + secret)})
 		}, func(e *env) (engine.Spec, error) { return e.steps.ReservedConcurrency(fnName, i32(1)) }, telemetry.ClassValidation},
 		{"not found", func(e *env, _ *spy) {}, func(e *env) (engine.Spec, error) {
-			return e.steps.Tags(fakes.FunctionARN("ghost"), map[string]string{"a": "b"}, nil)
+			return e.steps.TagsSet(fakes.FunctionARN("ghost"), map[string]string{"a": "b"})
 		}, telemetry.ClassNotFound},
 		{"provisioned failed", func(e *env, s *spy) {
 			s.afterPut = func() {

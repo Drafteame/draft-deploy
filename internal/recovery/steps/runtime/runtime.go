@@ -40,9 +40,14 @@
 //
 // # Lease
 //
-// The engine runs Lease.Guard right before Call. The polling reads of the
-// provisioned wait do not mutate and take no guard; the context the engine gives
-// is the one G1 cancels when the lease cannot be renewed.
+// The engine runs Lease.Guard right before Call, so every Call makes AT MOST ONE
+// mutation (rule 5); a tag change is therefore two steps (TagsSet, TagsRemove).
+// The reads of the provisioned wait and of Verify do not mutate and take no guard
+// (rule 5 is about mutations). They do take time: the provisioned wait, and its
+// Verify, poll until PollTimeout (default 15 min) with the lease held, and the
+// engine's Guard needs at least 30 s left when the step starts. G1 must keep
+// renewing the lease during these waits and cancel the context when it cannot;
+// the polling honors that context.
 package runtime
 
 import (
@@ -157,20 +162,16 @@ func spec(function, desired string, call func(context.Context) (string, error), 
 
 // --- reserved concurrency ----------------------------------------------------
 
-// ReservedRollbackTarget is the reserved concurrency a rollback sets: the higher
-// of the previous and the deployed value (SPEC decision), so a rollback never
-// leaves less capacity than before. nil means "no reservation" and counts as 0
-// reserved executions: the explicit reservation of the other side wins, and with
-// both nil there is nothing to do (nil). The caller skips the step when the
-// result equals what AWS has.
+// ReservedRollbackTarget is the reserved concurrency a rollback sets (SPEC: "a
+// rollback never leaves less capacity than before"). nil means NO LIMIT (no
+// reservation: the function shares the account pool), the most capacity there
+// is. So if either side is nil the target is nil (no reservation), and never 0
+// or a cap that did not exist or that the deploy lifted. With two numbers the
+// higher wins (20 -> 100 stays 100; 100 -> 20 goes back to 100). The caller skips
+// the step when the result equals what AWS has.
 func ReservedRollbackTarget(previous, deployed *int32) *int32 {
-	switch {
-	case previous == nil && deployed == nil:
+	if previous == nil || deployed == nil {
 		return nil
-	case previous == nil:
-		return aws.Int32(*deployed)
-	case deployed == nil:
-		return aws.Int32(*previous)
 	}
 	return aws.Int32(max(*previous, *deployed))
 }
@@ -508,56 +509,82 @@ func (s *Steps) stillExists(ctx context.Context, function string, notFound error
 
 // --- tags --------------------------------------------------------------------
 
-type tagsDesired struct {
+type tagsSetDesired struct {
 	Field    string            `json:"field"`
 	Function string            `json:"function"`
-	Remove   []string          `json:"remove"`
 	Set      map[string]string `json:"set"`
 }
 
-// Tags sets the tags in set and removes the keys in remove on the function
-// (resourceARN is the unqualified function ARN; Lambda tags the function, not a
-// version or alias). Tags not mentioned are left alone. A key cannot be in both
-// lists and cannot start with "aws:" (reserved by AWS).
-func (s *Steps) Tags(resourceARN string, set map[string]string, remove []string) (engine.Spec, error) {
+type tagsRemoveDesired struct {
+	Field    string   `json:"field"`
+	Function string   `json:"function"`
+	Remove   []string `json:"remove"`
+}
+
+// A tag change is TWO steps, never one: the engine runs Lease.Guard only right
+// before Call, so a Call with two mutations would send the second one unguarded
+// (rule 5). TagsSet and TagsRemove each make one mutation; the caller (G1, R4)
+// runs them as separate steps, set first. TagSteps builds both from one change
+// and is where a key in both lists is rejected.
+
+func resourceName(arn string) string { return arn[strings.LastIndex(arn, ":")+1:] }
+
+func checkTagKey(k string) error {
+	if k == "" || strings.HasPrefix(k, "aws:") {
+		return invalid("tag key %q is empty or reserved", k)
+	}
+	return nil
+}
+
+// TagSteps builds the steps of one tag change, in the order to run them: TagsSet
+// when set is not empty, then TagsRemove when remove is not empty. It rejects a
+// change with nothing to do and a key that is in both lists.
+func (s *Steps) TagSteps(resourceARN string, set map[string]string, remove []string) ([]engine.Spec, error) {
+	if len(set) == 0 && len(remove) == 0 {
+		return nil, invalid("nothing to tag or untag")
+	}
+	for _, k := range remove {
+		if _, dup := set[k]; dup {
+			return nil, invalid("tag key %q is in both set and remove", k)
+		}
+	}
+	var out []engine.Spec
+	if len(set) > 0 {
+		sp, err := s.TagsSet(resourceARN, set)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sp)
+	}
+	if len(remove) > 0 {
+		sp, err := s.TagsRemove(resourceARN, remove)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sp)
+	}
+	return out, nil
+}
+
+// TagsSet adds or changes tags on the function (resourceARN is the unqualified
+// function ARN; Lambda tags the function, not a version or alias). Tags not
+// mentioned are left alone. Keys cannot be empty or start with "aws:".
+func (s *Steps) TagsSet(resourceARN string, set map[string]string) (engine.Spec, error) {
 	if resourceARN == "" {
 		return engine.Spec{}, invalid("resource ARN is required")
 	}
-	if len(set) == 0 && len(remove) == 0 {
-		return engine.Spec{}, invalid("nothing to tag or untag")
+	if len(set) == 0 {
+		return engine.Spec{}, invalid("no tags to set")
 	}
 	for k := range set {
-		if k == "" || strings.HasPrefix(k, "aws:") {
-			return engine.Spec{}, invalid("tag key %q is empty or reserved", k)
+		if err := checkTagKey(k); err != nil {
+			return engine.Spec{}, err
 		}
 	}
-	rm := slices.Clone(remove)
-	slices.Sort(rm)
-	rm = slices.Compact(rm)
-	for _, k := range rm {
-		if k == "" {
-			return engine.Spec{}, invalid("an empty key cannot be removed")
-		}
-		if _, dup := set[k]; dup {
-			return engine.Spec{}, invalid("tag key %q is in both set and remove", k)
-		}
-	}
-	setCopy := make(map[string]string, len(set))
-	for k, v := range set {
-		setCopy[k] = v
-	}
+	setCopy := maps.Clone(set)
 	call := func(ctx context.Context) (string, error) {
-		if len(setCopy) > 0 {
-			if _, err := s.Lambda.TagResource(ctx, &lambda.TagResourceInput{Resource: aws.String(resourceARN), Tags: setCopy}); err != nil {
-				return "", err
-			}
-		}
-		if len(rm) > 0 {
-			if _, err := s.Lambda.UntagResource(ctx, &lambda.UntagResourceInput{Resource: aws.String(resourceARN), TagKeys: rm}); err != nil {
-				return "", err
-			}
-		}
-		return "", nil
+		_, err := s.Lambda.TagResource(ctx, &lambda.TagResourceInput{Resource: aws.String(resourceARN), Tags: setCopy})
+		return "", err
 	}
 	verify := func(ctx context.Context) (bool, string, error) {
 		out, err := s.Lambda.ListTags(ctx, &lambda.ListTagsInput{Resource: aws.String(resourceARN)})
@@ -569,6 +596,38 @@ func (s *Steps) Tags(resourceARN string, set map[string]string, remove []string)
 				return false, "", nil
 			}
 		}
+		return true, "", nil
+	}
+	name := resourceName(resourceARN)
+	return spec(name, canon(tagsSetDesired{"tags_set", name, setCopy}), call, verify), nil
+}
+
+// TagsRemove removes tags from the function. Removing a key that is not there is
+// not an error. Keys cannot be empty.
+func (s *Steps) TagsRemove(resourceARN string, remove []string) (engine.Spec, error) {
+	if resourceARN == "" {
+		return engine.Spec{}, invalid("resource ARN is required")
+	}
+	rm := slices.Clone(remove)
+	slices.Sort(rm)
+	rm = slices.Compact(rm)
+	if len(rm) == 0 {
+		return engine.Spec{}, invalid("no tags to remove")
+	}
+	for _, k := range rm {
+		if k == "" {
+			return engine.Spec{}, invalid("an empty key cannot be removed")
+		}
+	}
+	call := func(ctx context.Context) (string, error) {
+		_, err := s.Lambda.UntagResource(ctx, &lambda.UntagResourceInput{Resource: aws.String(resourceARN), TagKeys: rm})
+		return "", err
+	}
+	verify := func(ctx context.Context) (bool, string, error) {
+		out, err := s.Lambda.ListTags(ctx, &lambda.ListTagsInput{Resource: aws.String(resourceARN)})
+		if err != nil {
+			return false, "", err
+		}
 		for _, k := range rm {
 			if _, ok := out.Tags[k]; ok {
 				return false, "", nil
@@ -576,14 +635,6 @@ func (s *Steps) Tags(resourceARN string, set map[string]string, remove []string)
 		}
 		return true, "", nil
 	}
-	// Function is the name in the ARN (telemetry and the ledger), the last part.
-	name := resourceARN[strings.LastIndex(resourceARN, ":")+1:]
-	return spec(name, canon(tagsDesired{"tags", name, nonNil(rm), setCopy}), call, verify), nil
-}
-
-func nonNil(s []string) []string {
-	if s == nil {
-		return []string{}
-	}
-	return s
+	name := resourceName(resourceARN)
+	return spec(name, canon(tagsRemoveDesired{"tags_remove", name, rm}), call, verify), nil
 }
