@@ -23,7 +23,7 @@ func TestParityWithSyncEvents(t *testing.T) {
 		{"kinesis": map[string]any{"arn": stream}},
 		{"eventBridge": map[string]any{"name": "orders", "eventBus": "bus1", "pattern": map[string]any{"source": []any{"orders"}}}},
 		{"schedule": map[string]any{"name": "nightly", "rate": "rate(1 day)", "input": map[string]any{"k": "v"}}},
-		{"unknown": map[string]any{"x": 1}}, // skipped
+		{"httpApi": map[string]any{"path": "/x", "method": "GET"}}, // skipped
 	}
 	if _, err := e.steps(e.engine()).Sync(t.Context(), in); err != nil {
 		t.Fatal(err)
@@ -100,5 +100,73 @@ func TestParityStaleRuleRemovalOrder(t *testing.T) {
 	}
 	if len(e.aws.removed) != 1 || len(e.aws.removed[0].Ids) != 1 || e.aws.removed[0].Ids[0] != fn+"-eb-old-target" {
 		t.Fatalf("removed targets = %+v", e.aws.removed)
+	}
+}
+
+// Update of an existing mapping, and the defaults of the optional fields, as in
+// syncSQSEvent / syncKinesisEvent.
+func TestParityUpdateOfExistingMappingsAndDefaults(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.aws.seedMapping(queue, 1)
+	e.aws.seedMapping(stream, 1)
+	in := syncInput()
+	in.Events = []map[string]any{
+		{"sqs": map[string]any{"arn": queue, "batchSize": 20, "maximumBatchingWindow": 4, "functionResponseType": "ReportBatchItemFailures", "maximumConcurrency": 6}},
+		{"kinesis": map[string]any{"arn": stream, "batchSize": 50}},
+	}
+	if _, err := e.steps(e.engine()).Sync(t.Context(), in); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.aws.created) != 0 || len(e.aws.updated) != 2 {
+		t.Fatalf("created %d updated %d, want only updates", len(e.aws.created), len(e.aws.updated))
+	}
+	sqs, kin := e.aws.updated[0], e.aws.updated[1]
+	if aws.ToString(sqs.FunctionName) != fn+":live" || aws.ToInt32(sqs.BatchSize) != 20 || aws.ToInt32(sqs.MaximumBatchingWindowInSeconds) != 4 ||
+		len(sqs.FunctionResponseTypes) != 1 || sqs.FunctionResponseTypes[0] != lambdatypes.FunctionResponseTypeReportBatchItemFailures ||
+		sqs.ScalingConfig == nil || aws.ToInt32(sqs.ScalingConfig.MaximumConcurrency) != 6 {
+		t.Fatalf("sqs update = %+v", sqs)
+	}
+	// Kinesis update: batch only; no starting position, no window when not set.
+	if aws.ToInt32(kin.BatchSize) != 50 || kin.MaximumBatchingWindowInSeconds != nil || kin.FunctionResponseTypes != nil || kin.ScalingConfig != nil {
+		t.Fatalf("kinesis update = %+v", kin)
+	}
+	// Defaults on create: no ScalingConfig and no FunctionResponseTypes unless configured.
+	e2 := newEnv(t)
+	in2 := syncInput()
+	in2.Events = []map[string]any{{"sqs": map[string]any{"arn": queue}}}
+	if _, err := e2.steps(e2.engine()).Sync(t.Context(), in2); err != nil {
+		t.Fatal(err)
+	}
+	c := e2.aws.created[0]
+	if c.ScalingConfig != nil || c.FunctionResponseTypes != nil || c.MaximumBatchingWindowInSeconds != nil {
+		t.Fatalf("defaults = %+v", c)
+	}
+}
+
+// Per rule the original calls PutRule, then PutTargets, then AddPermission.
+func TestParityRuleCallOrder(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	in := syncInput()
+	in.Events = events()[1:3] // schedule and eventBridge
+	if _, err := e.steps(e.engine()).Sync(t.Context(), in); err != nil {
+		t.Fatal(err)
+	}
+	var seq []string
+	for _, n := range e.log.get() {
+		switch n {
+		case "PutRule", "PutTargets", "AddPermission":
+			seq = append(seq, n)
+		}
+	}
+	want := []string{"PutRule", "PutTargets", "AddPermission", "PutRule", "PutTargets", "AddPermission"}
+	if len(seq) != len(want) {
+		t.Fatalf("sequence = %v", seq)
+	}
+	for i := range want {
+		if seq[i] != want[i] {
+			t.Fatalf("sequence = %v, want %v", seq, want)
+		}
 	}
 }
