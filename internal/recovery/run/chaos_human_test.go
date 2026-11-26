@@ -632,31 +632,22 @@ func TestChaos_CH09_4_serverless_run_on_a_migrated_service_is_detected_as_drift_
 		in.RequestID = "req-1"
 		rep, err := Deploy(t.Context(), e.execDeps(), in)
 
-		// DIVERGES from Annex A CH-09.4: the annex says the next deploy detects what Serverless changed "as drift" (it blocks
-		// before touching anything). L3 compares the published version the alias serves and not $LATEST, so a $LATEST-only
-		// change is not drift: the deploy starts, updates the code, and its check after the publish finds that $LATEST differs
-		// from the desired configuration and FAILS the operation (VERIFIED_NOT_APPLIED, exit code 1, not BLOCKED/DRIFT). The
-		// traffic never moved and the service is free, so the outcome is safe, but it is detected late and classified as FAILED.
-		var failed *OperationFailedError
-		if !errors.As(err, &failed) || failed.Reason != model.FailVerifiedNotApplied || rep.ExitCode != ExitFailed {
-			t.Fatalf("deploy: %v, %+v, want FAILED (VERIFIED_NOT_APPLIED)", err, rep)
+		// L3 compares the published version the alias serves, not $LATEST, so a $LATEST-only change is not drift. The planner
+		// compares the manifest with $LATEST too: it rewrites $LATEST with the manifest before publishing, so the version the
+		// alias serves gets the manifest configuration, and the report names the field (never its value).
+		if err != nil || rep.ExitCode != ExitOK || rep.Result != string(model.OpSucceeded) {
+			t.Fatalf("deploy: %v, %+v, want SUCCEEDED", err, rep)
 		}
-		if !strings.Contains(err.Error(), "memorySize") {
-			t.Fatalf("the error does not say what differs: %v", err)
+		v := e.aliasVersion(t, "a")
+		if v == before || v == "" {
+			t.Fatalf("the alias serves %q, want a new version", v)
 		}
-		if v := e.aliasVersion(t, "a"); v != before {
-			t.Fatalf("the alias serves %q, want %q: the traffic must not move", v, before)
+		out, gerr := e.lam.GetFunction(t.Context(), &lambda.GetFunctionInput{FunctionName: ptr(e.names["a"]), Qualifier: ptr(v)})
+		if gerr != nil || out.Configuration == nil || out.Configuration.MemorySize == nil || *out.Configuration.MemorySize != 128 {
+			t.Fatalf("published version %s: %v %+v, want the manifest memory (128), not the one set in $LATEST (256)", v, gerr, out)
 		}
-		if st := e.state(t); st.Availability != model.AvailabilityAvailable || st.Generation != 1 || st.LeaseOwner != "" {
-			t.Fatalf("STATE = %+v, want the service free at generation 1", st)
-		}
-		// Also pinned (same DIVERGES): the plan has no step for a configuration that already equals the baseline's, so a
-		// re-run (another request id) fails the same way until somebody fixes $LATEST by hand. Nothing in the flow repairs it.
-		in2 := e.execInput(h, "x2")
-		in2.RequestID = "req-2"
-		_, err2 := Deploy(t.Context(), e.execDeps(), in2)
-		if !errors.As(err2, &failed) || failed.Reason != model.FailVerifiedNotApplied {
-			t.Fatalf("re-run: %v, want the same FAILED (VERIFIED_NOT_APPLIED)", err2)
+		if len(rep.Warnings) != 1 || !strings.Contains(rep.Warnings[0], "memorySize") || strings.Contains(rep.Warnings[0], "256") {
+			t.Fatalf("warnings = %q, want one naming memorySize and no value", rep.Warnings)
 		}
 	})
 }
