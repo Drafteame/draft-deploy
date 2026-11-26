@@ -102,3 +102,9 @@ type Step struct {
 	// write needs the revision the first one left.
 	Revision int64 `dynamodbav:"revision,omitempty"`
 }
+
+// OnboardGeneration is the STATE.generation that a successful onboarding leaves
+// (the baseline it writes is generation 1). `prepare` stores it as the base
+// generation when STATE does not exist yet, so the first deploy after the
+// onboarding is not stale. S6 imports it; nothing here writes STATE.
+const OnboardGeneration int64 = 1
