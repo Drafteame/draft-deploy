@@ -228,6 +228,12 @@ call: before `PublishVersion` and before `CreateAlias`, with nothing in between.
 `store.StopWritingUnder` left (`ErrLeaseLost`, `ErrLeaseExpired`, `ErrLeaseTooShort`; a STATE that cannot be read refuses). The resumed onboarding uses its `*store.Lease`. A lost
 or expired lease sends neither call and writes nothing (no OP#op-0, no release); the STATE stays reserved for takeover/resume.
 
+The first deploy of an onboarding does NOT renew its lease: nobody renews the reservation it wrote. The guard requires at least
+`store.StopWritingUnder` (30s) left, so an onboarding that has been running for more than about 4m30s (`store.LeaseDuration` of 5m minus 30s)
+when it reaches `PublishVersion` or `CreateAlias` fails safe with `ErrLeaseTooShort` (the boundary is strict: exactly 30s left still passes) and
+the STATE stays reserved for `resume` or a takeover. A STATE that cannot be read is refused the same way. The resumed onboarding is different: it
+runs under a `*store.Lease` with its renewer, and its guard is `Lease.Guard`. Pinned by `run/onboard_guard_test.go`.
+
 ## Re-run of a FAILED op (rd/k0-contract-12)
 
 Rule: a re-run NEVER exits 0 when the deploy was not applied.
@@ -829,6 +835,11 @@ by `go get` as a consequence). No GitHub client library was added: the `GitHub` 
   it). A snapshot with no `Latest` (zero value) is compared with the published version alone. The report (`Result.Warnings`) names
   the fields, never a value: `the $LATEST configuration of <key> differs from the manifest in: <fields>; ...`. L3 still ignores
   `$LATEST` (see its known limits). No new persisted field, telemetry event or contract type.
+- A console change to the configuration of `$LATEST` is overwritten by the next deploy that publishes a version of that function: the
+  manifest wins (`UPDATE_PUBLISHED_CONFIG` rewrites `$LATEST` before `PUBLISH_VERSION`), and the warning says so. A deploy that publishes
+  nothing for that function leaves `$LATEST` as it is and only reports the difference. The same is in the emergency runbook.
+- The `$LATEST` warnings (`warnLatest`) are emitted only at the start of `execute()`, when the deploy begins. A `resume` of that operation
+  does NOT repeat them: its report carries the warnings of the steps it runs, not the ones the first process already emitted.
 
 ## Contract adjustments after the S1 review (rd/k0-contract-4)
 
