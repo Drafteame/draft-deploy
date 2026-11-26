@@ -604,15 +604,6 @@ by `go get` as a consequence). No GitHub client library was added: the `GitHub` 
   prepared against). `reauthorize` never overwrites an existing reauthorization record and never touches the adopt fields.
   The reason and the actor are mandatory; `ReauthorizedFromGeneration` is 0 only when the record is absent (generation starts at 1).
 
-## Contract adjustment: package base generation (rd/k0-contract-7)
-Closes the L4 hole (DEV-821): a package prepared before another deploy must be rejected unless reauthorized.
-
-- `model.Manifest.BaseGeneration *int64` (`baseGeneration`, omitempty). `prepare` (P1), only when `--state-table` is set, reads `STATE.generation` with a read-only `GetItem` and stores it. When the STATE row is missing, `prepare` stores `model.OnboardGeneration` (= 1, the generation the onboarding will leave), NOT 0, so the first deploy after the onboarding is not stale. G1 runs Onboard BEFORE acquiring. Mandatory test in G1/G2: `prepare` without STATE -> Onboard -> `deploy` WITHOUT `--reauthorize`.
-- A repeated `prepare` of a package that already exists in S3 does NOT refresh `baseGeneration`: the manifest is never overwritten. If the service moved on, the deploy comes out stale until `--reauthorize` or a code change (new hash). This is safe and deliberate.
-- It is **not** part of `Manifest.Hash`: same code and config keep the same hash.
-- The new OP takes `baseGeneration` from the manifest (G1/L4). If the generation moved (another deploy committed in between), L4 returns `StalePackageError`; it passes with `--reauthorize`. A second reauthorization of the same OP returns `ErrAuthorizationRecorded`.
-- Without table or without the field (older prepare): current behavior, the OP takes the generation current at its start. Documented limitation.
-
 ## Telemetry (O0, rd/o0-telemetry)
 
 Source of truth: PLAN "Trazas (OpenTelemetry → Datadog)". Package `internal/recovery/telemetry` (helpers, names) and
@@ -879,3 +870,12 @@ and S1 emits the `own_write_recognized` event itself. S1 also registers its sent
   could hold personal data. On success `deploy.outcome` is left unset (the catalog has no `canceled` outcome); busy and failed are
   written. Sentinels are registered as classes: `ErrCancelInput` validation, `ErrNothingToCancel` not_found, `ErrCancelConflict`
   conditional_failed, `ErrCancelBusy` and `ErrCannotCancel` conflict. The busy error message names the holder (opaque lease owner and run id, not secrets) and is therefore also the `error.message` of the span; the reason is never recorded.
+
+## Contract adjustment: package base generation (rd/k0-contract-7)
+Closes the L4 hole (DEV-821): a package prepared before another deploy must be rejected unless reauthorized.
+
+- `model.Manifest.BaseGeneration *int64` (`baseGeneration`, omitempty). `prepare` (P1), only when `--state-table` is set, reads `STATE.generation` with a read-only `GetItem` and stores it. When the STATE row is missing, `prepare` stores `model.OnboardGeneration` (= 1, the generation the onboarding will leave), NOT 0, so the first deploy after the onboarding is not stale. G1 runs Onboard BEFORE acquiring. Mandatory test in G1/G2: `prepare` without STATE -> Onboard -> `deploy` WITHOUT `--reauthorize`.
+- A repeated `prepare` of a package that already exists in S3 does NOT refresh `baseGeneration`: the manifest is never overwritten. If the service moved on, the deploy comes out stale until `--reauthorize` or a code change (new hash). This is safe and deliberate.
+- It is **not** part of `Manifest.Hash`: same code and config keep the same hash.
+- The new OP takes `baseGeneration` from the manifest (G1/L4). If the generation moved (another deploy committed in between), L4 returns `StalePackageError`; it passes with `--reauthorize`. A second reauthorization of the same OP returns `ErrAuthorizationRecorded`.
+- Without table or without the field (older prepare): current behavior, the OP takes the generation current at its start. Documented limitation.

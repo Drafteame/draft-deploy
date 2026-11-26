@@ -6,7 +6,6 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry/telemetrytest"
@@ -27,7 +26,7 @@ func failInput() FailInput {
 func assertFailed(t *testing.T, got closeRows) {
 	t.Helper()
 	st := got.State
-	if st.Generation != closeGen || st.BaselineRef != "s3://b/baselines/platform-test/dev/12.json" || st.BaselineSHA256 != "old-sha" {
+	if st.Generation != closeGen || st.BaselineRef != testRef(closeGen, "old").URI || st.BaselineSHA256 != testRef(closeGen, "old").SHA256 {
 		t.Errorf("generation/baseline moved: %d %q %q", st.Generation, st.BaselineRef, st.BaselineSHA256)
 	}
 	if st.Availability != model.AvailabilityAvailable || st.LeaseOwner != "" || st.ActiveOperationID != "" || st.LeaseExpiresAt != 0 || st.LeaseRunID != "" {
@@ -228,7 +227,7 @@ func TestCloseFailedResendWhenAnotherClosedIsNotOurs(t *testing.T) {
 	s, _, _ := newTestStore(t)
 	closeFixture(t, s, model.DirectionForward)
 	other := closeInput(model.DirectionForward)
-	other.Baseline = baseline.Ref{URI: "s3://b/other.json", SHA256: "other-sha"}
+	other.Baseline = testRef(closeGen+1, "other")
 	if err := s.Close(t.Context(), other); err != nil {
 		t.Fatal(err)
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
@@ -46,8 +47,15 @@ type CloseFunction struct {
 }
 
 // CloseInput describes the close of one operation. The baseline must already be
-// in S3 (the caller puts it with baseline.Put under generation BaseGeneration+1
+// in S3 (the caller puts it with baseline.Put for generation BaseGeneration+1
 // BEFORE closing); the close only references it.
+//
+// contract-13: the baseline key is content-addressed
+// (baselines/<service>/<stage>/<generation>-<sha256>.json). The close stores the
+// EXACT key (STATE.baselineRef = Baseline.URI) and the hash (STATE.baselineSha256
+// = Baseline.SHA256) in the same transaction, and refuses a Ref whose key is not
+// of this service and stage, whose generation is not BaseGeneration+1 or whose
+// hash is not Baseline.SHA256. Every reader takes the key from STATE.
 type CloseInput struct {
 	PK   string
 	OpID string
@@ -59,7 +67,8 @@ type CloseInput struct {
 	// close applies only if it is still the current one: nobody closed in
 	// between (CH-04.2). The new generation is BaseGeneration+1.
 	BaseGeneration int64
-	// Baseline is the already stored baseline of the new generation.
+	// Baseline is the Ref that baseline.Put returned for the new generation
+	// (BaseGeneration+1): its URI is the exact key, its SHA256 the content hash.
 	Baseline baseline.Ref
 	// Direction is the OP's direction: FORWARD closes RUNNING as SUCCEEDED,
 	// ROLLBACK closes ROLLING_BACK as ROLLED_BACK. A rollback closes with the
@@ -86,7 +95,7 @@ type CloseInput struct {
 // they do not fit in one transaction.
 //
 //  1. STATE, fenced by (Owner, Epoch): generation = base+1 with Set and the
-//     computed value; baselineRef and baselineSha256 from the Ref; availability
+//     computed value; baselineRef (the exact key) and baselineSha256 from the Ref; availability
 //     AVAILABLE; leaseOwner, activeOperationId, leaseExpiresAt and leaseRunId
 //     removed (leaseEpoch is kept). Conditions: generation = BaseGeneration and
 //     activeOperationId = OpID. The close releases the lease, so it changes the
@@ -203,6 +212,31 @@ func orStatus(v, def model.OpStatus) model.OpStatus {
 	return v
 }
 
+// ValidateBaselineRef pins a baseline Ref to a service partition and a
+// generation: it must be a content-addressed key of THIS service and stage (the
+// last two fields of pk, compared exactly), of generation wantGeneration, with a
+// key hash equal to ref.SHA256. A legacy "<generation>.json" key, a key without
+// hash, or one built from the generation alone is refused. Every writer of
+// STATE.baselineRef uses it: Close/CloseWrites (wantGeneration = BaseGeneration+1)
+// and the onboarding close (wantGeneration = model.OnboardGeneration).
+func ValidateBaselineRef(pk string, ref baseline.Ref, wantGeneration int64) error {
+	loc, err := baseline.ParseURI(ref.URI)
+	if err != nil {
+		return fmt.Errorf("baseline Ref: %w", err)
+	}
+	parts := strings.Split(pk, "#")
+	if len(parts) != 5 || parts[3] != loc.Service || parts[4] != loc.Stage {
+		return fmt.Errorf("baseline Ref %q is not of this service and stage (%s)", ref.URI, pk)
+	}
+	if loc.Generation != wantGeneration {
+		return fmt.Errorf("baseline Ref %q is generation %d, expected %d", ref.URI, loc.Generation, wantGeneration)
+	}
+	if loc.SHA256 != ref.SHA256 {
+		return fmt.Errorf("baseline Ref %q: the key hash and Baseline.SHA256 differ", ref.URI)
+	}
+	return nil
+}
+
 func (in CloseInput) validate() error {
 	bad := func(format string, a ...any) error {
 		return fmt.Errorf("%w: close: %s", ErrInvalidInput, fmt.Sprintf(format, a...))
@@ -216,7 +250,11 @@ func (in CloseInput) validate() error {
 		return bad("negative generation or revision")
 	case in.Baseline.URI == "" || in.Baseline.SHA256 == "":
 		return bad("the baseline Ref needs URI and SHA256 (put it before closing)")
-	case in.Direction != model.DirectionForward && in.Direction != model.DirectionRollback:
+	}
+	if err := ValidateBaselineRef(in.PK, in.Baseline, in.BaseGeneration+1); err != nil {
+		return bad("%v", err)
+	}
+	if in.Direction != model.DirectionForward && in.Direction != model.DirectionRollback {
 		return bad("direction %q is not FORWARD or ROLLBACK", in.Direction)
 	}
 	_, final := in.statuses()
