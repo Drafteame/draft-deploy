@@ -1,7 +1,9 @@
 package planner
 
 import (
+	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -167,5 +169,156 @@ func TestNoConsoleChangeIsClean(t *testing.T) {
 	}
 	if err := CheckDrift(&good, now); err != nil {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// After a real Put and Get the baseline holds no env values: no false drift.
+func TestNoFalseEnvDriftAfterBaselineRoundTrip(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	lam := fakes.NewLambda(nil)
+	driftDeploy(t, lam, "svc-dev-api")
+	targets := []observe.Target{{Key: "api", Name: "svc-dev-api"}}
+	good, err := observe.Observe(ctx, lam, "live", targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s3 := fakes.NewS3(nil)
+	s3.CreateBucket("state", true)
+	store := baseline.NewS3(s3, "state")
+	if _, err := store.Put(ctx, "svc", "dev", 1, good); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := store.Get(ctx, "svc", "dev", 1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.Snapshot.Functions["api"].Published.Env != nil {
+		t.Fatal("the stored baseline must not carry env values")
+	}
+	now, err := observe.Observe(ctx, lam, "live", targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckDrift(&doc.Snapshot, now); err != nil {
+		t.Fatalf("false drift after Get: %v", err)
+	}
+}
+
+// driftBumpReader is a LambdaReader over the fake that reports a different
+// RevisionId for every PUBLISHED version once bump is set: the "something
+// changed the published configuration and nothing observable explains it" case
+// (the fake never changes a published version, real AWS may).
+type driftBumpReader struct {
+	*fakes.Lambda
+	bump bool
+}
+
+func (r *driftBumpReader) GetFunction(ctx context.Context, in *lambda.GetFunctionInput, opts ...func(*lambda.Options)) (*lambda.GetFunctionOutput, error) {
+	out, err := r.Lambda.GetFunction(ctx, in, opts...)
+	if err != nil || !r.bump || in.Qualifier == nil || aws.ToString(in.Qualifier) == "$LATEST" || out.Configuration == nil {
+		return out, err
+	}
+	c := *out.Configuration
+	c.RevisionId = aws.String("bumped-" + aws.ToString(c.RevisionId))
+	out.Configuration = &c
+	return out, nil
+}
+
+func driftStoreBaseline(t *testing.T, good model.Snapshot) model.Snapshot {
+	t.Helper()
+	s3 := fakes.NewS3(nil)
+	s3.CreateBucket("state", true)
+	store := baseline.NewS3(s3, "state")
+	if _, err := store.Put(t.Context(), "svc", "dev", 1, good); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := store.Get(t.Context(), "svc", "dev", 1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return doc.Snapshot
+}
+
+// Real observe -> real Put/Get -> real observe again -> clean; then the same
+// keys with other values and a changed published RevisionId is "unobservable".
+func TestEnvValueChangeWithSameKeysIsUnobservableDrift(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	lam := fakes.NewLambda(nil)
+	driftDeploy(t, lam, "svc-dev-api")
+	rd := &driftBumpReader{Lambda: lam}
+	targets := []observe.Target{{Key: "api", Name: "svc-dev-api"}}
+	good, err := observe.Observe(ctx, rd, "live", targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := good.Functions["api"].Published; len(p.EnvKeys) != 1 || p.RevisionID == "" {
+		t.Fatalf("observe must fill EnvKeys and RevisionID: %+v", p)
+	}
+	base := driftStoreBaseline(t, good)
+	if base.Functions["api"].Published.Env != nil {
+		t.Fatal("stored baseline carries env values")
+	}
+	now, err := observe.Observe(ctx, rd, "live", targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckDrift(&base, now); err != nil {
+		t.Fatalf("false drift after a real round trip: %v", err)
+	}
+
+	rd.bump = true
+	now, err = observe.Observe(ctx, rd, "live", targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var de *DriftError
+	err = CheckDrift(&base, now)
+	if !errors.As(err, &de) || len(de.Report.Drifts) != 1 || de.Report.Drifts[0].Reason != DriftReasonUnobservable {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// Changing env values by publishing a new version and moving the alias is
+// explained by the alias routing: no env.values drift, and no value in the message.
+func TestEnvValueChangeByNewVersionIsExplainedByAlias(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	const name = "svc-dev-api"
+	lam := fakes.NewLambda(nil)
+	driftDeploy(t, lam, name)
+	targets := []observe.Target{{Key: "api", Name: name}}
+	good, err := observe.Observe(ctx, lam, "live", targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := driftStoreBaseline(t, good)
+	if _, err := lam.UpdateFunctionConfiguration(ctx, &lambda.UpdateFunctionConfigurationInput{FunctionName: aws.String(name), Environment: &types.Environment{Variables: map[string]string{"TOKEN": "NEW-SECRET-VALUE"}}}); err != nil {
+		t.Fatal(err)
+	}
+	pub, err := lam.PublishVersion(ctx, &lambda.PublishVersionInput{FunctionName: aws.String(name)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lam.UpdateAlias(ctx, &lambda.UpdateAliasInput{FunctionName: aws.String(name), Name: aws.String("live"), FunctionVersion: pub.Version}); err != nil {
+		t.Fatal(err)
+	}
+	now, err := observe.Observe(ctx, lam, "live", targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = CheckDrift(&base, now)
+	var de *DriftError
+	if !errors.As(err, &de) {
+		t.Fatalf("err = %v", err)
+	}
+	for _, d := range de.Report.Drifts {
+		if d.Field == "env.values" {
+			t.Fatalf("env.values reported although the alias explains it: %+v", de.Report.Drifts)
+		}
+	}
+	if strings.Contains(err.Error(), "NEW-SECRET-VALUE") {
+		t.Fatalf("message leaks the env value: %v", err)
 	}
 }
