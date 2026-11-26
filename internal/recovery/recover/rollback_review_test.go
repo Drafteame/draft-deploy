@@ -14,6 +14,7 @@ import (
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
+	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
@@ -22,20 +23,24 @@ import (
 
 // --- 2. closing a pending step: guard first, span and event as the engine -------------
 
-func TestClosePendingRunsTheLeaseGuardBeforeReadingAWS(t *testing.T) {
+func TestResolvePendingRunsTheLeaseGuardBeforeReadingAWS(t *testing.T) {
 	f := newRBFx(t, "a")
 	f.startDeploy(map[string]model.Classification{"a": model.ClassCodeOnly})
-	seq := f.step(model.StepPreflight, model.StepIntent, map[string]any{"function": rbName("a")})
+	seq := f.step(model.StepUpdateCode, model.StepIntent, map[string]any{"codeSha256": f.latestSHA("a")})
 	f.expire(awsapi.RunCompleted) // the lease the old process holds is expired as far as it knows
-	row, err := f.st.GetStep(t.Context(), rbPK, rbOp, seq)
+	r := &rollbacker{d: f.deps(), in: f.input("exec-2"), pk: rbPK, lease: f.old, work: t.Context(), state: f.state(), keys: map[string]string{}}
+	eng, err := engine.New(r.work, engine.Config{PK: rbPK, OpID: rbOp, ExecutionID: "exec-2", Lease: f.old, Steps: f.st, Clock: f.clk})
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &rollbacker{d: f.deps(), in: f.input("exec-2"), pk: rbPK, lease: f.old, work: t.Context()}
-	read := false
-	err = r.closePending(row, func(context.Context) (bool, string, error) { read = true; return true, "", nil })
-	if err == nil || read {
-		t.Fatalf("err = %v, read = %v: with the lease gone AWS must not be read (rule 5)", err, read)
+	r.kit = &rollbackKit{eng: eng}
+	r.view = readLedger(f.steps())
+	reads := f.lam.CallCount("GetFunction")
+	if err := r.resolvePending(); err == nil {
+		t.Fatal("resolvePending closed a step with the lease gone")
+	}
+	if f.lam.CallCount("GetFunction") != reads {
+		t.Fatal("AWS was read with the lease gone (rule 5)")
 	}
 	if got := f.stepStatus(seq); got != model.StepIntent {
 		t.Fatalf("step is %s, want it left INTENT", got)
@@ -96,7 +101,7 @@ func TestRollbackReadsTheLedgerAgainAfterTheLease(t *testing.T) {
 			t.Error(err)
 		}
 		f.seq++
-		row := model.Step{Key: model.Key{PK: rbPK, SK: model.StepSK(rbOp, f.seq)}, Kind: model.StepDeleteFunction, Status: model.StepConfirmed,
+		row := model.Step{Key: model.Key{PK: rbPK, SK: model.StepSK(rbOp, f.seq)}, Kind: model.StepDeleteFunction, Status: model.StepConfirmed, Function: rbName("d"),
 			Desired: rbDesired(map[string]any{"alias": "live", "function": rbName("d"), "mode": "after_validation"}), LeaseEpoch: 1}
 		if err := f.st.Do(t.Context(), store.Create(row)); err != nil {
 			t.Error(err)

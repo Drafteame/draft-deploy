@@ -229,10 +229,20 @@ func (f *rbFx) startDeploy(classes map[string]model.Classification) {
 }
 
 // step writes a ledger step under the old lease.
+// The function of the row is the one the desired value names, when it names one: that is what the
+// engine writes (Spec.Function) for the kinds whose Desired carries it.
 func (f *rbFx) step(kind model.StepKind, status model.StepStatus, desired map[string]any) int64 {
 	f.t.Helper()
+	fn, _ := desired["function"].(string)
+	return f.stepFn(kind, status, desired, fn)
+}
+
+// stepFn writes a ledger step with an explicit Step.Function (empty: a global step, or a row
+// written before contract-14).
+func (f *rbFx) stepFn(kind model.StepKind, status model.StepStatus, desired map[string]any, function string) int64 {
+	f.t.Helper()
 	f.seq++
-	row := model.Step{Key: model.Key{PK: rbPK, SK: model.StepSK(rbOp, f.seq)}, Kind: kind, Status: status, Desired: rbDesired(desired), LeaseEpoch: 1}
+	row := model.Step{Key: model.Key{PK: rbPK, SK: model.StepSK(rbOp, f.seq)}, Kind: kind, Status: status, Function: function, Desired: rbDesired(desired), LeaseEpoch: 1}
 	if err := f.old.Transact(f.t.Context(), store.Create(row)); err != nil {
 		f.t.Fatal(err)
 	}
@@ -441,4 +451,32 @@ func (c *rbClock) waitFor(ctx context.Context, d time.Duration) error {
 		}
 	}
 	return ctx.Err()
+}
+
+// latestSHA is the code hash of $LATEST of a function, as Lambda reports it.
+func (f *rbFx) latestSHA(key string) string {
+	f.t.Helper()
+	out, err := f.lam.GetFunction(f.t.Context(), &lambda.GetFunctionInput{FunctionName: aws.String(rbName(key))})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return aws.ToString(out.Configuration.CodeSha256)
+}
+
+// setCode changes $LATEST of a function (no version is published) and returns its new hash.
+func (f *rbFx) setCode(key, code string) string {
+	f.t.Helper()
+	if _, err := f.lam.UpdateFunctionCode(f.t.Context(), &lambda.UpdateFunctionCodeInput{FunctionName: aws.String(rbName(key)), ZipFile: []byte(code)}); err != nil {
+		f.t.Fatal(err)
+	}
+	return f.latestSHA(key)
+}
+
+func (f *rbFx) stepRow(seq int64) model.Step {
+	f.t.Helper()
+	s, err := f.st.GetStep(f.t.Context(), rbPK, rbOp, seq)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return s
 }

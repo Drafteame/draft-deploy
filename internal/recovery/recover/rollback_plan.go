@@ -72,10 +72,13 @@ type ledgerView struct {
 	latestTouched bool
 	// syncApply: SYNC_TRIGGERS in mode apply was confirmed (not undone).
 	syncApply bool
-	// pending are the steps left INTENT or UNKNOWN, in order. A TAKEOVER row written after a
-	// pending step hides it from the engine (it only looks at the last row), so every row is
-	// looked at, not only the last one.
+	// pending are the steps left INTENT or UNKNOWN, in order (TAKEOVER rows are not steps: the
+	// engine skips them, and so does this list).
 	pending []model.Step
+	// unnamed are the rows of a kind rollback acts on per function that carry no Step.Function
+	// (written before contract-14): which function they touched cannot be told, and it is never
+	// derived from the Desired value.
+	unnamed []model.Step
 }
 
 func stepNumber(s model.Step) int64 {
@@ -90,9 +93,11 @@ func stepNumber(s model.Step) int64 {
 	return n
 }
 
-// readLedger parses the steps. A desired value that does not parse is skipped:
-// the kinds rollback acts on always parse (they were written by the step
-// packages), and an unknown shape must never be guessed.
+// readLedger parses the steps. The function a step touched is Step.Function (written by the
+// engine from Spec.Function, contract-14), never the Desired value; Desired only gives the
+// rest of the step (alias, version, mode, field). A desired value that does not parse is
+// skipped: the kinds rollback acts on always parse (they were written by the step packages),
+// and an unknown shape must never be guessed.
 func readLedger(steps []model.Step) ledgerView {
 	v := ledgerView{steps: steps, moves: map[string][]aliasMove{}, deletedCreated: map[string]bool{}, fields: map[string]*fieldTouch{}}
 	for _, s := range steps {
@@ -100,36 +105,33 @@ func readLedger(steps []model.Step) ledgerView {
 		if s.Kind != model.StepTakeover && (s.Status == model.StepIntent || s.Status == model.StepUnknown) {
 			v.pending = append(v.pending, s)
 		}
+		if actsPerFunction(s.Kind) && s.Function == "" {
+			v.unnamed = append(v.unnamed, s)
+			continue
+		}
 		switch s.Kind {
 		case model.StepUpdateAlias:
 			var d struct {
 				Alias        string `json:"alias"`
 				Blue         string `json:"blue"`
 				From         string `json:"from"`
-				Function     string `json:"function"`
 				GreenPercent int    `json:"greenPercent"`
 				Version      string `json:"version"`
 			}
-			if json.Unmarshal([]byte(s.Desired), &d) != nil || d.Function == "" {
+			if json.Unmarshal([]byte(s.Desired), &d) != nil {
 				continue
 			}
-			if _, seen := v.moves[d.Function]; !seen {
-				v.order = append(v.order, d.Function)
+			if _, seen := v.moves[s.Function]; !seen {
+				v.order = append(v.order, s.Function)
 			}
-			v.moves[d.Function] = append(v.moves[d.Function], aliasMove{Seq: seq, Status: s.Status, Alias: d.Alias, Version: d.Version, Blue: d.Blue, From: d.From, GreenPercent: d.GreenPercent})
+			v.moves[s.Function] = append(v.moves[s.Function], aliasMove{Seq: seq, Status: s.Status, Alias: d.Alias, Version: d.Version, Blue: d.Blue, From: d.From, GreenPercent: d.GreenPercent})
 		case model.StepCreateFunction:
-			var d struct {
-				Function string `json:"function"`
-			}
-			if json.Unmarshal([]byte(s.Desired), &d) == nil && d.Function != "" {
-				v.created = append(v.created, createdFn{Name: d.Function, Seq: seq, Status: s.Status})
-			}
+			v.created = append(v.created, createdFn{Name: s.Function, Seq: seq, Status: s.Status})
 		case model.StepDeleteFunction:
 			var d struct {
-				Function string `json:"function"`
-				Mode     string `json:"mode"`
+				Mode string `json:"mode"`
 			}
-			if json.Unmarshal([]byte(s.Desired), &d) != nil || d.Function == "" || s.Status == model.StepFailed {
+			if json.Unmarshal([]byte(s.Desired), &d) != nil || s.Status == model.StepFailed {
 				continue
 			}
 			// A delete left INTENT or UNKNOWN may have gone through: it counts as one that
@@ -137,13 +139,13 @@ func readLedger(steps []model.Step) ledgerView {
 			switch {
 			case d.Mode == lifecycle.DeleteCreated.String():
 				if s.Status == model.StepConfirmed {
-					v.deletedCreated[d.Function] = true
+					v.deletedCreated[s.Function] = true
 				}
-			case !slices.Contains(v.deleted, d.Function):
-				v.deleted = append(v.deleted, d.Function)
+			case !slices.Contains(v.deleted, s.Function):
+				v.deleted = append(v.deleted, s.Function)
 			}
 		case model.StepUpdateUnpublishedField:
-			v.readField(s.Desired)
+			v.readField(s)
 		case model.StepReconcileHTTPAPI:
 			var d struct {
 				Action string `json:"action"`
@@ -168,22 +170,21 @@ func readLedger(steps []model.Step) ledgerView {
 	return v
 }
 
-func (v *ledgerView) readField(desired string) {
+func (v *ledgerView) readField(s model.Step) {
 	var d struct {
-		Field    string            `json:"field"`
-		Function string            `json:"function"`
-		Alias    string            `json:"alias"`
-		Value    *int32            `json:"value"`
-		Set      map[string]string `json:"set"`
-		Remove   []string          `json:"remove"`
+		Field  string            `json:"field"`
+		Alias  string            `json:"alias"`
+		Value  *int32            `json:"value"`
+		Set    map[string]string `json:"set"`
+		Remove []string          `json:"remove"`
 	}
-	if json.Unmarshal([]byte(desired), &d) != nil || d.Function == "" {
+	if json.Unmarshal([]byte(s.Desired), &d) != nil {
 		return
 	}
-	f := v.fields[d.Function]
+	f := v.fields[s.Function]
 	if f == nil {
 		f = &fieldTouch{tagKeys: map[string]bool{}}
-		v.fields[d.Function] = f
+		v.fields[s.Function] = f
 	}
 	switch d.Field {
 	case "reserved_concurrency":
@@ -215,23 +216,84 @@ func greenOf(moves []aliasMove, blue string) string {
 	return ""
 }
 
-// pendingKinds are the step kinds rollback can close when they are left INTENT or
-// UNKNOWN: they name what they touched in their desired value, or they only read.
-func resolvableKind(k model.StepKind) bool {
+// actsPerFunction: the kinds whose rows rollback reads to decide what to undo for ONE function,
+// so a row of them with no Step.Function cannot be used.
+func actsPerFunction(k model.StepKind) bool {
 	switch k {
-	case model.StepUpdateAlias, model.StepUpdateUnpublishedField, model.StepDeleteFunction, model.StepReconcileHTTPAPI,
-		model.StepPreflight, model.StepValidateStage, model.StepValidateService, model.StepTakeover:
+	case model.StepUpdateAlias, model.StepCreateFunction, model.StepDeleteFunction, model.StepUpdateUnpublishedField:
 		return true
 	}
 	return false
 }
 
-func (v ledgerView) pendingError(opID string) error {
+// resolvableKind: the step kinds rollback can close when they are left INTENT or UNKNOWN: from a
+// read of AWS (X2's Verifier), or FAILED without reading (supersededKind, and PREFLIGHT and
+// VALIDATE_*, which only read or invoke).
+func resolvableKind(k model.StepKind) bool {
+	switch k {
+	case model.StepUpdateAlias, model.StepUpdateUnpublishedField, model.StepDeleteFunction, model.StepReconcileHTTPAPI,
+		model.StepCreateFunction, model.StepUpdateCode, model.StepPublishVersion,
+		model.StepPreflight, model.StepValidateStage, model.StepValidateService:
+		return true
+	}
+	return supersededKind(k)
+}
+
+// supersededKind: the kinds a rollback closes FAILED WITHOUT reading AWS when they are left pending
+// (an exception to "a pending step is closed only from a verify", CONTRACTS.md): they do not change
+// the traffic and rollback does not revert them. UPDATE_PUBLISHED_CONFIG only touches $LATEST, which
+// serves nothing (the baseline of the close is a NEW observation, so whatever stayed is recorded);
+// ENSURE_IAM is additive and what it added stays. The row says so (supersededResult) and the report warns.
+func supersededKind(k model.StepKind) bool {
+	return k == model.StepUpdatePublishedConfig || k == model.StepEnsureIAM
+}
+
+// supersededResult marks a step closed by supersededKind.
+const supersededResult = "superseded by rollback; effect not verified"
+
+// perFunctionPending: the resolvable kinds that are about one function, which must then be named
+// by Step.Function (PREFLIGHT and VALIDATE_* are closed FAILED without reading AWS and need none).
+func perFunctionPending(k model.StepKind) bool {
+	switch k {
+	case model.StepUpdateAlias, model.StepUpdateUnpublishedField, model.StepDeleteFunction,
+		model.StepCreateFunction, model.StepUpdateCode, model.StepPublishVersion:
+		return true
+	}
+	return false
+}
+
+// refusal says why rollback cannot read the ledger, before it takes the turn: a row it must act
+// on names no function, a pending step is of a kind rollback never closes, a per-function pending
+// step names no function, or more than one step is pending (the engine resolves only the last).
+// A pending SYNC_TRIGGERS is refused here too, BEFORE the lease and writing nothing: the operation
+// stays FORWARD, so `resume` and `adopt` remain available (taking the turn would make it ROLLBACK for ever).
+func (v ledgerView) refusal(opID string) error {
+	if len(v.unnamed) > 0 {
+		s := v.unnamed[0]
+		return fmt.Errorf("%w: step %d (%s) of %s records no function (Step.Function is empty), so rollback cannot tell which function it touched and never guesses it from the desired value; a person has to decide",
+			ErrRollbackPending, stepNumber(s), s.Kind, opID)
+	}
 	for _, p := range v.pending {
-		if !resolvableKind(p.Kind) {
-			return fmt.Errorf("%w: step %d (%s) of %s is %s and its desired value does not say which function it touched; run `draft-deploy resume` to resolve it first",
+		switch {
+		case p.Kind == model.StepSyncTriggers:
+			return syncPendingError(p, opID)
+		case !resolvableKind(p.Kind):
+			return fmt.Errorf("%w: step %d (%s) of %s is %s and rollback has nothing to close it with; a person has to decide (`draft-deploy resume` completes the deploy forward, it does not revert it)",
+				ErrRollbackPending, stepNumber(p), p.Kind, opID, p.Status)
+		case perFunctionPending(p.Kind) && p.Function == "":
+			return fmt.Errorf("%w: step %d (%s) of %s is %s and records no function (Step.Function is empty), so it cannot be resolved and is never guessed from the desired value",
 				ErrRollbackPending, stepNumber(p), p.Kind, opID, p.Status)
 		}
 	}
+	if len(v.pending) > 1 {
+		return fmt.Errorf("%w: %d steps of %s are left pending; the engine resolves only the last one", ErrRollbackPending, len(v.pending), opID)
+	}
 	return nil
+}
+
+// syncPendingError is the refusal of a SYNC_TRIGGERS left pending: it may have ADDED an event source
+// that the previous code would receive (F18), and the ledger does not say which.
+func syncPendingError(s model.Step, opID string) error {
+	return fmt.Errorf("%w: step %d (SYNC_TRIGGERS) of %s is %s: it may have added an event source that the previous code would receive, and the ledger does not say which one; a person has to decide. `draft-deploy resume` completes the deploy forward (the operation stays in the forward direction); `draft-deploy adopt` records whatever AWS has now",
+		ErrRollbackPending, stepNumber(s), opID, s.Status)
 }
