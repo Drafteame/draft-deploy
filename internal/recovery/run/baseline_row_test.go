@@ -160,8 +160,8 @@ func TestFailedBakeRollsBackToTheBaselineTakenBeforeTheMove(t *testing.T) {
 		return fakes.InvokeResult{}, nil
 	})
 	_, res, err := execute(t, e, e.execInput(h, "x1"))
-	var be *BlockedError
-	if !errors.As(err, &be) {
+	var rb *RolledBackError
+	if !errors.As(err, &rb) {
 		t.Fatalf("err = %v", err)
 	}
 	if v, w := aliasOf(t, e, "a"); v != "1" || len(w) != 0 {

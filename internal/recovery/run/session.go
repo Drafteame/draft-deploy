@@ -571,7 +571,7 @@ func (r *runner) observe(targets []observe.Target) (model.Snapshot, error) {
 	if r.d.Clients.Lambda == nil {
 		return model.Snapshot{}, fmt.Errorf("%w: a Lambda client is required", ErrInvalidInput)
 	}
-	return observe.Observe(r.ctx, r.d.Clients.Lambda, r.in.Alias, targets)
+	return observe.Observe(r.ctx, r.d.Clients.reader(), r.in.Alias, targets)
 }
 
 // resolved returns a copy of the manifest whose environment values are resolved

@@ -12,25 +12,38 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
+	"github.com/Drafteame/draft-deploy/internal/recovery/planner"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/prune"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
-// finish is the end of a plan that ran to the last step: X9, a NEW observation of
-// AWS, the baseline of the new generation written from it, and the close (S5),
-// which releases the lease in the same transaction.
+// finish is the end of a plan that ran to the last step: X9, then the close.
 func (x *executor) finish() (*Result, error) {
 	if err := x.ctx.Err(); err != nil {
 		return x.fail(err)
 	}
 	x.prune()
-	final, err := x.r.observe(targetsFor(x.s.Manifest, nil))
+	return x.closeWith(model.DirectionForward, nil)
+}
+
+// closeWith is the end of an operation: a NEW observation of AWS (checked), the
+// baseline of the new generation written from it, and the close (S5), which releases
+// the lease in the same transaction. A FORWARD close ends SUCCEEDED; a ROLLBACK close
+// (the operation was moved to ROLLING_BACK first) ends ROLLED_BACK with cause.
+func (x *executor) closeWith(dir model.Direction, cause error) (*Result, error) {
+	final, err := x.observeFinal()
 	if err != nil {
 		return x.fail(fmt.Errorf("observing AWS after the steps: %w", err))
 	}
-	if err := x.checkFinal(final); err != nil {
+	if err := x.checkFinal(final, dir == model.DirectionForward); err != nil {
 		return x.fail(err)
+	}
+	for _, f := range x.plan.Functions { // deleted: gone from AWS, so gone from the baseline
+		if f.Class == model.ClassDelete {
+			delete(final.Functions, f.Key)
+		}
 	}
 	op, err := x.r.d.Store.GetOp(x.ctx, x.s.PK, x.opID)
 	if err != nil {
@@ -48,7 +61,7 @@ func (x *executor) finish() (*Result, error) {
 	}
 	cin := store.CloseInput{
 		PK: x.s.PK, OpID: x.opID, OpRevision: op.Revision, Fence: x.s.Lease.Fence(), BaseGeneration: op.BaseGeneration,
-		Baseline: ref, Direction: model.DirectionForward,
+		Baseline: ref, Direction: dir,
 	}
 	for range maxUnknownRetries {
 		if err = x.r.d.Store.Close(x.ctx, cin); !errors.Is(err, store.ErrResultUnknown) {
@@ -59,10 +72,72 @@ func (x *executor) finish() (*Result, error) {
 		return x.fail(fmt.Errorf("run: close the operation: %w", err))
 	}
 	telemetry.UpdateRun(x.s.Ctx, telemetry.RunInfo{ClosedGeneration: next})
-	telemetry.FinishRun(x.s.Ctx, telemetry.RunResult{Outcome: telemetry.OutcomeClosed})
 	res := x.result()
-	res.Status, res.ClosedGeneration = model.OpSucceeded, next
+	res.ClosedGeneration = next
+	if dir == model.DirectionRollback {
+		telemetry.FinishRun(x.s.Ctx, telemetry.RunResult{Outcome: telemetry.OutcomeRolledBack})
+		res.Status = model.OpRolledBack
+		return res, &RolledBackError{OpID: x.opID, Cause: cause}
+	}
+	telemetry.FinishRun(x.s.Ctx, telemetry.RunResult{Outcome: telemetry.OutcomeClosed})
+	res.Status = model.OpSucceeded
 	return res, nil
+}
+
+// RolledBackError: a step failed after the alias of a function moved, the previous
+// version was restored and the operation closed ROLLED_BACK. This package is not what
+// AWS runs: the exit code is not 0. Cause is the failure.
+type RolledBackError struct {
+	OpID  string
+	Cause error
+}
+
+func (e *RolledBackError) Error() string {
+	return fmt.Sprintf("run: operation %q rolled back: %v", e.OpID, e.Cause)
+}
+
+// Unwrap exposes the failure.
+func (e *RolledBackError) Unwrap() error { return e.Cause }
+
+// FinalStateError: the observation after the steps is not a state that can become
+// the last good one.
+type FinalStateError struct{ Reason string }
+
+func (e *FinalStateError) Error() string {
+	return "run: the state after the steps is not closable: " + e.Reason
+}
+
+// Is makes errors.Is(err, ErrAliasMismatch) true: it is the same family of refusal.
+func (e *FinalStateError) Is(t error) bool { return t == ErrAliasMismatch }
+
+// observeFinal reads AWS after the steps: the functions of the package and the ones
+// the plan deleted. A function that is still Pending or updating is waited for (the
+// same bounded wait as the plan, and the same stability check, planner.Classify); a
+// Failed one refuses.
+func (x *executor) observeFinal() (model.Snapshot, error) {
+	targets := targetsFor(x.s.Manifest, nil)
+	for _, f := range x.plan.Functions {
+		if f.Class == model.ClassDelete {
+			targets = append(targets, observe.Target{Key: f.Key, Name: f.Name})
+		}
+	}
+	for try := 1; ; try++ {
+		snap, err := x.r.observe(targets)
+		if err != nil {
+			return snap, err
+		}
+		_, cerr := planner.Classify(planner.ClassifyInput{Manifest: x.s.Manifest, Snapshot: snap})
+		switch {
+		case errors.Is(cerr, planner.ErrClassifyPending) && try < stableTries:
+			if err := x.r.clk.Sleep(x.ctx, stableWait); err != nil {
+				return snap, err
+			}
+		case errors.Is(cerr, planner.ErrClassifyUnstable):
+			return snap, &FinalStateError{Reason: "a function is not Active with a successful last update"}
+		default:
+			return snap, nil
+		}
+	}
 }
 
 // IncompleteBaselineError says which function the final observation cannot turn
@@ -83,9 +158,20 @@ func (e *IncompleteBaselineError) Is(t error) bool { return t == ErrIncompleteSn
 
 // checkFinal compares the new observation with what this run did, before it
 // becomes the baseline: every function of the package exists, its alias serves
-// only the version this run published (when it published one), and the
-// observation carries what a later comparison needs.
-func (x *executor) checkFinal(final model.Snapshot) error {
+// only the version this run published (forward, when it published one), the
+// observation carries what a later comparison needs, the deleted functions are
+// gone, and the fields the package asks for are what AWS reports: provisioned
+// concurrency READY and equal, reserved concurrency equal, tags present.
+// Asynchronous invoke is NOT compared (its observed shape is not the package's):
+// a documented limit of the final check.
+func (x *executor) checkFinal(final model.Snapshot, forward bool) error {
+	for _, f := range x.plan.Functions {
+		if f.Class == model.ClassDelete {
+			if fs, ok := final.Functions[f.Key]; ok && fs.Exists {
+				return &FinalStateError{Reason: "a function the plan deleted still exists"}
+			}
+		}
+	}
 	for _, key := range slices.Sorted(maps.Keys(x.s.Manifest.Functions)) {
 		fs, ok := final.Functions[key]
 		if !ok || !fs.Exists {
@@ -97,9 +183,28 @@ func (x *executor) checkFinal(final model.Snapshot) error {
 		if fs.AliasName == "" {
 			return &IncompleteBaselineError{Function: key, Missing: "no alias"}
 		}
-		if v := x.versions[key]; v != "" {
+		if !forward {
+			continue
+		}
+		if v := x.versions[key]; v != "" && !x.restored[key] {
 			if w, only := fs.AliasRouting[v]; len(fs.AliasRouting) != 1 || !only || w != 1 {
 				return fmt.Errorf("%w: the alias of %q does not serve only the version this run published", ErrAliasMismatch, key)
+			}
+		}
+		m := x.s.Manifest.Functions[key]
+		if want, ok := cfgInt32Ptr(m, planner.ClassifyKeyProvisioned); ok && want != nil {
+			if fs.ProvisionedConcurrency == nil || *fs.ProvisionedConcurrency != *want || fs.ProvisionedStatus != "READY" {
+				return &FinalStateError{Reason: fmt.Sprintf("function %q: provisioned concurrency is not the requested one and READY", key)}
+			}
+		}
+		if want, ok := cfgInt32Ptr(m, planner.ClassifyKeyReservedConcurrency); ok && want != nil {
+			if fs.ReservedConcurrency == nil || *fs.ReservedConcurrency != *want {
+				return &FinalStateError{Reason: fmt.Sprintf("function %q: reserved concurrency is not the requested one", key)}
+			}
+		}
+		for k, v := range cfgMap(m, planner.ClassifyKeyTags) {
+			if got, has := fs.Tags[k]; !has || got != v {
+				return &FinalStateError{Reason: fmt.Sprintf("function %q: tag %q is not as requested", key, k)}
 			}
 		}
 	}
@@ -140,7 +245,7 @@ func (x *executor) prune() {
 		}
 		fns = append(fns, fn)
 	}
-	results := prune.Prune(x.ctx, x.r.d.Clients.Lambda, guardedDeleter{del: x.r.d.Clients.Lambda, guard: x.s.Lease.Guard}, fns)
+	results := prune.Prune(x.ctx, x.r.d.Clients.reader(), guardedDeleter{del: x.r.d.Clients.Lambda, guard: x.s.Lease.Guard}, fns)
 	for _, r := range results {
 		if r.HasFailures() {
 			x.warn("prune: " + r.Summary())

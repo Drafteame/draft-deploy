@@ -56,5 +56,11 @@ func ReadAliasBaseline(ctx context.Context, s *store.Store, pk, opID, functionKe
 		return alias.Baseline{}, fmt.Errorf("run: read the alias baseline of %q: %w", functionKey, err)
 	}
 	ab := row.AliasBaseline()
-	return alias.Baseline{BlueVersion: ab.BlueVersion, Traffic: telemetry.TrafficClass(ab.Traffic)}, nil
+	traffic := telemetry.TrafficClass(ab.Traffic)
+	if ab.BlueVersion != "" && traffic == "" {
+		// The class was not recorded for an alias that existed: X6 reads an empty class as
+		// "with traffic" (the laxer judgement), so read it as low, the stricter one.
+		traffic = telemetry.TrafficLow
+	}
+	return alias.Baseline{BlueVersion: ab.BlueVersion, Traffic: traffic}, nil
 }

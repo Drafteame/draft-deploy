@@ -297,6 +297,35 @@ func TestEnabledRecoveryRunsTheHookInsteadOfTheDefaultDeploy(t *testing.T) {
 	}
 }
 
+// TestExitErrorNeverCarriesCodeZero: a recoverable deploy that returns an error with a
+// report whose exit code is 0 must still exit non-zero (cmd would Exitf(0) with an error).
+func TestExitErrorNeverCarriesCodeZero(t *testing.T) {
+	var c countingFactory
+	env := map[string]string{"GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "1"}
+	var sc scenario
+	for _, s := range scenarios {
+		if s.name == "new-function-creates-alias" {
+			sc = s
+		}
+	}
+	run, _, why := runExecScenario(t, sc, func(d *deployaction.Deps) {
+		d.Recovery = &deployaction.Recovery{
+			Flags: recovery.Config{StateTable: "state", PackageBucket: "bucket"}, Getenv: func(k string) string { return env[k] }, NewFactory: c.newFactory,
+			Package: func(context.Context, deployaction.Options) (string, error) { return "h", nil },
+			Deploy: func(context.Context, runpkg.Deps, runpkg.Input) (runpkg.Report, error) {
+				return runpkg.Report{Result: "FAILED", ExitCode: 0}, errors.New("failed")
+			},
+		}
+	})
+	if why != "" {
+		t.Skip(why)
+	}
+	var ee *deployaction.ExitError
+	if !errors.As(run.err, &ee) || ee.Code < 1 {
+		t.Fatalf("err = %v", run.err)
+	}
+}
+
 // TestRecoveryRefusesOutsideCI: the owner of the lease is the CI run; without
 // GITHUB_RUN_ID the mode stops before it compiles or creates a client.
 func TestRecoveryRefusesOutsideCI(t *testing.T) {

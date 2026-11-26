@@ -58,15 +58,38 @@
 // all the steps. The renewal stops right before the close (the close releases the
 // lease; a renewal after it would be refused by the fence and report a lost lease).
 //
-// Failure: the first failing step writes the block (recover.Block) with the reason
-// of blockReasonOf (what R1 describes) and the ledger step to blame, ends the run
-// span with the outcome and returns *BlockedError. A failure after the alias moved
-// first restores the previous version with the only step allowed after a FAILED one
-// (alias.Controller's own rollback) and validates the service; the operation blocks
-// either way, because restoring the alias does not undo code, configuration or the
-// other functions: a person decides (rollback, resume, adopt). When the block cannot
-// be written (the lease is gone) the OP stays as it is, the lease expires and R2
-// takes the turn; the error then wraps the cause and the write error.
+// Failure, by where it came from (decided by Nico):
+//
+//   - A step FAILED after the alias of a function moved (stage or service validation,
+//     provisioned concurrency or another runtime field of that function) and that
+//     function is the ONLY one whose alias moved in this run: the previous version is
+//     restored with alias.Controller.RollbackAfterFailure (the same code Rollout uses),
+//     the service is validated, the OP turns to ROLLBACK and closes ROLLED_BACK
+//     through S5 (a ROLLBACK close: generation+1 and a baseline observed after the
+//     restore). Exit code 3. Code, configuration and fields outside the version are
+//     NOT reverted.
+//   - Everything else BLOCKS for a person (R4), with recover.Block, the reason of
+//     blockReasonOf and the ledger step to blame: more than one alias moved (the failing
+//     function is still restored), a step left INTENT or UNKNOWN (RollbackAfterFailure
+//     never reverts those: resume resolves them against AWS), a rollback that failed, a
+//     failure of a step that is not about one function (RECONCILE_HTTP_API, triggers),
+//     a failure before any alias moved. When the block cannot be written (the lease is
+//     gone) the OP stays as it is and R2 takes the turn.
+//
+// NOT DONE yet (asked for, open): resolving an UPDATE_ALIAS left INTENT/UNKNOWN with
+// X2's alias Verify before deciding (moved: confirm and restore; not moved: FAILED
+// verified_not_applied; undecidable: AWS_RESULT_UNKNOWN), and closing an operation whose
+// alias verified not applied as FAILED and AVAILABLE. S5 has no such close: Close always
+// raises the generation and needs a new baseline, and there is no OP FAILED status
+// (the SPEC says "there is no FAILED"); today those cases block. Also a failure of
+// persistBaselines after its retries ran out on ErrResultUnknown blocks without harm
+// instead of resolving its own write (R3 resolves it).
+//
+// The close itself checks AWS after the steps: every function of the package exists and
+// is stable (planner.Classify's check, waited for a bounded time, Failed refuses),
+// the deleted ones are gone, the alias serves only the published version, provisioned
+// concurrency is READY and equal, reserved concurrency and tags are as requested.
+// Asynchronous invoke is not compared (its observed shape differs from the package's).
 //
 // Session.Finish goes after the close or the block, for every disposition: Deploy
 // calls it for Done and Resume sessions too.

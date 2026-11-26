@@ -58,6 +58,11 @@ type Recovery struct {
 	Deploy func(ctx context.Context, d run.Deps, in run.Input) (run.Report, error)
 }
 
+// EnvStackName optionally names the CloudFormation stack of the service that Serverless
+// deployed, for the safe onboarding of a service that has no STATE yet (S6). Empty
+// falls back to <service>-<stage>.
+const EnvStackName = "DRAFT_DEPLOY_STACK_NAME"
+
 // ExitError carries the exit code of a recoverable deploy (run.Exit*): CI and the
 // result file need to tell "blocked" from "failed" from "rolled back". Exec returns
 // it only in recoverable mode; cmd exits with Code.
@@ -164,7 +169,7 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 	if err == nil {
 		err = fmt.Errorf("the deploy ended %s", rep.Result)
 	}
-	return &ExitError{Code: rep.ExitCode, Err: err}
+	return &ExitError{Code: max(rep.ExitCode, 1), Err: err}
 }
 
 // owner builds the lease owner from the CI run (GITHUB_RUN_ID and
@@ -189,7 +194,7 @@ func (r *Recovery) input(ctx context.Context, rr recoveryRun, owner store.Owner,
 	svc := rr.svcCfg
 	in := run.Input{
 		Service: svc.Name, Stage: svc.Stage, Account: rr.accountID, Region: rr.cfg.Region,
-		RequestID: requestID, Owner: owner, ReleaseID: r.env("GITHUB_SHA"), RunAttempt: attempt,
+		StackName: r.env(EnvStackName), RequestID: requestID, Owner: owner, ReleaseID: r.env("GITHUB_SHA"), RunAttempt: attempt,
 		Strategy: rolloutStrategy(rr.opts.Rollout), Rollout: *rr.policy, KeepVersions: rr.opts.KeepVersions,
 		FunctionHealth: map[string]alias.Health{},
 	}
@@ -258,15 +263,18 @@ func productionFactory(cfg awssdk.Config, account string) recovery.IdentityClien
 // mutates (and invokes the healthchecks) is built with RetryMaxAttempts=1 and no
 // retryer: the engine, X3, X5 and X6 own the retries and read AWS before they
 // declare "not applied"; an SDK retry inside would apply a change behind their back.
-// Every client comes from the same aws.Config (shared HTTP client and tracing).
+// Reads (the observations, the prune listing, the aliases) use a SECOND client with
+// the SDK's default retryer: a throttled read must not abort a plan. Every client
+// comes from the same aws.Config (shared HTTP client and tracing).
 func productionClients(cfg awssdk.Config, account string) run.Clients {
 	single := cfg
 	single.RetryMaxAttempts = 1
 	single.Retryer = func() awssdk.Retryer { return awssdk.NopRetryer{} }
 	lam := lambda.NewFromConfig(single)
+	reader := lambda.NewFromConfig(cfg)
 	api := httpapisteps.NewClient(cfg, account)
 	return run.Clients{
-		Lambda: lam, Invoker: lam, Metrics: cloudwatch.NewFromConfig(cfg), Aliases: lam, Triggers: lam, Lifecycle: lam,
+		Lambda: lam, Reader: reader, Invoker: lam, Metrics: cloudwatch.NewFromConfig(cfg), Aliases: reader, Triggers: lam, Lifecycle: reader,
 		Permissions: lam, EventBridge: eventbridge.NewFromConfig(cfg), IAM: resources.NewAWSIAM(cfg), API: api, APIPerms: api,
 	}
 }

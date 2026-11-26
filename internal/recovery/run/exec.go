@@ -63,7 +63,7 @@ func (s *Session) Execute() (*Result, error) {
 func newExecutor(s *Session) *executor {
 	x := &executor{
 		s: s, r: s.r, kit: s.Kit, plan: s.Plan, ctx: s.Ctx, opID: s.r.opID,
-		baselines: map[string]alias.Baseline{}, versions: map[string]string{}, attempted: map[string]bool{},
+		baselines: map[string]alias.Baseline{}, versions: map[string]string{}, attempted: map[string]bool{}, restored: map[string]bool{},
 		keyOfName: map[string]string{}, opRev: s.Op.Revision, status: s.Op.Status, phase: s.Op.Phase,
 	}
 	for _, f := range s.Plan.Functions {
@@ -89,7 +89,11 @@ type executor struct {
 	// versions are the versions this run published, by function key.
 	versions  map[string]string
 	attempted map[string]bool // the alias of the function was asked to move
-	keyOfName map[string]string
+	// restored are the functions whose previous version was put back (and validated)
+	// after a failure.
+	restored     map[string]bool
+	justRestored string // the function restored by the step that is failing
+	keyOfName    map[string]string
 
 	opRev           int64
 	status          model.OpStatus
@@ -110,7 +114,7 @@ func (x *executor) execute() (*Result, error) {
 			return x.fail(err)
 		}
 		if err := x.step(ps); err != nil {
-			return x.fail(err)
+			return x.failStep(err)
 		}
 	}
 	return x.finish()
@@ -259,8 +263,17 @@ func (x *executor) enterPhase(k model.StepKind) error {
 // writeOp writes status and phase of the OP under the lease fence. The write is
 // conditional on the revision this run holds, so another writer is refused.
 func (x *executor) writeOp(status model.OpStatus, phase model.Phase) error {
-	w := store.UpdateRow(model.Key{PK: x.s.PK, SK: model.OpSK(x.opID)}, x.opRev,
-		[]store.Change{store.Set("status", status), store.Set("phase", phase)},
+	return x.writeOpDir(status, phase, model.DirectionForward)
+}
+
+// writeOpDir is writeOp that can also turn the operation to ROLLBACK (for ever: the
+// condition is that it is still FORWARD).
+func (x *executor) writeOpDir(status model.OpStatus, phase model.Phase, dir model.Direction) error {
+	changes := []store.Change{store.Set("status", status), store.Set("phase", phase)}
+	if dir != model.DirectionForward {
+		changes = append(changes, store.Set("direction", dir))
+	}
+	w := store.UpdateRow(model.Key{PK: x.s.PK, SK: model.OpSK(x.opID)}, x.opRev, changes,
 		store.Eq("direction", model.DirectionForward))
 	var err error
 	for range maxUnknownRetries { // rule 4: a lost answer is resolved by sending the same write again
@@ -343,7 +356,7 @@ func (x *executor) step(ps PlanStep) error {
 func (x *executor) runtimeField(ps PlanStep) error {
 	for _, spec := range ps.Spec.Runtime {
 		if _, err := x.kit.Engine.Run(x.ctx, spec); err != nil {
-			return err
+			return x.rollbackField(ps.Function, err)
 		}
 	}
 	if name := x.nameOf(ps.Function); name != "" {
@@ -352,6 +365,27 @@ func (x *executor) runtimeField(ps PlanStep) error {
 		}
 	}
 	return nil
+}
+
+// rollbackField is the rollback of a runtime field that failed AFTER the alias of its
+// function moved (provisioned concurrency that does not become READY, async
+// invoke on the new alias): as the default deploy does, the previous version is
+// restored (bluegreen.go rolls the alias back when applyProvisionedConcurrency
+// fails). A function whose alias did not move is left as it is.
+func (x *executor) rollbackField(key string, cause error) error {
+	if !x.attempted[key] {
+		return cause
+	}
+	for _, ps := range x.plan.Steps {
+		if ps.Kind == model.StepUpdateAlias && ps.Function == key {
+			p, b, err := x.params(ps)
+			if err != nil {
+				return errors.Join(cause, err)
+			}
+			return x.rollbackIfMoved(key, p, b, cause)
+		}
+	}
+	return cause
 }
 
 func (x *executor) nameOf(key string) string {
@@ -465,9 +499,25 @@ func (x *executor) rollbackIfMoved(key string, p alias.Params, b alias.Baseline,
 	if b.BlueVersion == "" {
 		return cause
 	}
-	_, err := x.kit.Alias.RollbackAfterFailure(x.ctx, p, b, x.attempted[key], cause)
+	// The cause travels in a box so that "the rollback and its validation went
+	// through" is a pointer comparison (errors of any type are not always comparable).
+	box := &causeBox{err: cause}
+	rolledBack, err := x.kit.Alias.RollbackAfterFailure(x.ctx, p, b, x.attempted[key], box)
+	if rolledBack && err == error(box) {
+		x.restored[key], x.justRestored = true, key
+		return cause
+	}
+	if err == error(box) {
+		return cause
+	}
 	return err
 }
+
+// causeBox carries an error through RollbackAfterFailure.
+type causeBox struct{ err error }
+
+func (c *causeBox) Error() string { return c.err.Error() }
+func (c *causeBox) Unwrap() error { return c.err }
 
 // validateService is the VALIDATE_SERVICE of L2 (see validationSet).
 func (x *executor) validateService() error {
@@ -513,6 +563,25 @@ func (x *executor) warn(msg string) { x.warnings = append(x.warnings, msg) }
 // result builds the Result of this run at its current state.
 func (x *executor) result() *Result {
 	return &Result{OpID: x.opID, Status: x.status, Warnings: slices.Clone(x.warnings)}
+}
+
+// failStep ends a plan whose step failed. When the failure came after the alias of a
+// function moved, that function was restored (and validated) and it is the ONLY
+// function whose alias moved in this run, the previous version is back everywhere the
+// run touched an alias: the operation turns to ROLLBACK and closes ROLLED_BACK (S5,
+// with the fence), as the default deploy ends restored and failed. Everything else
+// blocks for a person (R4): a failure with more than one alias moved, a step left
+// INTENT or UNKNOWN (resume resolves it), a rollback that failed, a failure of a step
+// that is not about one function (HTTP API, triggers). Code, configuration and the
+// fields outside the version are NOT reverted.
+func (x *executor) failStep(err error) (*Result, error) {
+	if x.justRestored != "" && len(x.attempted) == 1 && x.attempted[x.justRestored] && x.ctx.Err() == nil {
+		if werr := x.writeOpDir(model.OpRollingBack, model.PhaseRestoring, model.DirectionRollback); werr != nil {
+			return x.fail(errors.Join(err, werr))
+		}
+		return x.closeWith(model.DirectionRollback, err)
+	}
+	return x.fail(err)
 }
 
 // fail blocks the operation for err and returns the Result with *BlockedError.

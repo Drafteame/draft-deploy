@@ -264,10 +264,11 @@ func TestExecuteProvisionedConcurrencyFlipsDirectlyThenAppliesTheField(t *testin
 	requireAllConfirmed(t, rows)
 }
 
-// A validation that fails after the alias moved restores the previous version
-// with the only step allowed after a FAILED one, and the operation BLOCKS naming
-// the step that failed (not the rollback's).
-func TestExecuteValidationFailureRestoresTheAliasAndBlocksOnTheFailedStep(t *testing.T) {
+// A validation that fails after the alias moved restores the previous version with
+// the only step allowed after a FAILED one, validates the service, and the
+// operation closes ROLLED_BACK (S5 with the ROLLBACK direction): the service is free
+// again at generation + 1, with a baseline that serves the previous version.
+func TestExecuteValidationFailureRestoresTheAliasAndClosesRolledBack(t *testing.T) {
 	e := newEnv(t)
 	e.serverlessFn("a", "code-a")
 	e.seedService()
@@ -280,28 +281,41 @@ func TestExecuteValidationFailureRestoresTheAliasAndBlocksOnTheFailedStep(t *tes
 		return fakes.InvokeResult{}, nil
 	})
 	_, res, err := execute(t, e, e.execInput(h, "x1"))
-	var be *BlockedError
-	if !errors.As(err, &be) || be.Reason != model.BlockCheckFailed {
-		t.Fatalf("err = %v", err)
+	var rb *RolledBackError
+	if !errors.As(err, &rb) || res.Status != model.OpRolledBack || res.ClosedGeneration != 2 {
+		t.Fatalf("err = %v result %+v", err, res)
 	}
 	rows := e.steps(t, res.OpID)
-	var failed int64
-	for i, r := range rows {
+	failed := 0
+	for _, r := range rows {
 		if r.Status == model.StepFailed {
-			failed = int64(i + 1)
+			failed++
 			if r.Kind != model.StepValidateStage {
 				t.Fatalf("the failed step is %s, want VALIDATE_STAGE", r.Kind)
 			}
 		}
 	}
-	if failed == 0 || res.BlockStep != failed {
-		t.Fatalf("block step = %d, failed step = %d", res.BlockStep, failed)
+	if failed != 1 {
+		t.Fatalf("failed steps = %d", failed)
 	}
 	if v := e.aliasVersion(t, "a"); v != "1" {
 		t.Fatalf("the alias is on %q, want the previous version 1", v)
 	}
 	if last := rows[len(rows)-1]; last.Kind != model.StepValidateService || last.Status != model.StepConfirmed {
 		t.Fatalf("the rollback was not validated: %+v", last)
+	}
+	st, _ := e.store.GetState(t.Context(), rPK)
+	op, _ := e.store.GetOp(t.Context(), rPK, res.OpID)
+	if st.Availability != model.AvailabilityAvailable || st.Generation != 2 || op.Status != model.OpRolledBack || op.Direction != model.DirectionRollback || op.Phase != model.PhaseDone {
+		t.Fatalf("state %+v op %+v", st, op)
+	}
+	doc, err := e.bl.Get(t.Context(), rService, rStage, 2, st.BaselineSHA256)
+	if err != nil || servedVersion(doc.Snapshot.Functions["a"]) != "1" {
+		t.Fatalf("baseline of the rollback: %v %v", doc.Snapshot.Functions["a"].AliasRouting, err)
+	}
+	rep := reportOfError(rb, res, "")
+	if rep.Result != "ROLLED_BACK" || rep.ExitCode != ExitNotDeployed {
+		t.Fatalf("report = %+v", rep)
 	}
 }
 

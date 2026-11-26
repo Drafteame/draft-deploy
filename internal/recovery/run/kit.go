@@ -29,7 +29,11 @@ import (
 // every client comes from the one aws.Config of the run
 // (recovery.NewClientFactory) so the calls show up as spans of the trace.
 type Clients struct {
-	Lambda    awsapi.Lambda
+	Lambda awsapi.Lambda
+	// Reader reads Lambda for the observations and the prune listing (nil: Lambda).
+	// The production wiring gives it a client with the SDK's default retryer: a 429 on
+	// a read must not abort a plan, while Lambda (single attempt) mutates.
+	Reader    awsapi.LambdaReader
 	Invoker   awsapi.LambdaInvoker
 	Metrics   alias.Metrics
 	Aliases   awsapi.LambdaAliasLister
@@ -138,4 +142,12 @@ type onboardCFN = awsapi.CloudFormation
 // CreateInput of the planned step.
 func (k *Kit) ResolveCreate(ctx context.Context, in lifecycle.CreateInput) (engine.Result, error) {
 	return k.Engine.Resolve(ctx, engine.ResolveSpec{Function: in.Name, Verify: k.Lifecycle.VerifyCreate(in)})
+}
+
+// reader is the client that observes: Reader, or Lambda when none was given.
+func (c Clients) reader() awsapi.LambdaReader {
+	if c.Reader != nil {
+		return c.Reader
+	}
+	return c.Lambda
 }

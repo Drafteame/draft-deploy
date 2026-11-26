@@ -179,11 +179,14 @@ func reportOfError(err error, res *Result, traceID string) Report {
 		rep.OperationID, rep.Warnings, rep.ClosedGeneration = res.OpID, res.Warnings, res.ClosedGeneration
 	}
 	var blocked *BlockedError
+	var rolled *RolledBackError
 	var busy *BusyError
 	var pkg *PackageError
 	switch {
 	case err == nil:
 		rep.Result, rep.ExitCode = string(model.OpSucceeded), ExitOK
+	case errors.As(err, &rolled):
+		rep.Result, rep.OperationID, rep.ExitCode = string(model.OpRolledBack), rolled.OpID, ExitNotDeployed
 	case errors.As(err, &blocked):
 		rep.Result, rep.Reason, rep.OperationID, rep.ExitCode = string(model.OpBlocked), string(blocked.Reason), blocked.OpID, ExitBlocked
 	case res != nil && res.OpID != "":
