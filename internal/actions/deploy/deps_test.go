@@ -25,8 +25,15 @@ func TestDefaultDepsAreTheProductionFunctions(t *testing.T) {
 	if got, ok := d.NewBuilder("/src", "tag", "amd64").(*build.Builder); !ok || !reflect.DeepEqual(got, build.New("/src", "tag", "amd64")) {
 		t.Errorf("DefaultDeps().NewBuilder does not return build.New's builder: %#v", d.NewBuilder("/src", "tag", "amd64"))
 	}
-	// A new field must be added here on purpose, with its production default.
-	if n := reflect.TypeOf(d).NumField(); n != 5 {
-		t.Errorf("Deps has %d fields, this test knows 5: give the new one a production default and check it here", n)
+	// The opt-in of the recoverable deploy is the one field with no production
+	// default: nil means OFF, and DefaultDeps must never turn it on (the default
+	// deploy has to stay what main does).
+	if d.Recovery != nil {
+		t.Error("DefaultDeps().Recovery is set: the recoverable mode must be opt-in, off by default")
+	}
+	// A new field must be added here on purpose, with its production default (or
+	// with the reason it has none, as Recovery).
+	if n := reflect.TypeOf(d).NumField(); n != 6 {
+		t.Errorf("Deps has %d fields, this test knows 6: give the new one a production default and check it here", n)
 	}
 }

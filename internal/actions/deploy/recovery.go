@@ -1,0 +1,272 @@
+package deploy
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+
+	awssdk "github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
+	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
+	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
+
+	"github.com/Drafteame/draft-deploy/internal/config"
+	"github.com/Drafteame/draft-deploy/internal/deployer"
+	"github.com/Drafteame/draft-deploy/internal/httpapi"
+	"github.com/Drafteame/draft-deploy/internal/pkg/aws"
+	"github.com/Drafteame/draft-deploy/internal/pkg/log"
+	"github.com/Drafteame/draft-deploy/internal/recovery"
+	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
+	"github.com/Drafteame/draft-deploy/internal/recovery/pkgstore"
+	"github.com/Drafteame/draft-deploy/internal/recovery/run"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
+	httpapisteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/httpapi"
+	"github.com/Drafteame/draft-deploy/internal/recovery/store"
+	"github.com/Drafteame/draft-deploy/internal/resources"
+)
+
+// Recovery is the opt-in of the recoverable deploy (Deps.Recovery). The zero value
+// of the field is nil and means OFF: DefaultDeps does not define it, so Exec runs
+// exactly the deploy it always did. Whoever wires it (cmd/commands/deploy, a test)
+// still has to configure BOTH a state table and a package bucket
+// (recovery.Resolve(...).Enabled()): without them the hook does nothing, creates
+// no client and the deploy goes on untouched.
+//
+// Where the hook sits in Exec: after the checks that only read (the role
+// compatibility, the rollout policy, the HTTP API compilation) and BEFORE the first
+// step that changes AWS in the default deploy (the HTTP API preflight, the IAM
+// role, the SSM resolution, the build, the functions). Nothing before it moved.
+type Recovery struct {
+	// Flags are the root persistent flags (--state-table, --package-bucket, --request-id).
+	Flags recovery.Config
+	// Getenv reads the environment (os.Getenv in production).
+	Getenv func(string) string
+	// NewFactory builds the client factory of the mode from the SDK configuration
+	// of the run (the one LoadAWSConfig returned) and the account Exec resolved.
+	// It is called only when the mode is enabled; tests count its calls.
+	NewFactory func(cfg awssdk.Config, account string) recovery.IdentityClientFactory
+	// Package prepares the package of the service and returns its hash. `prepare`
+	// compiles and uploads; the deploy of the recoverable mode compiles nothing
+	// (it verifies and applies what prepare uploaded). It cannot be called from
+	// here (actions/prepare imports this package), so the wiring injects it.
+	Package func(ctx context.Context, opts Options) (string, error)
+	// Deploy runs the recoverable deploy (run.Deploy); tests replace it.
+	Deploy func(ctx context.Context, d run.Deps, in run.Input) (run.Report, error)
+}
+
+// ExitError carries the exit code of a recoverable deploy (run.Exit*): CI and the
+// result file need to tell "blocked" from "failed" from "rolled back". Exec returns
+// it only in recoverable mode; cmd exits with Code.
+type ExitError struct {
+	Code int
+	Err  error
+}
+
+func (e *ExitError) Error() string { return e.Err.Error() }
+
+// Unwrap exposes the cause.
+func (e *ExitError) Unwrap() error { return e.Err }
+
+// resolve is recovery.Resolve for this hook; a nil hook is off.
+func (r *Recovery) resolve() (recovery.Config, error) {
+	if r == nil {
+		return recovery.Config{}, nil
+	}
+	return recovery.Resolve(r.Flags, r.env)
+}
+
+func (r *Recovery) env(key string) string {
+	if r.Getenv == nil {
+		return ""
+	}
+	return r.Getenv(key)
+}
+
+// recoveryRun is what Exec hands to the hook: everything it already resolved.
+type recoveryRun struct {
+	opts       Options
+	cfg        awssdk.Config
+	accountID  string
+	serviceDir string
+	svcCfg     *config.ServiceConfig
+	funcs      []string
+	policy     *deployer.RolloutConfig
+	httpAPI    httpapi.Desired
+}
+
+// exec is the recoverable deploy. The requirements of run.Input come first and in
+// this order, before anything is compiled or any client is made: the owner of the
+// lease (GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT), the request id, the per function
+// healthchecks, and then `prepare`, whose package hash is the last input.
+func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRun) error {
+	if rr.opts.Function != "" {
+		return fmt.Errorf("--function cannot be combined with the recoverable mode: the package holds the whole service")
+	}
+	owner, attempt, err := r.owner()
+	if err != nil {
+		return err
+	}
+	requestID := recovery.ResolveRequestID(r.Flags, r.env)
+	in, err := r.input(ctx, rr, owner, attempt, requestID)
+	if err != nil {
+		return err
+	}
+	if r.Package == nil {
+		return fmt.Errorf("the recoverable mode needs the package of `prepare`, and none was wired")
+	}
+	if in.PackageHash, err = r.Package(ctx, rr.opts); err != nil {
+		return fmt.Errorf("preparing the package: %w", err)
+	}
+	factory := r.NewFactory
+	if factory == nil {
+		factory = productionFactory
+	}
+	clients, err := recovery.Activate(ctx, rcfg, factory(rr.cfg, rr.accountID))
+	if err != nil {
+		return err
+	}
+	if clients == nil {
+		return errors.New("recoverable mode resolved enabled but produced no clients")
+	}
+	st, err := store.New(clients.DynamoDB, rcfg.StateTable)
+	if err != nil {
+		return err
+	}
+	deps := run.Deps{
+		Store: st, Packages: pkgstore.New(clients.S3, rcfg.PackageBucket), Bucket: rcfg.PackageBucket,
+		Baseline: baseline.NewS3(clients.S3, rcfg.PackageBucket), CFN: cloudformation.NewFromConfig(rr.cfg),
+		Clients: productionClients(rr.cfg, rr.accountID),
+		// The references of the environment are resolved in memory, with the same
+		// resolver the default deploy uses.
+		ResolveEnv: func(ctx context.Context, env map[string]string) error {
+			return aws.ResolveSSMRefs(ctx, ssm.NewFromConfig(rr.cfg), env)
+		},
+	}
+	deploy := r.Deploy
+	if deploy == nil {
+		deploy = run.Deploy
+	}
+	rep, err := deploy(ctx, deps, in)
+	log.Infof("recoverable deploy: result=%s reason=%s operation=%s trace=%s", rep.Result, rep.Reason, rep.OperationID, rep.TraceID)
+	for _, w := range rep.Warnings {
+		log.Warnf("recoverable deploy: %s", w)
+	}
+	if werr := run.WriteResultFile(r.env(run.EnvResultFile), rep); werr != nil {
+		log.Warnf("recoverable deploy: %v", werr) // the exit code still says how it ended
+	}
+	if err == nil && rep.ExitCode == run.ExitOK {
+		return nil
+	}
+	if err == nil {
+		err = fmt.Errorf("the deploy ended %s", rep.Result)
+	}
+	return &ExitError{Code: rep.ExitCode, Err: err}
+}
+
+// owner builds the lease owner from the CI run (GITHUB_RUN_ID and
+// GITHUB_RUN_ATTEMPT): the lease records which run holds the service and takeover
+// asks GitHub about exactly that run. Without them (a laptop) the mode refuses.
+func (r *Recovery) owner() (store.Owner, int64, error) {
+	id, err := strconv.ParseInt(strings.TrimSpace(r.env("GITHUB_RUN_ID")), 10, 64)
+	if err != nil || id < 1 {
+		return store.Owner{}, 0, fmt.Errorf("the recoverable mode runs in CI: GITHUB_RUN_ID is missing or not a number")
+	}
+	attempt, err := strconv.Atoi(strings.TrimSpace(r.env("GITHUB_RUN_ATTEMPT")))
+	if err != nil || attempt < 1 {
+		return store.Owner{}, 0, fmt.Errorf("the recoverable mode runs in CI: GITHUB_RUN_ATTEMPT is missing or not a number")
+	}
+	o, err := store.NewOwner(id, attempt, store.NewExecID())
+	return o, int64(attempt), err
+}
+
+// input assembles the run.Input from what Exec resolved. PackageHash is filled by
+// the caller once `prepare` ran.
+func (r *Recovery) input(ctx context.Context, rr recoveryRun, owner store.Owner, attempt int64, requestID string) (run.Input, error) {
+	svc := rr.svcCfg
+	in := run.Input{
+		Service: svc.Name, Stage: svc.Stage, Account: rr.accountID, Region: rr.cfg.Region,
+		RequestID: requestID, Owner: owner, ReleaseID: r.env("GITHUB_SHA"), RunAttempt: attempt,
+		Strategy: rolloutStrategy(rr.opts.Rollout), Rollout: *rr.policy, KeepVersions: rr.opts.KeepVersions,
+		FunctionHealth: map[string]alias.Health{},
+	}
+	for _, key := range rr.funcs {
+		resolved, err := svc.ResolveFunction(key)
+		if err != nil {
+			return run.Input{}, err
+		}
+		if in.Alias == "" {
+			in.Alias = resolved.Alias
+		} else if in.Alias != resolved.Alias {
+			return run.Input{}, fmt.Errorf("the recoverable mode needs one alias per service: %q and %q", in.Alias, resolved.Alias)
+		}
+		h, err := functionHealth(rr.serviceDir, key, resolved, in.Strategy)
+		if err != nil {
+			return run.Input{}, fmt.Errorf("[%s] %w", key, err)
+		}
+		in.FunctionHealth[key] = h
+	}
+	if svc.Resources != nil && svc.Resources.Role != nil {
+		role := svc.Resources.Role
+		in.IAM = &run.IAMDesired{Service: svc.Name, Stage: svc.Stage, Role: role.Resource, Trust: role.TrustServices, Policies: selectedPolicies(svc)}
+	}
+	if svc.HTTPAPI != nil || len(rr.httpAPI.Routes) > 0 {
+		revision, err := gitRevision(ctx, rr.serviceDir)
+		if err != nil {
+			return run.Input{}, fmt.Errorf("resolving HTTP API revision: %w", err)
+		}
+		in.HTTPAPI = &httpapisteps.ReconcileInput{Desired: rr.httpAPI, Revision: revision}
+	}
+	return in, nil
+}
+
+// functionHealth is the healthcheck of one function, computed exactly as the
+// default deploy does (deployFunction): from the handler's imports and events.
+func functionHealth(serviceDir, key string, resolved config.ResolvedFunction, strategy deployer.RolloutStrategy) (alias.Health, error) {
+	sourceDir, err := config.FindSourceDir(serviceDir, key)
+	if err != nil {
+		return alias.Health{}, err
+	}
+	imports := handlerImports(sourceDir, deployer.GoArch(resolved.Architecture), resolved.BuildTags)
+	engineHandler := usesFramev2Engine(imports)
+	enabled := healthSupported(resolved.Events, engineHandler, usesHealthDecorator(imports))
+	if err := validateHealthPolicy(strategy, enabled, resolved.AllowUnsafeDeploy); err != nil {
+		return alias.Health{}, err
+	}
+	return alias.Health{Enabled: enabled, Payload: deployer.BuildHealthPayload(resolved.Events, engineHandler), RequireHTTPStatus: hasHTTPEvent(resolved.Events)}, nil
+}
+
+// identityFactory is the production factory: the clients come from the one
+// aws.Config of the run, and the identity is the account Exec already resolved.
+type identityFactory struct {
+	recovery.ClientFactory
+	account, region string
+}
+
+func (f identityFactory) Identity(context.Context) (string, string, error) {
+	return f.account, f.region, nil
+}
+
+func productionFactory(cfg awssdk.Config, account string) recovery.IdentityClientFactory {
+	return identityFactory{ClientFactory: recovery.NewClientFactory(cfg), account: account, region: cfg.Region}
+}
+
+// productionClients are the AWS clients of the steps. The Lambda client that
+// mutates (and invokes the healthchecks) is built with RetryMaxAttempts=1 and no
+// retryer: the engine, X3, X5 and X6 own the retries and read AWS before they
+// declare "not applied"; an SDK retry inside would apply a change behind their back.
+// Every client comes from the same aws.Config (shared HTTP client and tracing).
+func productionClients(cfg awssdk.Config, account string) run.Clients {
+	single := cfg
+	single.RetryMaxAttempts = 1
+	single.Retryer = func() awssdk.Retryer { return awssdk.NopRetryer{} }
+	lam := lambda.NewFromConfig(single)
+	api := httpapisteps.NewClient(cfg, account)
+	return run.Clients{
+		Lambda: lam, Invoker: lam, Metrics: cloudwatch.NewFromConfig(cfg), Aliases: lam, Triggers: lam, Lifecycle: lam,
+		Permissions: lam, EventBridge: eventbridge.NewFromConfig(cfg), IAM: resources.NewAWSIAM(cfg), API: api, APIPerms: api,
+	}
+}

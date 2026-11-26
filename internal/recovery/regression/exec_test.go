@@ -2,14 +2,24 @@ package regression
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	awssdk "github.com/aws/aws-sdk-go-v2/aws"
+
 	deployaction "github.com/Drafteame/draft-deploy/internal/actions/deploy"
+	"github.com/Drafteame/draft-deploy/internal/recovery"
+	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
+	runpkg "github.com/Drafteame/draft-deploy/internal/recovery/run"
 	"github.com/Drafteame/draft-deploy/internal/recovery/testkit/fakes"
+	fakeddb "github.com/Drafteame/draft-deploy/internal/recovery/testkit/fault"
 )
 
 // TestNoFlagsExecMatchesMain: with no recovery flags, actions/deploy.Exec (run
@@ -87,15 +97,86 @@ func TestExecCoversEveryGoldenScenario(t *testing.T) {
 	}
 }
 
-// TestNoFlagsExecCreatesNoRecoveryClients: Exec with empty flags (today Options has
-// none, and the recovery wiring of G1 will add them) builds no DynamoDB or S3 client:
-// the AWS config every client of Exec derives from sees no request to either
-// service, across a new function, an existing one and one with events, and
-// actions/deploy does not depend on the SDK packages that would create them.
-//
-// G1-B: when Exec gains the opt-in, the client factory it receives has to be
-// counted here (0 calls with empty flags) and the dependency assertion below
-// replaced by that counter, since the opt-in path legitimately links those packages.
+// countingFactory is the client factory the recoverable hook receives in these
+// tests: it counts how many factories were built and how many DynamoDB and S3
+// clients were asked of them, which is what "Exec creates no recovery client" means
+// now that actions/deploy imports recovery (the SDK packages are linked, so the
+// dependency graph can no longer say it).
+type countingFactory struct {
+	mu                 sync.Mutex
+	factories, ddb, s3 int
+}
+
+func (c *countingFactory) newFactory(awssdk.Config, string) recovery.IdentityClientFactory {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.factories++
+	return countingClients{c: c}
+}
+
+type countingClients struct{ c *countingFactory }
+
+func (f countingClients) NewDynamoDB(context.Context) (awsapi.DynamoDB, error) {
+	f.c.mu.Lock()
+	defer f.c.mu.Unlock()
+	f.c.ddb++
+	return fakeddb.NewDynamoDB("state"), nil
+}
+
+func (f countingClients) NewS3(context.Context) (awsapi.S3, error) {
+	f.c.mu.Lock()
+	defer f.c.mu.Unlock()
+	f.c.s3++
+	return fakes.NewS3(nil), nil
+}
+
+func (countingClients) Identity(context.Context) (string, string, error) { return "", "", nil }
+
+func (c *countingFactory) total() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.factories + c.ddb + c.s3
+}
+
+func blankEnv(string) string { return "" }
+
+// offHook is the opt-in wired to a counting factory and no flags and no environment.
+func offHook(c *countingFactory) func(*deployaction.Deps) {
+	return func(d *deployaction.Deps) {
+		d.Recovery = &deployaction.Recovery{Flags: recovery.Config{}, Getenv: blankEnv, NewFactory: c.newFactory}
+	}
+}
+
+// TestNoFlagsExecMatchesMainWithTheHookWiredButOff: the recoverable hook is part of
+// Deps, wired as cmd wires it, and with no state table and no package bucket Exec
+// makes exactly the AWS calls of main for every scenario it can be fed. This is
+// the test that stops the insertion point from drifting: the hook sits in the
+// middle of Exec and must not reorder what it surrounds.
+func TestNoFlagsExecMatchesMainWithTheHookWiredButOff(t *testing.T) {
+	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			var c countingFactory
+			run, _, why := runExecScenario(t, sc, offHook(&c))
+			if why != "" {
+				t.Skip(why)
+			}
+			for _, d := range compareExecWithGolden(sc, loadGolden(t, goldenFor(sc.name)), run) {
+				t.Error(d)
+			}
+			if n := c.total(); n != 0 {
+				t.Errorf("the disabled hook built %d factory(ies)/client(s)", n)
+			}
+		})
+	}
+}
+
+// TestNoFlagsExecCreatesNoRecoveryClients: Exec with empty flags builds no DynamoDB
+// or S3 client. Two independent counters, across a new function, an existing one and
+// one with events: the client factory the hook receives is never asked for a client
+// (nor built), and the AWS config every client of Exec derives from sees no
+// request to either service. It replaces the old assertion on the dependency graph
+// of actions/deploy, which stopped being true when actions/deploy imported recovery:
+// the opt-in path legitimately links those packages.
 func TestNoFlagsExecCreatesNoRecoveryClients(t *testing.T) {
 	for _, name := range []string{"new-function-creates-alias", "existing-function-code-config-alias-gradual", "events-sync-all-types-updates-and-removes-stale", "existing-function-provisioned-concurrency"} {
 		t.Run(name, func(t *testing.T) {
@@ -105,7 +186,8 @@ func TestNoFlagsExecCreatesNoRecoveryClients(t *testing.T) {
 					sc = s
 				}
 			}
-			run, _, why := runExecScenario(t, sc, nil)
+			var c countingFactory
+			run, _, why := runExecScenario(t, sc, offHook(&c))
 			if why != "" {
 				t.Fatalf("scenario not reachable: %s", why)
 			}
@@ -115,6 +197,9 @@ func TestNoFlagsExecCreatesNoRecoveryClients(t *testing.T) {
 			if n := run.hosts.seen("lambda."); n == 0 {
 				t.Fatal("no Lambda request reached the endpoint: the check would pass vacuously")
 			}
+			if c.factories != 0 || c.ddb != 0 || c.s3 != 0 {
+				t.Errorf("recovery clients created with no flags: factories=%d dynamodb=%d s3=%d", c.factories, c.ddb, c.s3)
+			}
 			for _, svc := range []string{"dynamodb.", "s3.", "s3-"} {
 				if n := run.hosts.seen(svc); n != 0 {
 					t.Errorf("%d request(s) to %s*: a recovery client was created and used", n, svc)
@@ -122,13 +207,118 @@ func TestNoFlagsExecCreatesNoRecoveryClients(t *testing.T) {
 			}
 		})
 	}
-	for _, tags := range []string{"", "faultinject"} {
-		deps := goList(t, tags, "{{.ImportPath}}", "-deps", module+"/internal/actions/deploy")
-		for _, d := range deps {
-			if isRecovery(d) || strings.HasPrefix(d, "github.com/aws/aws-sdk-go-v2/service/dynamodb") || strings.HasPrefix(d, "github.com/aws/aws-sdk-go-v2/service/s3") {
-				t.Errorf("tags=%q: actions/deploy depends on %s", tags, d)
+}
+
+// TestHalfConfiguredRecoveryFailsBeforeAnyAWSCall: only one of the two settings is
+// an error, and it is reported before Exec loads credentials or touches AWS (never
+// "off" by accident).
+func TestHalfConfiguredRecoveryFailsBeforeAnyAWSCall(t *testing.T) {
+	for name, flags := range map[string]recovery.Config{
+		"table only":  {StateTable: "t"},
+		"bucket only": {PackageBucket: "b"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var c countingFactory
+			sc := scenarios[0]
+			run, _, why := runExecScenario(t, sc, func(d *deployaction.Deps) {
+				d.Recovery = &deployaction.Recovery{Flags: flags, Getenv: blankEnv, NewFactory: c.newFactory}
+			})
+			if why != "" {
+				t.Skip(why)
 			}
+			if !errors.Is(run.err, recovery.ErrIncompleteConfig) {
+				t.Fatalf("err = %v", run.err)
+			}
+			if len(run.calls) != 0 || len(run.order) != 0 || c.total() != 0 {
+				t.Fatalf("AWS or the factory were touched: calls %d, deps %v, clients %d", len(run.calls), run.order, c.total())
+			}
+		})
+	}
+}
+
+// TestEnabledRecoveryRunsTheHookInsteadOfTheDefaultDeploy: with both settings the
+// hook takes over at its insertion point: the factory gives the two clients, the
+// package comes from `prepare`, run.Deploy gets an Input with the owner of the CI
+// run and the request id, the result file is written, and none of the steps of the
+// default deploy (build, IAM role, SSM, functions) runs.
+func TestEnabledRecoveryRunsTheHookInsteadOfTheDefaultDeploy(t *testing.T) {
+	var c countingFactory
+	var got runpkg.Input
+	var gotDeps runpkg.Deps
+	resultFile := filepath.Join(t.TempDir(), "result.json")
+	env := map[string]string{"GITHUB_RUN_ID": "4821", "GITHUB_RUN_ATTEMPT": "2", runpkg.EnvResultFile: resultFile}
+	var sc scenario
+	for _, s := range scenarios {
+		if s.name == "new-function-creates-alias" {
+			sc = s
 		}
+	}
+	run, _, why := runExecScenario(t, sc, func(d *deployaction.Deps) {
+		d.Recovery = &deployaction.Recovery{
+			Flags:      recovery.Config{StateTable: "state", PackageBucket: "bucket", RequestID: "req-7"},
+			Getenv:     func(k string) string { return env[k] },
+			NewFactory: c.newFactory,
+			Package:    func(context.Context, deployaction.Options) (string, error) { return "hash-1", nil },
+			Deploy: func(_ context.Context, rd runpkg.Deps, in runpkg.Input) (runpkg.Report, error) {
+				got, gotDeps = in, rd
+				return runpkg.Report{Result: "BLOCKED", Reason: "DRIFT", OperationID: "op-1", TraceID: "t", ExitCode: runpkg.ExitBlocked}, errors.New("blocked")
+			},
+		}
+	})
+	if why != "" {
+		t.Skip(why)
+	}
+	var ee *deployaction.ExitError
+	if !errors.As(run.err, &ee) || ee.Code != runpkg.ExitBlocked {
+		t.Fatalf("Exec returned %v, want an ExitError with the blocked code", run.err)
+	}
+	if c.factories != 1 || c.ddb != 1 || c.s3 != 1 {
+		t.Fatalf("factories=%d dynamodb=%d s3=%d, want one of each", c.factories, c.ddb, c.s3)
+	}
+	if got.PackageHash != "hash-1" || got.RequestID != "req-7" || got.Owner.RunID != "4821/2" || got.RunAttempt != 2 || got.Service == "" || got.Alias == "" {
+		t.Fatalf("input = %+v", got)
+	}
+	if gotDeps.Bucket != "bucket" || gotDeps.ResolveEnv == nil || gotDeps.Clients.Lambda == nil || gotDeps.Clients.API == nil {
+		t.Fatalf("deps = %+v", gotDeps)
+	}
+	raw, err := os.ReadFile(resultFile)
+	if err != nil || !strings.Contains(string(raw), `"result": "BLOCKED"`) || !strings.Contains(string(raw), `"traceId": "t"`) {
+		t.Fatalf("result file %q: %v", raw, err)
+	}
+	for _, step := range run.order {
+		if strings.HasPrefix(step, "BuildAppConfig") || strings.HasPrefix(step, "NewBuilder") {
+			t.Errorf("the default deploy ran %s after the hook took over", step)
+		}
+	}
+	for _, call := range run.calls {
+		if strings.Contains(call.Operation, "CreateFunction") || strings.Contains(call.Operation, "UpdateFunctionCode") || strings.Contains(call.Operation, "PublishVersion") {
+			t.Errorf("the default deploy changed Lambda (%s) after the hook took over", call.Operation)
+		}
+	}
+}
+
+// TestRecoveryRefusesOutsideCI: the owner of the lease is the CI run; without
+// GITHUB_RUN_ID the mode stops before it compiles or creates a client.
+func TestRecoveryRefusesOutsideCI(t *testing.T) {
+	var c countingFactory
+	prepared := false
+	var sc scenario
+	for _, s := range scenarios {
+		if s.name == "new-function-creates-alias" {
+			sc = s
+		}
+	}
+	run, _, why := runExecScenario(t, sc, func(d *deployaction.Deps) {
+		d.Recovery = &deployaction.Recovery{
+			Flags: recovery.Config{StateTable: "state", PackageBucket: "bucket"}, Getenv: blankEnv, NewFactory: c.newFactory,
+			Package: func(context.Context, deployaction.Options) (string, error) { prepared = true; return "h", nil },
+		}
+	})
+	if why != "" {
+		t.Skip(why)
+	}
+	if run.err == nil || !strings.Contains(run.err.Error(), "GITHUB_RUN_ID") || prepared || c.total() != 0 {
+		t.Fatalf("err %v, prepared %v, clients %d", run.err, prepared, c.total())
 	}
 }
 

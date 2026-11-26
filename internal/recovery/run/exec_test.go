@@ -3,13 +3,19 @@ package run
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 
+	"github.com/Drafteame/draft-deploy/internal/deployer"
+	apiv2 "github.com/Drafteame/draft-deploy/internal/httpapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
+	httpapisteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/httpapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/testkit/fakes"
 )
 
@@ -417,5 +423,120 @@ func TestExecuteRefusesToCloseWhenTheAliasWasMovedBySomeoneElse(t *testing.T) {
 	_, err = s.Execute()
 	if !errors.Is(err, ErrAliasMismatch) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// Per-function healthcheck and strategy: a function that wants provisioned
+// concurrency flips directly (X6: it cannot be split), the others keep the
+// service's strategy, and each uses its own health configuration.
+func TestPlanUsesPerFunctionHealthAndDirectForProvisioned(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.serverlessFn("b", "code-b")
+	e.seedService()
+	cfg := baseConfig()
+	cfg["provisionedConcurrency"] = set(2)
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2", config: cfg}, pkgFn{key: "b", code: "code-b2"})
+	in := e.execInput(h, "x1")
+	in.FunctionHealth = map[string]alias.Health{"b": {Enabled: true, Payload: []byte(`{"ping":1}`), RequireHTTPStatus: true}}
+	s := mustRun(t, e, in)
+	for _, ps := range s.Plan.Steps {
+		if ps.Spec.Alias == nil {
+			continue
+		}
+		switch ps.Function {
+		case "a":
+			if ps.Spec.Alias.Strategy != deployer.RolloutStrategyDirect {
+				t.Fatalf("a (provisioned) has strategy %q", ps.Spec.Alias.Strategy)
+			}
+		case "b":
+			if ps.Spec.Alias.Strategy == deployer.RolloutStrategyDirect || !ps.Spec.Alias.Health.RequireHTTPStatus || string(ps.Spec.Alias.Health.Payload) != `{"ping":1}` {
+				t.Fatalf("b params = %+v", ps.Spec.Alias)
+			}
+		}
+	}
+}
+
+// The HTTP API is reconciled after every function step and before the validation
+// (L2's order, which Execute follows step by step).
+func TestPlanReconcilesTheHTTPAPIAfterTheFunctionSteps(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.seedService()
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"}, pkgFn{key: "b", code: "code-b"})
+	in := e.execInput(h, "x1")
+	in.HTTPAPI = &httpapisteps.ReconcileInput{Desired: apiv2.Desired{Name: "api"}, Revision: "abc"}
+	s := mustRun(t, e, in)
+	k := kinds(s.Plan)
+	api := slices.Index(k, model.StepReconcileHTTPAPI)
+	val := slices.Index(k, model.StepValidateService)
+	lastFn := -1
+	for i, kind := range k {
+		if kind == model.StepUpdateAlias || kind == model.StepValidateStage {
+			lastFn = i
+		}
+	}
+	if api < 0 || api < lastFn || api > val {
+		t.Fatalf("order = %v (api %d, last function step %d, validate %d)", k, api, lastFn, val)
+	}
+}
+
+// The OP is RUNNING from the first step and its phase follows the step kinds: it is
+// what `status` shows while the deploy is in flight.
+func TestExecuteOpPhasesFollowTheSteps(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.seedService()
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+	s, err := Run(t.Context(), e.execDeps(), e.execInput(h, "x1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Finish(nil) })
+	opID := s.Op.SK[len("OP#"):]
+	seen := map[model.Phase]bool{}
+	peek := func(want model.Phase) {
+		op, err := e.store.GetOp(t.Context(), rPK, opID)
+		if err != nil || op.Status != model.OpRunning || op.Phase != want {
+			t.Errorf("during %s the OP is %+v (%v)", want, op, err)
+		}
+		seen[want] = true
+	}
+	e.lam.SetInvokeHandler(e.names["a"], "2", func(string, []byte) (fakes.InvokeResult, error) { // PREFLIGHT
+		peek(model.PhaseRollingOut)
+		return fakes.InvokeResult{}, nil
+	})
+	var last model.Phase
+	e.lam.SetInvokeHandler(e.names["a"], "live", func(string, []byte) (fakes.InvokeResult, error) { // stages and VALIDATE_SERVICE
+		op, _ := e.store.GetOp(t.Context(), rPK, opID)
+		last = op.Phase
+		return fakes.InvokeResult{}, nil
+	})
+	if _, err := s.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if !seen[model.PhaseRollingOut] || last != model.PhaseValidatingService {
+		t.Fatalf("phases seen %v, last healthcheck in %s", seen, last)
+	}
+}
+
+// After the close the lease is released and nothing renews it again: a renewal
+// that landed after the release would be refused by the fence, mark the lease lost
+// and cancel the work context of a deploy that already succeeded.
+func TestExecuteStopsTheRenewalBeforeTheClose(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.seedService()
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+	s, _, err := execute(t, e, e.execInput(h, "x1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond) // the renewer spins on the virtual clock: a surviving one would have tried by now
+	if cause := context.Cause(s.Ctx); cause != nil {
+		t.Fatalf("the work context was canceled after the close: %v", cause)
+	}
+	if err := s.Lease.GuardWrite(); err != nil {
+		t.Fatalf("lease marked lost after a clean close: %v", err)
 	}
 }
