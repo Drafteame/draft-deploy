@@ -51,6 +51,12 @@ type Op struct {
 	ClosedGeneration int64  `dynamodbav:"closedGeneration,omitempty"`
 	AdoptActor       string `dynamodbav:"adoptActor,omitempty"`
 	AdoptReason      string `dynamodbav:"adoptReason,omitempty"`
+	// Cancel audit (R6, `cancel`): only when the op ended CANCELLED. CancelActor
+	// is a hash or a role, never a name or an email; CancelReason is the short
+	// operational reason, without PII (telemetry bounds it to 128 bytes).
+	CancelActor  string `dynamodbav:"cancelActor,omitempty"`
+	CancelReason string `dynamodbav:"cancelReason,omitempty"`
+	ObservedRef  string `dynamodbav:"observedRef,omitempty"` // ONBOARD: s3://.../observed-<op>.json
 	// ReleaseSHA is the commit (GITHUB_SHA) of the checkout that created the
 	// operation (contract-14), written once by whoever creates the OP row and
 	// never modified. `resume` runs only from that same SHA: the policy (IAM,
@@ -58,12 +64,6 @@ type Op struct {
 	// the package. Empty means an OP created before the field or without it;
 	// there is NO fallback (resume refuses it).
 	ReleaseSHA string `json:"releaseSha,omitempty" dynamodbav:"releaseSha,omitempty"`
-	// Cancel audit (R6, `cancel`): only when the op ended CANCELLED. CancelActor
-	// is a hash or a role, never a name or an email; CancelReason is the short
-	// operational reason, without PII (telemetry bounds it to 128 bytes).
-	CancelActor  string `dynamodbav:"cancelActor,omitempty"`
-	CancelReason string `dynamodbav:"cancelReason,omitempty"`
-	ObservedRef  string `dynamodbav:"observedRef,omitempty"` // ONBOARD: s3://.../observed-<op>.json
 	// Reauthorization of a package prepared against an old generation (L4,
 	// `reauthorize`). Separate from AdoptActor and AdoptReason on purpose: an op
 	// can carry an adopted drift AND a reauthorization, and each one is its own
