@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	"github.com/aws/smithy-go"
 
 	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
@@ -91,6 +92,17 @@ func requireAllConfirmed(t *testing.T, rows []model.Step) {
 func (e *env) failHealth(key, version string) {
 	e.lam.SetInvokeHandler(e.names[key], version, func(string, []byte) (fakes.InvokeResult, error) {
 		return fakes.InvokeResult{FunctionError: "Unhandled", Payload: []byte(`{"errorMessage":"boom"}`)}, nil
+	})
+}
+
+// blockHealth makes every invocation of the given version of a function answer throttling
+// until the engine gives up (ErrRetriesExhausted): the PREFLIGHT step is FAILED but the
+// result is NOT a definite rejection (the client may have retried), so a deploy with no
+// alias moved still BLOCKS. Fixtures that need a BLOCKED operation use this; a failed
+// healthcheck (failHealth) now ends FAILED.
+func (e *env) blockHealth(key, version string) {
+	e.lam.SetInvokeHandler(e.names[key], version, func(string, []byte) (fakes.InvokeResult, error) {
+		return fakes.InvokeResult{}, &smithy.GenericAPIError{Code: "TooManyRequestsException", Message: "chaos: throttled", Fault: smithy.FaultClient}
 	})
 }
 

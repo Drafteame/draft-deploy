@@ -301,7 +301,7 @@ func TestRollbackRefusesAPendingSyncTriggersAndLeavesTheOperationForward(t *test
 			if !errors.Is(err, ErrRollbackPending) {
 				t.Fatalf("err = %v, want ErrRollbackPending", err)
 			}
-			for _, want := range []string{"event source", "person", "resume", "forward", "adopt"} {
+			for _, want := range []string{"event source", "person", "`draft-deploy resume` completes the deploy forward", "`draft-deploy adopt`"} {
 				if !strings.Contains(err.Error(), want) {
 					t.Fatalf("message %q lacks %q", err.Error(), want)
 				}

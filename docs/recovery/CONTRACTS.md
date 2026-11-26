@@ -140,7 +140,20 @@ persisted: not in S3, not in DynamoDB, not in spans, not in logs. This is a rule
 Decision of Nico: a deploy that fails WITHOUT having changed traffic is not blocked. The step ends FAILED, the op ends FAILED,
 the service is AVAILABLE again, and traffic, generation and baseline do not change. It does NOT mean nothing changed: `$LATEST`, the
 configuration and the code already applied are not reverted, and a published version may stay orphaned. First case: an `UPDATE_ALIAS` left INTENT/UNKNOWN that a verified read of AWS
-proves NOT applied (G1: `verified_not_applied`). It is the only case for now; the proof it needs is below.
+proves NOT applied (G1: `verified_not_applied`). Second case (routing rule of G1, `run/exec.go` `failBeforeAlias`): a DEFINITE rejection before any
+alias moved, below. The proof each needs is below.
+
+- **Routing rule (G1 `failStep`, no alias moved)**: the op closes FAILED (`store.CloseFailed`, same bounded retry, service AVAILABLE,
+  generation and baseline unchanged, exit 1) when ALL hold: (1) no alias moved, verified in the ledger (no `UPDATE_ALIAS` row
+  CONFIRMED, INTENT or UNKNOWN, and no step left INTENT or UNKNOWN); (2) the failure is a definite rejection: a failed PREFLIGHT healthcheck
+  (`alias.ErrHealthcheck`), CloudWatch unreadable while measuring the baseline before publishing (`alias.ErrBaselineUnavailable`, from
+  `executor.start`), a missing healthcheck where one is required (`alias.ErrHealthcheckRequired`), or a step the engine closed FAILED
+  because AWS rejected the call (`ClassPermission` or `ClassValidation`, not after exhausted retries, not a verified-not-applied read);
+  (3) the failed step is not a multi-call step without a verify (`stepNotApplied`: SYNC_TRIGGERS, RECONCILE_HTTP_API, ENSURE_IAM) and nothing
+  delivers events to `$LATEST` (`closeFailed`). Anything else BLOCKS as before: UNKNOWN or lost results, throttling or 5xx on a
+  mutation, timeouts, a pending `UPDATE_ALIAS`. An alias move rejected by AWS keeps closing ROLLED_BACK (the step restores itself).
+  An earlier step of the same run may already have changed `$LATEST` (code, configuration, a published version): it is NOT reverted
+  and the next deploy proceeds from what AWS holds (L3 does not block on it). No new contract field: the only `failReason` stays `VERIFIED_NOT_APPLIED`.
 
 - **Status**: `model.OpFailed = "FAILED"`, final (`IsFinal`): nobody resumes, takes over, cancels or adopts it; a new deploy is a new op.
 - **Transition** (`model.CanFail(from, dir)`): only FORWARD, only from PENDING or RUNNING. A ROLLBACK that fails still BLOCKS
@@ -149,9 +162,9 @@ proves NOT applied (G1: `verified_not_applied`). It is the only case for now; th
   with FAILED; old rows decode unchanged.
 - **Who writes it**: S5, with ONE function, `store.CloseFailed` (rd/s5-close), in one fenced transaction. G1 (`run`) calls it
   and R4 reuses it; nobody writes status FAILED any other way. The writer owes the proof of "no traffic change" (neither
-  `CanFail` nor `FailInput` can check it): the ONLY allowed condition is that ALL alias are verified unmoved (no function with
-  an alias moved and not restored) AND the failed `UPDATE_ALIAS` step was verified NOT applied (X2 Verify with the lease
-  Guard, closed FAILED). Anything else (a step FAILED after an alias moved, an undecidable verify, a rollback) rolls back (G1)
+  `CanFail` nor `FailInput` can check it): the allowed conditions are that ALL alias are verified unmoved (no function with
+  an alias moved and not restored) AND either the failed `UPDATE_ALIAS` step was verified NOT applied (X2 Verify with the lease
+  Guard, closed FAILED) or no alias was touched at all and the failure is a definite rejection (routing rule above). Anything else (a step FAILED after an alias moved, an undecidable verify, a rollback) rolls back (G1)
   or blocks. G1-B mandatory tests: a failure with any moved alias never calls `CloseFailed`; an undecidable verify blocks.
   The `failReason` set is closed to this one reason on purpose (a "step rejected" reason was dropped because the model cannot
   check it; adding one is a K0 change with its own proof).
@@ -294,7 +307,7 @@ every later close of that generation with different content (another adopt/R5, G
   - **R5 adopt** (`rd/r5-adopt`): `recover/adopt.go:306` Put; delete the `errors.Is(err, baseline.ErrAlreadyExists)` branch (`:308-316`, "class conflict" with the manual `aws s3api delete-object` instructions) and the exported `ErrAdoptBaselineExists` (`:54`, used in `:89` and the doc comments `:51,213-214`) with its tests (`adopt_test.go:470-493`, `adopt_review_test.go:165-172`): an adopt with a new observation gets a new key. `adopt.go:401-404` (`adoptTargets`): `case state.BaselineSHA256 == ""` only warns today and then `Get(state.Generation, sha)` becomes `Get(Ref from STATE)`. Resolution of the tension with contract-5: R5 is the one reader allowed to proceed when STATE has no usable baseline (`baselineRef` or `baselineSha256` empty): adopt records what is in AWS, so it warns and never calls `Get` with an empty hash (it would be `ErrInvalidInput`). Every other reader (G1, L3, R4, X9, status) fails on that STATE. Other tests: `adopt_test.go:63,84,92,110,144`, `adopt_fixture_test.go:169,279`, `cmd/commands/adopt/adopt_test.go:71,190`.
   - **S7 races** (`rd/s7-races`): `store/race_test.go:427` closes with `Baseline{URI: "s3://b/13.json", SHA256: "sha-13"}`; after merging S5 `TestRaceAnotherDeployClosesBetweenPlanAndReserve` fails with `ErrInvalidInput` (a test failure, not a compile error): use a valid Ref (`testRef`).
   - **O1 retrofit** (`rd/o1-retrofit`, and every branch that has `baseline/telemetry.go`): `baseline/telemetry.go:14` classifies `ErrAlreadyExists` and `baseline/telemetry_test.go:64,115` use the old `Get`: drop `ErrAlreadyExists` (a 412 with other bytes is `ErrIntegrity`), adapt to `Get(ref)`. `planner/drift_console_test.go:109-126` uses `Put`/`Get(gen, "")`.
-  - **R6 status**: shows `generation`, `baselineRef` and `baselineSha256` from STATE; it never lists `baselines/`. No `baseline.*` call exists in `rd/r6-status-cancel` today.
+  - **R6 status**: shows `generation` from STATE; it does NOT show `baselineRef` or `baselineSha256` (the code wins: `recover.Status` has no such field, `adopt` prints the key it wrote) and it never lists `baselines/`. No `baseline.*` call exists in `rd/r6-status-cancel` today.
   - **L1 observe**: reads AWS, not the baseline: no change. **L3 drift** (`rd/l3-drift`): production code compares the `Doc` the caller got from STATE: no logic change; its tests `planner/drift_console_test.go:111-126,188-192,232-236` use `Put`/`Get(gen, "")`.
   - **X9 prune** (`rd/x9-prune`): no baseline call exists yet; when it protects baseline versions it must read them with `Get(Ref from STATE)`, never "the highest generation found in S3". It does not delete any S3 baseline object (orphans stay).
   - **Runbooks (T2, M1)**: they describe the old model and their authors edit them. `docs/recovery/runbook-emergency.md` (`rd/t2-emergency-runbook`, 744a13b): the adopt output URI `.../<N>.json` (:299), "baseline of generation N+1, write-once, `<N+1>.json`" (:342-343), and the whole section 11 (:365-395: the "baseline already exists" error and the manual `aws s3api delete-object` of the orphan). That procedure is no longer needed and becomes DANGEROUS: with content-addressed keys an orphan blocks nothing, and deleting an object STATE references (the live baseline) is forbidden; the section must be replaced, not kept "until it lands" (its note at :395-397 already points here). `docs/recovery/runbook-serverless-onboarding.md` (:477 `baseline-1.json`, :530 `baseline-1`; verified in g1a, m1, r3 and t2, reported also in g1b, l2, r4, r5, s6 and integration-preview; owner M1): name it "baseline 1 (`baselines/<svc>/<stage>/1-<sha256>.json`, the key STATE holds)".
@@ -434,6 +447,9 @@ One set of numbers for CI across deploy, resume and rollback (`run/result.go`): 
 **6 `ExitRollbackUnhealthy`, reserved for `rollback`**: the rollback closed ROLLED_BACK but a restored function failed its informative
 healthcheck. `run` defines the constant so the number is never reused; no deploy or resume path returns it and `ExitCodeOf` never maps a
 status to it. `cmd/commands/rollback` (R4) defines the same constant and `TestExitCodesMatchRun` pins the parity.
+
+`ErrOnboardBusy` (the loser of two first deploys of a just-migrated service, CH-04.9) maps to the same answer as `ErrBusy`: Report.Result
+`BUSY`, exit 5 (`run/result.go` `reportOfError`).
 
 ## Delete plan cut at a re-executable step (rd/k0-contract-14, H3)
 

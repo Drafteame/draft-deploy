@@ -237,6 +237,9 @@ func reportOfError(err error, res *Result, traceID string) Report {
 		rep.Result, rep.Reason, rep.ExitCode = "IN_PROGRESS", string(res.BlockReason), ExitInProgress
 	case errors.As(err, &busy):
 		rep.Result, rep.OperationID, rep.ExitCode = "BUSY", busy.OpID, ExitBusy
+	case errors.Is(err, ErrOnboardBusy):
+		// The loser of two first deploys of a service: same answer as a busy STATE (exit 5).
+		rep.Result, rep.ExitCode = "BUSY", ExitBusy
 	case errors.Is(err, ErrServiceBlocked):
 		var sb *ServiceBlockedError
 		rep.Result, rep.ExitCode = string(model.OpBlocked), ExitBlocked

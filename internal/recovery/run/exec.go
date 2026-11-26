@@ -121,7 +121,7 @@ type executor struct {
 
 func (x *executor) execute() (*Result, error) {
 	if err := x.start(); err != nil {
-		return x.fail(err)
+		return x.failBeforeAlias(err)
 	}
 	for _, ps := range x.plan.Steps {
 		if err := x.ctx.Err(); err != nil {
@@ -731,6 +731,68 @@ func (x *executor) noteFailed() {
 	}
 }
 
+// failBeforeAlias ends a run in which NO alias was moved (and none is pending). When the
+// failure is a DEFINITE rejection (see definiteRejection) the traffic never left the
+// previous version and nothing is left to resolve, so the operation closes FAILED
+// (store.CloseFailed: service AVAILABLE, generation and baseline unchanged, exit 1) and a
+// plain re-deploy proceeds. Anything else, in particular any UNCERTAIN result of a
+// mutating step, BLOCKS for a person as it always did. What an earlier step of this run
+// already applied to $LATEST (code, configuration, published versions) is NOT reverted.
+func (x *executor) failBeforeAlias(err error) (*Result, error) {
+	if len(x.moveOrder) == 0 && x.noAliasTouched() && definiteRejection(err) && x.stepNotApplied(err) {
+		return x.closeFailed(err)
+	}
+	return x.fail(err)
+}
+
+// noAliasTouched: no alias moved and nothing is pending. Verified in the ledger, not only
+// in this process: there is no UPDATE_ALIAS row CONFIRMED, INTENT or UNKNOWN (a FAILED one is
+// a move that AWS rejected or that a read proved not applied) and no step left INTENT or
+// UNKNOWN. A ledger that cannot be read counts as "not verified".
+func (x *executor) noAliasTouched() bool {
+	if x.ctx.Err() != nil {
+		return false
+	}
+	rows, err := x.r.d.Store.ListSteps(x.ctx, x.s.PK, x.opID)
+	if err != nil {
+		return false
+	}
+	return !slices.ContainsFunc(rows, func(r model.Step) bool {
+		return r.Status == model.StepIntent || r.Status == model.StepUnknown || (r.Kind == model.StepUpdateAlias && r.Status == model.StepConfirmed)
+	})
+}
+
+// definiteRejection says that the call (or check) that failed did not take effect:
+//
+//   - a failed healthcheck, CloudWatch that cannot measure the baseline, or a missing
+//     healthcheck where one is required (checks that run before the alias moves);
+//   - a step the engine closed FAILED because AWS rejected the call outright: a permission
+//     (ClassPermission) or an invalid request (ClassValidation).
+//
+// A multi-call step that failed without a verify (SYNC_TRIGGERS, RECONCILE_HTTP_API,
+// ENSURE_IAM) may have applied part of its calls: the callers also require stepNotApplied.
+//
+// Never definite: a lost or unknown result, an exhausted retry (the client may have applied
+// an earlier attempt), a stale revision, throttling, timeouts and 5xx on a mutation.
+func definiteRejection(err error) bool {
+	var he *alias.HealthcheckError
+	switch {
+	case errors.Is(err, engine.ErrResultUnknown):
+		return false
+	case errors.Is(err, alias.ErrBaselineUnavailable), errors.Is(err, alias.ErrHealthcheckRequired), errors.Is(err, alias.ErrHealthcheck), errors.As(err, &he):
+		return true
+	}
+	var sf *engine.StepFailedError
+	if !errors.As(err, &sf) || errors.Is(err, engine.ErrNotApplied) || errors.Is(err, engine.ErrRetriesExhausted) {
+		return false
+	}
+	switch telemetry.ClassifyError(sf.Err) {
+	case telemetry.ClassPermission, telemetry.ClassValidation:
+		return true
+	}
+	return false
+}
+
 // failStep ends a plan whose step failed. When an alias moved (the alias of ANY
 // function of this run), every moved function is restored, in REVERSE order of the
 // movement and without stopping at the first restoration that fails, each one
@@ -740,7 +802,8 @@ func (x *executor) noteFailed() {
 // every restoration was validated AND the step that failed is verified not applied
 // (see stepNotApplied). Otherwise it BLOCKS for a person (R4), with the detail of which
 // functions came back and which did not. Code, configuration and the fields outside
-// the version are NOT reverted. A failure with no alias moved blocks as always.
+// the version are NOT reverted. A failure with no alias moved closes FAILED when it is a definite rejection and blocks
+// otherwise (failBeforeAlias).
 func (x *executor) failStep(err error) (*Result, error) {
 	x.noteFailed()
 	// A restoration made inside the step (the failing function's own) that was left
@@ -750,7 +813,7 @@ func (x *executor) failStep(err error) (*Result, error) {
 		return x.block(model.BlockAWSResultUnknown, pending.Seq, err)
 	}
 	if len(x.moveOrder) == 0 || x.ctx.Err() != nil {
-		return x.fail(err)
+		return x.failBeforeAlias(err)
 	}
 	if last, ok := x.kit.Engine.Last(); ok && (last.Status == model.StepIntent || last.Status == model.StepUnknown) {
 		// A pending UPDATE_ALIAS was resolved by rollbackIfMoved when it was the step of
@@ -772,8 +835,10 @@ func (x *executor) failStep(err error) (*Result, error) {
 		// verify READ AWS for and found not applied, and every alias of the run was seen
 		// unmoved (restoreAll found nothing to restore and nothing unreadable), no traffic
 		// changed at all: the operation ends FAILED (S5 CloseFailed: released, AVAILABLE,
-		// same generation, no baseline). Anything else blocks.
-		if x.verifiedNotAppliedMove(err) {
+		// same generation, no baseline). The same when the move itself was DEFINITELY rejected
+		// (an UPDATE_ALIAS FAILED by AccessDenied or an invalid request) and the ledger holds no
+		// applied or pending move. Anything else blocks.
+		if x.verifiedNotAppliedMove(err) || (x.noAliasTouched() && definiteRejection(err) && x.stepNotApplied(err)) {
 			return x.closeFailed(err)
 		}
 		return x.fail(err)

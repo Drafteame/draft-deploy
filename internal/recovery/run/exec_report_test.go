@@ -68,7 +68,7 @@ func TestDeployBlockedSpanReasonStepAndEvent(t *testing.T) {
 	e.serverlessFn("a", "code-a")
 	e.seedService()
 	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
-	e.failHealth("a", "2")
+	e.blockHealth("a", "2")
 	rep, err := Deploy(ctx, e.execDeps(), e.execInput(h, "x1"))
 	var be *BlockedError
 	if !errors.As(err, &be) {
@@ -76,7 +76,7 @@ func TestDeployBlockedSpanReasonStepAndEvent(t *testing.T) {
 	}
 	run := rec.One(t, telemetry.SpanRun)
 	run.RequireAttr(t, string(telemetry.AttrDeployOutcome), "blocked")
-	run.RequireAttr(t, string(telemetry.AttrDeployBlockReason), "CHECK_FAILED")
+	run.RequireAttr(t, string(telemetry.AttrDeployBlockReason), "AWS_ERROR")
 	if got := run.String(string(telemetry.AttrDeployBlockStep)); !strings.HasPrefix(got, be.OpID+"#STEP#") {
 		t.Fatalf("deploy.block.step = %q", got)
 	}
@@ -84,7 +84,7 @@ func TestDeployBlockedSpanReasonStepAndEvent(t *testing.T) {
 		t.Fatalf("blocked events = %d", len(run.EventsNamed(telemetry.EventBlocked)))
 	}
 	run.RequireError(t, telemetry.ClassifyError(err))
-	if rep.Result != "BLOCKED" || rep.Reason != "CHECK_FAILED" || rep.ExitCode != ExitBlocked || rep.OperationID != be.OpID {
+	if rep.Result != "BLOCKED" || rep.Reason != "AWS_ERROR" || rep.ExitCode != ExitBlocked || rep.OperationID != be.OpID {
 		t.Fatalf("report = %+v", rep)
 	}
 	telemetrytest.AssertNoValue(t, rec, rSecret)
@@ -313,7 +313,7 @@ func TestExecuteNeverWritesEnvValuesAnywhere(t *testing.T) {
 			cfg["environment"] = set(map[string]string{"API_KEY": rSecret + "-new"})
 			h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2", config: cfg})
 			if blocked {
-				e.failHealth("a", "2")
+				e.blockHealth("a", "2")
 			}
 			d := e.execDeps()
 			d.ResolveEnv = func(context.Context, map[string]string) error { return nil }

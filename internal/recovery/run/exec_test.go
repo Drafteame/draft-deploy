@@ -72,19 +72,19 @@ func TestExecuteFailedStepBlocksWithReasonAndStep(t *testing.T) {
 	e.seedService()
 	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
 	in := e.execInput(h, "x1")
-	// The healthcheck of the new version fails: PREFLIGHT FAILED, the alias never moved.
-	e.failHealth("a", "2")
+	// The healthcheck of the new version is throttled until the engine gives up: PREFLIGHT FAILED but not a definite rejection, the alias never moved.
+	e.blockHealth("a", "2")
 	_, res, err := execute(t, e, in)
 	var be *BlockedError
-	if !errors.As(err, &be) || be.Reason != model.BlockCheckFailed {
+	if !errors.As(err, &be) || be.Reason != model.BlockAWSError {
 		t.Fatalf("err = %v", err)
 	}
-	if res.Status != model.OpBlocked || res.BlockReason != model.BlockCheckFailed || res.BlockStep == 0 {
+	if res.Status != model.OpBlocked || res.BlockReason != model.BlockAWSError || res.BlockStep == 0 {
 		t.Fatalf("result = %+v", res)
 	}
 	st, _ := e.store.GetState(t.Context(), rPK)
 	op, _ := e.store.GetOp(t.Context(), rPK, res.OpID)
-	if st.Availability != model.AvailabilityBlocked || op.Status != model.OpBlocked || op.BlockReason != model.BlockCheckFailed || op.BlockedStep != res.BlockStep {
+	if st.Availability != model.AvailabilityBlocked || op.Status != model.OpBlocked || op.BlockReason != model.BlockAWSError || op.BlockedStep != res.BlockStep {
 		t.Fatalf("state = %+v op = %+v", st, op)
 	}
 	if v := e.aliasVersion(t, "a"); v != "1" {
