@@ -311,9 +311,9 @@ func (e *env) deps() Deps {
 	}
 }
 
-// observe is the real L1 plus what its pending round will add (see
-// TestL1SnapshotCarriesBaselineFields): the configuration of $LATEST and the
-// version-level defaults.
+// observe is the real L1 plus the version-level defaults the fake does not
+// report. Latest is the REAL $LATEST of the fake (independent of Published), so
+// a test can change it with setLatestConfig, as someone in the console would.
 func (e *env) observe(ctx context.Context, aliasName string, targets []observe.Target) (model.Snapshot, error) {
 	snap, err := observe.Observe(ctx, e.lam, aliasName, targets)
 	for k, fs := range snap.Functions {
@@ -323,7 +323,6 @@ func (e *env) observe(ctx context.Context, aliasName string, targets []observe.T
 				fs.PublishedCodeSHA256 = base64.StdEncoding.EncodeToString(sum[:])
 				fs.CodeSHA256 = fs.PublishedCodeSHA256
 			}
-			fs.Latest = fs.Published
 			fs.Latest.EphemeralStorageMB, fs.Latest.Tracing = 512, "PassThrough"
 			if len(fs.Latest.Architectures) == 0 {
 				fs.Latest.Architectures = []string{"arm64"} // the fake does not report it
@@ -332,6 +331,16 @@ func (e *env) observe(ctx context.Context, aliasName string, targets []observe.T
 		}
 	}
 	return snap, err
+}
+
+// setLatestConfig changes the configuration of $LATEST of the function behind
+// name, as a console edit would (the published versions keep theirs).
+func (e *env) setLatestConfig(name string, in lambdaUpdate) {
+	e.t.Helper()
+	in.FunctionName = ptr(name)
+	if _, err := e.lam.UpdateFunctionConfiguration(e.t.Context(), &in); err != nil {
+		e.t.Fatalf("set $LATEST config of %s: %v", name, err)
+	}
 }
 
 func (e *env) input(hash string, owner string) Input {

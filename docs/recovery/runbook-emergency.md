@@ -128,6 +128,11 @@ Permissions the operator needs (a role that lacks one fails with `AccessDenied`;
    | `BUSY` | `expired at ...` | The deploy probably died holding the service. In this tree **nothing closes it**: `adopt` only starts from BLOCKED or AVAILABLE and refuses BUSY (exit 3) however old the lease is. The way out is `takeover` and then `resume` or `rollback` (section 14); `rollback` and `resume` take the turn themselves. If the damage is live, you may move the alias (section 5) only after verifying in GitHub that the run named in `Reservation:` is completed; the service then **stays BUSY** and is closed later by `resume`/`rollback`. |
    | `not registered` | none | The service was never deployed in recoverable mode: there is nothing to adopt. |
 
+   A change to the configuration of `$LATEST` made in the console (memory, timeout, environment, ...) is not drift and does not block
+   the service. The next deploy that publishes a version of that function overwrites it with the manifest, and the report warns
+   `the $LATEST configuration of <function> differs from the manifest in: <fields>` (field names only, never values). If you need the
+   console value to stay, put it in the service configuration before the next deploy.
+
    `status` does not check AWS. For the real alias, use section 4.
 
    **`not registered` can also mean the wrong region**: `status` resolves the state row from the AWS region. Check

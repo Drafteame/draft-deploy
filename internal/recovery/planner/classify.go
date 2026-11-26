@@ -137,8 +137,16 @@ type ClassifyFunction struct {
 	// architecture only through UpdateFunctionCode, so it plans UPDATE_CODE.
 	CodeChanged         bool
 	ArchitectureChanged bool
-	// ConfigFields: changed published-config fields, in a fixed order.
+	// ConfigFields: changed published-config fields, in a fixed order. When the
+	// function publishes a version it also holds LatestOnlyFields: publishing
+	// $LATEST as is would serve that configuration.
 	ConfigFields []string
+	// LatestOnlyFields: fields where $LATEST differs from the manifest but the
+	// published version matches (someone changed $LATEST in the console or with
+	// another tool). Field names only, never values. They are in ConfigFields
+	// (so UPDATE_PUBLISHED_CONFIG rewrites $LATEST) when a version is published;
+	// otherwise they are only reported.
+	LatestOnlyFields []string
 	// OutOfVersionFields: changed fields that need no new version.
 	OutOfVersionFields []string
 	// OutOfVersionOnly: only out-of-version fields changed. The class is
@@ -277,6 +285,21 @@ func classifyUnstable(key string, o model.FunctionSnapshot) (ClassifyUnstable, b
 	return u, bad
 }
 
+// classifyConfigOrder is the fixed order of ConfigFields (the order in which
+// classifyPublished compares them).
+var classifyConfigOrder = []string{
+	ClassifyKeyRuntime, ClassifyKeyHandler, ClassifyKeyMemory, ClassifyKeyTimeout, ClassifyKeyLayers,
+	ClassifyKeyEnv, ClassifyKeySnapStart, ClassifyKeyRole, ClassifyKeyArchitectures,
+	ClassifyKeyVPCSubnets, ClassifyKeyVPCSecurityGroups,
+}
+
+// classifyHasLatest reports whether the snapshot carries the configuration of
+// $LATEST. observe always fills it for an existing function; a snapshot built
+// without it (zero value) is not compared, so it cannot flag every field.
+func classifyHasLatest(c model.PublishedConfig) bool {
+	return c.Runtime != "" || c.Handler != "" || c.MemoryMB != 0 || c.TimeoutSec != 0
+}
+
 func classifyExisting(key string, d model.ManifestFunction, o model.FunctionSnapshot) (ClassifyFunction, error) {
 	f := ClassifyFunction{Key: key, Name: o.Name}
 	// An empty published hash (no alias yet) cannot prove the code is current:
@@ -285,6 +308,32 @@ func classifyExisting(key string, d model.ManifestFunction, o model.FunctionSnap
 	var err error
 	if f.ConfigFields, err = classifyPublished(d, o.Published); err != nil {
 		return f, err
+	}
+	// The publish snapshots $LATEST, so the manifest is also compared with it:
+	// a $LATEST changed outside the deploy would otherwise be published as is.
+	// When the function publishes nothing (same code, published config equal to
+	// the manifest) the difference is only reported: a publish would return the
+	// version the alias already serves and the alias move would fail.
+	if classifyHasLatest(o.Latest) {
+		latest, err := classifyPublished(d, o.Latest)
+		if err != nil {
+			return f, err
+		}
+		publishes := f.CodeChanged || len(f.ConfigFields) > 0
+		for _, k := range latest {
+			// Architecture only changes through UPDATE_CODE, which rewrites $LATEST.
+			if k == ClassifyKeyArchitectures || slices.Contains(f.ConfigFields, k) {
+				continue
+			}
+			f.LatestOnlyFields = append(f.LatestOnlyFields, k)
+		}
+		if publishes {
+			f.ConfigFields = append(f.ConfigFields, f.LatestOnlyFields...)
+		}
+		order := func(k string) int { return slices.Index(classifyConfigOrder, k) }
+		cmp := func(a, b string) int { return order(a) - order(b) }
+		slices.SortFunc(f.ConfigFields, cmp)
+		slices.SortFunc(f.LatestOnlyFields, cmp)
 	}
 	if i := slices.Index(f.ConfigFields, ClassifyKeyArchitectures); i >= 0 {
 		f.ConfigFields = slices.Delete(f.ConfigFields, i, i+1)
