@@ -153,20 +153,28 @@ func TestResumeInterruptedOnboarding(t *testing.T) {
 	}
 }
 
-// Without the package the functions to register are unknown (STATE has no baselineRef to read them from): it asks
-// for the package instead of guessing, and writes nothing.
-func TestResumeInterruptedOnboardingWithoutBaselineNorPackageWritesNothing(t *testing.T) {
-	e := newEnv(t)
-	e.serverlessFn("a", "code-a")
-	e.onboardingDiedAfter(t, 0)
-	before := e.state(t)
-	in, _ := e.resumeInput(t, "")
-	in.PackageHash = ""
-	if _, err := Resume(t.Context(), e.execDeps(), in); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("err = %v", err)
-	}
-	if after := e.state(t); after != before {
-		t.Fatalf("STATE changed: %+v -> %+v", before, after)
+// Finishing an interrupted onboarding ALWAYS needs the package hash: STATE has no baselineRef at generation 0, so the functions to
+// register come from the package, never from a baseline. Without it the resume asks for it (the message names the flag) instead of guessing,
+// and writes nothing, even when a baseline 1 was already stored by the dead process.
+func TestResumeInterruptedOnboardingWithoutPackageHashWritesNothing(t *testing.T) {
+	for progress, name := range []string{"died after reserving", "died after the alias", "died after the baseline"} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.serverlessFn("a", "code-a")
+			e.onboardingDiedAfter(t, progress)
+			before := e.state(t)
+			e.markObjects()
+			in, _ := e.resumeInput(t, "")
+			in.PackageHash = ""
+			_, err := Resume(t.Context(), e.execDeps(), in)
+			if !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), "--package-hash") {
+				t.Fatalf("err = %v", err)
+			}
+			if after := e.state(t); after != before {
+				t.Fatalf("STATE changed: %+v -> %+v", before, after)
+			}
+			e.requireNoNewObjects(t, "a refused onboarding resume")
+		})
 	}
 }
 

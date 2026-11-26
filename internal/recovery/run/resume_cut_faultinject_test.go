@@ -222,7 +222,7 @@ func cutEveryStep(t *testing.T, scenario func(*testing.T) (*env, string), valida
 				passed := map[string]bool{}
 				for _, row := range rows {
 					if row.Kind == model.StepValidateService && row.Status == model.StepConfirmed && row.Result == `{"healthcheck":"passed"}` {
-						passed[desiredString(row.Desired, "function")] = true
+						passed[row.Function] = true
 					}
 				}
 				if len(passed) != validations {
@@ -333,7 +333,7 @@ func (d dyingBaseline) Put(ctx context.Context, service, stage string, generatio
 
 // A process that died between the write of the new baseline and the close: the key is content-addressed, so resume Puts the
 // same content again (the same key, one object: idempotent) and closes pointing at it.
-func TestResumeAdoptsTheBaselineAnEarlierAttemptStored(t *testing.T) {
+func TestResumePutsTheSameBaselineAgainAfterACutBetweenThePutAndTheClose(t *testing.T) {
 	e, h := cutScenario(t)
 	deps := e.shaDeps()
 	var stored baseline.Ref
@@ -363,10 +363,22 @@ func TestResumeAdoptsTheBaselineAnEarlierAttemptStored(t *testing.T) {
 	if n := e.baselineWrites(key); n != 1 {
 		t.Fatalf("setup: baseline 2 written %d times", n)
 	}
+	validations := func() (n int) {
+		for _, row := range e.steps(t, opID) {
+			if row.Kind == model.StepValidateService {
+				n++
+			}
+		}
+		return n
+	}
+	validated := validations()
 	in, _ := e.resumeInput(t, h)
 	rep, err := Resume(t.Context(), e.shaDeps(), in)
 	if err != nil || rep.Result != "SUCCEEDED" || rep.ClosedGeneration != 2 {
 		t.Fatalf("Resume: %v (%+v)", err, rep)
+	}
+	if got := validations(); got != validated || validated != 3 {
+		t.Fatalf("VALIDATE_SERVICE rows: %d before the resume, %d after: a validation of this operation that passed is not run again", validated, got)
 	}
 	st := e.state(t)
 	if n := e.baselineWrites(key); n != 1 {
@@ -383,8 +395,11 @@ func TestResumeAdoptsTheBaselineAnEarlierAttemptStored(t *testing.T) {
 	}
 }
 
-// If AWS changed after the baseline was stored, adopting it would record a state that is not real: resume blocks.
-func TestResumeDoesNotAdoptABaselineAwsNoLongerMatches(t *testing.T) {
+// If somebody changes AWS after the process died with the new baseline already stored, resume must not close over it (that would record a
+// state nobody deployed): the drift check of the resume (L3 against the baseline of the generation, H1) blocks it before any step, the
+// STATE keeps pointing at the old baseline and no new baseline object is written. The stored baseline of the dead attempt is never
+// referenced: with the content-addressed key (contract-13) nothing adopts it, so the drift check is the only guard and this is its test.
+func TestResumeBlocksDriftAfterACutBetweenThePutAndTheCloseAndDoesNotClose(t *testing.T) {
 	e, h := cutScenario(t)
 	deps := e.shaDeps()
 	deps.Baseline = dyingBaseline{Baseline: e.bl, generation: 2}
@@ -402,15 +417,53 @@ func TestResumeDoesNotAdoptABaselineAwsNoLongerMatches(t *testing.T) {
 	if _, err := e.lam.PutFunctionConcurrency(t.Context(), &lambda.PutFunctionConcurrencyInput{FunctionName: ptr(e.names["b"]), ReservedConcurrentExecutions: ptr(int32(9))}); err != nil {
 		t.Fatal(err)
 	}
+	before := e.state(t)
+	e.markObjects()
 	in, _ := e.resumeInput(t, h)
 	rep, err := Resume(t.Context(), e.shaDeps(), in)
 	if rep.Result != "BLOCKED" || !errors.Is(err, alias.ErrAliasDrift) || rep.Reason != string(model.BlockDrift) {
 		t.Fatalf("Resume: %v (%+v)", err, rep)
 	}
-	if st := e.state(t); st.Generation != 1 || st.Availability != model.AvailabilityBlocked {
+	st := e.state(t)
+	if st.Generation != 1 || st.Availability != model.AvailabilityBlocked || st.BaselineRef != before.BaselineRef || st.BaselineSHA256 != before.BaselineSHA256 {
+		t.Fatalf("state = %+v (was %+v)", st, before)
+	}
+	e.requireNoNewObjects(t, "a resume blocked by drift")
+	if op := e.op(t, opID); op.Status != model.OpBlocked || op.BlockReason != model.BlockDrift {
+		t.Fatalf("op = %+v", op)
+	}
+}
+
+// The final check of the close is not optional either when the process died AFTER its last step (the new baseline already stored): somebody changes
+// a field the operation itself set (reserved concurrency of a, which has its own UPDATE_UNPUBLISHED_FIELD row, so the drift check lets it
+// pass), and when the resume gets to the end AWS is not what the package asks. It does not close, whatever the dead attempt stored.
+func TestResumeDoesNotCloseOverAFieldChangedAfterTheLastStep(t *testing.T) {
+	e, h := cutScenario(t)
+	deps := e.shaDeps()
+	deps.Baseline = dyingBaseline{Baseline: e.bl, generation: 2}
+	s, err := Run(t.Context(), deps, e.execInput(h, "x1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer func() { _ = recover() }()
+		_, _ = s.Execute()
+	}()
+	opID := s.r.opID
+	e.die(s)
+	if _, err := e.lam.PutFunctionConcurrency(t.Context(), &lambda.PutFunctionConcurrencyInput{FunctionName: ptr(e.names["a"]), ReservedConcurrentExecutions: ptr(int32(9))}); err != nil {
+		t.Fatal(err)
+	}
+	before := e.state(t)
+	in, _ := e.resumeInput(t, h)
+	rep, err := Resume(t.Context(), e.shaDeps(), in)
+	var fe *FinalStateError
+	if rep.Result != "BLOCKED" || !errors.As(err, &fe) {
+		t.Fatalf("Resume: %v (%+v)", err, rep)
+	}
+	if st := e.state(t); st.Generation != 1 || st.BaselineRef != before.BaselineRef || e.op(t, opID).Status != model.OpBlocked {
 		t.Fatalf("state = %+v", st)
 	}
-	_ = opID
 }
 
 // cutAt runs the scenario until the cut and returns the environment, the package, the operation and the step the cut left.

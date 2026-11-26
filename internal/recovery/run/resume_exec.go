@@ -224,7 +224,7 @@ func (x *executor) validationComplete(rows []model.Step) bool {
 	passed := map[string]bool{}
 	for _, r := range rows {
 		if r.Kind == model.StepValidateService && r.Status == model.StepConfirmed && validationPassedResult(r.Result) {
-			passed[desiredString(r.Desired, "function")] = true
+			passed[r.Function] = true
 		}
 	}
 	set := x.validationSet()
@@ -263,6 +263,12 @@ func (x *executor) resumeStep(ps PlanStep) error {
 		}
 	case model.StepUpdateAlias:
 		return x.resumeUpdateAlias(ps)
+	case model.StepUpdateUnpublishedField:
+		// runtimeField sends its specs straight to the engine, not through the Kit's steps: the retry flag goes on the first one.
+		if x.kit.retry.take() && len(ps.Spec.Runtime) > 0 {
+			ps.Spec.Runtime = slices.Clone(ps.Spec.Runtime)
+			ps.Spec.Runtime[0].AfterFailed = true
+		}
 	}
 	return x.step(ps)
 }

@@ -52,6 +52,8 @@ type Clients struct {
 type Kit struct {
 	Engine    *engine.Engine
 	Revisions *lambdasteps.Revisions
+	// retry is set only for a resumed operation whose ledger ends at a FAILED step (see retryRunner).
+	retry     *retryRunner
 	Lambda    *lambdasteps.Steps
 	Lifecycle *lifecycle.Steps
 	Runtime   *runtime.Steps
@@ -72,6 +74,9 @@ type kitInput struct {
 	rollout          deployer.RolloutConfig
 	// guard overrides lease.Guard (tests only).
 	guard func() error
+	// retryFailed is set by resume: the first step the steps send after a ledger that ends FAILED is the explicit
+	// retry of that step (see retryRunner).
+	retryFailed bool
 }
 
 // newKit wires the steps. Guard (lease.Guard) goes to X3 (Config.Guard), X5
@@ -91,7 +96,12 @@ func newKit(ctx context.Context, k kitInput) (*Kit, error) {
 		guard = k.guard
 	}
 	kit := &Kit{Engine: eng, Revisions: lambdasteps.NewRevisions()}
-	kit.Lambda, err = lambdasteps.New(lambdasteps.Config{Engine: eng, Lambda: k.clients.Lambda, OpID: k.opID, Guard: guard, OnRevision: kit.Revisions.OnRevision, Clock: k.clock})
+	var runner stepRunner = eng
+	if last, ok := eng.Last(); k.retryFailed && ok && last.Status == model.StepFailed {
+		kit.retry = &retryRunner{eng: eng}
+		runner = kit.retry
+	}
+	kit.Lambda, err = lambdasteps.New(lambdasteps.Config{Engine: runner, Lambda: k.clients.Lambda, OpID: k.opID, Guard: guard, OnRevision: kit.Revisions.OnRevision, Clock: k.clock})
 	if err != nil {
 		return nil, err
 	}
@@ -102,7 +112,7 @@ func newKit(ctx context.Context, k kitInput) (*Kit, error) {
 		}
 	}
 	kit.Lifecycle = &lifecycle.Steps{
-		Engine: eng, Ledger: k.store, PK: k.pk, OpID: k.opID, Lambda: k.clients.Lambda, Guard: guard,
+		Engine: runner, Ledger: k.store, PK: k.pk, OpID: k.opID, Lambda: k.clients.Lambda, Guard: guard,
 		Aliases: k.clients.Aliases, Triggers: k.clients.Lifecycle, Clock: k.clock,
 	}
 	kit.Runtime = &runtime.Steps{Lambda: k.clients.Lambda, Clock: k.clock}
@@ -113,18 +123,18 @@ func newKit(ctx context.Context, k kitInput) (*Kit, error) {
 		}
 	}
 	if k.clients.IAM != nil {
-		if kit.IAM, err = iam.New(iam.Config{Engine: eng, IAM: k.clients.IAM, Guard: guard}); err != nil {
+		if kit.IAM, err = iam.New(iam.Config{Engine: runner, IAM: k.clients.IAM, Guard: guard}); err != nil {
 			return nil, err
 		}
 	}
 	if k.clients.API != nil {
-		if kit.HTTPAPI, err = httpapisteps.New(httpapisteps.Config{Engine: eng, API: k.clients.API, Permissions: k.clients.APIPerms, Ledger: k.store, PK: k.pk, OpID: k.opID, Guard: guard}); err != nil {
+		if kit.HTTPAPI, err = httpapisteps.New(httpapisteps.Config{Engine: runner, API: k.clients.API, Permissions: k.clients.APIPerms, Ledger: k.store, PK: k.pk, OpID: k.opID, Guard: guard}); err != nil {
 			return nil, err
 		}
 	}
 	if k.clients.Triggers != nil && k.clients.EventBridge != nil && k.clients.Permissions != nil {
 		perms := triggers.NewRevisionPermissions(kit.Revisions, k.clients.Permissions, guard)
-		if kit.Triggers, err = triggers.New(triggers.Config{Engine: eng, Lambda: k.clients.Triggers, EventBridge: k.clients.EventBridge, Permissions: perms, Ledger: k.store, PK: k.pk, OpID: k.opID, Guard: guard}); err != nil {
+		if kit.Triggers, err = triggers.New(triggers.Config{Engine: runner, Lambda: k.clients.Triggers, EventBridge: k.clients.EventBridge, Permissions: perms, Ledger: k.store, PK: k.pk, OpID: k.opID, Guard: guard}); err != nil {
 			return nil, err
 		}
 	}
