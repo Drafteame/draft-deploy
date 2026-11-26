@@ -424,7 +424,8 @@ func TestRaceAnotherDeployClosesBetweenPlanAndReserve(t *testing.T) {
 		}
 		if err := e.s.Close(x.ctx, CloseInput{
 			PK: testPK, OpID: "op-X", OpRevision: 1, Fence: xl.Fence(), BaseGeneration: 12,
-			Baseline: baseline.Ref{URI: "s3://b/13.json", SHA256: "sha-13"}, Direction: model.DirectionForward,
+			// contract-13: a content-addressed key of generation 13 (S5 validates it).
+			Baseline: baseline.Ref{URI: "s3://b/baselines/platform-test/dev/13-ebc513a46ac0cb2dcff613a5da6d863b365e594460b9709155e29becde04087f.json", SHA256: "ebc513a46ac0cb2dcff613a5da6d863b365e594460b9709155e29becde04087f"}, Direction: model.DirectionForward,
 		}); err != nil {
 			t.Fatalf("X close: %v", err)
 		}
