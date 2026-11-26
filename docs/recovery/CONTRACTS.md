@@ -489,7 +489,7 @@ Spans: `recovery.baseline.put`, `recovery.baseline.get` (S4), `recovery.takeover
 every command that acts on an operation; there is no `recovery.rollback` span. The eleven events are the PLAN's addition
 requested by the orchestrator, not part of the original tree.
 
-Also requested by X1/X4: `telemetry.StepAlreadyApplied(bool)` and `telemetry.StepWait(ms, polls)` (single-purpose attributes for the verify and wait phases, instead of a `StepResult` with zeroed counters) and the error class `capacity`.
+Also requested by X1/X4: `telemetry.StepAlreadyApplied(bool)` and `telemetry.StepWait(ms, polls)` (single-purpose attributes for the verify and wait phases, instead of a `StepResult` with zeroed counters) and the error class `capacity`. `ClassifyError` never returns `capacity`: whoever emits it must call `telemetry.ErrorClass(ClassCapacity)` or register a classifier; the X1 engine does not retry it.
 
 Contract additions (PR `rd/o0-contract-1`, requested by the task reports): `deploy.request.resolution` (S3), `onboard.stack.checked`,
 `onboard.stack.state` and event `onboard.stack_gone` (M1, run by S6 inside `recovery.onboard`), `OutcomeCanceled`
