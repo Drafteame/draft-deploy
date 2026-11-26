@@ -7,10 +7,10 @@ Source of truth: SPEC "Deploy urgente con drift" (last row: "only going back is 
 move the alias by hand and run `adopt` afterwards"), SPEC "Adoptar" and "Tomar el control" (takeover), and the code
 (`cmd/commands/adopt`, `internal/recovery/recover/adopt*.go`, `internal/recovery/run/result.go`).
 
-> **Scope of this version.** It documents what works in the tree it was written against: `status`, `takeover`, `adopt` and
-> `deploy --adopt-drift --reason`. `rollback` (R4, PR #76) and `resume` (R3, PR #77) exist in `cmd/commands/` only as
-> **stubs that return `ErrNotImplemented`**: until those PRs land they cannot be used, and when they do **see their
-> runbooks**, because they are the preferred way out (section 1). Every `draft-deploy` command below
+> **Scope of this version.** It documents `status`, `takeover`, `adopt`, `rollback`, `resume` and
+> `deploy --adopt-drift --reason` as they behave in this tree. `rollback` and `resume` are real commands and are the preferred way out
+> (section 1); section 14 lists what they do that matters during an emergency. `reauthorize` is still one of the **stubs**
+> (it returns `ErrNotImplemented`). Every `draft-deploy` command below
 > is checked against the real command tree by `internal/recovery/docs/runbook_emergency_test.go`, so a renamed or removed
 > flag breaks a test instead of this page.
 
@@ -23,23 +23,22 @@ Legend:
 
 Prefer, in this order:
 
-1. `draft-deploy rollback` (R4, a stub today) when the service is BLOCKED by a deploy and the baseline is still good: it
-   goes back with the ledger, the lease and the telemetry. See its runbook when it is available.
-2. `draft-deploy resume` (R3, a stub today, not merged: PR #77) when the block says the deploy can continue (`AWS_ERROR`,
-   `AWS_RESULT_UNKNOWN`...). With contract-14 (PR #80, `Op.ReleaseSHA`, decision H2) `resume` will **refuse without writing anything** if
-   `GITHUB_SHA` differs from the operation's `ReleaseSHA`, and its message says from which SHA to run it. If that SHA cannot be
-   reproduced, the way out is `rollback` (R4) or `adopt` (R5, this runbook). This arrives with #77/#80; it is not in this tree.
+1. `draft-deploy rollback` when the service is BLOCKED by a deploy and the baseline is still good: it
+   goes back with the ledger, the lease and the telemetry (section 14).
+2. `draft-deploy resume` when the block says the deploy can continue (`AWS_ERROR`,
+   `AWS_RESULT_UNKNOWN`...). `resume` **refuses without writing anything** (no lease, no row, no AWS call) if `GITHUB_SHA` is not
+   the operation's `releaseSha`, and its message says from which SHA to run it (section 14). If that SHA cannot be
+   reproduced, the way out is `rollback` or `adopt` (this runbook).
 3. `draft-deploy deploy --adopt-drift --reason "..."` when the service is free, AWS has drift and what AWS holds is what you
    want to keep. It is the same adoption plus a deploy in one run (section 8).
 
 Use this runbook only when going back to a known good version is urgent and the tool cannot do it (the state table is
-unreachable, `rollback` is not available yet, the run that holds the service is gone, or the system is down and every minute
+unreachable, `rollback` cannot run, the run that holds the service is gone, or the system is down and every minute
 counts).
 
 MVP decision (Nico): a plan whose `DELETE` was cut at a re-executable step and whose close is FAILED (`PREFLIGHT`,
 `VALIDATE_*`, `ENSURE_IAM`, `RECONCILE_HTTP_API`, `SYNC_TRIGGERS`) leaves the service **BLOCKED**, not FAILED. The way out is
-`rollback` (R4) or `adopt` (this runbook, R5): there is no automatic close. This comes with contract-14 (PR #80, 9b15eaf),
-which is **not merged yet**. Moving an alias by hand is a change outside the ledger: `adopt` is what makes draft-deploy aware of it afterwards.
+`rollback` or `adopt` (this runbook): there is no automatic close (contract-14). Moving an alias by hand is a change outside the ledger: `adopt` is what makes draft-deploy aware of it afterwards.
 
 ## 2. Hard rules
 
@@ -123,7 +122,7 @@ Permissions the operator needs (a role that lacks one fails with `AccessDenied`;
    | `BLOCKED` | `expired at ...` | Safe to move the alias. `adopt` will take the reservation over (needs `GITHUB_TOKEN`, section 7). |
    | `BLOCKED` | `expires at ...` (future) | **Wait.** The run that blocked it may still be alive. Re-run `status` until it says `expired`. |
    | `BUSY` | `expires at ...` (future) | A deploy is running. `adopt` refuses a BUSY service. Do **not** move the alias: wait for it. |
-   | `BUSY` | `expired at ...` | The deploy probably died holding the service. In this tree **nothing closes it**: `adopt` only starts from BLOCKED or AVAILABLE and refuses BUSY (exit 3) however old the lease is. The way out is `takeover` and then `resume` or `rollback` (R3/R4, stubs today). Until they exist: escalate. If the damage is live, you may move the alias (section 5) only after verifying in GitHub that the run named in `Reservation:` is completed; the service then **stays BUSY** and is closed later by `resume`/`rollback`. |
+   | `BUSY` | `expired at ...` | The deploy probably died holding the service. In this tree **nothing closes it**: `adopt` only starts from BLOCKED or AVAILABLE and refuses BUSY (exit 3) however old the lease is. The way out is `takeover` and then `resume` or `rollback` (section 14); `rollback` and `resume` take the turn themselves. If the damage is live, you may move the alias (section 5) only after verifying in GitHub that the run named in `Reservation:` is completed; the service then **stays BUSY** and is closed later by `resume`/`rollback`. |
    | `not registered` | none | The service was never deployed in recoverable mode: there is nothing to adopt. |
 
    `status` does not check AWS. For the real alias, use section 4.
@@ -258,13 +257,27 @@ Requirements, checked **before** any AWS call (a missing one fails immediately a
 
 | Need | Where it comes from | If missing |
 |---|---|---|
-| `--reason "..."` | You: why and what you did, one line (at most 512 bytes, at least one visible character) | `invalid adopt request: --reason is required` |
+| `--reason "..."` | You: why and what you did, one plain line (rules right below the table) | `recover: invalid adopt request: adopt needs a reason (--reason): ...` (or the message of the rule that failed) |
 | the actor | `GITHUB_TRIGGERING_ACTOR`, else `GITHUB_ACTOR`: a GitHub login (letters, digits, `-`, `_`, optional `[bot]`) | `adopt needs who adopts: GITHUB_ACTOR is not set` |
 | the process identity | `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT` (positive integers), or `--run-id` / `--run-attempt` | `adopt needs --run-id and --run-attempt` |
 | the recoverable mode | `--state-table` and `--package-bucket` (or `DRAFT_DEPLOY_STATE_TABLE`, `DRAFT_DEPLOY_PACKAGE_BUCKET`) | `recoverable mode is not active: set --state-table and --package-bucket ...` |
 | `GITHUB_TOKEN` (or `GH_TOKEN`) | Only for a **BLOCKED** service: adopt asks GitHub whether the blocked run ended, and **cancels it if it is still running** (it then waits up to 2 minutes; if the run does not end: exit 3, `still running`). That mutates GitHub: the token needs `actions: write`. Also `GITHUB_REPOSITORY` (or `--repo owner/name`) | `a BLOCKED service is taken over only after GitHub confirms its run ended: a GitHub token is required` |
 | an expired reservation | Only for BLOCKED: `status` shows `expired at` (at most 5 minutes after the run stopped) | exit 3, `lease has not expired yet` |
 | a service that is not BUSY | `status` | exit 3, `the service is held by operation ...` |
+
+**Rules of `--reason`** (`recover.ValidateAdoptReason`, the same function for `adopt` and for `deploy --adopt-drift --reason`; it runs on the
+raw value, before any AWS call, and a rejection writes nothing). The reason is rejected when it:
+
+- is not valid UTF-8 (checked first);
+- is empty or only whitespace;
+- has any line break (`\n`, `\r`, U+2028, U+2029, U+0085), anywhere, including the ends: it must be one line;
+- has any other control character (Unicode category Cc), anywhere;
+- has any invisible formatting character (category Cf: bidi overrides and isolates, zero-width characters, BOM...), anywhere;
+- is longer than 512 bytes (measured after trimming the surrounding spaces);
+- has no visible character (no letter, number, punctuation or symbol).
+
+Accents, emoji, CJK and normal spaces are accepted. Because the check is on the raw value, a trailing newline pasted from a file is rejected: pass the text
+inline as in the examples.
 
 **Who signs.** The actor comes from the environment. In the CI workflow it is the person who triggered the run (a re-run
 by someone else is theirs). **From a laptop nothing verifies it**: anyone with AWS credentials can export any login, so the
@@ -303,7 +316,7 @@ refused), `--account`, `--region`, `--profile`.
 Expected on success (stdout), for a BLOCKED service:
 
 ```text
-Adopted operation op-<id> of <service>/<stage>: what AWS holds is now generation 4 (s3://<bucket>/baselines/<service>/<stage>/4.json), 1 function(s). The service is free.
+Adopted operation op-<id> of <service>/<stage>: what AWS holds is now generation 4 (s3://<bucket>/baselines/<service>/<stage>/4-<sha256>.json), 1 function(s). The service is free.
 ```
 
 For an AVAILABLE service the first words are `Adopted ADOPT operation op-<id>`. Warnings go to stderr as `warning: ...`
@@ -348,9 +361,10 @@ command). Costs, from the SPEC and the code:
 Does:
 
 - Observes AWS read-only until two photos agree, and writes the result as the **new baseline** of generation `N+1`
-  (`baselines/<service>/<stage>/<N+1>.json`, write-once).
+  (`baselines/<service>/<stage>/<N+1>-<sha256>.json`, content-addressed, see section 11; it never overwrites an object).
 - In one transaction: `STATE` becomes AVAILABLE at generation `N+1` with the new baseline and no reservation; the operation
-  becomes `ADOPTED` with the actor and the reason; an `ADOPT` step is recorded. All rows or none.
+  becomes `ADOPTED` with the actor and the reason; an `ADOPT` step is recorded. `STATE` keeps the exact key (`baselineRef`) and its hash
+  (`baselineSha256`). All rows or none.
 - A later `rollback` goes back to **this** adopted state.
 
 Does NOT:
@@ -369,58 +383,56 @@ Does NOT:
 `adopt` closes the blocked operation as `ADOPTED`. A **re-run of the original deploy with the same request id** now ends
 `ADOPTED`, exit code **3** ("this package is not the one in AWS"): it will not deploy again, on purpose. To deploy after an
 adoption use a **new request id** (a new `DRAFT_DEPLOY_REQUEST_ID` or `--request-id`) and **prepare/build the package again**: a
-package prepared before the adoption carries the old generation and is stale (`reauthorize` is a stub in this tree). Do not "Re-run failed jobs" in CI with the old id and expect a deploy.
+package prepared before the adoption carries the old generation and is stale (`reauthorize` is a stub in this tree and returns `ErrNotImplemented`). Do not "Re-run failed jobs" in CI with the old id and expect a deploy.
 
-## 11. If `adopt` says the baseline of the next generation already exists
+## 11. The baseline: content-addressed key, orphans and integrity errors (contract-13)
 
-> **WARNING: THIS SECTION IS REPLACED** when R5 is adapted to contract-13 (PR #78). Today (R5 at a98731c, `ErrAdoptBaselineExists`)
-> the orphan blocks adoption and is deleted by hand as below. After contract-13 it is **FORBIDDEN** to delete a baseline that
-> `STATE` references, and the orphan no longer blocks.
+**Key.** A baseline is stored at `baselines/<service>/<stage>/<generation>-<sha256>.json`, where `<sha256>` is the lowercase hex SHA-256
+of the document bytes. The same content is the same key; other content for the same generation is another key. Nothing is ever overwritten,
+so there is no "baseline of the next generation already exists with other content" error any more, and **there is nothing to delete by hand**.
 
-```text
-recover: the baseline of the next generation already exists with other content (generation 4): s3://<bucket>/baselines/<service>/<stage>/4.json holds other content and is NOT referenced by STATE ...
-```
+**Where the key comes from.** Every reader (deploy drift check, `resume`, `rollback`, `adopt`, `status`) takes the key from `STATE`:
+`baselineRef` (the exact S3 URI) and `baselineSha256` (the hash the bytes must have). Nobody builds the key from a generation and nobody
+lists `baselines/` to find "the latest". `status` does **not** print them in this tree (it shows the generation, not the baseline key); `adopt` prints the key it just wrote. Do not
+try to find "the live baseline" by looking in S3: the only source is the `STATE` row.
 
-An earlier `adopt` (or a close) wrote that object and died before closing. The object is **not** referenced by `STATE`, and
-the baseline is write-once, so every new adoption with other content fails. Manual procedure (MUTATES S3, only after both checks):
+**Orphans are harmless.** If a run wrote a baseline and died before closing, the object stays in the bucket and **nothing references it**.
+It blocks nothing (the next close of that generation, with the same or other content, just works) and nothing needs to clean it. Do not
+delete it as part of an incident. **Never delete a baseline object that `STATE` references: it is the live baseline** and `rollback` and
+every later deploy read it. (This section used to describe a manual `aws s3api delete-object` of an orphan; that procedure is gone
+and must not be run.)
 
-1. Confirm that `status` shows the **previous** generation (`3` in the example) and no running operation: the object is
-   `N+1`, so `STATE.Generation` must be `N`. If `STATE` already says `N+1`, it is not an orphan: stop.
-2. List and, if versioning is on, take every version of it (READ):
+**Integrity error.** A reader refuses a baseline whose bytes do not hash to `baselineSha256`, whose key is not the one `STATE` names or
+of another service or stage, whose document generation is not `STATE.generation`, or when `STATE` has a generation of 1 or more and an empty
+`baselineRef` or `baselineSha256`. The error is never skipped and no other baseline is read instead:
 
-   ```bash
-   aws s3api list-object-versions --region "$REGION" --bucket "$PKG_BUCKET" --prefix "baselines/$SERVICE/$STAGE/<N+1>.json" \
-     --query '{Versions:Versions[].VersionId,Markers:DeleteMarkers[].VersionId}' --output json
-   ```
+- `deploy` and `resume` leave the service **BLOCKED** with reason `CHECK_FAILED` (`status` shows it);
+- `rollback` refuses before taking the lease, writes nothing and exits 1 (the message names the baseline);
+- `adopt` reads the old baseline only to know which functions to observe (best effort): the observation of AWS, not the old baseline, becomes the new
+  one. If `STATE` has no baseline hash or the old baseline cannot be read, it warns on stderr (`warning: ...`) and goes on.
 
-3. (If the earlier failure was a BLOCKED takeover, the run id rules of section 7 apply to the retry: another real,
-   completed run id.) Delete that exact key (add `--version-id <id>` for each version of a versioned bucket), then run `adopt` again:
+A baseline integrity error is not something to fix by editing S3 or `STATE` by hand: escalate. The way out of a BLOCKED service whose baseline cannot
+be trusted is `adopt` (section 7), because it does not depend on the old baseline.
 
-   ```bash
-   aws s3api delete-object --region "$REGION" --bucket "$PKG_BUCKET" --key "baselines/$SERVICE/$STAGE/<N+1>.json"
-   ```
-
-   Expected: `{}` (or a `DeleteMarker` JSON on a versioned bucket). Never delete the object of generation `N` or lower: that one
-   is the live baseline.
-
-> **See contract-13 (DEV-896, PR #78).** It changes how baselines are keyed (by content). When it lands: this section is
-> replaced (an orphan is no longer deleted by hand and stops blocking), the `.../<N+1>.json` URIs shown in sections 7, 9 and
-> 11 change, and deleting a baseline that `STATE` references is **forbidden**. contract-13 has no reader for the old `<generation>.json`
-> key, so services already onboarded in dev are **re-onboarded**. Until then the procedure above is the only way.
+**Services onboarded with the old key.** There is no reader of the old `<generation>.json` key: it is rejected with `legacy baseline key ...
+not supported since contract-13`. Such a service (only test data in dev) is re-onboarded: delete its `STATE`/`OP` rows and its `baselines/<service>/<stage>/`
+objects in dev and onboard again. This is a dev-only reset, not an incident procedure.
 
 ## 12. Errors and exit codes
 
 `adopt` exits **0** (adopted), **3** (nothing taken: another process or run not confirmed; retry later) or **1** (anything
-else). `deploy` (and `deploy --adopt-drift`) uses the exit codes of the recoverable deploy:
+else). `deploy` (and `deploy --adopt-drift`) and `resume` use the exit codes of the recoverable deploy (`run/result.go`); `rollback` uses the
+same set plus **6** (the table below; `rollback` never returns 3):
 
 | Exit | Meaning | What to do |
 |---|---|---|
 | 0 | Done (adopt: adopted; deploy: SUCCEEDED). | Section 7 check. |
 | 1 | Failed or invalid input: missing `--reason` / actor / run id / token, unstable AWS, an alias that splits traffic, a FAILED or final operation, a lost reservation. Nothing was written, except after a BLOCKED takeover (section 7): then the TAKEOVER step and the reservation in the name of your run id stay written. | Read the message and use sections 6 and 7. `adopt` with a lost reservation (`the reservation is not ours`): run `status` and start again. |
 | 2 | BLOCKED. For `deploy --adopt-drift`: the service is blocked by a previous deploy. | `status`, then `adopt` (this runbook) or `rollback`. |
-| 3 | `adopt`: another process holds the service, its lease has not expired, the blocked run is still running after the cancel, GitHub does not confirm its run ended (`run attempt not found`: wrong run id or repository), or the lease belongs to your own run id (use another completed run). `deploy`: the request ended without making this package live (ROLLED_BACK, ADOPTED, CANCELLED). | `adopt`: wait for `expired` and retry. `deploy`: use a new request id (section 10). |
-| 4 | `deploy` only: an operation is still open and nobody runs it. | `status`, then `takeover` and `resume` (R3, a stub today). When `resume` ships (#77/#80) it refuses without writing if `GITHUB_SHA` is not the operation's `ReleaseSHA`: run it from the SHA its message names, or use `rollback` (R4) / `adopt` (R5) if that SHA cannot be reproduced. |
-| 5 | `deploy` only: BUSY, another run holds the service. | Wait. Never move the alias meanwhile (section 2). |
+| 3 | `resume`: the interrupted onboarding was finished but the package was not deployed. `adopt`: another process holds the service, its lease has not expired, the blocked run is still running after the cancel, GitHub does not confirm its run ended (`run attempt not found`: wrong run id or repository), or the lease belongs to your own run id (use another completed run). `deploy`: the request ended without making this package live (ROLLED_BACK, ADOPTED, CANCELLED). | `adopt`: wait for `expired` and retry. `deploy`: use a new request id (section 10). |
+| 4 | `deploy` and `resume`: an operation is still open and nobody runs it. `rollback`: the lease was lost before the block could be written; the operation is still open. | `status`, then `takeover` and `resume`, or `rollback`. `resume` refuses without writing if `GITHUB_SHA` is not the operation's `releaseSha`: run it from the SHA its message names, or use `rollback` / `adopt` if that SHA cannot be reproduced (section 14). |
+| 5 | `deploy` and `resume`: BUSY, another run holds the service (or the previous run is not confirmed ended). `rollback`: the service is busy, nothing changed. | Wait. Never move the alias meanwhile (section 2). |
+| 6 | **`rollback` only**: the rollback closed `ROLLED_BACK` (every alias is back on its previous version) but at least one restored function failed its informative healthcheck. Nothing was moved again; the report names the functions. No deploy or resume path returns 6. | The service is rolled back and free. Look at the functions named, they are unhealthy on the previous version too. `--skip-healthcheck` (section 14) turns the check off. |
 
 ## 13. Checklist for the person who follows this
 
@@ -431,3 +443,47 @@ else). `deploy` (and `deploy --adopt-drift`) uses the exit codes of the recovera
 5. `adopt --reason`: output says `generation N+1` and exit 0 (section 7).
 6. `status`: AVAILABLE, generation `N+1`, no reservation. The alias still points at `GOOD_VERSION`.
 7. Next deploy: a new request id (section 10).
+
+## 14. `resume`, `rollback` and `status`: what matters in an emergency
+
+All three need `--state-table` and `--package-bucket` (or their environment variables). `resume` and `rollback` also need `GITHUB_TOKEN`
+(`actions: write`) and `GITHUB_RUN_ID` / `GITHUB_RUN_ATTEMPT`, and take the turn through `takeover` (the lease must have expired and
+GitHub must say the previous run ended). Check `draft-deploy <command> --help` for the flags.
+
+**`GITHUB_SHA` is mandatory in recoverable mode.** `deploy` (including the first-deploy onboarding) refuses before reserving anything (no `STATE` or `OP` written) if
+`GITHUB_SHA` is missing or is not a commit SHA of 40 lowercase hex characters (64 for a SHA-256 repository): `the recoverable mode runs in CI:
+GITHUB_SHA is missing or not a commit SHA`. The SHA is written once into the operation as `releaseSha` and never modified.
+
+**`resume` runs only from the commit that created the operation.** The policy it applies (IAM, HTTP API, healthchecks, rollout flags) comes from the
+checkout, over the package the operation pinned. Before any lease, write, S3 read or AWS call, it compares `GITHUB_SHA` with the operation's
+`releaseSha`:
+
+- different (or `GITHUB_SHA` not set): refused, nothing written. The message names both commits and says to run `resume` from the operation's commit
+  (the workflow must check it out); "Re-run failed jobs" in GitHub does;
+- the operation has an empty `releaseSha` (created before the field existed): refused, it cannot be resumed from any checkout;
+- in both cases the ways out are `rollback` (it does not compare the SHA) or `adopt` after checking AWS.
+
+An interrupted onboarding has no operation to compare with; there `resume` instead needs a valid `GITHUB_SHA` (same rule as above) and records it in the
+`OP#op-0` it creates.
+
+**`status` shows the SHA.** For the active operation the text output has a `Release SHA:` line and `status --json` has `releaseSha` (omitted when the operation
+has none). It only reads `STATE`/`OP` rows; it does not query AWS. Use it to know which commit to run `resume` from.
+
+**`rollback`**:
+
+- goes back to the baseline `STATE` references (section 11). The aliases go straight back at 100%, no gradual shift. Each restored function is then
+  invoked once with its configured healthcheck; that check is informative: if it fails nothing is moved again, the operation still closes `ROLLED_BACK`
+  and the exit code is **6** (section 12). `--skip-healthcheck` does not invoke the functions and does not read the service configuration
+  (emergencies); without it, a service that cannot be read is reported as having no healthcheck.
+- if the deploy deleted functions it refuses until `--accept-irreversible`. IAM permissions the deploy added, trigger filters/batch sizes and `$LATEST`
+  are not reverted.
+- **A pending `SYNC_TRIGGERS` step** (left `INTENT`/`UNKNOWN` by the cut) makes `rollback` **refuse before taking the lease**: nothing is written and
+  the operation **stays in the forward direction**, so `resume` and `adopt` remain available. The error is not one of the mapped codes, so the exit
+  code is **1**. Reason: that step may have added an event source that the previous code would receive and the ledger does not say which; a person decides.
+- **A pending `UPDATE_PUBLISHED_CONFIG` or `ENSURE_IAM` step** is closed `FAILED` **without reading AWS**, marked `superseded by rollback; effect not
+  verified`, and the report warns (`$LATEST` may keep the configuration it applied; the IAM permissions it may have added stay). A pending `PREFLIGHT` or
+  `VALIDATE_*` step is also closed `FAILED` without reading AWS. Other pending kinds are resolved by reading AWS first.
+
+**`resume` after a FAILED step.** `resume` may start with a step that has no effect (a validation) even if the previous step is FAILED
+(`engine.AllowAfterFailed`, spent once, resume only); a plan that deletes functions cut at a step `resume` closes FAILED is blocked before running
+anything (use `rollback` or `adopt`). `resume --help` lists the known limits.
