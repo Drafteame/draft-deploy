@@ -99,12 +99,13 @@ func TestCloseSpanOnInvalidInput(t *testing.T) {
 // adopt reason) ends up in the span as a value.
 func TestCloseSpanHasNoValues(t *testing.T) {
 	t.Parallel()
-	const secret = "SECRET-SENTINEL-close-0123456789"
+	// A hex sentinel: it must be a valid baseline hash to get past the Ref check.
+	const secret = "5ec2e75ec2e75ec2e75ec2e75ec2e75ec2e75ec2e75ec2e75ec2e75ec2e75ec2"
 	rec, ctx := telemetrytest.NewRecorder(t)
 	s, _, _ := newTestStore(t)
 	closeFixture(t, s, model.DirectionForward)
 	in := closeInput(model.DirectionForward)
-	in.Baseline = baseline.Ref{URI: "s3://b/" + secret + ".json", SHA256: secret}
+	in.Baseline = baseline.Ref{URI: "s3://b/" + baseline.Key("platform-test", "dev", closeGen+1, secret), SHA256: secret}
 	in.Fence.Epoch = closeEpoch - 1 // an error path too: its message must not carry values
 	in.OpChanges = []Change{Set("adoptReason", secret)}
 	_ = s.Close(ctx, in)
@@ -126,11 +127,11 @@ func TestCloseRetryWithSameURIAndOtherSHAIsNotOurs(t *testing.T) {
 		t.Fatal(err)
 	}
 	other := in
-	other.Baseline.SHA256 = "another-sha"
+	other.Baseline = testRef(closeGen+1, "another")
 	if err := s.Close(t.Context(), other); !errors.Is(err, ErrTransactionCanceled) {
 		t.Fatalf("retry = %v, want ErrTransactionCanceled", err)
 	}
-	if st := mustGetState(t, s); st.BaselineSHA256 != "new-sha" {
+	if st := mustGetState(t, s); st.BaselineSHA256 != testRef(closeGen+1, "new").SHA256 {
 		t.Fatalf("sha = %q: the first close must stay", st.BaselineSHA256)
 	}
 }

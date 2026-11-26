@@ -3,10 +3,13 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 
@@ -35,8 +38,8 @@ func closeFixture(t *testing.T, s *Store, direction model.Direction) {
 	t.Helper()
 	st := testState(closeOwner, closeEpoch)
 	st.ActiveOperationID = "op-X"
-	st.BaselineRef = "s3://b/baselines/platform-test/dev/12.json"
-	st.BaselineSHA256 = "old-sha"
+	st.BaselineRef = testRef(closeGen, "old").URI
+	st.BaselineSHA256 = testRef(closeGen, "old").SHA256
 	mustDo(t, s, Create(st))
 	op := testOp("op-X", 3, model.OpRunning)
 	op.Direction = direction
@@ -55,16 +58,24 @@ func closeFixture(t *testing.T, s *Store, direction model.Direction) {
 	}
 }
 
+// testRef returns the Ref baseline.Put would return for generation gen and the
+// content labelled label (the key is content-addressed: gen-<sha256>.json).
+func testRef(gen int64, label string) baseline.Ref {
+	sum := sha256.Sum256([]byte(label))
+	hexSum := hex.EncodeToString(sum[:])
+	return baseline.Ref{
+		URI:    "s3://b/" + baseline.Key("platform-test", "dev", gen, hexSum),
+		SHA256: hexSum, ETag: "etag",
+	}
+}
+
 func closeInput(direction model.Direction) CloseInput {
 	in := CloseInput{
 		PK: testPK, OpID: "op-X", OpRevision: 3,
 		Fence:          Fence{Owner: closeOwner, Epoch: closeEpoch},
 		BaseGeneration: closeGen,
-		Baseline: baseline.Ref{
-			URI:    "s3://b/baselines/platform-test/dev/13.json",
-			SHA256: "new-sha", ETag: "etag",
-		},
-		Direction: direction,
+		Baseline:       testRef(closeGen+1, "new"),
+		Direction:      direction,
 	}
 	for _, fn := range closeFuncs {
 		in.Functions = append(in.Functions, CloseFunction{Name: fn, Revision: 1, Classification: model.ClassNoop})
@@ -91,7 +102,7 @@ func readCloseRows(t *testing.T, s *Store) closeRows {
 func assertClosed(t *testing.T, got closeRows, final model.OpStatus) {
 	t.Helper()
 	st := got.State
-	if st.Generation != closeGen+1 || st.BaselineRef != "s3://b/baselines/platform-test/dev/13.json" || st.BaselineSHA256 != "new-sha" {
+	if st.Generation != closeGen+1 || st.BaselineRef != testRef(closeGen+1, "new").URI || st.BaselineSHA256 != testRef(closeGen+1, "new").SHA256 {
 		t.Errorf("STATE generation/baseline = %d %q %q", st.Generation, st.BaselineRef, st.BaselineSHA256)
 	}
 	if st.Availability != model.AvailabilityAvailable || st.LeaseOwner != "" || st.ActiveOperationID != "" || st.LeaseExpiresAt != 0 || st.LeaseRunID != "" {
@@ -156,10 +167,12 @@ func TestCloseIsAtomicForEachCondition(t *testing.T) {
 		dir   model.Direction
 	}
 	cases := map[string]tc{
-		"state generation": {input: func(in *CloseInput) { in.BaseGeneration = closeGen - 1 }},
-		"state fence":      {input: func(in *CloseInput) { in.Fence.Epoch = closeEpoch - 1 }},
-		"op revision":      {input: func(in *CloseInput) { in.OpRevision = 9 }},
-		"function":         {input: func(in *CloseInput) { in.Functions[0].Revision = 9 }},
+		"state generation": {input: func(in *CloseInput) {
+			in.BaseGeneration, in.Baseline = closeGen-1, testRef(closeGen, "new") // a consistent but stale plan
+		}},
+		"state fence": {input: func(in *CloseInput) { in.Fence.Epoch = closeEpoch - 1 }},
+		"op revision": {input: func(in *CloseInput) { in.OpRevision = 9 }},
+		"function":    {input: func(in *CloseInput) { in.Functions[0].Revision = 9 }},
 		// STATE belongs to another op with the same generation and our fence.
 		"activeOperationId": {setup: func(t *testing.T, s *Store) {
 			mustDo(t, s, UpdateState(testPK, Fence{Owner: closeOwner, Epoch: closeEpoch}, []Change{Set("activeOperationId", "op-Y")}))
@@ -212,7 +225,7 @@ func TestCloseRejectsStaleGeneration(t *testing.T) {
 	closeFixture(t, s, model.DirectionForward)
 	before := readCloseRows(t, s)
 	in := closeInput(model.DirectionForward)
-	in.BaseGeneration = closeGen - 1
+	in.BaseGeneration, in.Baseline = closeGen-1, testRef(closeGen, "new") // a consistent but stale plan
 	err := s.Close(t.Context(), in)
 	var tce *TransactionCanceledError
 	if !errors.As(err, &tce) {
@@ -290,7 +303,7 @@ func TestCloseRetryWhenAnotherClosedFails(t *testing.T) {
 	// Another closer got in first with its own baseline, and a new deploy
 	// acquired the lease (epoch 5).
 	other := closeInput(model.DirectionForward)
-	other.Baseline = baseline.Ref{URI: "s3://b/other.json", SHA256: "other-sha"}
+	other.Baseline = testRef(closeGen+1, "other")
 	if err := s.Close(t.Context(), other); err != nil {
 		t.Fatalf("other close: %v", err)
 	}
@@ -302,7 +315,7 @@ func TestCloseRetryWhenAnotherClosedFails(t *testing.T) {
 	if !errors.Is(err, ErrTransactionCanceled) {
 		t.Fatalf("err = %v, want ErrTransactionCanceled", err)
 	}
-	if after := readCloseRows(t, s); fmt.Sprint(after) != fmt.Sprint(before) || after.State.BaselineSHA256 != "other-sha" {
+	if after := readCloseRows(t, s); fmt.Sprint(after) != fmt.Sprint(before) || after.State.BaselineSHA256 != testRef(closeGen+1, "other").SHA256 {
 		t.Fatalf("the loser changed rows: %+v", after)
 	}
 }
@@ -474,11 +487,11 @@ func TestCloseReferencedBaselineCanBeReread(t *testing.T) {
 	if st.BaselineRef != ref.URI || st.BaselineSHA256 != ref.SHA256 {
 		t.Fatalf("STATE references %q %q, want %q %q", st.BaselineRef, st.BaselineSHA256, ref.URI, ref.SHA256)
 	}
-	doc, err := bl.Get(t.Context(), "platform-test", "dev", st.Generation, st.BaselineSHA256)
-	if err != nil || doc.Snapshot.Functions["api"].Versions[0] != "42" {
+	doc, err := bl.Get(t.Context(), "platform-test", "dev", baseline.Ref{URI: st.BaselineRef, SHA256: st.BaselineSHA256})
+	if err != nil || doc.Snapshot.Functions["api"].Versions[0] != "42" || doc.Generation != st.Generation {
 		t.Fatalf("Get = %+v, %v", doc, err)
 	}
-	if _, err := bl.Get(t.Context(), "platform-test", "dev", st.Generation, "wrong"); !errors.Is(err, baseline.ErrIntegrity) {
+	if _, err := bl.Get(t.Context(), "platform-test", "dev", baseline.Ref{URI: st.BaselineRef, SHA256: strings.Repeat("0", 64)}); !errors.Is(err, baseline.ErrIntegrity) {
 		t.Fatalf("a wrong sha must fail with ErrIntegrity, got %v", err)
 	}
 }
@@ -489,6 +502,7 @@ func TestCloseReferencedBaselineCanBeReread(t *testing.T) {
 type closeS3 struct {
 	mu   sync.Mutex
 	objs map[string][]byte
+	gets []string // keys read
 }
 
 var _ awsapi.S3 = (*closeS3)(nil)
@@ -513,6 +527,7 @@ func (f *closeS3) PutObject(_ context.Context, in *s3.PutObjectInput, _ ...func(
 func (f *closeS3) GetObject(_ context.Context, in *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.gets = append(f.gets, aws.ToString(in.Key))
 	b, ok := f.objs[aws.ToString(in.Bucket)+"/"+aws.ToString(in.Key)]
 	if !ok {
 		return nil, &s3types.NoSuchKey{}
@@ -533,7 +548,7 @@ func TestCloseRetryWhenAnotherCloserWonWithAnotherBaseline(t *testing.T) {
 	s, _, _ := newTestStore(t)
 	closeFixture(t, s, model.DirectionForward)
 	other := closeInput(model.DirectionForward)
-	other.Baseline = baseline.Ref{URI: "s3://b/other.json", SHA256: "other-sha"}
+	other.Baseline = testRef(closeGen+1, "other")
 	if err := s.Close(t.Context(), other); err != nil {
 		t.Fatalf("other close: %v", err)
 	}
@@ -541,7 +556,7 @@ func TestCloseRetryWhenAnotherCloserWonWithAnotherBaseline(t *testing.T) {
 	if err := s.Close(t.Context(), closeInput(model.DirectionForward)); !errors.Is(err, ErrTransactionCanceled) {
 		t.Fatalf("retry = %v, want ErrTransactionCanceled (not ours)", err)
 	}
-	if after := readCloseRows(t, s); fmt.Sprint(after) != fmt.Sprint(before) || after.State.BaselineSHA256 != "other-sha" {
+	if after := readCloseRows(t, s); fmt.Sprint(after) != fmt.Sprint(before) || after.State.BaselineSHA256 != testRef(closeGen+1, "other").SHA256 {
 		t.Fatalf("the loser changed rows: %+v", after)
 	}
 }
@@ -556,7 +571,7 @@ func TestCloseRetryWhenStateWasReleasedWithoutClose(t *testing.T) {
 	closeFixture(t, s, model.DirectionForward)
 	mustDo(t, s, UpdateState(testPK, Fence{Owner: closeOwner, Epoch: closeEpoch}, []Change{
 		Remove("leaseOwner"), Remove("leaseExpiresAt"), Remove("leaseRunId"), Remove("activeOperationId"),
-		Set("availability", model.AvailabilityAvailable), Set("baselineRef", "s3://b/baselines/platform-test/dev/13.json"), Set("baselineSha256", "new-sha"),
+		Set("availability", model.AvailabilityAvailable), Set("baselineRef", testRef(closeGen+1, "new").URI), Set("baselineSha256", testRef(closeGen+1, "new").SHA256),
 	}))
 	mustDo(t, s, UpdateRow(opKey("op-X"), 3, []Change{
 		Set("status", model.OpSucceeded), Set("phase", model.PhaseDone), Set("closedGeneration", closeGen+1),
