@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -231,6 +232,9 @@ func TestExecuteDeleteWithoutAHealthcheckIsRefusedBeforeAnyEffect(t *testing.T) 
 	var be *BlockedError
 	if !errors.As(err, &be) || be.Reason != model.BlockUnsupportedChange || !errors.Is(err, ErrUnsupportedPlan) {
 		t.Fatalf("err = %v", err)
+	}
+	if !strings.Contains(err.Error(), Workaround) || strings.Contains(err.Error(), rSecret) {
+		t.Fatalf("the message must carry the workaround and no value: %v", err)
 	}
 	if res.BlockStep != 0 || mutating() != before || len(e.steps(t, res.OpID)) != 0 {
 		t.Fatalf("the plan changed something before it was refused: step %d, mutations %d -> %d", res.BlockStep, before, mutating())
@@ -566,5 +570,15 @@ func TestExecuteMovesTheOpToRunningBeforeAnyStep(t *testing.T) {
 	}
 	if n := len(e.steps(t, s.Op.SK[len("OP#"):])); n != 0 {
 		t.Fatalf("%d steps ran before the first", n)
+	}
+}
+
+// The text of the refusal names the way out (classic path, or a validable change).
+func TestUnsupportedPlanMessageNamesTheWorkaround(t *testing.T) {
+	msg := (&UnsupportedPlanError{Reason: "x. " + Workaround}).Error()
+	for _, want := range []string{"--state-table", "--package-bucket", "classic path", "validated"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("message lacks %q: %s", want, msg)
+		}
 	}
 }

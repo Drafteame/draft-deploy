@@ -264,7 +264,7 @@ func TestRemoveStaleIsSkippedWithoutAPassedValidation(t *testing.T) {
 	if err := x.syncTriggers(PlanStep{Kind: model.StepSyncTriggers, Function: "a", Spec: StepSpec{RemoveStale: true}}); err != nil {
 		t.Fatalf("err = %v", err)
 	}
-	if len(x.warnings) != 1 || !strings.Contains(x.warnings[0], "not removed") {
+	if len(x.warnings) != 1 || !strings.Contains(x.warnings[0], "not removed") || !strings.Contains(x.warnings[0], Workaround) {
 		t.Fatalf("warnings = %v", x.warnings)
 	}
 	x.validatedPassed = true

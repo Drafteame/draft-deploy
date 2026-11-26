@@ -104,13 +104,14 @@
 // A plan that only deletes, or only changes runtime fields, still has a global
 // VALIDATE_SERVICE with nothing rolled out, and X5 refuses to delete without a
 // CONFIRMED VALIDATE_SERVICE whose result is a passed healthcheck, which nobody may
-// synthesize. Decision (the conservative one, flagged NEEDS_NICO): when something
+// synthesize. Decision (accepted by Nico; docs/recovery/validation-without-rollout.md): when something
 // later needs the validation (a delete, the removal of stale triggers) and nothing
 // rolled out, the functions that REMAIN are validated with a real healthcheck of
 // their alias; a function without a healthcheck is left out of that set (X6 would
 // record "skipped" and X5/X8 refuse after it). If no function can be validated, a
 // plan that deletes is refused BEFORE any change (UNSUPPORTED_CHANGE), and the removal
-// of stale triggers is skipped with a warning (never forced). With nothing to delete
+// of stale triggers is skipped with a warning (never forced). Both messages carry
+// Workaround (classic path, or a validable change). With nothing to delete
 // and nothing to remove, an unchanged service has no VALIDATE_SERVICE row at all.
 //
 // # RevisionId

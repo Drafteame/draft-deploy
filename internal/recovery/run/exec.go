@@ -33,6 +33,12 @@ type Result struct {
 	Warnings []string
 }
 
+// Workaround is the way out the operator is told when a plan needs a validation
+// that cannot be made (see docs/recovery/validation-without-rollout.md). It names
+// no function and no value.
+const Workaround = "Deploy this service without --state-table and --package-bucket (the classic path), " +
+	"or add a code or configuration change that can be validated (a function that rolls out with a healthcheck)."
+
 // blockTimeout bounds the write of a block: the work context may already be
 // canceled (that is often why we are blocking), so the write gets its own.
 const blockTimeout = 30 * time.Second
@@ -141,8 +147,8 @@ func (x *executor) checkPlan() error {
 		return nil
 	}
 	if len(x.validationSet()) == 0 {
-		return &UnsupportedPlanError{Reason: "the plan deletes functions and no function can be validated with a passed healthcheck first " +
-			"(X5 deletes only after a VALIDATE_SERVICE with a passed healthcheck): enable the healthcheck of a remaining function"}
+		return &UnsupportedPlanError{Reason: "the plan deletes functions and no remaining function can be validated with a passed healthcheck first " +
+			"(X5 deletes only after one, and a healthcheck is never synthesized). " + Workaround}
 	}
 	return nil
 }
@@ -483,7 +489,7 @@ func (x *executor) validateService() error {
 // one (no healthcheck anywhere) the removal is skipped and reported, never forced.
 func (x *executor) syncTriggers(ps PlanStep) error {
 	if ps.Spec.RemoveStale && !x.validatedPassed {
-		x.warn("stale triggers of " + ps.Function + " were not removed: no function was validated with a passed healthcheck")
+		x.warn("stale triggers of " + ps.Function + " were not removed: no function was validated with a passed healthcheck. " + Workaround)
 		return nil
 	}
 	if x.kit.Triggers == nil {
