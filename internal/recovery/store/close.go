@@ -219,8 +219,13 @@ func (in CloseInput) validate() error {
 	case in.Direction != model.DirectionForward && in.Direction != model.DirectionRollback:
 		return bad("direction %q is not FORWARD or ROLLBACK", in.Direction)
 	}
-	if _, final := in.statuses(); !final.IsFinal() {
+	_, final := in.statuses()
+	if !final.IsFinal() {
 		return bad("status %q is not final", final)
+	}
+	if final == model.OpFailed {
+		// FAILED raises no generation and has no baseline: only CloseFailed writes it.
+		return bad("status FAILED is written by CloseFailed, never by Close")
 	}
 	for _, ch := range in.OpChanges {
 		switch ch.attr {
