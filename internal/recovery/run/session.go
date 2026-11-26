@@ -1,0 +1,646 @@
+package run
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Drafteame/draft-deploy/internal/deployer"
+	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
+	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
+	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
+	"github.com/Drafteame/draft-deploy/internal/recovery/pkgstore"
+	"github.com/Drafteame/draft-deploy/internal/recovery/planner"
+	"github.com/Drafteame/draft-deploy/internal/recovery/recover"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
+	httpapisteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/httpapi"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/runtime"
+	"github.com/Drafteame/draft-deploy/internal/recovery/store"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
+)
+
+// Reauthorization is the explicit decision to deploy a package that was prepared
+// against an older generation (--reauthorize): who and why are recorded in the
+// OP by recover.Reauthorize.
+type Reauthorization struct {
+	Actor  string
+	Reason string
+}
+
+// Input describes one deploy request.
+type Input struct {
+	Service, Stage, Account, Region string
+	// Alias is the production alias (default "live").
+	Alias string
+	// StackName is the explicit CloudFormation stack name of the service config,
+	// passed to Onboard (empty falls back to <service>-<stage>).
+	StackName string
+	// PackageHash is the hash of the prepared package.
+	PackageHash string
+	// RequestID makes the deploy idempotent (--request-id); empty means no
+	// idempotency (no REQUEST row).
+	RequestID string
+	// Owner is the identity of this process in the lease (store.NewOwner).
+	Owner store.Owner
+	// ReleaseID and RunAttempt are only telemetry.
+	ReleaseID  string
+	RunAttempt int64
+	// Reauthorize is set by --reauthorize.
+	Reauthorize *Reauthorization
+	// IAM is the managed role of the service; nil when there is none.
+	IAM             *IAMDesired
+	AllowIAMRemoval bool
+	IAMReason       string
+	// HTTPAPI is the compiled HTTP API of the service; nil when it has none (the
+	// RECONCILE_HTTP_API step is then left out of the plan).
+	HTTPAPI *httpapisteps.ReconcileInput
+	// Strategy and Health configure the alias rollout (X6 Params).
+	Strategy deployer.RolloutStrategy
+	Health   alias.Health
+}
+
+func (in Input) validate() error {
+	switch {
+	case in.Service == "" || in.Stage == "" || in.Account == "" || in.Region == "":
+		return fmt.Errorf("%w: service, stage, account and region are required", ErrInvalidInput)
+	case in.PackageHash == "":
+		return fmt.Errorf("%w: a package hash is required", ErrInvalidInput)
+	case in.Owner.Name == "" || in.Owner.RunID == "":
+		return fmt.Errorf("%w: a lease owner is required (store.NewOwner)", ErrInvalidInput)
+	case in.Reauthorize != nil && (strings.TrimSpace(in.Reauthorize.Actor) == "" || strings.TrimSpace(in.Reauthorize.Reason) == ""):
+		return fmt.Errorf("%w: --reauthorize needs an actor and a reason", ErrInvalidInput)
+	}
+	return nil
+}
+
+// Deps are the collaborators of Run, injectable so tests need no AWS.
+type Deps struct {
+	Store    *store.Store
+	Packages *pkgstore.Store
+	// Bucket is the package bucket: Lambda reads the verified ZIPs from it.
+	Bucket   string
+	Baseline baseline.Baseline
+	// CFN is only used when the service has no STATE yet (Onboard).
+	CFN     onboardCFN
+	Clients Clients
+	// Sleep waits between retries and renewals (default: a real, context-aware
+	// sleep). The NOW of everything in the run is the Store's clock, so the lease
+	// arithmetic and the waits cannot disagree; a test injects a Sleep that
+	// advances the clock it gave the Store.
+	Sleep func(ctx context.Context, d time.Duration) error
+	// ResolveEnv replaces, in place, every "ssm:" reference of an environment map
+	// with its value (aws.ResolveSSMRefs). Resolved values live in memory only.
+	// nil leaves the references, which Classify then refuses.
+	ResolveEnv func(ctx context.Context, env map[string]string) error
+	// Observe overrides observe.Observe (tests).
+	Observe func(ctx context.Context, aliasName string, targets []observe.Target) (model.Snapshot, error)
+}
+
+// Disposition says what Run did with the request.
+type Disposition int
+
+// Dispositions.
+const (
+	// DispositionProceed: a new operation exists, the lease is held and renewed
+	// and Plan is ready. G1-B executes it.
+	DispositionProceed Disposition = iota + 1
+	// DispositionDone: the request had already finished (Op.Status says how:
+	// SUCCEEDED, ROLLED_BACK, CANCELLED or ADOPTED, which are not all success).
+	// Nothing was deployed; there is no lease.
+	DispositionDone
+	// DispositionResume: an open operation exists and nobody holds it. Resuming
+	// belongs to takeover/resume (R2/R3); Run took nothing.
+	DispositionResume
+)
+
+// Session is the result of Run and the interface to G1-B.
+type Session struct {
+	Disposition Disposition
+	// Ctx is the WORK context: it carries the recovery.run span and it is canceled
+	// (context.Cause says why) when the lease is lost or cannot be renewed, before
+	// it expires. Every AWS call must use it.
+	Ctx context.Context
+	// Op is the OP row (PENDING after Run); Resolution says how the request was
+	// resolved.
+	Op         model.Op
+	Resolution store.RequestResolution
+	PK         string
+	// Lease, Kit and Plan are set only for DispositionProceed.
+	Lease    *store.Lease
+	Kit      *Kit
+	Plan     *Plan
+	State    model.State // STATE as read before the reservation
+	Manifest model.Manifest
+	Package  *pkgstore.VerifiedPackage
+	// Baseline is the snapshot of the last good state; Observed is AWS now (with
+	// env values in memory: do not persist it).
+	Baseline model.Snapshot
+	Observed model.Snapshot
+
+	cancel  context.CancelCauseFunc
+	endRun  func(error)
+	renewer *renewer
+	once    sync.Once
+}
+
+// Finish stops the renewal, cancels the work context and ends recovery.run. It
+// does NOT release the lease nor change the OP: that is the close of G1-B (or a
+// block). Call it exactly once when the run ends; it is idempotent.
+func (s *Session) Finish(err error) {
+	s.once.Do(func() {
+		if s.renewer != nil {
+			s.renewer.Stop()
+		}
+		if s.cancel != nil {
+			s.cancel(context.Canceled)
+		}
+		if s.endRun != nil {
+			s.endRun(err)
+		}
+	})
+}
+
+// Waits while the observation is not stable.
+const (
+	stableTries = 5
+	stableWait  = 10 * time.Second
+)
+
+// Run executes G1-A: see the package documentation. On error nothing is left
+// running (the renewal is stopped, the span ended) and the returned error is one
+// of the typed errors of this package or of planner/recover.
+func Run(ctx context.Context, d Deps, in Input) (sess *Session, err error) {
+	if err := in.validate(); err != nil {
+		return nil, err
+	}
+	if d.Store == nil || d.Packages == nil || d.Baseline == nil || d.Bucket == "" {
+		return nil, fmt.Errorf("%w: store, package store, baseline and bucket are required", ErrInvalidInput)
+	}
+	if in.Alias == "" {
+		in.Alias = "live"
+	}
+	clk := storeClock{s: d.Store, sleep: d.Sleep}
+	pk := model.PartitionKey(in.Account, in.Region, in.Service, in.Stage)
+	hash := store.RequestHash(in.RequestID)
+	expected := d.Packages.URI(pkgstore.ManifestKey(in.Service, in.Stage, in.PackageHash))
+
+	// 1. The idempotent request. Before the span so the run can link to the first
+	// run of the operation (Op.TraceParent).
+	res := store.RequestResolution{Class: store.RequestNew, Hash: hash}
+	if hash != "" {
+		if res, err = d.Store.ResolveRequest(ctx, pk, hash, store.WithExpectedPackage(expected)); err != nil {
+			return nil, fmt.Errorf("run: resolve request: %w", err)
+		}
+	}
+	rctx, endRun := telemetry.StartRun(ctx, telemetry.RunInfo{
+		Command: telemetry.CommandDeploy, Service: in.Service, Stage: in.Stage, ReleaseID: in.ReleaseID, RunAttempt: in.RunAttempt,
+		RequestHash: hash, Resolution: resolutionOf(res.Class), OpID: res.OperationID, OpKind: model.OpKindDeploy, Direction: model.DirectionForward,
+	}, res.Op.TraceParent)
+	wctx, cancel := context.WithCancelCause(rctx)
+	r := &runner{clk: clk, d: d, in: in, pk: pk, hash: hash, expected: expected, ctx: wctx, rctx: rctx, cancel: cancel}
+	defer func() {
+		if err != nil {
+			telemetry.FinishRun(rctx, outcomeOf(err))
+			if r.renewer != nil {
+				r.renewer.Stop()
+			}
+			cancel(err)
+			endRun(err)
+		}
+	}()
+	s := &Session{Ctx: wctx, PK: pk, Resolution: res, cancel: cancel, endRun: endRun}
+
+	switch res.Class {
+	case store.RequestDone:
+		telemetry.FinishRun(rctx, doneOutcome(res.Op))
+		s.Disposition, s.Op = DispositionDone, res.Op
+		return s, nil
+	case store.RequestInProgress:
+		return nil, &BusyError{OpID: res.OperationID, RunID: res.RunID, LeaseExpiresAt: res.LeaseExpiresAt}
+	case store.RequestPackageMismatch:
+		return nil, &PackageMismatchError{OpID: res.OperationID, Existing: res.Op.PackageRef, Expected: expected}
+	case store.RequestResume:
+		s.Disposition, s.Op, s.State = DispositionResume, res.Op, res.State
+		return s, nil
+	}
+	if err := r.proceed(s); err != nil {
+		return nil, err
+	}
+	s.renewer = r.renewer
+	return s, nil
+}
+
+// runner carries the state of one Run.
+type runner struct {
+	clk      engine.Clock
+	d        Deps
+	in       Input
+	pk, hash string
+	expected string
+	ctx      context.Context // work context
+	rctx     context.Context // run span context
+	cancel   context.CancelCauseFunc
+	renewer  *renewer
+	lease    *store.Lease
+	opID     string
+}
+
+func (r *runner) proceed(s *Session) error {
+	d, in := r.d, r.in
+	// 2. Verify the package.
+	pkg, err := d.Packages.Verify(r.ctx, in.Service, in.Stage, in.Account, in.Region, in.PackageHash)
+	if err != nil {
+		return &PackageError{Reason: packageReason(err), Cause: err}
+	}
+	s.Package, s.Manifest = pkg, pkg.Manifest
+
+	// 3. Onboard when STATE is missing (before acquiring).
+	state, err := d.Store.GetState(r.ctx, r.pk)
+	if errors.Is(err, store.ErrNotFound) {
+		// Before ANY effect (the onboarding writes STATE and a baseline): a package
+		// prepared against another generation than the one the onboarding leaves
+		// must stop here.
+		if base, fromManifest := planner.ManifestBase(pkg.Manifest, model.OnboardGeneration); fromManifest {
+			if gerr := planner.CheckGeneration(base, model.OnboardGeneration); gerr != nil {
+				return gerr
+			}
+		}
+		if d.CFN == nil || d.Clients.Lambda == nil {
+			return fmt.Errorf("%w: the service has no STATE and the onboarding needs CloudFormation and Lambda clients", ErrInvalidInput)
+		}
+		if _, err = Onboard(r.ctx, OnboardDeps{Store: d.Store, Lambda: d.Clients.Lambda, CFN: d.CFN, Baseline: d.Baseline}, OnboardInput{
+			PK: r.pk, Service: in.Service, Stage: in.Stage, StackName: in.StackName, Alias: in.Alias,
+			Functions: targetsFor(pkg.Manifest, nil), Owner: in.Owner.Name, RunID: in.Owner.RunID,
+		}); err != nil {
+			return err
+		}
+		state, err = d.Store.GetState(r.ctx, r.pk)
+	}
+	if err != nil {
+		return fmt.Errorf("run: read STATE: %w", err)
+	}
+	s.State = state
+
+	// 4. Availability first (an interrupted onboarding is BUSY with generation 0
+	// and no OP#op-0: it must read as busy, not as a generation integrity error),
+	// then the generation rule, before ANY effect.
+	switch state.Availability {
+	case model.AvailabilityBlocked:
+		return &ServiceBlockedError{OpID: state.ActiveOperationID}
+	case model.AvailabilityBusy:
+		return &BusyError{OpID: state.ActiveOperationID, RunID: state.LeaseRunID, LeaseExpiresAt: state.LeaseExpiresAt}
+	}
+	base, gerr := planner.CheckManifestGeneration(pkg.Manifest, state.Generation)
+	stale := errors.Is(gerr, planner.ErrStalePackage)
+	telemetry.UpdateRun(r.rctx, telemetry.RunInfo{BaseGeneration: base})
+	if gerr != nil && !(stale && in.Reauthorize != nil) {
+		return gerr
+	}
+
+	// 5. Reserve: STATE + OP (+ REQUEST) in one transaction; start the renewal.
+	if err := r.acquire(s, state, base); err != nil {
+		return err
+	}
+	s.Lease = r.lease
+	if stale {
+		if _, err := recover.Reauthorize(r.ctx, d.Store, recover.ReauthorizeInput{
+			PK: r.pk, OpID: r.opID, Actor: in.Reauthorize.Actor, Reason: in.Reauthorize.Reason, Fence: r.lease.Fence(),
+		}); err != nil {
+			return r.block(model.BlockCheckFailed, err)
+		}
+	}
+
+	// 6. Observe, drift, classify, plan.
+	if err := r.plan(s, state); err != nil {
+		return err
+	}
+	op, err := d.Store.GetOp(r.ctx, r.pk, r.opID)
+	if err != nil {
+		return fmt.Errorf("run: read OP: %w", err)
+	}
+	s.Op, s.Disposition = op, DispositionProceed
+	telemetry.UpdateRun(r.rctx, telemetry.RunInfo{FunctionsCount: int64(len(s.Plan.Functions)), StepsCount: int64(len(s.Plan.Steps))})
+	return nil
+}
+
+// acquire writes the reservation. The write is conditional on STATE being
+// AVAILABLE at the generation read, so of two simultaneous deploys one wins.
+func (r *runner) acquire(s *Session, state model.State, base int64) error {
+	d := r.d
+	r.opID = "op-" + store.NewExecID()[:16]
+	if s.Resolution.Class == store.RequestOrphan {
+		r.opID = s.Resolution.OperationID // the request already points here: create its OP
+	}
+	w, lease, err := d.Store.AcquireWrite(state, r.in.Owner, state.Generation, r.opID)
+	if err != nil {
+		return err
+	}
+	op := model.Op{
+		Key: model.Key{PK: r.pk, SK: model.OpSK(r.opID)}, Kind: model.OpKindDeploy, Status: model.OpPending, Phase: model.PhaseObserving,
+		Direction: model.DirectionForward, Revision: 1, BaseGeneration: base, PackageRef: d.Packages.URI(s.Package.ManifestKey),
+		TraceParent: telemetry.TraceParent(r.rctx),
+	}
+	writes := []store.Write{w, store.Create(op)}
+	if r.hash != "" && s.Resolution.Class == store.RequestNew {
+		writes = append(writes, store.CreateRequestWrite(r.pk, r.hash, r.opID))
+	}
+	actx, end := telemetry.Start(r.ctx, telemetry.SpanLeaseAcquire)
+	var info store.WriteInfo
+	for range maxUnknownRetries { // rule 4: a lost answer is resolved by sending the same write again
+		if info, err = d.Store.TransactInfo(actx, writes...); !errors.Is(err, store.ErrResultUnknown) {
+			break
+		}
+	}
+	telemetry.Annotate(actx, dbInfo(info, err))
+	switch {
+	case err == nil:
+		telemetry.Annotate(actx, telemetry.LeaseInfo{Outcome: telemetry.LeaseAcquired, Epoch: lease.Epoch})
+		end(nil)
+	default:
+		berr := r.busyOrErr(actx, err, state, base)
+		end(berr)
+		return berr
+	}
+	r.lease = lease
+	r.renewer = startRenewer(r.ctx, lease, r.clk, r.cancel)
+	telemetry.UpdateRun(r.rctx, telemetry.RunInfo{OpID: r.opID, LeaseEpoch: lease.Epoch})
+	return nil
+}
+
+// busyOrErr turns a lost reservation into BusyError (someone else holds the
+// service, or the same request) and leaves any other error as it is.
+func (r *runner) busyOrErr(ctx context.Context, err error, seen model.State, base int64) error {
+	if r.hash != "" {
+		if again, rerr := r.d.Store.ResolveRequest(ctx, r.pk, r.hash); rerr == nil && again.Class != store.RequestNew && again.Class != store.RequestOrphan {
+			telemetry.Annotate(ctx, telemetry.LeaseInfo{Outcome: telemetry.LeaseBusy, HolderRunID: again.RunID})
+			return &BusyError{OpID: again.OperationID, RunID: again.RunID, LeaseExpiresAt: again.LeaseExpiresAt}
+		}
+	}
+	if cur, ok := store.CurrentState(err); ok && cur.Availability != model.AvailabilityAvailable {
+		telemetry.Annotate(ctx, telemetry.LeaseInfo{Outcome: telemetry.LeaseBusy, HolderRunID: cur.LeaseRunID})
+		if cur.Availability == model.AvailabilityBlocked {
+			return &ServiceBlockedError{OpID: cur.ActiveOperationID}
+		}
+		return &BusyError{OpID: cur.ActiveOperationID, RunID: cur.LeaseRunID, LeaseExpiresAt: cur.LeaseExpiresAt}
+	}
+	if cur, ok := store.CurrentState(err); ok && cur.Availability == model.AvailabilityAvailable && cur.Generation != seen.Generation {
+		// Another deploy closed between the read and the reservation.
+		return &planner.StalePackageError{Base: base, Current: cur.Generation}
+	}
+	return fmt.Errorf("run: reserve the service: %w", err)
+}
+
+// block writes the block (OP and STATE BLOCKED) and returns *BlockedError. If the
+// lease is gone the block cannot be written and the original error is returned.
+func (r *runner) block(reason model.BlockReason, cause error) error {
+	if r.ctx.Err() != nil || errors.Is(cause, context.Canceled) {
+		return cause // canceled or lease lost: nothing can be written under the lease
+	}
+	if berr := recover.Block(r.ctx, r.d.Store, r.lease, recover.BlockInput{OpID: r.opID, Reason: reason}); berr != nil {
+		return errors.Join(cause, fmt.Errorf("run: could not write the block: %w", berr))
+	}
+	telemetry.Event(r.rctx, telemetry.EventBlocked)
+	return &BlockedError{OpID: r.opID, Reason: reason, Cause: cause}
+}
+
+// plan observes AWS, checks drift and IAM, classifies and builds the plan.
+func (r *runner) plan(s *Session, state model.State) error {
+	d, in := r.d, r.in
+	doc, err := d.Baseline.Get(r.ctx, in.Service, in.Stage, state.Generation, state.BaselineSHA256)
+	if err != nil {
+		// A service that is not new must have a baseline: hard error (L3).
+		return r.block(model.BlockCheckFailed, fmt.Errorf("baseline of generation %d: %w", state.Generation, err))
+	}
+	s.Baseline = doc.Snapshot
+	targets := targetsFor(s.Manifest, &doc.Snapshot)
+
+	manifest, err := r.resolved(s.Manifest)
+	if err != nil {
+		return r.block(model.BlockCheckFailed, err)
+	}
+
+	var (
+		observed model.Snapshot
+		drift    planner.DriftReport
+		class    planner.ClassifyResult
+		cerr     error
+	)
+	for try := 1; ; try++ {
+		if observed, err = r.observe(targets); err != nil {
+			return r.block(model.BlockAWSError, err)
+		}
+		drift = planner.DetectDrift(&doc.Snapshot, observed)
+		retry := drift.Status == planner.DriftStatusUnstable && len(drift.Terminal) == 0 && !drift.Drifted()
+		if !retry && !drift.Drifted() && drift.Status != planner.DriftStatusNotObserved {
+			class, cerr = planner.Classify(planner.ClassifyInput{Manifest: manifest, Snapshot: observed})
+			retry = errors.Is(cerr, planner.ErrClassifyPending)
+		}
+		if !retry || try >= stableTries {
+			break
+		}
+		if err := r.clk.Sleep(r.ctx, stableWait); err != nil {
+			return err
+		}
+	}
+	s.Observed = observed
+
+	pctx, end := telemetry.Start(r.ctx, telemetry.SpanPlan)
+	info := planner.DriftTraceInfo(drift)
+	reason, err := r.evaluate(pctx, s, manifest, observed, drift, class, cerr, &info)
+	telemetry.Annotate(pctx, info)
+	end(err)
+	if err != nil {
+		return r.block(reason, err)
+	}
+	return nil
+}
+
+// evaluate decides the plan inside the recovery.plan span. It accumulates the
+// counts in info and returns the block reason with the error.
+func (r *runner) evaluate(ctx context.Context, s *Session, manifest model.Manifest, observed model.Snapshot,
+	drift planner.DriftReport, class planner.ClassifyResult, cerr error, info *telemetry.PlanInfo) (model.BlockReason, error) {
+	d, in := r.d, r.in
+	if drift.Drifted() {
+		telemetry.Event(ctx, telemetry.EventDriftDetected, *info)
+		if err := planner.CheckDrift(&s.Baseline, observed); err != nil {
+			return model.BlockDrift, err
+		}
+	}
+	if drift.Status != planner.DriftStatusClean {
+		return model.BlockCheckFailed, planner.CheckDrift(&s.Baseline, observed)
+	}
+	if cerr != nil {
+		return model.BlockCheckFailed, cerr
+	}
+	*info = planner.MergeTraceInfo(*info, planner.ClassifyTraceInfo(class))
+
+	plan := &Plan{Functions: class.Functions, Drift: drift}
+	if in.IAM != nil {
+		if d.Clients.IAM == nil {
+			return model.BlockCheckFailed, fmt.Errorf("%w: the service has a managed role and no IAM client was given", ErrInvalidInput)
+		}
+		dec, iinfo, err := checkIAM(ctx, d.Clients.IAM, *in.IAM, in, class)
+		*info = planner.MergeTraceInfo(*info, iinfo)
+		if err != nil {
+			reason := model.BlockUnsupportedChange
+			if !isIAMRule(err) {
+				reason = model.BlockCheckFailed
+			}
+			return reason, err
+		}
+		plan.IAM = dec
+	}
+	steps, err := buildPlan(planInput{in: in, d: d, manifest: manifest, pkg: s.Package, observed: observed, class: class, rt: &runtime.Steps{Lambda: d.Clients.Lambda, Clock: r.clk}})
+	if err != nil {
+		return model.BlockCheckFailed, err
+	}
+	if err := requireClients(steps, in, d.Clients); err != nil {
+		return model.BlockCheckFailed, err
+	}
+	plan.Steps, plan.Info = steps, *info
+	if err := r.writeFunctions(ctx, class); err != nil {
+		return model.BlockAWSError, err
+	}
+	kit, err := newKit(r.ctx, kitInput{pk: r.pk, opID: r.opID, execID: r.in.Owner.Name, lease: r.lease, store: d.Store, clients: d.Clients, clock: r.clk, observed: observed})
+	if err != nil {
+		return model.BlockCheckFailed, err
+	}
+	s.Kit, s.Plan = kit, plan
+	return "", nil
+}
+
+func isIAMRule(err error) bool {
+	return errors.Is(err, planner.ErrIAMRemoval) || errors.Is(err, planner.ErrIAMReasonRequired) || errors.Is(err, planner.ErrIAMRemovalOnly)
+}
+
+// writeFunctions records the classification of each function (OP#<id>#FUNCTION#<fn>)
+// under the lease fence, in chunks that fit a transaction.
+func (r *runner) writeFunctions(ctx context.Context, class planner.ClassifyResult) error {
+	const chunk = 50
+	for part := range slices.Chunk(class.Functions, chunk) {
+		ws := make([]store.Write, len(part))
+		for i, f := range part {
+			ws[i] = store.Create(model.FunctionRow{Key: model.Key{PK: r.pk, SK: model.FunctionSK(r.opID, f.Key)}, Classification: f.Class, Revision: 1})
+		}
+		info, err := r.lease.TransactInfo(ctx, ws...)
+		telemetry.Annotate(ctx, dbInfo(info, err))
+		if err != nil {
+			return fmt.Errorf("run: write function rows: %w", err)
+		}
+	}
+	return nil
+}
+
+// observe reads AWS (read-only) for the targets.
+func (r *runner) observe(targets []observe.Target) (model.Snapshot, error) {
+	if r.d.Observe != nil {
+		return r.d.Observe(r.ctx, r.in.Alias, targets)
+	}
+	if r.d.Clients.Lambda == nil {
+		return model.Snapshot{}, fmt.Errorf("%w: a Lambda client is required", ErrInvalidInput)
+	}
+	return observe.Observe(r.ctx, r.d.Clients.Lambda, r.in.Alias, targets)
+}
+
+// resolved returns a copy of the manifest whose environment values are resolved
+// (ssm: references replaced). The copy lives in memory only.
+func (r *runner) resolved(m model.Manifest) (model.Manifest, error) {
+	out := m
+	out.Functions = make(map[string]model.ManifestFunction, len(m.Functions))
+	for k, f := range m.Functions {
+		cp := f
+		cp.Config = make(map[string]model.ManifestField, len(f.Config))
+		for ck, cf := range f.Config {
+			cp.Config[ck] = cf
+		}
+		if _, present, _ := cfgValue(f, planner.ClassifyKeyEnv); present && r.d.ResolveEnv != nil {
+			env := cfgMap(f, planner.ClassifyKeyEnv)
+			if err := r.d.ResolveEnv(r.ctx, env); err != nil {
+				return model.Manifest{}, fmt.Errorf("resolving environment of %s: %w", k, errors.New(telemetry.ClassifyError(err)))
+			}
+			cp.Config[planner.ClassifyKeyEnv] = model.ManifestField{Action: model.FieldSet, Value: env}
+		}
+		out.Functions[k] = cp
+	}
+	return out, nil
+}
+
+// packageReason maps a verification failure to its block code (CONTRACTS).
+func packageReason(err error) model.BlockReason {
+	if errors.Is(err, pkgstore.ErrManifestVersion) {
+		return model.BlockIncompatibleExecutor
+	}
+	return model.BlockArtifactUnavailable
+}
+
+func resolutionOf(c store.RequestClass) telemetry.Resolution {
+	switch c {
+	case store.RequestNew:
+		return telemetry.ResolutionNew
+	case store.RequestResume:
+		return telemetry.ResolutionResume
+	case store.RequestDone:
+		return telemetry.ResolutionDone
+	case store.RequestInProgress:
+		return telemetry.ResolutionInProgress
+	case store.RequestOrphan:
+		return telemetry.ResolutionOrphan
+	case store.RequestPackageMismatch:
+		return telemetry.ResolutionPackageMismatch
+	}
+	return telemetry.ResolutionUnknown
+}
+
+func doneOutcome(op model.Op) telemetry.RunResult {
+	switch op.Status {
+	case model.OpRolledBack:
+		return telemetry.RunResult{Outcome: telemetry.OutcomeRolledBack}
+	case model.OpCancelled:
+		return telemetry.RunResult{Outcome: telemetry.OutcomeCanceled}
+	}
+	return telemetry.RunResult{Outcome: telemetry.OutcomeClosed}
+}
+
+// outcomeOf is deploy.outcome of a run that ended in error.
+func outcomeOf(err error) telemetry.RunResult {
+	var b *BlockedError
+	switch {
+	case errors.As(err, &b):
+		return telemetry.RunResult{Outcome: telemetry.OutcomeBlocked, BlockReason: b.Reason}
+	case errors.Is(err, ErrBusy), errors.Is(err, ErrServiceBlocked):
+		return telemetry.RunResult{Outcome: telemetry.OutcomeBusy}
+	case errors.Is(err, context.Canceled):
+		return telemetry.RunResult{Outcome: telemetry.OutcomeCanceled}
+	}
+	var p *PackageError
+	if errors.As(err, &p) {
+		return telemetry.RunResult{Outcome: telemetry.OutcomeFailed, BlockReason: p.Reason}
+	}
+	return telemetry.RunResult{Outcome: telemetry.OutcomeFailed}
+}
+
+// dbInfo is the DBInfo of a write. db.own_write implies db.condition_failed.
+func dbInfo(info store.WriteInfo, err error) telemetry.DBInfo {
+	failed := errors.Is(err, store.ErrConditionFailed) || errors.Is(err, store.ErrTransactionCanceled) || info.OwnReplay
+	return telemetry.DBInfo{ConditionFailed: failed, OwnWrite: info.OwnReplay, TransactionItems: int64(info.Items)}
+}
+
+// storeClock is the clock of the run: Now is the Store's, Sleep is injectable.
+type storeClock struct {
+	s     *store.Store
+	sleep func(ctx context.Context, d time.Duration) error
+}
+
+func (c storeClock) Now() time.Time { return c.s.Now() }
+
+func (c storeClock) Sleep(ctx context.Context, d time.Duration) error {
+	if c.sleep != nil {
+		return c.sleep(ctx, d)
+	}
+	return engine.RealClock{}.Sleep(ctx, d)
+}
