@@ -1,0 +1,110 @@
+package alias
+
+import (
+	"errors"
+	"fmt"
+
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
+)
+
+// Errors of the alias and validation steps; distinguish them with errors.Is.
+var (
+	// ErrHealthcheck: the healthcheck failed (the function answered with an error
+	// or a non-2xx status, or the invocation itself failed). The step is FAILED.
+	ErrHealthcheck = errors.New("alias: healthcheck failed")
+	// ErrValidation: the validation decided "roll back": the error rate passed the
+	// threshold, or CloudWatch could not be read in the middle of a deploy.
+	ErrValidation = errors.New("alias: validation failed")
+	// ErrBaselineUnavailable: CloudWatch could not be read before publishing, so
+	// low and high traffic cannot be told apart. Nothing was changed.
+	ErrBaselineUnavailable = errors.New("alias: cannot read the baseline traffic from CloudWatch")
+	// ErrHealthcheckRequired: low traffic needs a healthcheck and the service has
+	// none. Nothing was changed.
+	ErrHealthcheckRequired = errors.New("alias: low-traffic rollout requires a healthcheck before publishing")
+	// ErrSplitTraffic: the alias is already split between two versions; resolve
+	// it before deploying.
+	ErrSplitTraffic = errors.New("alias: alias has split traffic; resolve it before deploying")
+	// ErrNotCleared: moving the alias to a version needs a PREFLIGHT step
+	// CONFIRMED for that very version (the healthcheck passed) in the ledger.
+	ErrNotCleared = errors.New("alias: no passed healthcheck in the ledger for this version")
+	// ErrVersionMismatch: the target version does not exist or is not the desired one.
+	ErrVersionMismatch = errors.New("alias: target version is not the desired one")
+	// ErrAliasDrift: the alias points to a version that is neither the expected
+	// origin nor the target: somebody else moved it.
+	ErrAliasDrift = errors.New("alias: alias points to an unexpected version")
+	// ErrInvalidMove: the Move or Params is malformed.
+	ErrInvalidMove = errors.New("alias: invalid move")
+)
+
+// HealthcheckError is a failed healthcheck. It never carries the body of the
+// function response (it may hold secrets): only the kind of failure.
+type HealthcheckError struct {
+	Function  string
+	Qualifier string
+	Reason    string // "function error Unhandled", "HTTP status 500", ...
+	Cause     error  // the invocation error, when there was no response
+}
+
+func (e *HealthcheckError) Error() string {
+	s := fmt.Sprintf("%v: %s:%s: %s", ErrHealthcheck, e.Function, e.Qualifier, e.Reason)
+	if e.Cause != nil {
+		s += ": " + e.Cause.Error()
+	}
+	return s
+}
+
+// Unwrap exposes ErrHealthcheck and the cause.
+func (e *HealthcheckError) Unwrap() []error {
+	if e.Cause == nil {
+		return []error{ErrHealthcheck}
+	}
+	return []error{ErrHealthcheck, e.Cause}
+}
+
+// ValidationError is a "roll back" decision.
+type ValidationError struct {
+	Function string
+	Version  string
+	Reason   string
+	Cause    error // CloudWatch error, when that is the reason
+}
+
+func (e *ValidationError) Error() string {
+	s := fmt.Sprintf("%v: %s v%s: %s", ErrValidation, e.Function, e.Version, e.Reason)
+	if e.Cause != nil {
+		s += ": " + e.Cause.Error()
+	}
+	return s
+}
+
+// Unwrap exposes ErrValidation and the cause.
+func (e *ValidationError) Unwrap() []error {
+	if e.Cause == nil {
+		return []error{ErrValidation}
+	}
+	return []error{ErrValidation, e.Cause}
+}
+
+func init() {
+	// The class decides what the engine does with a failed call: a definite
+	// rejection (validation, permission, not found) closes the step FAILED; an
+	// unclassified error would leave it UNKNOWN. A healthcheck or a validation that
+	// says "no" is a definite answer, never an ambiguous one.
+	telemetry.RegisterClassifier(func(err error) (string, bool) {
+		var hc *HealthcheckError
+		if errors.As(err, &hc) && hc.Cause != nil {
+			switch c := telemetry.ClassifyError(hc.Cause); c {
+			case telemetry.ClassPermission, telemetry.ClassNotFound:
+				return c, true
+			}
+			return telemetry.ClassValidation, true
+		}
+		for _, target := range []error{ErrBaselineUnavailable, ErrHealthcheck, ErrValidation, ErrHealthcheckRequired, ErrSplitTraffic, ErrNotCleared,
+			ErrVersionMismatch, ErrAliasDrift, ErrInvalidMove} {
+			if errors.Is(err, target) {
+				return telemetry.ClassValidation, true
+			}
+		}
+		return "", false
+	})
+}
