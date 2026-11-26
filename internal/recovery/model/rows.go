@@ -10,14 +10,18 @@ type Key struct {
 // can start and who is deploying.
 type State struct {
 	Key
-	Availability      Availability `dynamodbav:"availability"`
-	Generation        int64        `dynamodbav:"generation"` // closed deploys; +1 per close
-	BaselineRef       string       `dynamodbav:"baselineRef,omitempty"`
-	ActiveOperationID string       `dynamodbav:"activeOperationId,omitempty"`
-	LeaseOwner        string       `dynamodbav:"leaseOwner,omitempty"`
-	LeaseEpoch        int64        `dynamodbav:"leaseEpoch"`               // fencing turn; +1 per acquire/takeover
-	LeaseExpiresAt    int64        `dynamodbav:"leaseExpiresAt,omitempty"` // epoch milliseconds (UTC); compared in conditions
-	LeaseRunID        string       `dynamodbav:"leaseRunId,omitempty"`     // "<github run>/<attempt>"
+	Availability Availability `dynamodbav:"availability"`
+	Generation   int64        `dynamodbav:"generation"` // closed deploys; +1 per close
+	BaselineRef  string       `dynamodbav:"baselineRef,omitempty"`
+	// BaselineSHA256 is the SHA-256 of the baseline document that BaselineRef
+	// points to. Whoever reads the baseline (drift, rollback, adopt) passes it to
+	// baseline.Get so a baseline that was altered or replaced is rejected.
+	BaselineSHA256    string `dynamodbav:"baselineSha256,omitempty"`
+	ActiveOperationID string `dynamodbav:"activeOperationId,omitempty"`
+	LeaseOwner        string `dynamodbav:"leaseOwner,omitempty"`
+	LeaseEpoch        int64  `dynamodbav:"leaseEpoch"`               // fencing turn; +1 per acquire/takeover
+	LeaseExpiresAt    int64  `dynamodbav:"leaseExpiresAt,omitempty"` // epoch milliseconds (UTC); compared in conditions
+	LeaseRunID        string `dynamodbav:"leaseRunId,omitempty"`     // "<github run>/<attempt>"
 }
 
 // Request is the REQUEST#<hash> row: makes a deploy request idempotent.
@@ -30,25 +34,46 @@ type Request struct {
 // onboard or adopt.
 type Op struct {
 	Key
-	Kind             OpKind      `dynamodbav:"kind"`
-	Status           OpStatus    `dynamodbav:"status"`
-	Phase            Phase       `dynamodbav:"phase,omitempty"`
-	Direction        Direction   `dynamodbav:"direction"`
-	Revision         int64       `dynamodbav:"revision"` // optimistic control for this row
-	BaseGeneration   int64       `dynamodbav:"baseGeneration"`
-	PackageRef       string      `dynamodbav:"packageRef,omitempty"` // s3://.../manifest.json
-	BlockReason      BlockReason `dynamodbav:"blockReason,omitempty"`
-	BlockedStep      int64       `dynamodbav:"blockedStep,omitempty"`
-	ClosedGeneration int64       `dynamodbav:"closedGeneration,omitempty"`
-	AdoptActor       string      `dynamodbav:"adoptActor,omitempty"`
-	AdoptReason      string      `dynamodbav:"adoptReason,omitempty"`
-	ObservedRef      string      `dynamodbav:"observedRef,omitempty"` // ONBOARD: s3://.../observed-<op>.json
+	Kind           OpKind      `dynamodbav:"kind"`
+	Status         OpStatus    `dynamodbav:"status"`
+	Phase          Phase       `dynamodbav:"phase,omitempty"`
+	Direction      Direction   `dynamodbav:"direction"`
+	Revision       int64       `dynamodbav:"revision"` // optimistic control for this row
+	BaseGeneration int64       `dynamodbav:"baseGeneration"`
+	PackageRef     string      `dynamodbav:"packageRef,omitempty"` // s3://.../manifest.json
+	BlockReason    BlockReason `dynamodbav:"blockReason,omitempty"`
+	BlockedStep    int64       `dynamodbav:"blockedStep,omitempty"`
+	// BlockedAt is when the op was blocked, epoch milliseconds (UTC), written
+	// together with BlockReason. `status --blocked` (R6, C4) reports it as
+	// `since`. Zero (attribute absent) means "not recorded": rows written
+	// before the field existed.
+	BlockedAt        int64  `dynamodbav:"blockedAt,omitempty"`
+	ClosedGeneration int64  `dynamodbav:"closedGeneration,omitempty"`
+	AdoptActor       string `dynamodbav:"adoptActor,omitempty"`
+	AdoptReason      string `dynamodbav:"adoptReason,omitempty"`
+	// Cancel audit (R6, `cancel`): only when the op ended CANCELLED. CancelActor
+	// is a hash or a role, never a name or an email; CancelReason is the short
+	// operational reason, without PII (telemetry bounds it to 128 bytes).
+	CancelActor  string `dynamodbav:"cancelActor,omitempty"`
+	CancelReason string `dynamodbav:"cancelReason,omitempty"`
+	ObservedRef  string `dynamodbav:"observedRef,omitempty"` // ONBOARD: s3://.../observed-<op>.json
+	// Reauthorization of a package prepared against an old generation (L4,
+	// `reauthorize`). Separate from AdoptActor and AdoptReason on purpose: an op
+	// can carry an adopted drift AND a reauthorization, and each one is its own
+	// audit record (who, why, from which generation).
+	ReauthorizedBy             string `dynamodbav:"reauthorizedBy,omitempty"`
+	ReauthorizeReason          string `dynamodbav:"reauthorizeReason,omitempty"`
+	ReauthorizedFromGeneration int64  `dynamodbav:"reauthorizedFromGeneration,omitempty"`
 }
 
 // FunctionRow is the OP#<id>#FUNCTION#<fn> row: one function of one op.
 type FunctionRow struct {
 	Key
 	Classification Classification `dynamodbav:"classification"`
+	// Revision is the optimistic control of this row (a missing attribute is 0).
+	// The store increments it on every update; callers pass it back as the
+	// expected revision of the next update.
+	Revision int64 `dynamodbav:"revision,omitempty"`
 }
 
 // Step is the OP#<id>#STEP#<%012d> row: one AWS call, written twice (intent,
@@ -68,4 +93,14 @@ type Step struct {
 	ObservedRef string `dynamodbav:"observedRef,omitempty"`
 	Actor       string `dynamodbav:"actor,omitempty"`
 	Reason      string `dynamodbav:"reason,omitempty"`
+	// Revision is the optimistic control of this row (a missing attribute is 0).
+	// A step is written at least twice (intent, then result), so the second
+	// write needs the revision the first one left.
+	Revision int64 `dynamodbav:"revision,omitempty"`
 }
+
+// OnboardGeneration is the STATE.generation that a successful onboarding leaves
+// (the baseline it writes is generation 1). `prepare` stores it as the base
+// generation when STATE does not exist yet, so the first deploy after the
+// onboarding is not stale. S6 imports it; nothing here writes STATE.
+const OnboardGeneration int64 = 1
