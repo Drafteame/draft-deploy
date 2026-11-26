@@ -95,11 +95,11 @@ func (c *Controller) Rollout(ctx context.Context, p Params, b Baseline) (out Out
 	return out, nil
 }
 
-// rollback fills the Outcome of a failed Rollout from RollbackAfterFailure.
+// rollback fills the Outcome of a failed Rollout from the shared rollback.
 func (c *Controller) rollback(ctx context.Context, p Params, b Baseline, out Outcome, attempted bool, cause error) (Outcome, error) {
 	out.FinalPercent = 0
-	rolledBack, err := c.RollbackAfterFailure(ctx, p, b, attempted, cause)
-	if rolledBack || (attempted && err != cause) {
+	tried, rolledBack, err := c.rollbackAfterFailure(ctx, p, b, attempted, cause)
+	if tried {
 		out.RollbackReason = cause.Error()
 	}
 	out.RolledBack = rolledBack
@@ -113,17 +113,25 @@ func (c *Controller) rollback(ctx context.Context, p Params, b Baseline, out Out
 // A step left INTENT or UNKNOWN is not rolled back (resume decides), nor is the
 // case where nothing moved: it returns cause unchanged and rolledBack=false. If the
 // rollback or its validation fails, the error is cause joined with that error.
-// rolledBack is true once the alias was restored, even if the validation failed.
+// rolledBack is true once the alias was restored, even if the validation failed,
+// and false if RollbackAlias itself failed.
 func (c *Controller) RollbackAfterFailure(ctx context.Context, p Params, b Baseline, attempted bool, cause error) (rolledBack bool, err error) {
+	_, rolledBack, err = c.rollbackAfterFailure(ctx, p, b, attempted, cause)
+	return rolledBack, err
+}
+
+// rollbackAfterFailure also says whether a rollback was tried at all (tried), so
+// Rollout can fill RollbackReason without comparing errors.
+func (c *Controller) rollbackAfterFailure(ctx context.Context, p Params, b Baseline, attempted bool, cause error) (tried, rolledBack bool, err error) {
 	last, ok := c.cfg.Engine.Last()
 	if !attempted || !ok || last.Status != model.StepFailed {
-		return false, cause
+		return false, false, cause
 	}
 	if _, err := c.RollbackAlias(ctx, p, b); err != nil {
-		return false, errors.Join(cause, fmt.Errorf("rollback: %w", err))
+		return true, false, errors.Join(cause, fmt.Errorf("rollback: %w", err))
 	}
 	if err := c.ValidateService(ctx, p, b); err != nil {
-		return true, errors.Join(cause, fmt.Errorf("rollback: %w", err))
+		return true, true, errors.Join(cause, fmt.Errorf("rollback: %w", err))
 	}
-	return true, cause
+	return true, true, cause
 }
