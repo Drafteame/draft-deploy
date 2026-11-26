@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -286,5 +287,67 @@ func TestSnapshotEncodingGolden(t *testing.T) {
 	const want = `{"name":"f","exists":true,"published":{"vpcIpv6AllowedForDualStack":true,"ephemeralStorageMb":512,"tracing":"Active","deadLetter":"d","kmsKeyArn":"k","fileSystemConfigs":[{"arn":"a","localMountPath":"/m"}],"logging":{"logFormat":"JSON","logGroup":"g","applicationLogLevel":"INFO","systemLogLevel":"WARN"}},"latest":{"runtime":"r"},"versionCodeSha256":{"1":"h"}}`
 	if string(b) != want {
 		t.Fatalf("encoding:\n got %s\nwant %s", b, want)
+	}
+}
+
+// Env values never leave memory: neither the JSON (baseline in S3) nor the
+// dynamodbav encoding carries them, while EnvKeys and RevisionID do.
+func TestEnvValuesAreNeverSerialized(t *testing.T) {
+	t.Parallel()
+	const secret = "SENTINEL-SECRET-VALUE-9f3a"
+	fn := FunctionSnapshot{Name: "f", Exists: true,
+		Published: PublishedConfig{Runtime: "go", Env: map[string]string{"TOKEN": secret, "A": "plain"}, EnvKeys: []string{"A", "TOKEN"}, RevisionID: "rev-1"},
+		Latest:    PublishedConfig{Env: map[string]string{"X": secret}, EnvKeys: []string{"X"}, RevisionID: "rev-2"}}
+	b, err := json.Marshal(fn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), secret) || strings.Contains(string(b), "plain") || strings.Contains(string(b), `"env"`) {
+		t.Fatalf("env values leaked into JSON: %s", b)
+	}
+	for _, want := range []string{`"envKeys":["A","TOKEN"]`, `"revisionId":"rev-1"`, `"envKeys":["X"]`, `"revisionId":"rev-2"`} {
+		if !strings.Contains(string(b), want) {
+			t.Fatalf("missing %s in %s", want, b)
+		}
+	}
+	av, err := attributevalue.Marshal(fn.Published)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := fmt.Sprintf("%v", av); strings.Contains(s, secret) || strings.Contains(s, "plain") {
+		t.Fatalf("env values leaked into dynamodbav: %s", s)
+	}
+	var back FunctionSnapshot
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.Published.Env != nil || back.Latest.Env != nil {
+		t.Fatalf("decoded snapshot must carry no env values: %+v", back)
+	}
+	if !reflect.DeepEqual(back.Published.EnvKeys, []string{"A", "TOKEN"}) || back.Published.RevisionID != "rev-1" {
+		t.Fatalf("keys/revision not round-tripped: %+v", back.Published)
+	}
+	// The in-memory value is untouched by encoding.
+	if fn.Published.Env["TOKEN"] != secret {
+		t.Fatal("encoding must not alter the in-memory snapshot")
+	}
+}
+
+// Golden of the key names (L1, S4 and L3 reference them) and of the old encoding.
+func TestEnvKeysAndRevisionGolden(t *testing.T) {
+	t.Parallel()
+	b, err := json.Marshal(PublishedConfig{EnvKeys: []string{"A"}, RevisionID: "r"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) != `{"envKeys":["A"],"revisionId":"r"}` {
+		t.Fatalf("key names changed: %s", b)
+	}
+	old, err := json.Marshal(PublishedConfig{Runtime: "go", MemoryMB: 128})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(old) != `{"runtime":"go","memoryMb":128}` {
+		t.Fatalf("old encoding changed: %s", old)
 	}
 }
