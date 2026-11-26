@@ -17,6 +17,13 @@ type FunctionSnapshot struct {
 	AliasRouting map[string]float64 `json:"aliasRouting,omitempty"` // version -> weight, e.g. {"42":1}
 	Versions     []string           `json:"versions,omitempty"`
 	Published    PublishedConfig    `json:"published"`
+	// Latest is the configuration of $LATEST (Published is the one of the
+	// version the alias points to). omitzero keeps a snapshot without it
+	// byte-identical to the old encoding (S4 Put idempotency). Nobody fills it yet: L1 does (see CONTRACTS).
+	Latest PublishedConfig `json:"latest,omitzero"`
+	// VersionCodeSHA256 maps a published version number to its code hash. Filled
+	// by L1; lets a verifier check any version, not only the alias target.
+	VersionCodeSHA256 map[string]string `json:"versionCodeSha256,omitempty"`
 	// State and LastUpdateStatus come from the function configuration (for
 	// example Active, and Successful, InProgress or Failed). A photo taken in the
 	// middle of an update must not read as stable (L2, L3, X2).
@@ -54,4 +61,28 @@ type PublishedConfig struct {
 	// VPC placement; both lists sorted. Empty means the function is not in a VPC.
 	VPCSubnetIDs        []string `json:"vpcSubnetIds,omitempty"`
 	VPCSecurityGroupIDs []string `json:"vpcSecurityGroupIds,omitempty"`
+	// VPCIPv6AllowedForDualStack is the IPv6 flag of the VPC config.
+	VPCIPv6AllowedForDualStack bool `json:"vpcIpv6AllowedForDualStack,omitempty"`
+	// Further version-level settings (contract-9; L1 reads them in a later round).
+	EphemeralStorageMB int32  `json:"ephemeralStorageMb,omitempty"`
+	Tracing            string `json:"tracing,omitempty"`    // Active or PassThrough
+	DeadLetter         string `json:"deadLetter,omitempty"` // target ARN
+	KMSKeyArn          string `json:"kmsKeyArn,omitempty"`
+	// FileSystemConfigs is sorted by ARN.
+	FileSystemConfigs []FileSystemConfig `json:"fileSystemConfigs,omitempty"`
+	Logging           *LoggingConfig     `json:"logging,omitempty"`
+}
+
+// FileSystemConfig is one EFS access point mounted by the function.
+type FileSystemConfig struct {
+	ARN            string `json:"arn"`
+	LocalMountPath string `json:"localMountPath"`
+}
+
+// LoggingConfig is the advanced logging configuration of a function.
+type LoggingConfig struct {
+	LogFormat           string `json:"logFormat,omitempty"`
+	LogGroup            string `json:"logGroup,omitempty"`
+	ApplicationLogLevel string `json:"applicationLogLevel,omitempty"`
+	SystemLogLevel      string `json:"systemLogLevel,omitempty"`
 }

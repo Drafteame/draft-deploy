@@ -8,6 +8,7 @@ import (
 	"context"
 
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
+	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -30,6 +31,21 @@ type DynamoDB interface {
 // (*dynamodb.Client) satisfies both.
 type DynamoDBScanner interface {
 	Scan(ctx context.Context, in *dynamodb.ScanInput, opts ...func(*dynamodb.Options)) (*dynamodb.ScanOutput, error)
+}
+
+// CloudWatch is what the alias validation (X6) reads: the invocation and error
+// counts of the new version. Separate from the other interfaces so fakes do not
+// have to implement it; *cloudwatch.Client satisfies it.
+type CloudWatch interface {
+	GetMetricStatistics(ctx context.Context, in *cloudwatch.GetMetricStatisticsInput, opts ...func(*cloudwatch.Options)) (*cloudwatch.GetMetricStatisticsOutput, error)
+}
+
+// LambdaTriggerLister lists the event source mappings of a function (X5, the
+// forward delete refuses to delete a function that still has triggers). It is
+// separate from Lambda so existing fakes keep compiling; *lambda.Client
+// satisfies it.
+type LambdaTriggerLister interface {
+	ListEventSourceMappings(ctx context.Context, in *lambda.ListEventSourceMappingsInput, opts ...func(*lambda.Options)) (*lambda.ListEventSourceMappingsOutput, error)
 }
 
 // S3 is the subset of the S3 client used by the package store and the baseline.
