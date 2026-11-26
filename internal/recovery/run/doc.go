@@ -96,10 +96,11 @@
 //     function that rolled out (N adjacent ledger rows, nothing between them).
 //   - The Baseline of X6 (BlueVersion, traffic class) is read ONCE per function before
 //     the first change and held for the whole run; never recomputed after an alias
-//     moved. It is NOT persisted: there is no field for it in the rows (CONTRACTS
-//     request below). R3 and R4 must rebuild BlueVersion from the ledger (RollbackAlias
-//     falls back to the origin of the CONFIRMED move) or the baseline document, and
-//     treat an unknown traffic class as LOW (the stricter one).
+//     moved. It is persisted BEFORE any alias moves, in the FUNCTION row of the
+//     operation (model.FunctionRow.BlueVersion and TrafficClass, contract-11), once,
+//     under the lease fence and with attribute_not_exists, so it is never overwritten.
+//     R3 and R4 rebuild it with ReadAliasBaseline (no recomputation; an unknown class
+//     reads as low traffic; an empty BlueVersion is a new alias).
 //
 // A plan that only deletes, or only changes runtime fields, still has a global
 // VALIDATE_SERVICE with nothing rolled out, and X5 refuses to delete without a
@@ -138,9 +139,6 @@
 //     Attributer; FinishRun writes deploy.block.*), and the catalog has no
 //     `drift.blocked`: drift is `drift.detected` on recovery.plan plus `blocked`
 //     on recovery.run. Request to O0.
-//   - model.FunctionRow (or the OP) needs fields for X6's Baseline (BlueVersion and
-//     traffic class) so a crash between the alias move and the close can be resumed
-//     with the class that was measured. Request to K0.
 //   - --adopt-drift has no field in Input: adopting drift is R5's.
 //
 // # Secrets

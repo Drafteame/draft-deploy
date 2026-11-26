@@ -138,6 +138,11 @@ func (x *executor) start() error {
 		}
 		x.baselines[ps.Function] = b
 	}
+	// Persist every Baseline BEFORE the first alias of any function moves, so a crash
+	// after a move leaves what R3 and R4 need (CONTRACTS, contract-11).
+	if err := x.persistBaselines(); err != nil {
+		return err
+	}
 	return x.writeOp(model.OpRunning, x.firstPhase())
 }
 
