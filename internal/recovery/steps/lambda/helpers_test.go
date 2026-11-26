@@ -107,6 +107,7 @@ type probe struct {
 	onSettle    func() // runs on the first read that finds the function ready after being busy
 	armed       bool
 	afterMutate func() // runs when a mutating call arrives
+	afterApply  func() // runs after UpdateFunctionCode/Configuration were applied
 
 	lastPublish *awslambda.PublishVersionInput
 	pageSize    int   // ListVersionsByFunction pages of this size (0: one page)
@@ -157,12 +158,20 @@ func (p *probe) record(method string, opts []func(*awslambda.Options)) {
 
 func (p *probe) UpdateFunctionCode(ctx context.Context, in *awslambda.UpdateFunctionCodeInput, opts ...func(*awslambda.Options)) (*awslambda.UpdateFunctionCodeOutput, error) {
 	p.record("UpdateFunctionCode", opts)
-	return p.Lambda.UpdateFunctionCode(ctx, in, opts...)
+	out, err := p.Lambda.UpdateFunctionCode(ctx, in, opts...)
+	if err == nil && p.afterApply != nil {
+		p.afterApply()
+	}
+	return out, err
 }
 
 func (p *probe) UpdateFunctionConfiguration(ctx context.Context, in *awslambda.UpdateFunctionConfigurationInput, opts ...func(*awslambda.Options)) (*awslambda.UpdateFunctionConfigurationOutput, error) {
 	p.record("UpdateFunctionConfiguration", opts)
-	return p.Lambda.UpdateFunctionConfiguration(ctx, in, opts...)
+	out, err := p.Lambda.UpdateFunctionConfiguration(ctx, in, opts...)
+	if err == nil && p.afterApply != nil {
+		p.afterApply()
+	}
+	return out, err
 }
 
 func (p *probe) PublishVersion(ctx context.Context, in *awslambda.PublishVersionInput, opts ...func(*awslambda.Options)) (*awslambda.PublishVersionOutput, error) {
@@ -299,6 +308,15 @@ func (e *env) engine() *engine.Engine {
 }
 
 func (e *env) steps() *lambda.Steps { return e.stepsOn(e.engine(), e.lam) }
+
+func (e *env) stepsWithRevisions(on func(fn, rev string)) *lambda.Steps {
+	e.t.Helper()
+	s, err := lambda.New(lambda.Config{Engine: e.engine(), Lambda: e.lam, OpID: opID, Guard: e.stepGuard, OnRevision: on, Clock: e.clock})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return s
+}
 
 func (e *env) stepsOn(r lambda.Runner, api awsapi.Lambda) *lambda.Steps {
 	e.t.Helper()

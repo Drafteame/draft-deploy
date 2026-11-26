@@ -121,6 +121,18 @@ type Config struct {
 	// Guard is the lease guard (G1 passes lease.Guard). Required. It runs right
 	// before every mutating call and before every poll read.
 	Guard func() error
+	// OnRevision, when not nil, receives the RevisionId that OUR mutation produced:
+	// the one in the output of UpdateFunctionCode and UpdateFunctionConfiguration,
+	// called right after a successful mutation, before any other call, with the
+	// function name. A later GetFunction could return a revision written by
+	// someone else in between; this one cannot. It does not change Desired or
+	// Result. Not called when the mutation fails or the output has no RevisionId.
+	//
+	// Not covered (residual window, the caller must refresh by reading): the
+	// output of PublishVersion carries the RevisionId of the NEW VERSION, not of
+	// $LATEST, so it is never passed; AddPermission and RemovePermission (X7)
+	// return no RevisionId at all.
+	OnRevision func(function, revisionID string)
 	// Clock paces the polling of an updating function (default engine.RealClock).
 	Clock        engine.Clock
 	PollInterval time.Duration // default DefaultPollInterval
@@ -133,6 +145,7 @@ type Steps struct {
 	api          awsapi.Lambda
 	opID         string
 	guard        func() error
+	onRevision   func(function, revisionID string)
 	clock        engine.Clock
 	pollInterval time.Duration
 	readyTimeout time.Duration
@@ -143,7 +156,7 @@ func New(cfg Config) (*Steps, error) {
 	if cfg.Engine == nil || cfg.Lambda == nil || cfg.OpID == "" || cfg.Guard == nil {
 		return nil, fmt.Errorf("%w: an engine, a Lambda client, the operation id and the lease guard are required", ErrInvalidParams)
 	}
-	s := &Steps{run: cfg.Engine, api: cfg.Lambda, opID: cfg.OpID, guard: cfg.Guard, clock: cfg.Clock, pollInterval: cfg.PollInterval, readyTimeout: cfg.ReadyTimeout}
+	s := &Steps{run: cfg.Engine, api: cfg.Lambda, opID: cfg.OpID, guard: cfg.Guard, onRevision: cfg.OnRevision, clock: cfg.Clock, pollInterval: cfg.PollInterval, readyTimeout: cfg.ReadyTimeout}
 	if s.clock == nil {
 		s.clock = engine.RealClock{}
 	}
@@ -249,6 +262,9 @@ func (s *Steps) UpdateCode(ctx context.Context, c Code) (engine.Result, error) {
 			return "", safe("UpdateFunctionCode", err)
 		}
 		if out != nil && out.RevisionId != nil {
+			if s.onRevision != nil {
+				s.onRevision(c.Function, aws.ToString(out.RevisionId))
+			}
 			telemetry.Annotate(ctx, telemetry.LambdaRevisionAfter(aws.ToString(out.RevisionId)))
 		}
 		cfg, err := s.settled(ctx, c.Function)
@@ -332,6 +348,9 @@ func (s *Steps) UpdateSettings(ctx context.Context, c SettingsChange) (engine.Re
 			return "", safe("UpdateFunctionConfiguration", err)
 		}
 		if out != nil && out.RevisionId != nil {
+			if s.onRevision != nil {
+				s.onRevision(c.Function, aws.ToString(out.RevisionId))
+			}
 			telemetry.Annotate(ctx, telemetry.LambdaRevisionAfter(aws.ToString(out.RevisionId)))
 		}
 		cfg, err := s.settled(ctx, c.Function)
