@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 
 	"github.com/Drafteame/draft-deploy/internal/config"
@@ -55,8 +56,52 @@ type Options struct {
 	MetricsDelaySecondsSet bool
 }
 
+// Deps is everything Exec reaches for that lives outside the process: the AWS
+// SDK configuration and the STS account lookup, the PKL evaluations and the Go
+// compilation. Exec runs with DefaultDeps, which is exactly what it did before
+// this seam existed; tests (the REG-1 harness at the Exec level) run ExecWith
+// with fakes. Every client Exec builds (Lambda, IAM, SSM, HTTP API) is derived
+// from the aws.Config LoadAWSConfig returns, so a fake config reaches all of them.
+//
+// This is also where an opt-in extension has to plug in: a new field must leave
+// the default deploy untouched when it is nil/zero (DefaultDeps leaves it unset).
+type Deps struct {
+	// LoadAWSConfig loads the SDK configuration for a profile.
+	LoadAWSConfig func(ctx context.Context, profile string) (awssdk.Config, error)
+	// GetAccountID returns the AWS account of cfg (STS GetCallerIdentity).
+	GetAccountID func(ctx context.Context, cfg awssdk.Config) (string, error)
+	// LoadServiceConfig evaluates service.pkl into the service configuration.
+	LoadServiceConfig func(ctx context.Context, serviceDir, stage, accountID, region string) (*config.ServiceConfig, error)
+	// BuildAppConfig evaluates config/app/app.pkl and writes the app config.
+	BuildAppConfig func(ctx context.Context, serviceDir, stage, accountID string) error
+	// NewBuilder returns what compiles and zips one function.
+	NewBuilder func(sourcePath, buildTags, goarch string) Packager
+}
+
+// Packager compiles a function and zips it. The zip lives in a directory of
+// its own, which the caller removes.
+type Packager interface {
+	BuildAndPackage(ctx context.Context) (string, error)
+}
+
+// DefaultDeps are the production dependencies of Exec.
+func DefaultDeps() Deps {
+	return Deps{
+		LoadAWSConfig:     aws.LoadConfig,
+		GetAccountID:      aws.GetAccountID,
+		LoadServiceConfig: loadServiceConfig,
+		BuildAppConfig:    build.AppConfig,
+		NewBuilder:        func(sourcePath, buildTags, goarch string) Packager { return build.New(sourcePath, buildTags, goarch) },
+	}
+}
+
 // Exec evaluates the service PKL config and deploys its functions.
-func Exec(ctx context.Context, opts Options) (err error) {
+func Exec(ctx context.Context, opts Options) error {
+	return ExecWith(ctx, opts, DefaultDeps())
+}
+
+// ExecWith is Exec with its dependencies supplied by the caller.
+func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 	var roleResult *resources.RoleResult
 	defer func() {
 		if roleResult != nil && err != nil {
@@ -68,12 +113,12 @@ func Exec(ctx context.Context, opts Options) (err error) {
 		return err
 	}
 
-	cfg, err := aws.LoadConfig(ctx, opts.Profile)
+	cfg, err := deps.LoadAWSConfig(ctx, opts.Profile)
 	if err != nil {
 		return err
 	}
 
-	accountID, err := aws.GetAccountID(ctx, cfg)
+	accountID, err := deps.GetAccountID(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -81,7 +126,7 @@ func Exec(ctx context.Context, opts Options) (err error) {
 	log.Infof("AWS account: %s, region: %s", accountID, cfg.Region)
 	log.Infof("Evaluating PKL config for stage %s...", opts.Stage)
 
-	svcCfg, err := loadServiceConfig(ctx, serviceDir, opts.Stage, accountID, cfg.Region)
+	svcCfg, err := deps.LoadServiceConfig(ctx, serviceDir, opts.Stage, accountID, cfg.Region)
 	if err != nil {
 		return err
 	}
@@ -154,7 +199,7 @@ func Exec(ctx context.Context, opts Options) (err error) {
 
 	log.Info("Building app config...")
 
-	if err := build.AppConfig(ctx, serviceDir, opts.Stage, accountID); err != nil {
+	if err := deps.BuildAppConfig(ctx, serviceDir, opts.Stage, accountID); err != nil {
 		return fmt.Errorf("building app config: %w", err)
 	}
 
@@ -172,7 +217,7 @@ func Exec(ctx context.Context, opts Options) (err error) {
 		client := httpapi.NewAWSClient(cfg, accountID)
 		result, err := httpapi.ReconcileWithLogger(ctx, client, client, httpDesired, revision, func(ctx context.Context, _ httpapi.Desired) error {
 			log.Infof("HTTP API Lambda deployment starting functions=%d", len(funcs))
-			results = deployAll(ctx, d, svcCfg, serviceDir, funcs, opts, policy)
+			results = deployAll(ctx, d, svcCfg, serviceDir, funcs, opts, policy, deps)
 			if failed := countErrors(results); failed > 0 {
 				return fmt.Errorf("%d function(s) failed; HTTP API was not promoted", failed)
 			}
@@ -184,7 +229,7 @@ func Exec(ctx context.Context, opts Options) (err error) {
 		}
 		log.Infof("HTTP API %s: definition reimported=%t, deployment=%s -> %s, promoted=%t", result.APIID, result.DefinitionReimported, result.PreviousDeploymentID, result.NewDeploymentID, result.StagePromoted)
 	} else {
-		results = deployAll(ctx, d, svcCfg, serviceDir, funcs, opts, policy)
+		results = deployAll(ctx, d, svcCfg, serviceDir, funcs, opts, policy, deps)
 	}
 
 	printSummary(results, time.Since(start))
@@ -351,9 +396,9 @@ func selectFunctions(svcCfg *config.ServiceConfig, only string) ([]string, error
 	return []string{only}, nil
 }
 
-func deployAll(ctx context.Context, d *deployer.Deployer, svcCfg *config.ServiceConfig, serviceDir string, funcs []string, opts Options, policy *deployer.RolloutConfig) []*functionResult {
+func deployAll(ctx context.Context, d *deployer.Deployer, svcCfg *config.ServiceConfig, serviceDir string, funcs []string, opts Options, policy *deployer.RolloutConfig, deps Deps) []*functionResult {
 	if len(funcs) == 1 {
-		return []*functionResult{deployFunction(ctx, d, svcCfg, serviceDir, funcs[0], opts, policy)}
+		return []*functionResult{deployFunction(ctx, d, svcCfg, serviceDir, funcs[0], opts, policy, deps)}
 	}
 
 	maxParallel := opts.Parallel
@@ -376,7 +421,7 @@ func deployAll(ctx context.Context, d *deployer.Deployer, svcCfg *config.Service
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			results[i] = deployFunction(ctx, d, svcCfg, serviceDir, key, opts, policy)
+			results[i] = deployFunction(ctx, d, svcCfg, serviceDir, key, opts, policy, deps)
 		}()
 	}
 

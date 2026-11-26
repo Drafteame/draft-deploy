@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	ddbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 
@@ -18,6 +20,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
 	"github.com/Drafteame/draft-deploy/internal/recovery/pkgstore"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/runtime"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 	"github.com/Drafteame/draft-deploy/internal/recovery/testkit/fakes"
 	fakeddb "github.com/Drafteame/draft-deploy/internal/recovery/testkit/fault"
@@ -63,6 +66,81 @@ type flakyDDB struct {
 	awsapi.DynamoDB
 	mu   sync.Mutex
 	fail error
+	// barrier: the first GetItem of STATE of n callers waits for all of them.
+	barrierN, barrierSeen int
+	barrierOpen           chan struct{}
+	barrierDone           bool
+	// after is called once after the first STATE read returns.
+	after func()
+	lose  int
+}
+
+func (f *flakyDDB) barrier(n int) {
+	f.mu.Lock()
+	f.barrierN, f.barrierOpen = n, make(chan struct{})
+	f.mu.Unlock()
+}
+
+func (f *flakyDDB) barrierHit() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.barrierDone }
+
+func (f *flakyDDB) barrierArrivals() int { f.mu.Lock(); defer f.mu.Unlock(); return f.barrierSeen }
+
+// loseTransactAnswers applies the next n transactions and then reports a timeout:
+// the write happened and its answer was lost.
+func (f *flakyDDB) loseTransactAnswers(n int) { f.mu.Lock(); f.lose = n; f.mu.Unlock() }
+
+func (f *flakyDDB) TransactWriteItems(ctx context.Context, in *dynamodb.TransactWriteItemsInput, o ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+	out, err := f.DynamoDB.TransactWriteItems(ctx, in, o...)
+	f.mu.Lock()
+	lose := f.lose > 0 && err == nil
+	if lose {
+		f.lose--
+	}
+	f.mu.Unlock()
+	if lose {
+		return nil, context.DeadlineExceeded
+	}
+	return out, err
+}
+
+func (f *flakyDDB) afterStateRead(fn func()) { f.mu.Lock(); f.after = fn; f.mu.Unlock() }
+
+func (f *flakyDDB) GetItem(ctx context.Context, in *dynamodb.GetItemInput, o ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	isState := false
+	if sk, ok := in.Key["SK"].(*ddbtypes.AttributeValueMemberS); ok && sk.Value == model.SKState {
+		isState = true
+	}
+	f.mu.Lock()
+	var wait chan struct{}
+	if isState && f.barrierOpen != nil && !f.barrierDone {
+		f.barrierSeen++
+		if f.barrierSeen >= f.barrierN {
+			f.barrierDone = true
+			close(f.barrierOpen)
+		}
+		wait = f.barrierOpen
+	}
+	f.mu.Unlock()
+	if wait != nil {
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(10 * time.Second):
+			return nil, errors.New("barrier timeout")
+		}
+	}
+	out, err := f.DynamoDB.GetItem(ctx, in, o...)
+	if isState {
+		f.mu.Lock()
+		after := f.after
+		f.after = nil
+		f.mu.Unlock()
+		if after != nil {
+			after()
+		}
+	}
+	return out, err
 }
 
 func (f *flakyDDB) setFail(err error) { f.mu.Lock(); f.fail = err; f.mu.Unlock() }
@@ -117,7 +195,8 @@ func (e *env) serverlessFn(key, code string) {
 	name := rService + "-" + rStage + "-" + key
 	e.names[key], e.codes[key] = name, code
 	_, err := e.lam.CreateFunction(e.t.Context(), &lambda.CreateFunctionInput{
-		FunctionName: aws.String(name), Runtime: lambdatypes.RuntimeProvidedal2023, Handler: aws.String("bootstrap"),
+		Architectures: []lambdatypes.Architecture{lambdatypes.ArchitectureArm64},
+		FunctionName:  aws.String(name), Runtime: lambdatypes.RuntimeProvidedal2023, Handler: aws.String("bootstrap"),
 		Role: aws.String("arn:aws:iam::123:role/r"), MemorySize: aws.Int32(128), Timeout: aws.Int32(10),
 		Code:        &lambdatypes.FunctionCode{ZipFile: []byte(code)},
 		Environment: &lambdatypes.Environment{Variables: map[string]string{"API_KEY": rSecret}},
@@ -202,7 +281,7 @@ func (e *env) uploadPkg(base *int64, fns ...pkgFn) string {
 func (e *env) deps() Deps {
 	return Deps{
 		Store: e.store, Packages: e.pkgs, Bucket: rBucket, Baseline: e.bl, CFN: fakes.NewCloudFormation(),
-		Clients: Clients{Lambda: e.lam}, Clock: e.clk, Observe: e.observe,
+		Clients: e.allClients(), Sleep: e.clk.Sleep, Observe: e.observe,
 	}
 }
 
@@ -274,3 +353,11 @@ func (e *env) seedService() {
 		e.t.Fatal(err)
 	}
 }
+
+func pkgstoreSHA(b []byte) string { return pkgstore.SHA256Hex(b) }
+
+func pkgWithZip(key string) *pkgstore.VerifiedPackage {
+	return &pkgstore.VerifiedPackage{Zips: map[string]pkgstore.VerifiedZip{key: {Key: "k", VersionID: "v1"}}}
+}
+
+func newRuntimeSteps() *runtime.Steps { return &runtime.Steps{} }

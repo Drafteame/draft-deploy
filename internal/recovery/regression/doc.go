@@ -27,24 +27,44 @@
 // caused by an SDK bump in a branch therefore shows up as a diff instead of being
 // baked into the golden. Never commit in that worktree.
 //
+// Naming: TestNoFlagsDeployMatchesMain covers deployer.Deploy. The flags layer
+// (actions/deploy.Exec) is covered by EXEC-SEAM (DEV-893), which BLOCKS the final
+// PR feat/recoverable-deploys -> main together with this one: exec_harness_test.go
+// and exec_test.go run the same scenarios through actions/deploy.ExecWith (fake
+// AWS config, STS, PKL and go build; everything else in Exec is production code)
+// and compare with the SAME golden (TestNoFlagsExecMatchesMain). Those two files
+// are not copied by regen-golden.sh (main has no ExecWith). The scenarios Exec
+// cannot be fed are pinned in exec_test.go (wantUnreachable); exec-mutations.sh
+// breaks Exec on purpose and requires these tests to fail.
+//
 // What this test does and does not prove.
 //   - It proves that, for these scenarios, deployer.Deployer makes the same AWS
-//     calls and returns the same results as main, and (TestDefaultDeploy...) that
-//     the default deploy path does not import internal/recovery/....
-//   - It does NOT test the flags layer. actions/deploy.Exec cannot be run here: it
-//     loads real AWS credentials, calls STS, shells out to pkl and builds Go
-//     binaries, and main has no injection point for any of it. Until a seam in Exec
-//     exists (task EXEC-SEAM, a separate PR), nothing here exercises "Exec with
-//     empty flags", so a pass against rd/integration-preview does NOT validate G1
-//     (the wiring of --state-table/--package-bucket/--request-id into Exec). What
-//     the flag layer gets today: TestResolveWithoutRecoveryConfigIsDisabled (an
-//     unset or empty configuration resolves to "off", no error) and the import
-//     graph test.
+//     calls and returns the same results as main. Some scenarios use
+//     DefaultRolloutConfig() (shortened only in Interval and Bake) with datapoints
+//     at the exact 0.75% error-rate threshold and at MinInvocations (49/50), so the
+//     shipped defaults are pinned.
+//   - Import graph (recovery_off_test.go, with and without -tags faultinject): only
+//     internal/actions/... and cmd/... may import internal/recovery/...
+//     (TestRecoveryImportersAreAllowlisted), and the default deploy path does not
+//     depend on it at all (TestDefaultDeployPathDoesNotDependOnRecovery). Those
+//     importers must use it only behind recovery.Resolve(...).Enabled(); a graph
+//     test cannot check that part, so it stays a review item until EXEC-SEAM.
+//   - The deployer-level test does not test the flags layer. Exec is covered by
+//     TestNoFlagsExecMatchesMain (see Naming) for 40 of the 44 scenarios; the rest
+//     are pinned as unreachable. A pass of both is the evidence that Exec without
+//     flags equals main for what the harness models; what it does not model is
+//     listed under "Not covered".
+//
+// The 79.1% statement coverage of internal/deployer (go test -coverpkg) is a
+// number about the deployer only; it says nothing about Exec.
 //
 // Not covered (no way to exercise it without touching production code, or not
 // modelled by the harness):
-//   - actions/deploy.Exec as a whole: HTTP API reconcile, IAM role ensure, SSM
-//     resolution, PKL evaluation, build, parallel deploys, summary, DryRun.
+//   - actions/deploy.Exec beyond the Lambda path: HTTP API reconcile, IAM role
+//     ensure, SSM resolution, real PKL evaluation, real go build, parallel
+//     deploys, DryRun, and the summary beyond version and "(created)". The real
+//     defaults of Deps (credentials chain, STS, pkl, go) are only checked to be
+//     the production functions (TestDefaultDepsAreTheProductionFunctions).
 //   - Log lines (Logf) are not compared.
 //   - deployer.waitForActive on a function that stays Pending (the fake creates
 //     functions Active) and the non-ready polling of provisionedPollSleep.
@@ -53,4 +73,17 @@
 //   - CloudWatch is answered by middleware, so its CBOR wire encoding is not
 //     compared; the typed input is.
 //   - Concurrent multi-function ordering (Deploy is per function).
+//   - Kinesis sync (events.go) only partly: the create and update paths run, the
+//     rest of its option handling does not.
+//   - alias_retry.go: aliasOutputMatches and aliasStateFromOutput are only
+//     exercised for the plain "applied then throttled" case, not for split-weight
+//     or mismatching observations.
+//   - ObserveRole (about 65%): the missing-function, missing-alias and
+//     split-alias cases run; errors reading the function or alias do not.
+//   - Log retention failure paths (loggroup.go): only the success path runs; a
+//     missing log group and a failing PutRetentionPolicy do not.
+//   - syncTags: set and unchanged tags run; tag removal and the failures of
+//     ListTags/TagResource/UntagResource only partly.
+//   - Error-rate boundary: only the values listed above; no case exercises
+//     a mix of Errors and Invocations datapoints from several periods.
 package regression

@@ -48,7 +48,7 @@ func TestBaselineSettingsFailsClearlyOnAnIncompleteSnapshot(t *testing.T) {
 // env values, the env keys and the RevisionId of the published config). Until
 // then the test below is skipped with the reason; once it is true the test runs
 // against the real observation and fails clearly if a field is missing.
-const l1RoundLanded = false
+const l1RoundLanded = true
 
 func TestL1SnapshotCarriesBaselineFields(t *testing.T) {
 	if !l1RoundLanded {
@@ -66,18 +66,21 @@ func TestL1SnapshotCarriesBaselineFields(t *testing.T) {
 	}
 }
 
-// TestUnenrichedL1SnapshotStopsThePlan shows the current state: with the real L1,
-// an existing function that needs a PUBLISH_VERSION has no plan (fail closed, the
-// operation is blocked), instead of guessing the missing fields.
-func TestUnenrichedL1SnapshotStopsThePlan(t *testing.T) {
+// TestRealL1ObservationBuildsThePlan: with the real L1 (no test enrichment) an
+// existing function that needs a PUBLISH_VERSION gets its plan.
+func TestRealL1ObservationBuildsThePlan(t *testing.T) {
 	e := newEnv(t)
 	e.serverlessFn("a", "code-a")
 	e.onboard()
 	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
 	d := e.deps()
 	d.Observe = nil // the real L1
-	_, err := Run(t.Context(), d, e.input(h, "x1"))
-	if !errors.Is(err, ErrIncompleteSnapshot) || !errors.Is(err, ErrBlocked) {
-		t.Fatalf("err = %v", err)
+	s, err := Run(t.Context(), d, e.input(h, "x1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Finish(nil)
+	if s.Plan.Info.ChangedCode != 1 {
+		t.Fatalf("info = %+v", s.Plan.Info)
 	}
 }

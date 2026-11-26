@@ -88,9 +88,11 @@ type Deps struct {
 	// CFN is only used when the service has no STATE yet (Onboard).
 	CFN     onboardCFN
 	Clients Clients
-	// Clock paces the renewal and the waits (default engine.RealClock). It should
-	// be the same clock the Store uses.
-	Clock engine.Clock
+	// Sleep waits between retries and renewals (default: a real, context-aware
+	// sleep). The NOW of everything in the run is the Store's clock, so the lease
+	// arithmetic and the waits cannot disagree; a test injects a Sleep that
+	// advances the clock it gave the Store.
+	Sleep func(ctx context.Context, d time.Duration) error
 	// ResolveEnv replaces, in place, every "ssm:" reference of an environment map
 	// with its value (aws.ResolveSSMRefs). Resolved values live in memory only.
 	// nil leaves the references, which Classify then refuses.
@@ -182,9 +184,7 @@ func Run(ctx context.Context, d Deps, in Input) (sess *Session, err error) {
 	if in.Alias == "" {
 		in.Alias = "live"
 	}
-	if d.Clock == nil {
-		d.Clock = engine.RealClock{}
-	}
+	clk := storeClock{s: d.Store, sleep: d.Sleep}
 	pk := model.PartitionKey(in.Account, in.Region, in.Service, in.Stage)
 	hash := store.RequestHash(in.RequestID)
 	expected := d.Packages.URI(pkgstore.ManifestKey(in.Service, in.Stage, in.PackageHash))
@@ -202,7 +202,7 @@ func Run(ctx context.Context, d Deps, in Input) (sess *Session, err error) {
 		RequestHash: hash, Resolution: resolutionOf(res.Class), OpID: res.OperationID, OpKind: model.OpKindDeploy, Direction: model.DirectionForward,
 	}, res.Op.TraceParent)
 	wctx, cancel := context.WithCancelCause(rctx)
-	r := &runner{d: d, in: in, pk: pk, hash: hash, expected: expected, ctx: wctx, rctx: rctx, cancel: cancel}
+	r := &runner{clk: clk, d: d, in: in, pk: pk, hash: hash, expected: expected, ctx: wctx, rctx: rctx, cancel: cancel}
 	defer func() {
 		if err != nil {
 			telemetry.FinishRun(rctx, outcomeOf(err))
@@ -237,6 +237,7 @@ func Run(ctx context.Context, d Deps, in Input) (sess *Session, err error) {
 
 // runner carries the state of one Run.
 type runner struct {
+	clk      engine.Clock
 	d        Deps
 	in       Input
 	pk, hash string
@@ -261,6 +262,14 @@ func (r *runner) proceed(s *Session) error {
 	// 3. Onboard when STATE is missing (before acquiring).
 	state, err := d.Store.GetState(r.ctx, r.pk)
 	if errors.Is(err, store.ErrNotFound) {
+		// Before ANY effect (the onboarding writes STATE and a baseline): a package
+		// prepared against another generation than the one the onboarding leaves
+		// must stop here.
+		if base, fromManifest := planner.ManifestBase(pkg.Manifest, model.OnboardGeneration); fromManifest {
+			if gerr := planner.CheckGeneration(base, model.OnboardGeneration); gerr != nil {
+				return gerr
+			}
+		}
 		if d.CFN == nil || d.Clients.Lambda == nil {
 			return fmt.Errorf("%w: the service has no STATE and the onboarding needs CloudFormation and Lambda clients", ErrInvalidInput)
 		}
@@ -277,18 +286,20 @@ func (r *runner) proceed(s *Session) error {
 	}
 	s.State = state
 
-	// 4. The generation rule, before ANY effect.
-	base, gerr := planner.CheckManifestGeneration(pkg.Manifest, state.Generation)
-	stale := errors.Is(gerr, planner.ErrStalePackage)
-	telemetry.UpdateRun(r.rctx, telemetry.RunInfo{BaseGeneration: base})
-	if gerr != nil && !(stale && in.Reauthorize != nil) {
-		return gerr
-	}
+	// 4. Availability first (an interrupted onboarding is BUSY with generation 0
+	// and no OP#op-0: it must read as busy, not as a generation integrity error),
+	// then the generation rule, before ANY effect.
 	switch state.Availability {
 	case model.AvailabilityBlocked:
 		return &ServiceBlockedError{OpID: state.ActiveOperationID}
 	case model.AvailabilityBusy:
 		return &BusyError{OpID: state.ActiveOperationID, RunID: state.LeaseRunID, LeaseExpiresAt: state.LeaseExpiresAt}
+	}
+	base, gerr := planner.CheckManifestGeneration(pkg.Manifest, state.Generation)
+	stale := errors.Is(gerr, planner.ErrStalePackage)
+	telemetry.UpdateRun(r.rctx, telemetry.RunInfo{BaseGeneration: base})
+	if gerr != nil && !(stale && in.Reauthorize != nil) {
+		return gerr
 	}
 
 	// 5. Reserve: STATE + OP (+ REQUEST) in one transaction; start the renewal.
@@ -339,26 +350,31 @@ func (r *runner) acquire(s *Session, state model.State, base int64) error {
 		writes = append(writes, store.CreateRequestWrite(r.pk, r.hash, r.opID))
 	}
 	actx, end := telemetry.Start(r.ctx, telemetry.SpanLeaseAcquire)
-	info, err := d.Store.TransactInfo(actx, writes...)
+	var info store.WriteInfo
+	for range maxUnknownRetries { // rule 4: a lost answer is resolved by sending the same write again
+		if info, err = d.Store.TransactInfo(actx, writes...); !errors.Is(err, store.ErrResultUnknown) {
+			break
+		}
+	}
 	telemetry.Annotate(actx, dbInfo(info, err))
 	switch {
 	case err == nil:
 		telemetry.Annotate(actx, telemetry.LeaseInfo{Outcome: telemetry.LeaseAcquired, Epoch: lease.Epoch})
 		end(nil)
 	default:
-		berr := r.busyOrErr(actx, err)
+		berr := r.busyOrErr(actx, err, state, base)
 		end(berr)
 		return berr
 	}
 	r.lease = lease
-	r.renewer = startRenewer(r.ctx, lease, d.Clock, r.cancel)
+	r.renewer = startRenewer(r.ctx, lease, r.clk, r.cancel)
 	telemetry.UpdateRun(r.rctx, telemetry.RunInfo{OpID: r.opID, LeaseEpoch: lease.Epoch})
 	return nil
 }
 
 // busyOrErr turns a lost reservation into BusyError (someone else holds the
 // service, or the same request) and leaves any other error as it is.
-func (r *runner) busyOrErr(ctx context.Context, err error) error {
+func (r *runner) busyOrErr(ctx context.Context, err error, seen model.State, base int64) error {
 	if r.hash != "" {
 		if again, rerr := r.d.Store.ResolveRequest(ctx, r.pk, r.hash); rerr == nil && again.Class != store.RequestNew && again.Class != store.RequestOrphan {
 			telemetry.Annotate(ctx, telemetry.LeaseInfo{Outcome: telemetry.LeaseBusy, HolderRunID: again.RunID})
@@ -371,6 +387,10 @@ func (r *runner) busyOrErr(ctx context.Context, err error) error {
 			return &ServiceBlockedError{OpID: cur.ActiveOperationID}
 		}
 		return &BusyError{OpID: cur.ActiveOperationID, RunID: cur.LeaseRunID, LeaseExpiresAt: cur.LeaseExpiresAt}
+	}
+	if cur, ok := store.CurrentState(err); ok && cur.Availability == model.AvailabilityAvailable && cur.Generation != seen.Generation {
+		// Another deploy closed between the read and the reservation.
+		return &planner.StalePackageError{Base: base, Current: cur.Generation}
 	}
 	return fmt.Errorf("run: reserve the service: %w", err)
 }
@@ -423,7 +443,7 @@ func (r *runner) plan(s *Session, state model.State) error {
 		if !retry || try >= stableTries {
 			break
 		}
-		if err := d.Clock.Sleep(r.ctx, stableWait); err != nil {
+		if err := r.clk.Sleep(r.ctx, stableWait); err != nil {
 			return err
 		}
 	}
@@ -475,15 +495,18 @@ func (r *runner) evaluate(ctx context.Context, s *Session, manifest model.Manife
 		}
 		plan.IAM = dec
 	}
-	steps, err := buildPlan(planInput{in: in, d: d, manifest: manifest, pkg: s.Package, observed: observed, class: class, rt: &runtime.Steps{Lambda: d.Clients.Lambda, Clock: d.Clock}})
+	steps, err := buildPlan(planInput{in: in, d: d, manifest: manifest, pkg: s.Package, observed: observed, class: class, rt: &runtime.Steps{Lambda: d.Clients.Lambda, Clock: r.clk}})
 	if err != nil {
+		return model.BlockCheckFailed, err
+	}
+	if err := requireClients(steps, in, d.Clients); err != nil {
 		return model.BlockCheckFailed, err
 	}
 	plan.Steps, plan.Info = steps, *info
 	if err := r.writeFunctions(ctx, class); err != nil {
 		return model.BlockAWSError, err
 	}
-	kit, err := newKit(r.ctx, kitInput{pk: r.pk, opID: r.opID, execID: r.in.Owner.Name, lease: r.lease, store: d.Store, clients: d.Clients, clock: d.Clock, observed: observed})
+	kit, err := newKit(r.ctx, kitInput{pk: r.pk, opID: r.opID, execID: r.in.Owner.Name, lease: r.lease, store: d.Store, clients: d.Clients, clock: r.clk, observed: observed})
 	if err != nil {
 		return model.BlockCheckFailed, err
 	}
@@ -605,4 +628,19 @@ func outcomeOf(err error) telemetry.RunResult {
 func dbInfo(info store.WriteInfo, err error) telemetry.DBInfo {
 	failed := errors.Is(err, store.ErrConditionFailed) || errors.Is(err, store.ErrTransactionCanceled) || info.OwnReplay
 	return telemetry.DBInfo{ConditionFailed: failed, OwnWrite: info.OwnReplay, TransactionItems: int64(info.Items)}
+}
+
+// storeClock is the clock of the run: Now is the Store's, Sleep is injectable.
+type storeClock struct {
+	s     *store.Store
+	sleep func(ctx context.Context, d time.Duration) error
+}
+
+func (c storeClock) Now() time.Time { return c.s.Now() }
+
+func (c storeClock) Sleep(ctx context.Context, d time.Duration) error {
+	if c.sleep != nil {
+		return c.sleep(ctx, d)
+	}
+	return engine.RealClock{}.Sleep(ctx, d)
 }

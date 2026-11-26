@@ -192,8 +192,11 @@ func TestStalePackageStopsBeforeAnyEffect(t *testing.T) {
 		t.Fatal("no plan after reauthorize")
 	}
 
-	// Another deploy closes in between: the second reauthorization of the same
-	// op is refused, never overwritten.
+	// LIMIT: Run only reauthorizes the NEW op it just created, so a second
+	// reauthorization cannot happen through Run. The refusal belongs to
+	// recover.Reauthorize (resume/R3 call it on an existing op); what is proven
+	// here is that the op Run created carries the record and that the call refuses
+	// to overwrite it once another deploy has closed.
 	if err := e.store.Do(t.Context(), store.UpdateState(rPK, s.Lease.Fence(), []store.Change{store.Set("generation", int64(2))})); err != nil {
 		t.Fatal(err)
 	}

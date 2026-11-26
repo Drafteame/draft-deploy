@@ -46,11 +46,11 @@ type Plan struct {
 	IAM planner.IAMDecision
 }
 
-// PlanStep is one planned step. Number is the position in the plan (from 1),
-// NOT the ledger number: the engine assigns those when it runs, and a step that
+// PlanStep is one planned step. Index is the position in the plan (from 1),
+// NOT the ledger step number: the engine assigns those when it runs, and a step that
 // is skipped or expanded (several specs) shifts them.
 type PlanStep struct {
-	Number   int64
+	Index    int64
 	Kind     model.StepKind
 	Function string // function key; empty for global steps
 	Field    string // UPDATE_UNPUBLISHED_FIELD: planner.ClassifyField*
@@ -99,7 +99,7 @@ type StepSpec struct {
 func (p *Plan) Summary() string {
 	lines := make([]string, 0, len(p.Steps))
 	for _, s := range p.Steps {
-		parts := []string{strconv.FormatInt(s.Number, 10), string(s.Kind)}
+		parts := []string{strconv.FormatInt(s.Index, 10), string(s.Kind)}
 		if s.Function != "" {
 			parts = append(parts, s.Function)
 		}
@@ -134,7 +134,7 @@ func buildPlan(pi planInput) ([]PlanStep, error) {
 	}
 	var steps []PlanStep
 	add := func(kind model.StepKind, fn, field string, spec StepSpec) {
-		steps = append(steps, PlanStep{Number: int64(len(steps) + 1), Kind: kind, Function: fn, Field: field, Spec: spec})
+		steps = append(steps, PlanStep{Index: int64(len(steps) + 1), Kind: kind, Function: fn, Field: field, Spec: spec})
 	}
 	params := func(name string) alias.Params {
 		return alias.Params{Function: name, Alias: pi.in.Alias, Strategy: pi.in.Strategy, Health: pi.in.Health}
@@ -229,17 +229,100 @@ func buildPlan(pi planInput) ([]PlanStep, error) {
 		}
 	}
 	// RemoveStale goes after the deletes (X8: it needs the validation behind it).
-	if len(steps) > 0 && hasDeleteOrValidate(steps) {
+	if len(steps) > 0 && hasValidateService(steps) {
 		for _, key := range slices.Sorted(maps.Keys(pi.manifest.Functions)) {
 			if si, ok := pi.syncInput(key); ok {
 				add(model.StepSyncTriggers, key, "", StepSpec{Triggers: &si, RemoveStale: true})
 			}
 		}
 	}
+	if err := checkAliasOrder(steps, fns); err != nil {
+		return nil, err
+	}
 	return steps, nil
 }
 
-func hasDeleteOrValidate(steps []PlanStep) bool {
+// checkAliasOrder is a defensive check on the order L2 gives: the async-invoke
+// and provisioned-concurrency steps use the ALIAS as qualifier, so for a function
+// that is being created they must come after its UPDATE_ALIAS (which creates the
+// alias). A plan that says otherwise would fail half way in AWS: refuse it here.
+func checkAliasOrder(steps []PlanStep, fns map[string]planner.ClassifyFunction) error {
+	aliased := map[string]bool{}
+	for _, s := range steps {
+		switch {
+		case s.Kind == model.StepUpdateAlias:
+			aliased[s.Function] = true
+		case s.Kind == model.StepUpdateUnpublishedField && fns[s.Function].Class == model.ClassCreate && !aliased[s.Function] &&
+			(s.Field == planner.ClassifyFieldAsync || s.Field == planner.ClassifyFieldProvisioned):
+			return fmt.Errorf("%w: step %d (%s of %q) uses the alias before UPDATE_ALIAS creates it", ErrInvalidPlanOrder, s.Index, s.Field, s.Function)
+		}
+	}
+	return nil
+}
+
+// MissingClientError says which client a step of the plan needs and was not given.
+type MissingClientError struct {
+	Kind   model.StepKind
+	Client string
+}
+
+func (e *MissingClientError) Error() string {
+	return fmt.Sprintf("%v: the plan has a %s step and no %s client was given", ErrInvalidInput, e.Kind, e.Client)
+}
+
+// Is makes errors.Is(err, ErrInvalidInput) true.
+func (e *MissingClientError) Is(t error) bool { return t == ErrInvalidInput }
+
+// requireClients checks, before any effect, that every step of the plan can run
+// with the clients of the Kit: a nil client would be dereferenced by G1-B,
+// possibly after writes.
+func requireClients(steps []PlanStep, in Input, c Clients) error {
+	need := func(kind model.StepKind, ok bool, name string) error {
+		if !ok {
+			return &MissingClientError{Kind: kind, Client: name}
+		}
+		return nil
+	}
+	if in.HTTPAPI != nil {
+		if err := need(model.StepReconcileHTTPAPI, c.API != nil, "HTTP API"); err != nil {
+			return err
+		}
+		if err := need(model.StepReconcileHTTPAPI, c.APIPerms != nil, "HTTP API Lambda permissions"); err != nil {
+			return err
+		}
+	}
+	for _, s := range steps {
+		var err error
+		switch s.Kind {
+		case model.StepPreflight, model.StepUpdateAlias, model.StepValidateStage, model.StepValidateService:
+			if err = need(s.Kind, c.Invoker != nil, "Lambda invoker"); err == nil {
+				err = need(s.Kind, c.Metrics != nil, "CloudWatch")
+			}
+		case model.StepReconcileHTTPAPI:
+			if err = need(s.Kind, c.API != nil, "HTTP API"); err == nil {
+				err = need(s.Kind, c.APIPerms != nil, "HTTP API Lambda permissions")
+			}
+		case model.StepSyncTriggers:
+			if err = need(s.Kind, c.Triggers != nil, "Lambda triggers"); err == nil {
+				if err = need(s.Kind, c.EventBridge != nil, "EventBridge"); err == nil {
+					err = need(s.Kind, c.Permissions != nil, "Lambda permissions")
+				}
+			}
+		case model.StepDeleteFunction:
+			if err = need(s.Kind, c.Aliases != nil, "Lambda alias lister"); err == nil {
+				err = need(s.Kind, c.Lifecycle != nil, "Lambda trigger lister")
+			}
+		case model.StepEnsureIAM:
+			err = need(s.Kind, c.IAM != nil, "IAM")
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func hasValidateService(steps []PlanStep) bool {
 	return slices.ContainsFunc(steps, func(s PlanStep) bool { return s.Kind == model.StepValidateService })
 }
 

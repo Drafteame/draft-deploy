@@ -36,7 +36,49 @@ const (
 	kinARN   = "arn:aws:kinesis:us-east-1:123456789012:stream/clicks"
 )
 
+// defaultPolicy uses DefaultRolloutConfig() as main ships it (steps, error-rate
+// threshold 0.75%, MinInvocations 50, evaluation window, metrics delay) and
+// shortens ONLY the two durations the deployer actually sleeps on.
+func defaultPolicy(p *deployer.DeployParams) {
+	cfg := deployer.DefaultRolloutConfig()
+	cfg.Interval = 20 * time.Millisecond
+	cfg.Bake = 0
+	p.RolloutPolicy = &cfg
+	p.HealthEnabled = false
+}
+
+// defaultThresholdCase: blue has blueInv invocations, green errors/invocations.
+func defaultThresholdCase(name string, blueInv, greenErrors, greenInv float64, health bool) scenario {
+	return scenario{
+		name: name,
+		seed: seedLive(1),
+		setup: func(p *deployer.DeployParams, e *awsEndpoint) {
+			defaultPolicy(p)
+			p.HealthEnabled = health
+			e.metrics["Invocations:1"] = blueInv
+			e.metrics["Invocations:2"] = greenInv
+			e.metrics["Errors:2"] = greenErrors
+		},
+	}
+}
+
 func init() {
+	scenarios = append(scenarios,
+		// 3/400 is exactly the 0.75% default threshold: not above it, so it passes.
+		defaultThresholdCase("default-policy-error-rate-exactly-at-threshold-passes", 1000, 3, 400, false),
+		// 31/4000 = 0.775%: just above, rolls back.
+		defaultThresholdCase("default-policy-error-rate-just-above-threshold-rolls-back", 1000, 31, 4000, false),
+		// 5/500 = 1%: above the default, below the 2% a mutated default would use.
+		defaultThresholdCase("default-policy-error-rate-one-percent-rolls-back", 1000, 5, 500, false),
+		// 7/1000 = 0.7%: under the default threshold.
+		defaultThresholdCase("default-policy-error-rate-just-below-threshold-passes", 1000, 7, 1000, false),
+		// Blue at exactly MinInvocations (50) is NOT low traffic: no healthcheck needed.
+		defaultThresholdCase("default-policy-blue-exactly-min-invocations-is-not-low-traffic", 50, 0, 500, false),
+		// One below: low traffic, and without a healthcheck the deploy is refused.
+		defaultThresholdCase("default-policy-blue-below-min-invocations-needs-healthcheck", 49, 0, 500, false),
+		// One below with a healthcheck: runs as low traffic and passes.
+		defaultThresholdCase("default-policy-blue-below-min-invocations-with-healthcheck-passes", 49, 0, 500, true),
+	)
 	scenarios = append(scenarios, []scenario{
 		{
 			name: "events-sync-all-types-updates-and-removes-stale",
