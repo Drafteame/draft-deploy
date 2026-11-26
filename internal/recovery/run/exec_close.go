@@ -63,11 +63,7 @@ func (x *executor) closeWith(dir model.Direction, cause error) (*Result, error) 
 		PK: x.s.PK, OpID: x.opID, OpRevision: op.Revision, Fence: x.s.Lease.Fence(), BaseGeneration: op.BaseGeneration,
 		Baseline: ref, Direction: dir,
 	}
-	for range maxUnknownRetries {
-		if err = x.r.d.Store.Close(x.ctx, cin); !errors.Is(err, store.ErrResultUnknown) {
-			break
-		}
-	}
+	_, err = retryWrite(x.ctx, x.r.clk, func() (store.WriteInfo, error) { return store.WriteInfo{}, x.r.d.Store.Close(x.ctx, cin) })
 	if err != nil {
 		return x.fail(fmt.Errorf("run: close the operation: %w", err))
 	}

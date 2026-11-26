@@ -73,6 +73,11 @@ func retryableCall(err error) bool {
 	return false
 }
 
+// RetryableWrite says whether a failed DynamoDB write may be sent again as it is: throttling, a conflict, a timeout,
+// a 5xx or a lost response. The store's own-write rule resolves a resend of a write that had landed, so it is safe.
+// A lost lease and a condition that failed (and is not our own write) are final.
+func RetryableWrite(err error) bool { return retryableWrite(err) }
+
 // retryableWrite: a DynamoDB write that may be repeated as it is, because the
 // store's own-write rule resolves a lost response.
 func retryableWrite(err error) bool {
@@ -145,6 +150,9 @@ func (e *Engine) persist(sctx context.Context, st *stepState, phase telemetry.Ph
 		return werr
 	})
 	annotateDB(pctx, info, err)
+	if err != nil {
+		err = &WriteError{Seq: st.seq, Intent: phase == telemetry.PhaseIntent, Err: err}
+	}
 	return err
 }
 

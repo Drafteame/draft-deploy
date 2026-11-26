@@ -20,6 +20,9 @@ package run
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -87,9 +90,10 @@ func TestChaos_CH03_1_dynamodb_does_not_answer_at_start(t *testing.T) {
 			if err == nil || rep.Result != "FAILED" || rep.ExitCode != ExitFailed || rep.OperationID != "" {
 				t.Fatalf("Deploy = %+v, %v; want FAILED with exit code %d and no operation", rep, err, ExitFailed)
 			}
-			// The write is sent again only a bounded number of times, with no wait, and then the deploy gives up.
-			if hits := rule.hitCount(d); hits < 1 || hits > maxUnknownRetries {
-				t.Fatalf("the reservation was sent %d times, want 1 to %d", hits, maxUnknownRetries)
+			// The write is sent again with a growing wait, a bounded number of times (the policy of the engine),
+			// and then the deploy gives up.
+			if hits := rule.hitCount(d); hits != engine.DefaultMaxAttempts {
+				t.Fatalf("the reservation was sent %d times, want the %d attempts of the policy", hits, engine.DefaultMaxAttempts)
 			}
 			// Nothing was reserved: no lease, no operation, no request, and AWS was not touched.
 			before.requireSame(t, "the deploy that could not reserve", e.cdbTake(t))
@@ -111,90 +115,273 @@ func TestChaos_CH03_1_dynamodb_does_not_answer_at_start(t *testing.T) {
 
 // CH-03.2: the write of the INTENT fails. The INTENT is written BEFORE the call, so AWS was not touched by that
 // step. The write is retried with a growing wait (the engine's policy); if it cannot be done the job fails.
-// Re-run: the operation resumes where it was and ends like the control.
 //
-// DIVERGES from Annex A CH-03.2: the annex says level "Sola" and way out "Re-run"; the job fails and AWS is not
-// touched, as the annex says, but the operation is left BLOCKED (the service BLOCKED, not free) until the re-run, with reason
-// AWS_ERROR for throttling and AWS_RESULT_UNKNOWN for timeouts. The second reason is misleading here: the
-// ledger has no INTENT for the step and nothing was sent to AWS, so no result is unknown. The way out is
-// `resume` of the same operation (it works, below), not a plain new deploy. The owner decides whether a failed
-// INTENT write should close the operation FAILED (the service free) instead of blocking it.
+// What the failure means depends on what the ledger proves, read consistently after the retries ran out
+// (executor.intentNotWritten):
+//
+//   - the INTENT row is NOT there and no alias moved: the operation closes FAILED (the service AVAILABLE,
+//     generation and baseline unchanged, exit 1) and a plain new deploy proceeds;
+//   - the INTENT row IS there (the write landed and only its answers were lost): a step open INTENT, so the
+//     operation BLOCKS and resume resolves it against AWS;
+//   - the ledger cannot be read: nothing is proven, the operation BLOCKS;
+//   - the INTENT is of a step after an alias moved: it is not "before the alias", the route is the one of any
+//     failure at that point (never FAILED).
+//
+// The block reason is AWS_ERROR when it blocks: no Lambda call was made for the step, so no result is unknown
+// (AWS_RESULT_UNKNOWN would send a person to look for a change that was never sent), and the catalog of block
+// reasons has no reason about the table itself.
 func TestChaos_CH03_2_intent_write_fails(t *testing.T) {
 	want := cdbControl(t, "a")
-	for _, tc := range []struct {
+	earlier := map[string]int{"UpdateFunctionCode": 1, "PublishVersion": 1}
+	kinds := []struct {
 		name      string
 		kind      model.StepKind
-		fault     cdbFault
-		reason    model.BlockReason
 		confirmed int            // steps CONFIRMED before the one whose INTENT fails
 		applied   map[string]int // Lambda calls the earlier steps made
 	}{
-		{"first step, timeout", model.StepUpdateCode, cdbTimeout, model.BlockAWSResultUnknown, 0, nil},
-		{"first step, throttled", model.StepUpdateCode, cdbThrottle, model.BlockAWSError, 0, nil},
-		{"the move of the alias, timeout", model.StepUpdateAlias, cdbTimeout, model.BlockAWSResultUnknown, 3, map[string]int{"UpdateFunctionCode": 1, "PublishVersion": 1}},
-		{"the move of the alias, throttled (canceled transaction)", model.StepUpdateAlias, cdbThrottleTx, model.BlockAWSError, 3, map[string]int{"UpdateFunctionCode": 1, "PublishVersion": 1}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			e, h := cdbService(t, "a")
-			d := newCdbDDB(e)
-			base := d.lambdaCount()
-			mutBefore := e.lambdaMutationCounts()
-			rule := d.add("intent", cdbStepIntent(tc.kind), tc.fault, 0, 0)
-			rec, ctx := telemetrytest.NewRecorder(t)
-			dd, _ := e.cdbDeps()
-
-			rep, err := Deploy(ctx, dd, e.execInput(h, "x1"))
-
-			if err == nil {
-				t.Fatal("the deploy went on without recording the step")
-			}
-			// Retried with a growing wait, up to the limit of the policy.
-			if hits := rule.hitCount(d); hits != engine.DefaultMaxAttempts {
-				t.Fatalf("the INTENT was written %d times, want the %d attempts of the policy", hits, engine.DefaultMaxAttempts)
-			}
-			retries := cdbRetryEvents(t, rec)
-			if len(retries) != engine.DefaultMaxAttempts-1 {
-				t.Fatalf("retry events = %d, want %d", len(retries), engine.DefaultMaxAttempts-1)
-			}
-			for i, ms := range retries {
-				if ms <= 0 || (i > 0 && ms < retries[i-1]) {
-					t.Fatalf("waits between attempts = %v ms: want them to grow (equal jitter never shrinks them)", retries)
-				}
-			}
-			// The step has no INTENT row, so nothing was sent to AWS for it: only the earlier steps made calls.
-			wantMut := cdbPlus(mutBefore, tc.applied)
-			if got := e.lambdaMutationCounts(); !equalCounts(got, wantMut) {
-				t.Fatalf("Lambda mutations = %v, want %v: the step whose INTENT was never written touched AWS", got, wantMut)
-			}
-			rows := e.steps(t, rep.OperationID)
-			if len(rows) != tc.confirmed {
-				t.Fatalf("ledger = %v, want only the %d earlier steps (no row for the step that could not be recorded)", stepKinds(rows), tc.confirmed)
-			}
-			requireAllConfirmed(t, rows)
-			if v := e.aliasVersion(t, "a"); v != "1" {
-				t.Fatalf("the alias serves %q: the traffic must not have moved", v)
-			}
-			// BLOCKED with the reason of the error (see the divergence above).
-			var be *BlockedError
-			if !errors.As(err, &be) || rep.Result != "BLOCKED" || rep.ExitCode != ExitBlocked || rep.Reason != string(tc.reason) {
-				t.Fatalf("err = %v, report = %+v, want BLOCKED %s", err, rep, tc.reason)
-			}
-			if st, op := e.state(t), e.op(t, rep.OperationID); st.Availability != model.AvailabilityBlocked || op.Status != model.OpBlocked || op.BlockReason != tc.reason || op.BlockedStep != 0 {
-				t.Fatalf("state %+v op %+v, want BLOCKED with no step to blame", st, op)
-			}
-			d.cdbRequireLedgerBeforeAWS(t, base, d.lambdaCount())
-
-			// DynamoDB is back; the re-run continues the same operation and ends like the control.
-			d.clear()
-			rrep, err := e.cdbRerun(t, dd, h)
-			if err != nil || rrep.Result != "SUCCEEDED" || rrep.ExitCode != ExitOK || rrep.OperationID != rep.OperationID {
-				t.Fatalf("re-run: %v (%+v)", err, rrep)
-			}
-			e.cdbFacts(t, rep.OperationID, "a").requireEqual(t, "re-run after the failed INTENT", want)
-			e.cdbRequireClean(t, rep.OperationID)
-			d.cdbRequireLedgerBeforeAWS(t, base, d.lambdaCount())
-		})
+		{"first step", model.StepUpdateCode, 0, nil},
+		{"the move of the alias", model.StepUpdateAlias, 3, earlier},
 	}
+	faults := []struct {
+		name  string
+		fault func(model.StepKind) cdbFault
+	}{
+		{"timeout", func(model.StepKind) cdbFault { return cdbTimeout }},
+		{"503", func(model.StepKind) cdbFault { return cdbUnavailable }},
+		{"throttled", func(k model.StepKind) cdbFault {
+			if k == model.StepUpdateAlias {
+				return cdbThrottleTx // the move of the alias is a transaction
+			}
+			return cdbThrottle
+		}},
+	}
+
+	t.Run("the INTENT is not in the ledger: FAILED, the service is free and a new deploy proceeds", func(t *testing.T) {
+		for _, k := range kinds {
+			for _, f := range faults {
+				t.Run(k.name+", "+f.name, func(t *testing.T) {
+					e, h := cdbService(t, "a")
+					d := newCdbDDB(e)
+					base := d.lambdaCount()
+					mutBefore := e.lambdaMutationCounts()
+					before := e.state(t)
+					rule := d.add("intent", cdbStepIntent(k.kind), f.fault(k.kind), 0, 0)
+					rec, ctx := telemetrytest.NewRecorder(t)
+					dd, _ := e.cdbDeps()
+
+					rep, err := Deploy(ctx, dd, e.execInput(h, "x1"))
+
+					// Retried with a growing wait, up to the limit of the policy.
+					if hits := rule.hitCount(d); hits != engine.DefaultMaxAttempts {
+						t.Fatalf("the INTENT was written %d times, want the %d attempts of the policy", hits, engine.DefaultMaxAttempts)
+					}
+					retries := cdbRetryEvents(t, rec)
+					if len(retries) != engine.DefaultMaxAttempts-1 {
+						t.Fatalf("retry events = %d, want %d", len(retries), engine.DefaultMaxAttempts-1)
+					}
+					for i, ms := range retries {
+						if ms <= 0 || (i > 0 && ms < retries[i-1]) {
+							t.Fatalf("waits between attempts = %v ms: want them to grow (equal jitter never shrinks them)", retries)
+						}
+					}
+					// The step has no INTENT row, so nothing was sent to AWS for it: only the earlier steps made calls.
+					if got, wantMut := e.lambdaMutationCounts(), cdbPlus(mutBefore, k.applied); !equalCounts(got, wantMut) {
+						t.Fatalf("Lambda mutations = %v, want %v: the step whose INTENT was never written touched AWS", got, wantMut)
+					}
+					rows := e.steps(t, rep.OperationID)
+					if len(rows) != k.confirmed {
+						t.Fatalf("ledger = %v, want only the %d earlier steps (no row for the step that could not be recorded)", stepKinds(rows), k.confirmed)
+					}
+					requireAllConfirmed(t, rows)
+					if v := e.aliasVersion(t, "a"); v != "1" {
+						t.Fatalf("the alias serves %q: the traffic must not have moved", v)
+					}
+					// FAILED, not BLOCKED: exit 1, the service AVAILABLE, no lease, the generation and the baseline as they were.
+					var failed *OperationFailedError
+					if !errors.As(err, &failed) || failed.Reason != model.FailVerifiedNotApplied || errors.Is(err, ErrBlocked) {
+						t.Fatalf("err = %v, want the operation FAILED (%s)", err, model.FailVerifiedNotApplied)
+					}
+					if rep.Result != string(model.OpFailed) || rep.ExitCode != ExitFailed || rep.FailReason != string(model.FailVerifiedNotApplied) || rep.Reason != "" {
+						t.Fatalf("report = %+v, want FAILED with exit code %d and no block reason", rep, ExitFailed)
+					}
+					st, op := e.state(t), e.op(t, rep.OperationID)
+					if st.Availability != model.AvailabilityAvailable || st.ActiveOperationID != "" || st.LeaseOwner != "" || st.Generation != before.Generation ||
+						st.BaselineRef != before.BaselineRef || st.BaselineSHA256 != before.BaselineSHA256 {
+						t.Fatalf("STATE = %+v, want the service free with generation %d and the baseline of before (%+v)", st, before.Generation, before)
+					}
+					if op.Status != model.OpFailed || op.BlockReason != "" || op.FailReason != model.FailVerifiedNotApplied {
+						t.Fatalf("OP = %+v, want FAILED", op)
+					}
+					d.cdbRequireLedgerBeforeAWS(t, base, d.lambdaCount())
+
+					// DynamoDB is back: a plain new deploy proceeds (no resume: the operation is closed).
+					d.clear()
+					rrep, err := Deploy(t.Context(), dd, e.execInput(h, "x2"))
+					if err != nil || rrep.Result != "SUCCEEDED" || rrep.ExitCode != ExitOK || rrep.OperationID == rep.OperationID {
+						t.Fatalf("new deploy: %v (%+v)", err, rrep)
+					}
+					if k.confirmed == 0 {
+						// Nothing was applied by the failed one: the new deploy is the control.
+						e.cdbFacts(t, rrep.OperationID, "a").requireEqual(t, "new deploy after the failed INTENT", want)
+					} else if v := e.aliasVersion(t, "a"); v == "1" {
+						t.Fatalf("the alias still serves version 1 after the new deploy")
+					}
+					e.cdbRequireClean(t, rrep.OperationID)
+					d.cdbRequireLedgerBeforeAWS(t, base, d.lambdaCount())
+				})
+			}
+		}
+	})
+
+	// The INTENT landed and only its answer was lost: the resend finds the row our write left and the store
+	// recognizes it as our own (db.own_write). The step is written once and the deploy goes on, like the control.
+	t.Run("the INTENT landed and its answer was lost: recognized as our own, the deploy goes on", func(t *testing.T) {
+		for _, k := range kinds {
+			t.Run(k.name, func(t *testing.T) {
+				e, h := cdbService(t, "a")
+				d := newCdbDDB(e)
+				base := d.lambdaCount()
+				rule := d.add("intent", cdbStepIntent(k.kind), cdbLostResponse, 0, 1)
+				rec, ctx := telemetrytest.NewRecorder(t)
+
+				rep, err := Deploy(ctx, e.execDeps(), e.execInput(h, "x1"))
+
+				if err != nil || rep.Result != "SUCCEEDED" || rep.ExitCode != ExitOK || rule.hitCount(d) != 1 {
+					t.Fatalf("Deploy = %+v, %v (lost answers: %d): the lost answer of an applied INTENT must not stop the deploy", rep, err, rule.hitCount(d))
+				}
+				e.cdbFacts(t, rep.OperationID, "a").requireEqual(t, "lost answer of the INTENT", want)
+				e.cdbRequireClean(t, rep.OperationID)
+				d.cdbRequireLedgerBeforeAWS(t, base, d.lambdaCount())
+				own := 0
+				for _, sp := range rec.Named(telemetry.SpanStepIntent) {
+					if v, ok := sp.Attr("db.own_write"); ok && v.AsBool() {
+						own++
+					}
+				}
+				if own != 1 {
+					t.Fatalf("INTENT writes recognized as our own = %d, want 1", own)
+				}
+			})
+		}
+	})
+
+	// The INTENT landed, its answer was lost and every resend failed too: the ledger HAS the row, so the step is
+	// open INTENT. Nothing is FAILED (the INTENT is there): the operation blocks (AWS_ERROR, see above) and resume
+	// resolves the step against AWS.
+	t.Run("the INTENT is in the ledger but the retries ran out: BLOCKED, never FAILED", func(t *testing.T) {
+		for _, k := range kinds {
+			t.Run(k.name, func(t *testing.T) {
+				e, h := cdbService(t, "a")
+				d := newCdbDDB(e)
+				base := d.lambdaCount()
+				mutBefore := e.lambdaMutationCounts()
+				d.add("landed", cdbStepIntent(k.kind), cdbLostResponse, 0, 1)
+				rest := d.add("the resends", cdbStepIntent(k.kind), cdbTimeout, 0, 0)
+				dd, _ := e.cdbDeps()
+
+				rep, err := Deploy(t.Context(), dd, e.execInput(h, "x1"))
+
+				if hits := rest.hitCount(d); hits != engine.DefaultMaxAttempts-1 {
+					t.Fatalf("the resends failed %d times, want %d", hits, engine.DefaultMaxAttempts-1)
+				}
+				var be *BlockedError
+				if !errors.As(err, &be) || errors.As(err, new(*OperationFailedError)) || rep.Result != "BLOCKED" || rep.ExitCode != ExitBlocked || rep.Reason != string(model.BlockAWSError) {
+					t.Fatalf("err = %v, report = %+v, want BLOCKED %s (the INTENT is in the ledger: the step is open)", err, rep, model.BlockAWSError)
+				}
+				if st := e.state(t); st.Availability != model.AvailabilityBlocked || st.ActiveOperationID != rep.OperationID {
+					t.Fatalf("STATE = %+v, want BLOCKED on the operation", st)
+				}
+				d.clear() // to read the ledger
+				rows := e.steps(t, rep.OperationID)
+				if len(rows) != k.confirmed+1 || rows[len(rows)-1].Kind != k.kind || rows[len(rows)-1].Status != model.StepIntent {
+					t.Fatalf("ledger = %v, want %d confirmed steps and the %s left INTENT", stepKinds(rows), k.confirmed, k.kind)
+				}
+				// AWS was not touched for it.
+				if got, wantMut := e.lambdaMutationCounts(), cdbPlus(mutBefore, k.applied); !equalCounts(got, wantMut) {
+					t.Fatalf("Lambda mutations = %v, want %v: the step whose answer was lost touched AWS", got, wantMut)
+				}
+				d.cdbRequireLedgerBeforeAWS(t, base, d.lambdaCount())
+
+				// Resume reads AWS, sees nothing applied for the step, and finishes like the control.
+				rrep, err := e.cdbRerun(t, dd, h)
+				if err != nil || rrep.Result != "SUCCEEDED" || rrep.ExitCode != ExitOK || rrep.OperationID != rep.OperationID {
+					t.Fatalf("re-run: %v (%+v)", err, rrep)
+				}
+				// Like the control, plus the step the dead process left INTENT: resume closes it FAILED (AWS has nothing
+				// of it) and runs it again as a new step.
+				wantRerun := want
+				left := fmt.Sprintf("%s %s %s", k.kind, e.names["a"], model.StepFailed)
+				at := slices.IndexFunc(want.ledger, func(l string) bool { return strings.HasPrefix(l, string(k.kind)) })
+				wantRerun.ledger = slices.Insert(slices.Clone(want.ledger), at, left)
+				e.cdbFacts(t, rep.OperationID, "a").requireEqual(t, "re-run after the INTENT whose answer was lost", wantRerun)
+				d.cdbRequireLedgerBeforeAWS(t, base, d.lambdaCount())
+			})
+		}
+	})
+
+	// The INTENT cannot be written and neither can the ledger be read: nothing proves that the INTENT is not there
+	// (a timeout does not prove a write did not land), so the operation blocks as it always did.
+	t.Run("the ledger cannot be read: BLOCKED", func(t *testing.T) {
+		e, h := cdbService(t, "a")
+		d := newCdbDDB(e)
+		base := d.lambdaCount()
+		mutBefore := e.lambdaMutationCounts()
+		intent := d.add("intent", cdbStepIntent(model.StepUpdateCode), cdbTimeout, 0, 0)
+		// From the moment the INTENT ran out of attempts, every read of the ledger (Query) fails. The rule is
+		// judged under the lock of d, so it may read the hits of the other one.
+		d.add("ledger", func(c cdbCall) bool { return c.op == "Query" && intent.hits >= engine.DefaultMaxAttempts }, cdbUnavailable, 0, 0)
+
+		rep, err := Deploy(t.Context(), e.execDeps(), e.execInput(h, "x1"))
+
+		var be *BlockedError
+		if !errors.As(err, &be) || errors.As(err, new(*OperationFailedError)) || rep.Result != "BLOCKED" || rep.ExitCode != ExitBlocked || rep.Reason != string(model.BlockAWSError) {
+			t.Fatalf("err = %v, report = %+v, want BLOCKED %s", err, rep, model.BlockAWSError)
+		}
+		if st := e.state(t); st.Availability != model.AvailabilityBlocked || st.ActiveOperationID != rep.OperationID {
+			t.Fatalf("STATE = %+v, want BLOCKED on the operation", st)
+		}
+		d.clear() // to read the ledger
+		if rows := e.steps(t, rep.OperationID); len(rows) != 0 {
+			t.Fatalf("ledger = %v, want it empty (the INTENT never landed)", stepKinds(rows))
+		}
+		if got := e.lambdaMutationCounts(); !equalCounts(got, mutBefore) {
+			t.Fatalf("Lambda mutations = %v, want %v", got, mutBefore)
+		}
+		d.cdbRequireLedgerBeforeAWS(t, base, d.lambdaCount())
+
+		rrep, err := e.cdbRerun(t, e.execDeps(), h)
+		if err != nil || rrep.Result != "SUCCEEDED" || rrep.OperationID != rep.OperationID {
+			t.Fatalf("re-run: %v (%+v)", err, rrep)
+		}
+		e.cdbFacts(t, rep.OperationID, "a").requireEqual(t, "re-run after the unreadable ledger", want)
+	})
+
+	// The INTENT of a step AFTER the alias moved: not "before the alias". The route is the one of every failure
+	// at that point (the alias is restored, the validation of the restoration gets through, the operation closes
+	// ROLLED_BACK), never FAILED: that would report "no traffic changed" with the traffic on the new version.
+	t.Run("the INTENT of a step after the alias moved: not FAILED", func(t *testing.T) {
+		e, h := cdbService(t, "a")
+		d := newCdbDDB(e)
+		// Only the first round of attempts fails: the validation that follows the restoration gets through.
+		d.add("intent", cdbStepIntent(model.StepValidateService), cdbTimeout, 0, engine.DefaultMaxAttempts)
+		dd, _ := e.cdbDeps()
+
+		rep, err := Deploy(t.Context(), dd, e.execInput(h, "x1"))
+
+		if err == nil || errors.As(err, new(*OperationFailedError)) || rep.Result == string(model.OpFailed) {
+			t.Fatalf("err = %v, report = %+v: an INTENT after the alias moved must not close FAILED", err, rep)
+		}
+		var rb *RolledBackError
+		if !errors.As(err, &rb) || rep.Result != string(model.OpRolledBack) || rep.ExitCode != ExitNotDeployed {
+			t.Fatalf("err = %v, report = %+v, want ROLLED_BACK (exit %d)", err, rep, ExitNotDeployed)
+		}
+		if v := e.aliasVersion(t, "a"); v != "1" {
+			t.Fatalf("the alias serves %q, want the previous version 1 (restored)", v)
+		}
+		if st := e.state(t); st.Availability != model.AvailabilityAvailable || st.Generation != 2 {
+			t.Fatalf("STATE = %+v, want the service free at generation 2", st)
+		}
+	})
 }
 
 // cdbPlus is a count plus what some calls added.
@@ -238,9 +425,8 @@ func cdbRetryEvents(t *testing.T, rec *telemetrytest.Recorder) []int64 {
 // The function has the change, the rest of the plan does not. Re-run: it asks AWS, sees the change applied,
 // confirms it and goes on, without repeating the call.
 //
-// OBSERVATION (not in the annex): with an INTENT left open, the block reason says AWS_RESULT_UNKNOWN when the
-// writes timed out or got a 503, but AWS_ERROR when DynamoDB throttled them, although the step is just as open
-// (blockedStep names it). The documented rule of blockReasonOf says INTENT/UNKNOWN is AWS_RESULT_UNKNOWN.
+// The block reason is AWS_RESULT_UNKNOWN for every form of the failure (timeout, 503 or throttling): a Lambda call
+// was made for the step and the ledger does not say how it ended (blockReasonOf, engine.WriteError).
 func TestChaos_CH03_3_applied_but_the_confirmation_is_not_written(t *testing.T) {
 	want := cdbControl(t, "a")
 	for _, tc := range []struct {
@@ -253,7 +439,7 @@ func TestChaos_CH03_3_applied_but_the_confirmation_is_not_written(t *testing.T) 
 		{"UPDATE_CODE, timeout", model.StepUpdateCode, cdbTimeout, model.BlockAWSResultUnknown, map[string]int{"UpdateFunctionCode": 1}},
 		{"PUBLISH_VERSION, 503", model.StepPublishVersion, cdbUnavailable, model.BlockAWSResultUnknown, map[string]int{"UpdateFunctionCode": 1, "PublishVersion": 1}},
 		{"UPDATE_ALIAS, timeout", model.StepUpdateAlias, cdbTimeout, model.BlockAWSResultUnknown, map[string]int{"UpdateFunctionCode": 1, "PublishVersion": 1, "UpdateAlias": 1}},
-		{"UPDATE_ALIAS, throttled", model.StepUpdateAlias, cdbThrottle, model.BlockAWSError, map[string]int{"UpdateFunctionCode": 1, "PublishVersion": 1, "UpdateAlias": 1}},
+		{"UPDATE_ALIAS, throttled", model.StepUpdateAlias, cdbThrottle, model.BlockAWSResultUnknown, map[string]int{"UpdateFunctionCode": 1, "PublishVersion": 1, "UpdateAlias": 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e, h := cdbService(t, "a")
@@ -298,7 +484,7 @@ func TestChaos_CH03_3_applied_but_the_confirmation_is_not_written(t *testing.T) 
 			if !errors.As(gerr, &pc) || called || pc.Seq != int64(len(rows)) || pc.Status != model.StepIntent {
 				t.Fatalf("next step: %v (called=%v), want PreviousNotConfirmedError on step %d", gerr, called, len(rows))
 			}
-			// BLOCKED, naming the step, with the reason of the error (see the observation above).
+			// BLOCKED, naming the step, with the same reason whatever the form of the failure (see above).
 			var be *BlockedError
 			if !errors.As(err, &be) || be.Reason != tc.reason || res.Status != model.OpBlocked || res.BlockStep != int64(len(rows)) {
 				t.Fatalf("err = %v, result = %+v, want BLOCKED %s at step %d", err, res, tc.reason, len(rows))
@@ -484,10 +670,12 @@ func TestChaos_CH03_4_dynamodb_goes_down_in_the_middle_of_a_deploy(t *testing.T)
 	})
 }
 
-// CH-03.5: DynamoDB throttles writes. The ledger writes are retried with a growing wait (the engine's policy) and
-// the deploy goes on: it ends like the control, no AWS call is repeated, and the retries are visible in the step
-// span (step.retry.count, step.retry.backoff_ms). A DynamoDB throttle is not an AWS throttle: it does not count
-// in step.throttled.count.
+// CH-03.5: DynamoDB throttles writes. Every conditional write is retried with a growing wait (the engine's policy,
+// a bounded number of attempts) and the deploy goes on: it ends like the control, no AWS call is repeated. The ledger
+// writes are retried by the engine and the retries are visible in the step span (step.retry.count,
+// step.retry.backoff_ms); the others (reservation, FUNCTION rows, alias baselines, OP phase, close) by one wrapper
+// (retryWrite) with the same policy. A DynamoDB throttle is not an AWS throttle: it does not count in
+// step.throttled.count.
 func TestChaos_CH03_5_dynamodb_throttles_the_writes(t *testing.T) {
 	want := cdbControl(t, "a")
 
@@ -555,108 +743,206 @@ func TestChaos_CH03_5_dynamodb_throttles_the_writes(t *testing.T) {
 		d.cdbRequireLedgerBeforeAWS(t, base, d.lambdaCount())
 	})
 
-	// DIVERGES from Annex A CH-03.5: the annex says "retries with a wait, transparent", and that holds for the ledger
-	// writes only. The engine retries the ledger writes with a wait, as above. The other writes (the reservation, the FUNCTION
-	// rows, the alias baselines before the first move, the operation phase, the close) are sent again only after a
-	// LOST ANSWER (maxUnknownRetries, with no wait); a throttle is not retried by the code: it relies on the AWS SDK
-	// retryer of the DynamoDB client, which the fake does not have. So when one throttle gets through the SDK:
-	//
-	//   - at the reservation the deploy fails (FAILED, exit 1) having touched nothing;
-	//   - at the alias baselines or the operation phase the operation BLOCKS (AWS_ERROR) before any change, and a
-	//     resume continues it;
-	//   - at the FUNCTION rows (the plan) the operation BLOCKS (AWS_ERROR) before any change and `resume` REFUSES it
-	//     ("never completed its plan"): the only way out is `adopt`, and then the package is stale (below);
-	//   - at the close, after every step was applied, the operation BLOCKS (AWS_ERROR) with AWS as the control
-	//     left it, and a resume closes it without repeating a call.
-	//
-	// The owner decides whether those writes should retry throttling with a wait like the ledger does.
-	t.Run("a throttle at the FUNCTION rows needs adopt", func(t *testing.T) {
-		e, h := cdbService(t, "a")
-		d := newCdbDDB(e)
-		before := e.cdbTake(t)
-		rule := d.add("once", cdbFunctionRows, cdbThrottleTx, 0, 1)
+	// The writes that are not a ledger step (the reservation, the FUNCTION rows, the alias baselines and the OP
+	// phase before the first move, the close) go through ONE wrapper (retryWrite) with the same policy as the
+	// ledger: a transient failure (throttling, a conflict, a timeout, a 503) is sent again with a growing wait, a
+	// bounded number of times. A write that landed and whose answer was lost is recognized as our own on the resend.
+	writes := []struct {
+		name  string
+		match func(cdbCall) bool
+	}{
+		{"reservation", cdbReservation},
+		{"FUNCTION rows", cdbFunctionRows},
+		{"alias baseline before the first move", cdbBaselineRows},
+		{"operation phase before the first move", cdbOpWrite},
+		{"close", cdbClose},
+	}
 
-		rep, err := Deploy(t.Context(), e.execDeps(), e.execInput(h, "x1"))
+	t.Run("the other writes retry a transient failure and the deploy ends like the control", func(t *testing.T) {
+		for _, w := range writes {
+			for name, fault := range map[string]cdbFault{"throttled": cdbThrottle, "canceled transaction with ThrottlingError": cdbThrottleTx, "timeout": cdbTimeout, "503": cdbUnavailable} {
+				t.Run(w.name+", "+name, func(t *testing.T) {
+					e, h := cdbService(t, "a")
+					d := newCdbDDB(e)
+					base := d.lambdaCount()
+					rule := d.add("transient", w.match, fault, 0, engine.DefaultMaxAttempts-1) // gets through on the last attempt
+					rec, ctx := telemetrytest.NewRecorder(t)
 
-		if rule.hitCount(d) != 1 || err == nil || rep.Result != "BLOCKED" || rep.Reason != string(model.BlockAWSError) {
-			t.Fatalf("hits = %d, report = %+v, err = %v, want BLOCKED AWS_ERROR", rule.hitCount(d), rep, err)
-		}
-		if !equalCounts(e.lambdaMutationCounts(), before.mutations) {
-			t.Fatalf("Lambda was mutated: %v -> %v", before.mutations, e.lambdaMutationCounts())
-		}
-		// Resume refuses an operation that stopped before its plan was complete; a plain deploy finds the service blocked.
-		rrep, rerr := e.cdbRerun(t, e.execDeps(), h)
-		var refusal *recover.ResumeRefusalError
-		if rerr == nil || !errors.As(rerr, &refusal) || rrep.ExitCode != ExitFailed {
-			t.Fatalf("resume = %+v, %v, want it refused (the operation never completed its plan)", rrep, rerr)
-		}
-		drep, derr := Deploy(t.Context(), e.execDeps(), e.execInput(h, "x2"))
-		if !errors.Is(derr, ErrServiceBlocked) || drep.ExitCode != ExitBlocked {
-			t.Fatalf("deploy of the blocked service = %+v, %v, want ErrServiceBlocked", drep, derr)
-		}
-		// adopt frees it (AWS is what it was: nothing changed), as a new generation: the package of generation 1 is stale.
-		ares, aerr := e.cdbAdopt(t)
-		if aerr != nil || ares.Generation != 2 {
-			t.Fatalf("adopt = %+v, %v", ares, aerr)
-		}
-		if st := e.state(t); st.Availability != model.AvailabilityAvailable || st.ActiveOperationID != "" || st.Generation != 2 {
-			t.Fatalf("STATE = %+v, want the service free at generation 2", st)
-		}
-		srep, serr := Deploy(t.Context(), e.execDeps(), e.execInput(h, "x3"))
-		var stale *planner.StalePackageError
-		if !errors.As(serr, &stale) || srep.ExitCode != ExitFailed {
-			t.Fatalf("deploy of the same package after adopt = %+v, %v, want the stale package (it was prepared for generation 1)", srep, serr)
+					rep, err := Deploy(ctx, e.execDeps(), e.execInput(h, "x1"))
+
+					if err != nil || rep.Result != "SUCCEEDED" || rep.ExitCode != ExitOK || rule.hitCount(d) != engine.DefaultMaxAttempts-1 {
+						t.Fatalf("Deploy = %+v, %v (failed writes: %d): a transient failure must be transparent", rep, err, rule.hitCount(d))
+					}
+					e.cdbFacts(t, rep.OperationID, "a").requireEqual(t, "transient failure of the "+w.name, want)
+					e.cdbRequireClean(t, rep.OperationID)
+					d.cdbRequireLedgerBeforeAWS(t, base, d.lambdaCount())
+					// The waits grow, like the ones of the ledger.
+					var waits []int64
+					for _, sp := range rec.Spans() {
+						for _, ev := range sp.EventsNamed(telemetry.EventRetry) {
+							waits = append(waits, ev.Attrs["backoff_ms"].AsInt64())
+						}
+					}
+					if len(waits) != engine.DefaultMaxAttempts-1 {
+						t.Fatalf("retry events = %v, want %d", waits, engine.DefaultMaxAttempts-1)
+					}
+					for i, ms := range waits {
+						if ms <= 0 || (i > 0 && ms < waits[i-1]) {
+							t.Fatalf("waits between attempts = %v ms: want them to grow", waits)
+						}
+					}
+				})
+			}
 		}
 	})
 
-	t.Run("the writes that are not the ledger are not retried by the code", func(t *testing.T) {
-		for _, tc := range []struct {
-			name      string
-			match     func(cdbCall) bool
-			reserved  bool // the reservation was written
-			untouched bool // Lambda was not touched
-		}{
-			{"reservation", cdbReservation, false, true},
-			{"alias baseline before the first move", cdbBaselineRows, true, true},
-			{"operation phase before the first move", cdbOpWrite, true, true},
-			{"close", cdbClose, true, false},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
+	t.Run("the other writes: the answer of a write that landed is lost, it is recognized and nothing is repeated", func(t *testing.T) {
+		ctl, ch := cdbService(t, "a")
+		if rep, err := Deploy(t.Context(), ctl.execDeps(), ctl.execInput(ch, "control")); err != nil || rep.ExitCode != ExitOK {
+			t.Fatalf("control: %v (%+v)", err, rep)
+		}
+		wantRows := ctl.ddb.Len()
+		for _, w := range writes {
+			t.Run(w.name, func(t *testing.T) {
 				e, h := cdbService(t, "a")
 				d := newCdbDDB(e)
-				before := e.cdbTake(t)
 				base := d.lambdaCount()
-				rule := d.add("once", tc.match, cdbThrottleTx, 0, 1)
+				rule := d.add("lost", w.match, cdbLostResponse, 0, 1)
 
 				rep, err := Deploy(t.Context(), e.execDeps(), e.execInput(h, "x1"))
 
-				if rule.hitCount(d) != 1 || err == nil {
-					t.Fatalf("hits = %d, err = %v: the single throttle did not stop the deploy (the code retries it now?)", rule.hitCount(d), err)
+				if err != nil || rep.Result != "SUCCEEDED" || rep.ExitCode != ExitOK || rule.hitCount(d) != 1 {
+					t.Fatalf("Deploy = %+v, %v (lost answers: %d): the lost answer of an applied write must not stop the deploy", rep, err, rule.hitCount(d))
 				}
-				if !tc.reserved {
-					if rep.Result != "FAILED" || rep.ExitCode != ExitFailed {
-						t.Fatalf("report = %+v, want FAILED (exit %d)", rep, ExitFailed)
-					}
-					before.requireSame(t, "the throttled reservation", e.cdbTake(t))
-					return
+				// No duplicate: the same facts and the same rows as the control, and no block.
+				e.cdbFacts(t, rep.OperationID, "a").requireEqual(t, "lost answer of the "+w.name, want)
+				if got := e.ddb.Len(); got != wantRows {
+					t.Fatalf("rows = %d, the control left %d: a write was applied twice", got, wantRows)
 				}
-				if rep.Result != "BLOCKED" || rep.Reason != string(model.BlockAWSError) || rep.ExitCode != ExitBlocked {
-					t.Fatalf("report = %+v, want BLOCKED AWS_ERROR", rep)
+				if op := e.op(t, rep.OperationID); op.Status != model.OpSucceeded || op.BlockReason != "" {
+					t.Fatalf("OP = %+v, want SUCCEEDED with no block", op)
 				}
-				if tc.untouched && !equalCounts(e.lambdaMutationCounts(), before.mutations) {
-					t.Fatalf("Lambda was mutated before the throttled write: %v -> %v", before.mutations, e.lambdaMutationCounts())
-				}
-				d.cdbRequireLedgerBeforeAWS(t, base, d.lambdaCount())
-				// The way out is the same as for any block: resume. It finishes without repeating a call.
-				rrep, err := e.cdbRerun(t, e.execDeps(), h)
-				if err != nil || rrep.Result != "SUCCEEDED" || rrep.ExitCode != ExitOK {
-					t.Fatalf("resume: %v (%+v)", err, rrep)
-				}
-				e.cdbFacts(t, rep.OperationID, "a").requireEqual(t, "resume after the throttled write", want)
 				e.cdbRequireClean(t, rep.OperationID)
+				d.cdbRequireLedgerBeforeAWS(t, base, d.lambdaCount())
 			})
 		}
 	})
+
+	// When the retries run out the outcome is the one of a write that failed: the reservation leaves the service
+	// untouched (FAILED, exit 1); the others BLOCK, with reason AWS_ERROR for every form of the failure (no Lambda
+	// call is pending, so no result is unknown), and `resume` finishes without repeating a call. The exception is
+	// the FUNCTION rows: `resume` refuses an operation that never completed its plan and the way out is `adopt`.
+	t.Run("the other writes: the retries run out", func(t *testing.T) {
+		for _, w := range writes {
+			for name, fault := range map[string]cdbFault{"throttled": cdbThrottleTx, "timeout": cdbTimeout} {
+				t.Run(w.name+", "+name, func(t *testing.T) {
+					e, h := cdbService(t, "a")
+					d := newCdbDDB(e)
+					before := e.cdbTake(t)
+					base := d.lambdaCount()
+					rule := d.add("always", w.match, fault, 0, 0)
+
+					rep, err := Deploy(t.Context(), e.execDeps(), e.execInput(h, "x1"))
+
+					if hits := rule.hitCount(d); hits != engine.DefaultMaxAttempts || err == nil {
+						t.Fatalf("hits = %d, err = %v, want %d attempts and a failed deploy", hits, err, engine.DefaultMaxAttempts)
+					}
+					if !errors.Is(err, engine.ErrWriteRetriesExhausted) {
+						t.Fatalf("err = %v, want the retries exhausted", err)
+					}
+					d.clear()
+					if w.name == "reservation" {
+						if rep.Result != "FAILED" || rep.ExitCode != ExitFailed || rep.OperationID != "" {
+							t.Fatalf("report = %+v, want FAILED (exit %d) with no operation", rep, ExitFailed)
+						}
+						before.requireSame(t, "the reservation that ran out of retries", e.cdbTake(t))
+						return
+					}
+					if rep.Result != "BLOCKED" || rep.Reason != string(model.BlockAWSError) || rep.ExitCode != ExitBlocked {
+						t.Fatalf("report = %+v, want BLOCKED %s", rep, model.BlockAWSError)
+					}
+					if w.name != "close" && !equalCounts(e.lambdaMutationCounts(), before.mutations) {
+						t.Fatalf("Lambda was mutated before the write that ran out of retries: %v -> %v", before.mutations, e.lambdaMutationCounts())
+					}
+					d.cdbRequireLedgerBeforeAWS(t, base, d.lambdaCount())
+					if w.name == "FUNCTION rows" {
+						if name == "timeout" {
+							return // the same as the other form: below once
+						}
+						e.cdbRequireNeedsAdopt(t, h)
+						return
+					}
+					// The way out is the same as for any block: resume. It finishes without repeating a call.
+					rrep, err := e.cdbRerun(t, e.execDeps(), h)
+					if err != nil || rrep.Result != "SUCCEEDED" || rrep.ExitCode != ExitOK {
+						t.Fatalf("resume: %v (%+v)", err, rrep)
+					}
+					e.cdbFacts(t, rep.OperationID, "a").requireEqual(t, "resume after the write that ran out of retries", want)
+					e.cdbRequireClean(t, rep.OperationID)
+				})
+			}
+		}
+	})
+
+	// A resumed operation writes through the same wrapper: the unblock of the operation and its close retry too.
+	t.Run("resume: its own writes retry a transient failure", func(t *testing.T) {
+		unblock := func(c cdbCall) bool {
+			return c.anyWrite(func(w cdbWrite) bool {
+				return w.kind == "update" && strings.HasPrefix(w.sk, "OP#") && !strings.Contains(w.sk[len("OP#"):], "#") && w.has(string(model.OpRunning))
+			}) && c.anyWrite(func(w cdbWrite) bool { return w.kind == "update" && w.sk == model.SKState }) && !cdbClose(c)
+		}
+		for name, match := range map[string]func(cdbCall) bool{"unblock": unblock, "close": cdbClose} {
+			t.Run(name, func(t *testing.T) {
+				e, h := cdbService(t, "a")
+				d := newCdbDDB(e)
+				base := d.lambdaCount()
+				d.add("block the operation", cdbBaselineRows, cdbTimeout, 0, 0)
+				rep, err := Deploy(t.Context(), e.execDeps(), e.execInput(h, "x1"))
+				if err == nil || rep.Result != "BLOCKED" {
+					t.Fatalf("Deploy = %+v, %v, want BLOCKED", rep, err)
+				}
+				d.clear()
+				rule := d.add("transient", match, cdbThrottleTx, 0, engine.DefaultMaxAttempts-1)
+
+				rrep, err := e.cdbRerun(t, e.execDeps(), h)
+
+				if err != nil || rrep.Result != "SUCCEEDED" || rrep.OperationID != rep.OperationID || rule.hitCount(d) != engine.DefaultMaxAttempts-1 {
+					t.Fatalf("resume = %+v, %v (failed writes: %d), want it to go through after the retries", rrep, err, rule.hitCount(d))
+				}
+				e.cdbFacts(t, rep.OperationID, "a").requireEqual(t, "resume with a throttled "+name, want)
+				d.cdbRequireLedgerBeforeAWS(t, base, d.lambdaCount())
+			})
+		}
+	})
+}
+
+// cdbRequireNeedsAdopt checks the way out of an operation that stopped before its plan was complete (the FUNCTION
+// rows could not be written): `resume` refuses it, a plain deploy finds the service blocked, and `adopt` frees it
+// as a new generation, so the package of generation 1 is stale.
+func (e *env) cdbRequireNeedsAdopt(t *testing.T, hash string) {
+	t.Helper()
+	rrep, rerr := e.cdbRerun(t, e.execDeps(), hash)
+	var refusal *recover.ResumeRefusalError
+	if rerr == nil || !errors.As(rerr, &refusal) || rrep.ExitCode != ExitFailed {
+		t.Fatalf("resume = %+v, %v, want it refused (the operation never completed its plan)", rrep, rerr)
+	}
+	drep, derr := Deploy(t.Context(), e.execDeps(), e.execInput(hash, "x2"))
+	if !errors.Is(derr, ErrServiceBlocked) || drep.ExitCode != ExitBlocked {
+		t.Fatalf("deploy of the blocked service = %+v, %v, want ErrServiceBlocked", drep, derr)
+	}
+	// adopt frees it (AWS is what it was: nothing changed), as a new generation: the package of generation 1 is stale.
+	ares, aerr := e.cdbAdopt(t)
+	if aerr != nil || ares.Generation != 2 {
+		t.Fatalf("adopt = %+v, %v", ares, aerr)
+	}
+	if st := e.state(t); st.Availability != model.AvailabilityAvailable || st.ActiveOperationID != "" || st.Generation != 2 {
+		t.Fatalf("STATE = %+v, want the service free at generation 2", st)
+	}
+	srep, serr := Deploy(t.Context(), e.execDeps(), e.execInput(hash, "x3"))
+	var stale *planner.StalePackageError
+	if !errors.As(serr, &stale) || srep.ExitCode != ExitFailed {
+		t.Fatalf("deploy of the same package after adopt = %+v, %v, want the stale package (it was prepared for generation 1)", srep, serr)
+	}
 }
 
 // CH-03.6: two processes write at once. Every write carries the current leaseEpoch (the fence of STATE joins every

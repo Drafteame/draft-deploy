@@ -2,7 +2,6 @@ package run
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -34,11 +33,7 @@ func (x *executor) persistBaselines() error {
 			return fmt.Errorf("run: read the FUNCTION row of %q: %w", key, err)
 		}
 		w := store.UpdateRow(fk, row.Revision, changes, store.NotExists("blueVersion"), store.NotExists("trafficClass"))
-		for range maxUnknownRetries {
-			if _, err = x.s.Lease.TransactInfo(x.ctx, w); !errors.Is(err, store.ErrResultUnknown) {
-				break
-			}
-		}
+		_, err = retryWrite(x.ctx, x.r.clk, func() (store.WriteInfo, error) { return x.s.Lease.TransactInfo(x.ctx, w) })
 		if err != nil {
 			return fmt.Errorf("run: persist the alias baseline of %q: %w", key, err)
 		}
