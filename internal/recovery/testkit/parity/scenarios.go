@@ -26,7 +26,7 @@ func Scenarios() []Scenario {
 		publishVersion, publishStale, versionImmutable,
 		aliasLifecycle, aliasRouting, aliasErrors,
 		reservedConcurrency, provisionedConcurrency,
-		permissionsRevision, permissionsQualifier, permissionsDuplicate,
+		permissionsRevision, permissionsQualifier, permissionsDuplicate, revisionIDOps,
 		tags, deleteFunction, listVersionsPaging,
 		notFoundErrors, staleRevision412, validationErrors,
 		tooManyRequests, resourceInUse, statesNotProvocable,
@@ -71,15 +71,14 @@ var createFunction = Scenario{
 		"settled.lastUpdateStatus":  ex("Successful"),
 		"settled.revisionIdChanged": unsure("changed"),
 	},
-	KnownFake: map[string]string{
-		"create.state":              "El fake devuelve Active al crear; AWS devuelve Pending hasta que termina de crear. " + instant,
-		"create.memory":             "El fake no aplica el default MemorySize=128 cuando no se pide.",
-		"create.timeout":            "El fake no aplica el default Timeout=3 cuando no se pide.",
-		"create.packageType":        "El fake no completa PackageType=Zip.",
-		"create.architectures":      "El fake no aplica el default x86_64 cuando no se pide arquitectura.",
-		"settled.lastUpdateStatus":  instant,
-		"settled.revisionIdChanged": "AWS puede cambiar el RevisionId al pasar de Pending a Active; el fake no.",
-		"create.lastUpdateStatus":   instant,
+	KnownFake: map[string]Known{
+		"create.state":              {FakeVal: "Active", Reason: "El fake devuelve Active al crear; AWS devuelve Pending hasta que termina de crear. " + instant},
+		"create.memory":             {FakeVal: "<nil>", Reason: "El fake no aplica el default MemorySize=128 cuando no se pide."},
+		"create.timeout":            {FakeVal: "<nil>", Reason: "El fake no aplica el default Timeout=3 cuando no se pide."},
+		"create.packageType":        {FakeVal: "", Reason: "El fake no completa PackageType=Zip."},
+		"create.architectures":      {FakeVal: "<none>", Reason: "El fake no aplica el default x86_64 cuando no se pide arquitectura."},
+		"settled.lastUpdateStatus":  {FakeVal: "", Reason: instant},
+		"settled.revisionIdChanged": {FakeVal: "same", Reason: "AWS puede cambiar el RevisionId al pasar de Pending a Active; el fake no."},
 	},
 }
 
@@ -137,12 +136,12 @@ var defaultsNormalization = Scenario{
 		"get.layers":           ex("0"),
 		"get.architectures":    ex("x86_64"),
 	},
-	KnownFake: map[string]string{
-		"get.ephemeralStorage": "El fake no completa el default (devuelve nil); X3 normaliza 512 por su cuenta.",
-		"get.tracingMode":      "El fake no completa el default PassThrough.",
-		"get.snapStartApplyOn": "El fake no completa el default None.",
-		"get.logFormat":        "El fake no modela LoggingConfig.",
-		"get.architectures":    "El fake no completa x86_64.",
+	KnownFake: map[string]Known{
+		"get.ephemeralStorage": {FakeVal: "<nil>", Reason: "El fake no completa el default (devuelve nil); X3 normaliza 512 por su cuenta."},
+		"get.tracingMode":      {FakeVal: "<nil>", Reason: "El fake no completa el default PassThrough."},
+		"get.snapStartApplyOn": {FakeVal: "<nil>", Reason: "El fake no completa el default None."},
+		"get.logFormat":        {FakeVal: "<nil>", Reason: "El fake no modela LoggingConfig."},
+		"get.architectures":    {FakeVal: "<none>", Reason: "El fake no completa x86_64."},
 	},
 }
 
@@ -188,9 +187,9 @@ var updateCode = Scenario{
 		"update_same.revisionId":   unsure("changed"),
 		"update_publish.version":   ex("1"),
 	},
-	KnownFake: map[string]string{
-		"update.lastUpdateStatus":  instant,
-		"settled.lastUpdateStatus": instant,
+	KnownFake: map[string]Known{
+		"update.lastUpdateStatus":  {FakeVal: "", Reason: instant},
+		"settled.lastUpdateStatus": {FakeVal: "", Reason: instant},
 	},
 }
 
@@ -240,16 +239,15 @@ var updateConfig = Scenario{
 		"settled.memory":           ex("256"),
 		"clear_env.environment":    unsure("<nil>"),
 	},
-	KnownFake: map[string]string{
-		"update.lastUpdateStatus":  instant,
-		"settled.lastUpdateStatus": instant,
-		"clear_env.environment":    "AWS puede devolver Environment nil o con mapa vacio tras limpiar; compararlo.",
+	KnownFake: map[string]Known{
+		"update.lastUpdateStatus":  {FakeVal: "", Reason: instant},
+		"settled.lastUpdateStatus": {FakeVal: "", Reason: instant},
 	},
 }
 
 var updateInProgressConflict = Scenario{
 	Name: "update_in_progress_409",
-	Doc:  "Funcion ocupada: un segundo cambio de configuracion sin esperar a que termine el primero da 409 ResourceConflictException.",
+	Doc:  "Depende de una carrera: si el primer update termina antes del segundo no hay 409 (en la practica tarda segundos). Funcion ocupada: un segundo cambio de configuracion sin esperar a que termine el primero da 409 ResourceConflictException.",
 	Run: func(c *Ctx) {
 		name := c.Setup("busy")
 		_, err := c.Cl.UpdateFunctionConfiguration(c.Ctx, &lambda.UpdateFunctionConfigurationInput{FunctionName: fnName(name), MemorySize: aws.Int32(192)})
@@ -273,16 +271,17 @@ var updateInProgressConflict = Scenario{
 		"code_immediately.err":    unsure("ResourceConflictException"),
 		"second_after_settle.err": ex("ok"),
 	},
-	KnownFake: map[string]string{
-		"second_immediately.*":  "El fake nunca esta ocupado, asi que no da 409 por funcion en actualizacion. Hay que inyectarlo con RejectNext. " + instant,
-		"publish_immediately.*": "Idem: el fake no modela la funcion ocupada.",
-		"code_immediately.*":    "Idem: el fake no modela la funcion ocupada.",
+	KnownFake: map[string]Known{
+		"second_immediately.err":  {FakeVal: "ok", Reason: "El fake nunca esta ocupado, asi que no da 409 por funcion en actualizacion. Hay que inyectarlo con RejectNext. " + instant},
+		"second_immediately.http": {FakeVal: "<missing>", Reason: "El fake nunca esta ocupado, asi que no da 409 por funcion en actualizacion. Hay que inyectarlo con RejectNext. " + instant},
+		"publish_immediately.err": {FakeVal: "ok", Reason: "Idem: el fake no modela la funcion ocupada."},
+		"code_immediately.err":    {FakeVal: "ok", Reason: "Idem: el fake no modela la funcion ocupada."},
 	},
 }
 
 var publishVersion = Scenario{
 	Name: "publish_version",
-	Doc:  "PublishVersion con y sin cambios: sin cambios no crea una version nueva; con cambios crea la siguiente.",
+	Doc:  "PublishVersion (el State de la version publicada puede ser Pending un rato) con y sin cambios: sin cambios no crea una version nueva; con cambios crea la siguiente.",
 	Run: func(c *Ctx) {
 		name := c.Setup("publish")
 		latestRev := c.Rev(name)
@@ -315,7 +314,7 @@ var publishVersion = Scenario{
 	Expect: map[string]Expectation{
 		"publish1.err":                        ex("ok"),
 		"publish1.version":                    ex("1"),
-		"publish1.state":                      ex("Active"),
+		"publish1.state":                      unsure("Active"),
 		"publish1.revisionDiffersFromLatest":  unsure("changed"),
 		"after1.latestRevision":               unsure("changed"),
 		"publish_unchanged.version":           ex("1"),
@@ -471,9 +470,9 @@ var aliasRouting = Scenario{
 		"routing_on_latest.err":        unsure("InvalidParameterValueException"),
 		"routing_weight_over_1.err":    unsure("ValidationException"),
 	},
-	KnownFake: map[string]string{
-		"routing_missing_version.*": "El fake responde 404 (ResourceNotFound); AWS probablemente 400 InvalidParameterValue. Sin verificar.",
-		"routing_weight_over_1.*":   "El fake no valida el rango del peso (0 a 1).",
+	KnownFake: map[string]Known{
+		"routing_missing_version.err": {FakeVal: "ResourceNotFoundException", Reason: "El fake responde 404 (ResourceNotFound); AWS probablemente 400 InvalidParameterValue. Sin verificar."},
+		"routing_weight_over_1.err":   {FakeVal: "ok", Reason: "El fake no valida el rango del peso (0 a 1)."},
 	},
 }
 
@@ -603,8 +602,8 @@ var provisionedConcurrency = Scenario{
 		"get_after_delete.http": ex("404"),
 		"delete_again.err":      unsure("ProvisionedConcurrencyConfigNotFoundException"),
 	},
-	KnownFake: map[string]string{
-		"put.status": "El fake devuelve READY al instante (salvo SetProvisionedReadyAfter); AWS empieza en IN_PROGRESS.",
+	KnownFake: map[string]Known{
+		"put.status": {FakeVal: "READY", Reason: "El fake devuelve READY al instante (salvo SetProvisionedReadyAfter); AWS empieza en IN_PROGRESS."},
 	},
 }
 
@@ -682,7 +681,10 @@ var permissionsRevision = Scenario{
 		"policy_empty.http":                       ex("404"),
 		"update_with_pre_permission_revision.err": unsure("PreconditionFailedException"),
 	},
-	KnownFake: map[string]string{"*": notModeled + " update_with_pre_permission_revision si se parece: el fake no mueve el RevisionId con permisos."},
+	NotModeled: true,
+	KnownFake: map[string]Known{
+		"update_with_pre_permission_revision.err": {FakeVal: "ok", Reason: "El fake no mueve el RevisionId con un permiso (ni modela permisos), asi que acepta el RevisionId anterior."},
+	},
 }
 
 var permissionsQualifier = Scenario{
@@ -708,19 +710,21 @@ var permissionsQualifier = Scenario{
 		a0, b0 := c.Rev(name), getQ()
 		c.Rec("before.getFunctionQualifierEqualsLatest", yes(a0 == b0))
 		// First qualified permission, without RevisionId: creates the policy.
+		aliasBefore := getAlias()
 		_, err = c.Cl.AddPermission(c.Ctx, permInput(name, "q0", nil, live))
 		c.Err("add_first", err)
+		if errors.Is(err, errNotModeled) {
+			return
+		}
 		if err == nil {
 			c.Rec("add_first.latestRevision", changed(a0, c.Rev(name)))
 			c.Rec("add_first.getFunctionQualifierRevision", changed(b0, getQ()))
-			c.Rec("add_first.aliasRevision", "recorded")
+			c.Rec("add_first.aliasRevision", changed(aliasBefore, getAlias()))
 		}
 		stale := a0
 		policyQ := func() string {
 			p, err := c.Cl.GetPolicy(c.Ctx, &lambda.GetPolicyInput{FunctionName: fnName(name), Qualifier: live})
-			if err != nil {
-				return "unavailable"
-			}
+			c.must(err, "GetPolicy(live)")
 			return aws.ToString(p.RevisionId)
 		}
 		c.Rec("policy.qualifierEqualsLatest", yes(policyQ() == c.Rev(name)))
@@ -764,7 +768,7 @@ var permissionsQualifier = Scenario{
 		"add_with_e_stale_before_first_add.err":  unsure("PreconditionFailedException"),
 		"add_with_e_stale_before_first_add.http": unsure("412"),
 	},
-	KnownFake: map[string]string{"*": notModeled},
+	NotModeled: true,
 }
 
 var permissionsDuplicate = Scenario{
@@ -780,6 +784,7 @@ var permissionsDuplicate = Scenario{
 			return
 		}
 		c.must(err, "first AddPermission")
+		afterFirst := c.Rev(name)
 		_, err = c.Cl.AddPermission(c.Ctx, permInput(name, "d1", nil, nil))
 		c.Err("dup_no_revision", err)
 		_, err = c.Cl.AddPermission(c.Ctx, permInput(name, "d1", aws.String(c.Rev(name)), nil))
@@ -791,19 +796,20 @@ var permissionsDuplicate = Scenario{
 		// The first call again with its own (now old) RevisionId, as a retry after a lost response would do.
 		_, err = c.Cl.AddPermission(c.Ctx, permInput(name, "d1", aws.String(r0), nil))
 		c.Err("retry_same_call", err)
-		c.Rec("function.revisionAfterRejections", changed(c.Rev(name), c.Rev(name)))
+		c.Rec("function.revisionAfterRejections", changed(afterFirst, c.Rev(name)))
 	},
 	Expect: map[string]Expectation{
-		"first.err":                   ex("ok"),
-		"dup_no_revision.err":         ex("ResourceConflictException"),
-		"dup_no_revision.http":        ex("409"),
-		"dup_current_revision.err":    ex("ResourceConflictException"),
-		"dup_stale_revision.err":      unsure("PreconditionFailedException"),
-		"new_sid_stale_revision.err":  ex("PreconditionFailedException"),
-		"new_sid_stale_revision.http": ex("412"),
-		"retry_same_call.err":         unsure("PreconditionFailedException"),
+		"first.err":                        ex("ok"),
+		"dup_no_revision.err":              ex("ResourceConflictException"),
+		"dup_no_revision.http":             ex("409"),
+		"dup_current_revision.err":         ex("ResourceConflictException"),
+		"dup_stale_revision.err":           unsure("PreconditionFailedException"),
+		"new_sid_stale_revision.err":       ex("PreconditionFailedException"),
+		"new_sid_stale_revision.http":      ex("412"),
+		"retry_same_call.err":              unsure("PreconditionFailedException"),
+		"function.revisionAfterRejections": unsure("same"),
 	},
-	KnownFake: map[string]string{"*": notModeled},
+	NotModeled: true,
 }
 
 var tags = Scenario{
@@ -924,9 +930,11 @@ var listVersionsPaging = Scenario{
 		"page2.versions":      ex("2,3"),
 		"page2.hasNextMarker": ex("no"),
 	},
-	KnownFake: map[string]string{
-		"page1.*": "El fake no pagina: ignora MaxItems y devuelve todo de una vez, sin NextMarker. El codigo que pagina nunca ejercita el Marker con el fake.",
-		"page2.*": "Idem: el fake no pagina.",
+	KnownFake: map[string]Known{
+		"page1.versions":      {FakeVal: "$LATEST,1,2,3", Reason: "El fake no pagina: ignora MaxItems y devuelve todo de una vez, sin NextMarker. El codigo que pagina nunca ejercita el Marker con el fake."},
+		"page1.hasNextMarker": {FakeVal: "no", Reason: "El fake no pagina: ignora MaxItems y devuelve todo de una vez, sin NextMarker. El codigo que pagina nunca ejercita el Marker con el fake."},
+		"page2.versions":      {FakeVal: "<missing>", Reason: "Idem: el fake no pagina."},
+		"page2.hasNextMarker": {FakeVal: "<missing>", Reason: "Idem: el fake no pagina."},
 	},
 }
 
@@ -962,8 +970,11 @@ var notFoundErrors = Scenario{
 		_, err = cl.GetFunctionEventInvokeConfig(c.Ctx, &lambda.GetFunctionEventInvokeConfigInput{FunctionName: fnName(name)})
 		c.Err("get_event_invoke_config", err)
 	},
-	Expect:    nf404(),
-	KnownFake: map[string]string{"add_permission.*": notModeled},
+	Expect: nf404(),
+	KnownFake: map[string]Known{
+		"add_permission.err":  {FakeVal: "NOT_MODELED", Reason: notModeled},
+		"add_permission.http": {FakeVal: missing, Reason: notModeled},
+	},
 }
 
 func nf404() map[string]Expectation {
@@ -1037,14 +1048,14 @@ var validationErrors = Scenario{
 		"reserved_negative.err":   unsure("ValidationException"),
 		"memory_after":            ex("128"),
 	},
-	KnownFake: map[string]string{
-		"memory_too_small.*":    "El fake acepta cualquier MemorySize.",
-		"timeout_too_big.*":     "El fake acepta cualquier Timeout.",
-		"invalid_runtime.*":     "El fake acepta cualquier Runtime.",
-		"create_invalid_name.*": "El fake acepta cualquier nombre.",
-		"create_invalid_role.*": "El fake acepta cualquier Role.",
-		"reserved_negative.*":   "El fake acepta concurrencia negativa.",
-		"memory_after":          "Consecuencia de que el fake acepte MemorySize=1.",
+	KnownFake: map[string]Known{
+		"memory_too_small.err":    {FakeVal: "ok", Reason: "El fake acepta cualquier MemorySize."},
+		"timeout_too_big.err":     {FakeVal: "ok", Reason: "El fake acepta cualquier Timeout."},
+		"invalid_runtime.err":     {FakeVal: "ok", Reason: "El fake acepta cualquier Runtime."},
+		"create_invalid_name.err": {FakeVal: "ok", Reason: "El fake acepta cualquier nombre."},
+		"create_invalid_role.err": {FakeVal: "ok", Reason: "El fake acepta cualquier Role."},
+		"reserved_negative.err":   {FakeVal: "ok", Reason: "El fake acepta concurrencia negativa."},
+		"memory_after":            {FakeVal: "1", Reason: "Consecuencia de que el fake acepte MemorySize=1."},
 	},
 }
 
@@ -1100,8 +1111,8 @@ var statesNotProvocable = Scenario{
 		"fake.canReportFailed":         ex("no"),
 		"fake.reportsLastUpdateStatus": unsure("yes"),
 	},
-	KnownFake: map[string]string{
-		"fake.reportsLastUpdateStatus": instant + " El codigo que espera Successful/InProgress/Failed solo ve estados vacios con el fake.",
+	KnownFake: map[string]Known{
+		"fake.reportsLastUpdateStatus": {FakeVal: "no", Reason: instant + " El codigo que espera Successful/InProgress/Failed solo ve estados vacios con el fake."},
 	},
 }
 

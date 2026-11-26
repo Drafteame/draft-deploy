@@ -98,5 +98,58 @@ func writeReport(awsRan bool) error {
 		}
 		fmt.Fprintf(&md, "| %s | %s | %s | %s | %s | %s | %s | %s |\n", esc(r.Scenario), esc(r.Assumption), esc(r.Key), esc(r.Fake), esc(r.AWS), esc(exp), r.Status, esc(r.Note))
 	}
+	md.WriteString(revisionMatrix())
 	return os.WriteFile(filepath.Join(dir, "parity-report.md"), []byte(md.String()), 0o644)
+}
+
+func verdict(v string) string {
+	switch v {
+	case "changed":
+		return "cambia"
+	case "same":
+		return "no cambia"
+	case "-", "":
+		return "-"
+	}
+	return v
+}
+
+// revisionMatrix renders the operation x resource table of the scenario
+// revision_id_changing_operations. It must be called with repMu held.
+func revisionMatrix() string {
+	const scenario = "revision_id_changing_operations"
+	type cell struct{ fake, aws string }
+	cells := map[string]map[string]cell{}
+	order := []string{}
+	for _, r := range rows {
+		if r.Scenario != scenario {
+			continue
+		}
+		i := strings.LastIndex(r.Key, ".")
+		if i < 0 || r.Key[i+1:] == "err" || r.Key[i+1:] == "http" {
+			continue
+		}
+		op, res := r.Key[:i], r.Key[i+1:]
+		if cells[op] == nil {
+			cells[op] = map[string]cell{}
+			order = append(order, op)
+		}
+		cells[op][res] = cell{r.Fake, r.AWS}
+	}
+	if len(order) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n## Operacion x recurso: que cambia el RevisionId (supuesto que sostiene: %s)\n\n", driftAssumption)
+	b.WriteString("Cada celda es `fake / AWS`. Recursos: $LATEST = GetFunction sin qualifier; version = GetFunction con la version publicada; alias (fn) = GetFunction con Qualifier=alias; GetAlias = RevisionId del alias.\n\n")
+	b.WriteString("| Operacion | $LATEST | version publicada | alias (GetFunction) | GetAlias |\n|---|---|---|---|---|\n")
+	for _, op := range order {
+		fmt.Fprintf(&b, "| %s", esc(op))
+		for _, res := range revisionResources {
+			c := cells[op][res]
+			fmt.Fprintf(&b, " | %s / %s", verdict(c.fake), verdict(c.aws))
+		}
+		b.WriteString(" |\n")
+	}
+	return b.String()
 }

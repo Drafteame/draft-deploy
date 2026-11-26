@@ -14,7 +14,7 @@ import (
 )
 
 func TestParityGuardRefusesForeignFunctions(t *testing.T) {
-	g := newGuard(false)
+	g := newGuard(false, "us-east-2", "123456789012")
 	own := Prefix + "abcd1234-x"
 	g.register(own)
 	cases := []struct {
@@ -24,6 +24,12 @@ func TestParityGuardRefusesForeignFunctions(t *testing.T) {
 	}{
 		{"DeleteFunction", &lambda.DeleteFunctionInput{FunctionName: aws.String(own)}, true},
 		{"TagResource", &lambda.TagResourceInput{Resource: aws.String("arn:aws:lambda:us-east-2:123456789012:function:" + own)}, true},
+		{"TagResource", &lambda.TagResourceInput{Resource: aws.String("arn:aws:lambda:us-east-2:999999999999:function:" + own)}, false}, // other account
+		{"TagResource", &lambda.TagResourceInput{Resource: aws.String("arn:aws:lambda:eu-west-1:123456789012:function:" + own)}, false}, // other region
+		{"TagResource", &lambda.TagResourceInput{Resource: aws.String("arn:aws:s3:us-east-2:123456789012:function:" + own)}, false},     // other service
+		{"DeleteFunction", &lambda.DeleteFunctionInput{FunctionName: aws.String(strings.ToUpper(own))}, false},                          // prefix is case sensitive
+		{"ListEventSourceMappings", &lambda.ListFunctionsInput{}, false},
+		{"GetAccountSettings", &lambda.ListFunctionsInput{}, false},
 		{"DeleteFunction", &lambda.DeleteFunctionInput{FunctionName: aws.String("api-prod-users")}, false},
 		{"DeleteFunction", &lambda.DeleteFunctionInput{FunctionName: aws.String(Prefix + "other-run")}, false},
 		{"UpdateFunctionCode", &lambda.UpdateFunctionCodeInput{FunctionName: aws.String("arn:aws:lambda:us-east-2:1:function:svc")}, false},
@@ -37,7 +43,7 @@ func TestParityGuardRefusesForeignFunctions(t *testing.T) {
 			t.Errorf("%s: ok=%v err=%v", c.op, c.ok, err)
 		}
 	}
-	s := newGuard(true)
+	s := newGuard(true, "us-east-2", "123456789012")
 	if err := s.check("ListFunctions", &lambda.ListFunctionsInput{}); err != nil {
 		t.Errorf("sweep ListFunctions: %v", err)
 	}
@@ -103,11 +109,130 @@ func TestParityErrInfo(t *testing.T) {
 	}
 }
 
-func TestParityKnownPatterns(t *testing.T) {
-	sc := Scenario{KnownFake: map[string]string{"x.*": "r", "exact": "e"}}
-	for k, want := range map[string]bool{"x.err": true, "exact": true, "exactly": false, "y.err": false} {
-		if _, ok := known(sc, k); ok != want {
-			t.Errorf("known(%q)=%v", k, ok)
+func TestParityRejectsUnsafeEnvironment(t *testing.T) {
+	good := map[string]string{
+		envEnable: "1", "AWS_PROFILE": "dev-sandbox", "AWS_REGION": "us-east-2",
+		envRole: "arn:aws:iam::123456789012:role/parity", envAccount: "123456789012",
+	}
+	with := func(mod map[string]string) error {
+		m := map[string]string{}
+		for k, v := range good {
+			m[k] = v
 		}
+		for k, v := range mod {
+			m[k] = v
+		}
+		_, err := loadAWSEnv(func(k string) string { return m[k] })
+		return err
+	}
+	if err := with(nil); err != nil {
+		t.Fatalf("valid config rejected: %v", err)
+	}
+	for name, mod := range map[string]map[string]string{
+		"default profile":     {"AWS_PROFILE": "default"},
+		"Default profile":     {"AWS_PROFILE": "Default"},
+		"prod profile":        {"AWS_PROFILE": "platform-PROD"},
+		"web identity":        {"AWS_WEB_IDENTITY_TOKEN_FILE": "/tmp/token"},
+		"AWS_ROLE_ARN":        {"AWS_ROLE_ARN": "arn:aws:iam::1:role/x"},
+		"session token":       {"AWS_SESSION_TOKEN": "x"},
+		"short account":       {envAccount: "12345", envRole: "arn:aws:iam::12345:role/parity"},
+		"non-digit account":   {envAccount: "12345678901a", envRole: "arn:aws:iam::12345678901a:role/parity"},
+		"prod role":           {envRole: "arn:aws:iam::123456789012:role/prod-exec"},
+		"denied account":      {envDeny: "111111111111, 123456789012"},
+		"role in denied acct": {envDeny: "123456789012"},
+	} {
+		if err := with(mod); err == nil {
+			t.Errorf("%s must be rejected", name)
+		}
+	}
+	if err := with(map[string]string{envDeny: "111111111111"}); err != nil {
+		t.Errorf("a deny list that does not match must pass: %v", err)
+	}
+}
+
+func TestParityRejectsUnsafeIdentity(t *testing.T) {
+	env := &awsEnv{Account: "123456789012", Deny: []string{"555555555555"}}
+	ok := "arn:aws:sts::123456789012:assumed-role/dev-admin/me"
+	if err := checkIdentity(env, ok, "123456789012"); err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string][2]string{
+		"other account": {ok, "999999999999"},
+		"prod arn":      {"arn:aws:sts::123456789012:assumed-role/Prod-Admin/me", "123456789012"},
+		"denied":        {ok, "555555555555"},
+	} {
+		e := env
+		if name == "denied" {
+			e = &awsEnv{Account: "555555555555", Deny: []string{"555555555555"}}
+		}
+		if err := checkIdentity(e, c[0], c[1]); err == nil {
+			t.Errorf("%s must be rejected", name)
+		}
+	}
+}
+
+func TestParityDeleteOnlyOwnTag(t *testing.T) {
+	for name, c := range map[string]struct {
+		tags  map[string]string
+		sweep bool
+		want  bool
+	}{
+		"this run":        {map[string]string{TagKey: "run1"}, false, true},
+		"other run":       {map[string]string{TagKey: "run2"}, false, false},
+		"no tag":          {nil, false, false},
+		"sweep other run": {map[string]string{TagKey: "run2"}, true, true},
+		"sweep no tag":    {map[string]string{"x": "y"}, true, false},
+	} {
+		if got := mayDelete(c.tags, "run1", c.sweep); got != c.want {
+			t.Errorf("%s: got %v", name, got)
+		}
+	}
+}
+
+func obs(kv ...string) *Obs {
+	o := &Obs{}
+	for i := 0; i < len(kv); i += 2 {
+		o.Rec(kv[i], kv[i+1])
+	}
+	return o
+}
+
+func TestParityKnownDivergenceMustPinTheFakeValue(t *testing.T) {
+	base := Scenario{
+		Name:      "s",
+		Expect:    map[string]Expectation{"a": ex("Pending")},
+		KnownFake: map[string]Known{"a": {FakeVal: "Active", Reason: "r"}},
+	}
+	if _, problems, _ := compare(base, obs("a", "Active"), nil); len(problems) != 0 {
+		t.Fatalf("declared divergence must pass: %v", problems)
+	}
+	if _, problems, _ := compare(base, obs("a", "Zzz"), nil); len(problems) == 0 {
+		t.Errorf("a fake value other than the declared one must fail: %v", problems)
+	}
+	if _, problems, _ := compare(base, obs("a", "Pending"), nil); len(problems) != 1 {
+		t.Errorf("a divergence that disappeared must fail (stale declaration): %v", problems)
+	}
+	if _, problems, _ := compare(base, obs("a", "Active"), obs("a", "Active")); len(problems) != 1 {
+		t.Errorf("fake and AWS agree: the declaration is stale: %v", problems)
+	}
+	if _, problems, _ := compare(base, obs("a", "Active"), obs("a", "Pending")); len(problems) != 0 {
+		t.Errorf("declared and confirmed against AWS must pass: %v", problems)
+	}
+	undeclared := Scenario{Name: "s", Expect: map[string]Expectation{"a": ex("Pending")}}
+	if _, problems, _ := compare(undeclared, obs("a", "Active"), nil); len(problems) != 1 {
+		t.Errorf("an undeclared divergence must fail: %v", problems)
+	}
+	if _, problems, _ := compare(undeclared, obs("a", "Active"), obs("a", "Pending")); len(problems) != 1 {
+		t.Errorf("an undeclared fake-vs-AWS divergence must fail: %v", problems)
+	}
+}
+
+func TestParityNotModeledFailsOnceTheFakeModelsTheCall(t *testing.T) {
+	sc := Scenario{Name: "s", NotModeled: true, Expect: map[string]Expectation{"add.err": ex("ok"), "add.http": ex("409")}}
+	if _, problems, _ := compare(sc, obs("add.err", "NOT_MODELED"), nil); len(problems) != 0 {
+		t.Fatalf("gap must pass: %v", problems)
+	}
+	if _, problems, _ := compare(sc, obs("add.err", "ok"), nil); len(problems) == 0 {
+		t.Error("the fake now models the call: the scenario must fail until NotModeled is removed")
 	}
 }

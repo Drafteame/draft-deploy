@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -35,6 +36,7 @@ const (
 	envRole    = "DRAFT_DEPLOY_PARITY_ROLE_ARN"
 	envAccount = "DRAFT_DEPLOY_PARITY_ACCOUNT_ID"
 	envSweep   = "DRAFT_DEPLOY_PARITY_SWEEP"
+	envDeny    = "DRAFT_DEPLOY_PARITY_DENY_ACCOUNTS"
 )
 
 // Client is the Lambda surface a scenario may use: the recoverable-mode
@@ -108,7 +110,10 @@ func (f *fakeTarget) NewName(_ *testing.T, suffix string) string {
 // ---- AWS target -------------------------------------------------------------
 
 // awsEnv is the explicit configuration the AWS half needs.
-type awsEnv struct{ Profile, Region, Role, Account string }
+type awsEnv struct {
+	Profile, Region, Role, Account string
+	Deny                           []string // accounts the suite must never run in
+}
 
 // loadAWSEnv validates the opt-in. It fails with a message that lists every
 // missing or invalid variable. getenv is injectable for tests.
@@ -126,11 +131,32 @@ func loadAWSEnv(getenv func(string) string) (*awsEnv, error) {
 	if e.Profile == "" {
 		problems = append(problems, "AWS_PROFILE is required (the dev profile you chose; no default profile, no static keys)")
 	}
+	if strings.EqualFold(e.Profile, "default") {
+		problems = append(problems, "AWS_PROFILE=default is refused: name the dev profile explicitly")
+	}
 	if strings.Contains(strings.ToLower(e.Profile), "prod") {
 		problems = append(problems, fmt.Sprintf("AWS_PROFILE %q looks like production; the suite only runs in a disposable dev account", e.Profile))
 	}
-	if getenv("AWS_ACCESS_KEY_ID") != "" || getenv("AWS_SESSION_TOKEN") != "" {
-		problems = append(problems, "AWS_ACCESS_KEY_ID/AWS_SESSION_TOKEN are set; unset them and use AWS_PROFILE so the account is the one you chose")
+	for _, v := range []string{"AWS_ACCESS_KEY_ID", "AWS_SESSION_TOKEN", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN"} {
+		if getenv(v) != "" {
+			problems = append(problems, v+" is set; it takes precedence over AWS_PROFILE in the SDK, so the account might not be the one you chose: unset it and use AWS_PROFILE")
+		}
+	}
+	for _, a := range strings.Split(getenv(envDeny), ",") {
+		if a = strings.TrimSpace(a); a != "" {
+			e.Deny = append(e.Deny, a)
+		}
+	}
+	if e.Account != "" && !accountRE.MatchString(e.Account) {
+		problems = append(problems, envAccount+" must be a 12-digit account id")
+	}
+	if strings.Contains(strings.ToLower(e.Role), "prod") {
+		problems = append(problems, envRole+" looks like production (contains \"prod\")")
+	}
+	for _, d := range e.Deny {
+		if d == e.Account || strings.Contains(e.Role, ":"+d+":") {
+			problems = append(problems, fmt.Sprintf("account %s is in %s", d, envDeny))
+		}
 	}
 	if e.Region == "" {
 		problems = append(problems, "AWS_REGION is required")
@@ -148,6 +174,25 @@ func loadAWSEnv(getenv func(string) string) (*awsEnv, error) {
 		return nil, errors.New("AWS half of the parity suite is misconfigured:\n  - " + strings.Join(problems, "\n  - "))
 	}
 	return e, nil
+}
+
+var accountRE = regexp.MustCompile(`^[0-9]{12}$`)
+
+// checkIdentity validates the caller identity STS reported, before any Lambda
+// client exists.
+func checkIdentity(env *awsEnv, arn, account string) error {
+	if account != env.Account {
+		return fmt.Errorf("the profile is account %s but %s=%s: refusing to run", account, envAccount, env.Account)
+	}
+	if strings.Contains(strings.ToLower(arn), "prod") {
+		return fmt.Errorf("the caller identity %s looks like production: refusing to run", arn)
+	}
+	for _, d := range env.Deny {
+		if d == account {
+			return fmt.Errorf("account %s is in %s: refusing to run", account, envDeny)
+		}
+	}
+	return nil
 }
 
 func firstNonEmpty(vs ...string) string {
@@ -177,12 +222,15 @@ var allowedOps = map[string]bool{
 // on a function created by this run (or, in sweep mode, any function carrying
 // the parity prefix).
 type guard struct {
-	mu    sync.Mutex
-	owned map[string]bool
-	sweep bool
+	mu              sync.Mutex
+	owned           map[string]bool
+	sweep           bool
+	region, account string // an ARN must name this region and account
 }
 
-func newGuard(sweep bool) *guard { return &guard{owned: map[string]bool{}, sweep: sweep} }
+func newGuard(sweep bool, region, account string) *guard {
+	return &guard{owned: map[string]bool{}, sweep: sweep, region: region, account: account}
+}
 
 func (g *guard) register(name string) {
 	g.mu.Lock()
@@ -224,6 +272,12 @@ func (g *guard) check(op string, params any) error {
 	}
 	if name == "" {
 		return fmt.Errorf("parity guard: %s without FunctionName/Resource refused", op)
+	}
+	if strings.HasPrefix(name, "arn:") {
+		parts := strings.Split(name, ":")
+		if len(parts) < 7 || parts[2] != "lambda" || parts[3] != g.region || parts[4] != g.account {
+			return fmt.Errorf("parity guard: %s on ARN %q refused: not a Lambda ARN of region %q account %q", op, name, g.region, g.account)
+		}
 	}
 	base := baseFunctionName(name)
 	if !strings.HasPrefix(base, Prefix) {
@@ -269,10 +323,10 @@ func newAWSTarget(ctx context.Context, env *awsEnv, sweep bool) (*awsTarget, err
 	if err != nil {
 		return nil, fmt.Errorf("sts:GetCallerIdentity with profile %q: %w", env.Profile, err)
 	}
-	if aws.ToString(id.Account) != env.Account {
-		return nil, fmt.Errorf("profile %q is account %s but %s=%s: refusing to run", env.Profile, aws.ToString(id.Account), envAccount, env.Account)
+	if err := checkIdentity(env, aws.ToString(id.Arn), aws.ToString(id.Account)); err != nil {
+		return nil, fmt.Errorf("profile %q: %w", env.Profile, err)
 	}
-	g := newGuard(sweep)
+	g := newGuard(sweep, env.Region, env.Account)
 	return &awsTarget{
 		cl:    lambda.NewFromConfig(cfg, func(o *lambda.Options) { o.APIOptions = append(o.APIOptions, g.apiOption) }),
 		g:     g,
@@ -312,8 +366,9 @@ func (a *awsTarget) deleteOwned(t *testing.T, name string) {
 		t.Errorf("parity cleanup: cannot read %s, delete it by hand (see runbook): %v", name, err)
 		return
 	}
-	if out.Tags[TagKey] == "" {
-		t.Errorf("parity cleanup: refusing to delete %s: it has no %s tag", name, TagKey)
+	if !mayDelete(out.Tags, a.runID, a.g.sweep) {
+		tag := out.Tags[TagKey]
+		t.Errorf("parity cleanup: refusing to delete %s: tag %s=%q is not this run (%s)", name, TagKey, tag, a.runID)
 		return
 	}
 	if _, err := a.cl.DeleteFunction(ctx, &lambda.DeleteFunctionInput{FunctionName: aws.String(name)}); err != nil {
@@ -345,4 +400,11 @@ func (a *awsTarget) sweep(t *testing.T) {
 		}
 	}
 	t.Logf("sweep finished: %d function(s) with prefix %s processed", n, Prefix)
+}
+
+// mayDelete is the tag rule for deleting: in a normal run the function must
+// carry this run's tag; in sweep mode any parity tag is enough.
+func mayDelete(tags map[string]string, runID string, sweep bool) bool {
+	tag := tags[TagKey]
+	return tag != "" && (sweep || tag == runID)
 }

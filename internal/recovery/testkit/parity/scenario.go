@@ -27,6 +27,12 @@ type Expectation struct {
 func ex(v string) Expectation     { return Expectation{Val: v} }
 func unsure(v string) Expectation { return Expectation{Val: v, Unsure: true} }
 
+// Known is a declared divergence of the fake.
+type Known struct {
+	FakeVal string
+	Reason  string
+}
+
 // Scenario is one table row: the same calls run on both targets.
 type Scenario struct {
 	Name string
@@ -43,10 +49,14 @@ type Scenario struct {
 	// Expect lists the facts whose value is documented. Facts not listed are
 	// only compared fake against AWS.
 	Expect map[string]Expectation
-	// KnownFake lists (key or prefix*) where the fake is known or suspected to
-	// differ from AWS, with the reason. A listed divergence is reported but not a
-	// failure; an unlisted one is.
-	KnownFake map[string]string
+	// KnownFake lists, by exact key, where the fake is known or suspected to
+	// differ from AWS: the value the FAKE gives and why. The suite fails if the
+	// fake gives another value, and also if the divergence disappears.
+	KnownFake map[string]Known
+	// NotModeled says the scenario uses calls the fake does not implement: a
+	// fact the fake did not record (or recorded as NOT_MODELED) is a known gap.
+	// The suite fails when the fake stops returning NOT_MODELED.
+	NotModeled bool
 }
 
 // Ctx is what a scenario receives.
@@ -122,7 +132,7 @@ func (c *Ctx) Settle(name string) *types.FunctionConfiguration {
 		if cfg.State != types.StatePending && cfg.LastUpdateStatus != types.LastUpdateStatusInProgress {
 			return cfg
 		}
-		if time.Now().After(deadline) {
+		if time.Now().After(deadline) || c.Ctx.Err() != nil {
 			c.T.Fatalf("settle %s: still %s/%s after 5m", name, cfg.State, cfg.LastUpdateStatus)
 		}
 		time.Sleep(2 * time.Second)
