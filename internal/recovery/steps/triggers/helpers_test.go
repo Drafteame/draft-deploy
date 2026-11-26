@@ -139,7 +139,7 @@ func (e *env) engine() *engine.Engine {
 
 func (e *env) steps(en triggers.Runner) *triggers.Steps {
 	e.t.Helper()
-	s, err := triggers.New(triggers.Config{Engine: en, Lambda: e.aws, EventBridge: e.aws, Ledger: e.store, PK: pk, OpID: opID, Guard: e.lease.Guard})
+	s, err := triggers.New(triggers.Config{Engine: en, Lambda: e.aws, EventBridge: e.aws, Permissions: permsFake{e.aws}, Ledger: e.store, PK: pk, OpID: opID, Guard: e.lease.Guard})
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -162,16 +162,24 @@ type fakeAWS struct {
 	failOn    map[string]error
 	failAfter map[string]int
 	calls     map[string]int
+	// attempts[name] is the RetryMaxAttempts the last call of name was sent with.
+	attempts map[string]int
 
 	mappings   map[string]*lambdatypes.EventSourceMappingConfiguration // by uuid
 	rules      map[string]*eventbridge.DescribeRuleOutput
 	targets    map[string][]ebtypes.Target
 	statements map[string]string // sid -> rule ARN
 	next       int
+	created    []*lambda.CreateEventSourceMappingInput
+	updated    []*lambda.UpdateEventSourceMappingInput
+	puts       []*eventbridge.PutRuleInput
+	putTargets []*eventbridge.PutTargetsInput
+	removed    []*eventbridge.RemoveTargetsInput
+	added      []*lambda.AddPermissionInput
 }
 
 func newFakeAWS(log *eventLog) *fakeAWS {
-	return &fakeAWS{log: log, calls: map[string]int{}, mappings: map[string]*lambdatypes.EventSourceMappingConfiguration{},
+	return &fakeAWS{log: log, calls: map[string]int{}, attempts: map[string]int{}, mappings: map[string]*lambdatypes.EventSourceMappingConfiguration{},
 		rules: map[string]*eventbridge.DescribeRuleOutput{}, targets: map[string][]ebtypes.Target{}, statements: map[string]string{}}
 }
 
@@ -236,7 +244,8 @@ func (f *fakeAWS) ruleNames() []string {
 	return out
 }
 
-func (f *fakeAWS) ListEventSourceMappings(_ context.Context, in *lambda.ListEventSourceMappingsInput, _ ...func(*lambda.Options)) (*lambda.ListEventSourceMappingsOutput, error) {
+func (f *fakeAWS) ListEventSourceMappings(_ context.Context, in *lambda.ListEventSourceMappingsInput, opts ...func(*lambda.Options)) (*lambda.ListEventSourceMappingsOutput, error) {
+	f.setAttempts("ListEventSourceMappings", lambdaAttempts(opts))
 	if err := f.hit("ListEventSourceMappings"); err != nil {
 		return nil, err
 	}
@@ -251,7 +260,8 @@ func (f *fakeAWS) ListEventSourceMappings(_ context.Context, in *lambda.ListEven
 	return out, nil
 }
 
-func (f *fakeAWS) CreateEventSourceMapping(_ context.Context, in *lambda.CreateEventSourceMappingInput, _ ...func(*lambda.Options)) (*lambda.CreateEventSourceMappingOutput, error) {
+func (f *fakeAWS) CreateEventSourceMapping(_ context.Context, in *lambda.CreateEventSourceMappingInput, opts ...func(*lambda.Options)) (*lambda.CreateEventSourceMappingOutput, error) {
+	f.setAttempts("CreateEventSourceMapping", lambdaAttempts(opts))
 	if err := f.hit("CreateEventSourceMapping"); err != nil {
 		return nil, err
 	}
@@ -260,11 +270,14 @@ func (f *fakeAWS) CreateEventSourceMapping(_ context.Context, in *lambda.CreateE
 	f.next++
 	id := fmt.Sprintf("uuid-%d", f.next)
 	f.mappings[id] = &lambdatypes.EventSourceMappingConfiguration{UUID: aws.String(id), EventSourceArn: in.EventSourceArn, BatchSize: in.BatchSize,
-		MaximumBatchingWindowInSeconds: in.MaximumBatchingWindowInSeconds}
+		MaximumBatchingWindowInSeconds: in.MaximumBatchingWindowInSeconds, FunctionResponseTypes: in.FunctionResponseTypes, ScalingConfig: in.ScalingConfig,
+		StartingPosition: in.StartingPosition}
+	f.created = append(f.created, in)
 	return &lambda.CreateEventSourceMappingOutput{}, nil
 }
 
-func (f *fakeAWS) UpdateEventSourceMapping(_ context.Context, in *lambda.UpdateEventSourceMappingInput, _ ...func(*lambda.Options)) (*lambda.UpdateEventSourceMappingOutput, error) {
+func (f *fakeAWS) UpdateEventSourceMapping(_ context.Context, in *lambda.UpdateEventSourceMappingInput, opts ...func(*lambda.Options)) (*lambda.UpdateEventSourceMappingOutput, error) {
+	f.setAttempts("UpdateEventSourceMapping", lambdaAttempts(opts))
 	if err := f.hit("UpdateEventSourceMapping"); err != nil {
 		return nil, err
 	}
@@ -272,10 +285,18 @@ func (f *fakeAWS) UpdateEventSourceMapping(_ context.Context, in *lambda.UpdateE
 	defer f.mu.Unlock()
 	m := f.mappings[aws.ToString(in.UUID)]
 	m.BatchSize, m.MaximumBatchingWindowInSeconds = in.BatchSize, in.MaximumBatchingWindowInSeconds
+	if in.FunctionResponseTypes != nil {
+		m.FunctionResponseTypes = in.FunctionResponseTypes
+	}
+	if in.ScalingConfig != nil {
+		m.ScalingConfig = in.ScalingConfig
+	}
+	f.updated = append(f.updated, in)
 	return &lambda.UpdateEventSourceMappingOutput{}, nil
 }
 
-func (f *fakeAWS) DeleteEventSourceMapping(_ context.Context, in *lambda.DeleteEventSourceMappingInput, _ ...func(*lambda.Options)) (*lambda.DeleteEventSourceMappingOutput, error) {
+func (f *fakeAWS) DeleteEventSourceMapping(_ context.Context, in *lambda.DeleteEventSourceMappingInput, opts ...func(*lambda.Options)) (*lambda.DeleteEventSourceMappingOutput, error) {
+	f.setAttempts("DeleteEventSourceMapping", lambdaAttempts(opts))
 	if err := f.hit("DeleteEventSourceMapping"); err != nil {
 		return nil, err
 	}
@@ -285,7 +306,7 @@ func (f *fakeAWS) DeleteEventSourceMapping(_ context.Context, in *lambda.DeleteE
 	return &lambda.DeleteEventSourceMappingOutput{}, nil
 }
 
-func (f *fakeAWS) GetPolicy(context.Context, *lambda.GetPolicyInput, ...func(*lambda.Options)) (*lambda.GetPolicyOutput, error) {
+func (f *fakeAWS) GetPolicy(_ context.Context, _ *lambda.GetPolicyInput, _ ...func(*lambda.Options)) (*lambda.GetPolicyOutput, error) {
 	if err := f.hit("GetPolicy"); err != nil {
 		return nil, err
 	}
@@ -299,7 +320,8 @@ func (f *fakeAWS) GetPolicy(context.Context, *lambda.GetPolicyInput, ...func(*la
 	return &lambda.GetPolicyOutput{Policy: aws.String(string(b))}, nil
 }
 
-func (f *fakeAWS) AddPermission(_ context.Context, in *lambda.AddPermissionInput, _ ...func(*lambda.Options)) (*lambda.AddPermissionOutput, error) {
+func (f *fakeAWS) AddPermission(_ context.Context, in *lambda.AddPermissionInput, opts ...func(*lambda.Options)) (*lambda.AddPermissionOutput, error) {
+	f.setAttempts("AddPermission", lambdaAttempts(opts))
 	if err := f.hit("AddPermission"); err != nil {
 		return nil, err
 	}
@@ -309,10 +331,12 @@ func (f *fakeAWS) AddPermission(_ context.Context, in *lambda.AddPermissionInput
 		return nil, &lambdatypes.ResourceConflictException{Message: aws.String("exists")}
 	}
 	f.statements[aws.ToString(in.StatementId)] = aws.ToString(in.SourceArn)
+	f.added = append(f.added, in)
 	return &lambda.AddPermissionOutput{}, nil
 }
 
-func (f *fakeAWS) RemovePermission(_ context.Context, in *lambda.RemovePermissionInput, _ ...func(*lambda.Options)) (*lambda.RemovePermissionOutput, error) {
+func (f *fakeAWS) RemovePermission(_ context.Context, in *lambda.RemovePermissionInput, opts ...func(*lambda.Options)) (*lambda.RemovePermissionOutput, error) {
+	f.setAttempts("RemovePermission", lambdaAttempts(opts))
 	if err := f.hit("RemovePermission"); err != nil {
 		return nil, err
 	}
@@ -322,18 +346,21 @@ func (f *fakeAWS) RemovePermission(_ context.Context, in *lambda.RemovePermissio
 	return &lambda.RemovePermissionOutput{}, nil
 }
 
-func (f *fakeAWS) PutRule(_ context.Context, in *eventbridge.PutRuleInput, _ ...func(*eventbridge.Options)) (*eventbridge.PutRuleOutput, error) {
+func (f *fakeAWS) PutRule(_ context.Context, in *eventbridge.PutRuleInput, opts ...func(*eventbridge.Options)) (*eventbridge.PutRuleOutput, error) {
+	f.setAttempts("PutRule", ebAttempts(opts))
 	if err := f.hit("PutRule"); err != nil {
 		return nil, err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	name := aws.ToString(in.Name)
+	f.puts = append(f.puts, in)
 	f.rules[name] = &eventbridge.DescribeRuleOutput{Name: in.Name, State: in.State, EventPattern: in.EventPattern, ScheduleExpression: in.ScheduleExpression}
 	return &eventbridge.PutRuleOutput{RuleArn: aws.String("arn:aws:events:us-east-1:123456789012:rule/" + name)}, nil
 }
 
-func (f *fakeAWS) DescribeRule(_ context.Context, in *eventbridge.DescribeRuleInput, _ ...func(*eventbridge.Options)) (*eventbridge.DescribeRuleOutput, error) {
+func (f *fakeAWS) DescribeRule(_ context.Context, in *eventbridge.DescribeRuleInput, opts ...func(*eventbridge.Options)) (*eventbridge.DescribeRuleOutput, error) {
+	f.setAttempts("DescribeRule", ebAttempts(opts))
 	if err := f.hit("DescribeRule"); err != nil {
 		return nil, err
 	}
@@ -346,36 +373,48 @@ func (f *fakeAWS) DescribeRule(_ context.Context, in *eventbridge.DescribeRuleIn
 	return r, nil
 }
 
-func (f *fakeAWS) PutTargets(_ context.Context, in *eventbridge.PutTargetsInput, _ ...func(*eventbridge.Options)) (*eventbridge.PutTargetsOutput, error) {
+func (f *fakeAWS) PutTargets(_ context.Context, in *eventbridge.PutTargetsInput, opts ...func(*eventbridge.Options)) (*eventbridge.PutTargetsOutput, error) {
+	f.setAttempts("PutTargets", ebAttempts(opts))
 	if err := f.hit("PutTargets"); err != nil {
 		return nil, err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.putTargets = append(f.putTargets, in)
 	f.targets[aws.ToString(in.Rule)] = in.Targets
 	return &eventbridge.PutTargetsOutput{}, nil
 }
 
-func (f *fakeAWS) ListTargetsByRule(_ context.Context, in *eventbridge.ListTargetsByRuleInput, _ ...func(*eventbridge.Options)) (*eventbridge.ListTargetsByRuleOutput, error) {
+func (f *fakeAWS) ListTargetsByRule(_ context.Context, in *eventbridge.ListTargetsByRuleInput, opts ...func(*eventbridge.Options)) (*eventbridge.ListTargetsByRuleOutput, error) {
+	f.setAttempts("ListTargetsByRule", ebAttempts(opts))
 	if err := f.hit("ListTargetsByRule"); err != nil {
 		return nil, err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if _, ok := f.rules[aws.ToString(in.Rule)]; !ok {
+		return nil, notFoundRule()
+	}
 	return &eventbridge.ListTargetsByRuleOutput{Targets: f.targets[aws.ToString(in.Rule)]}, nil
 }
 
-func (f *fakeAWS) RemoveTargets(_ context.Context, in *eventbridge.RemoveTargetsInput, _ ...func(*eventbridge.Options)) (*eventbridge.RemoveTargetsOutput, error) {
+func (f *fakeAWS) RemoveTargets(_ context.Context, in *eventbridge.RemoveTargetsInput, opts ...func(*eventbridge.Options)) (*eventbridge.RemoveTargetsOutput, error) {
+	f.setAttempts("RemoveTargets", ebAttempts(opts))
 	if err := f.hit("RemoveTargets"); err != nil {
 		return nil, err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if _, ok := f.rules[aws.ToString(in.Rule)]; !ok {
+		return nil, notFoundRule()
+	}
+	f.removed = append(f.removed, in)
 	delete(f.targets, aws.ToString(in.Rule))
 	return &eventbridge.RemoveTargetsOutput{}, nil
 }
 
-func (f *fakeAWS) DeleteRule(_ context.Context, in *eventbridge.DeleteRuleInput, _ ...func(*eventbridge.Options)) (*eventbridge.DeleteRuleOutput, error) {
+func (f *fakeAWS) DeleteRule(_ context.Context, in *eventbridge.DeleteRuleInput, opts ...func(*eventbridge.Options)) (*eventbridge.DeleteRuleOutput, error) {
+	f.setAttempts("DeleteRule", ebAttempts(opts))
 	if err := f.hit("DeleteRule"); err != nil {
 		return nil, err
 	}
@@ -406,3 +445,46 @@ func (e *env) validate(en *engine.Engine, result string) {
 		e.t.Fatal(err)
 	}
 }
+
+func (f *fakeAWS) setAttempts(name string, n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.attempts[name] = n
+}
+
+func (f *fakeAWS) sentWith(name string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.attempts[name]
+}
+
+func lambdaAttempts(opts []func(*lambda.Options)) int {
+	var o lambda.Options
+	for _, fn := range opts {
+		fn(&o)
+	}
+	return o.RetryMaxAttempts
+}
+
+func ebAttempts(opts []func(*eventbridge.Options)) int {
+	var o eventbridge.Options
+	for _, fn := range opts {
+		fn(&o)
+	}
+	return o.RetryMaxAttempts
+}
+
+// permsFake is the Permissions of the steps over the fake (the real adapter has its own test).
+type permsFake struct{ f *fakeAWS }
+
+func (p permsFake) AddPermission(ctx context.Context, in *lambda.AddPermissionInput) error {
+	_, err := p.f.AddPermission(ctx, in, func(o *lambda.Options) { o.RetryMaxAttempts = 1 })
+	return err
+}
+
+func (p permsFake) RemovePermission(ctx context.Context, in *lambda.RemovePermissionInput) error {
+	_, err := p.f.RemovePermission(ctx, in, func(o *lambda.Options) { o.RetryMaxAttempts = 1 })
+	return err
+}
+
+func notFoundRule() error { return &ebtypes.ResourceNotFoundException{Message: aws.String("no rule")} }

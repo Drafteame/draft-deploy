@@ -356,3 +356,18 @@ func apiv2Mapping(d apiv2.Desired) apiv2.ObservedMapping {
 func httpapiRestore(in httpapi.ReconcileInput) httpapi.RestoreInput {
 	return httpapi.RestoreInput{Desired: in.Desired, DeploymentOp: opID}
 }
+
+func (f *fakeGW) CreateAPI(_ context.Context, name string) (apiv2.API, error) {
+	if err := f.hit("CreateAPI"); err != nil {
+		return apiv2.API{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	a := apiv2.API{ID: apiID, Name: name, ManagedBy: config.ManagedBy}
+	f.apis = append(f.apis, a)
+	return a, nil
+}
+
+func (f *fakeGW) EnsureAPIStage(context.Context, string, string) error {
+	return f.hit("EnsureAPIStage")
+}

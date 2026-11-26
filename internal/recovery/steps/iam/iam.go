@@ -25,6 +25,12 @@
 // the caller runs EnsureIAM again with Retry. IAM is eventually consistent, so
 // "not applied" can be said too early; that only costs one more (harmless) run.
 //
+// A guard that fails inside Call (before one of the writes) leaves the step
+// UNKNOWN, not INTENT: the engine only recognizes its own guard error. Resume
+// resolves it with VerifyIAM. A repeated CreateRole that answers EntityAlreadyExists
+// for a role that is ours (the first attempt created it and the read did not see it
+// yet) is tolerated and the step goes on with that role.
+//
 // # Telemetry
 //
 // The step span is the engine's (recovery.step with step.kind=ENSURE_IAM). The
@@ -320,7 +326,16 @@ func (g guarded) CreateRole(ctx context.Context, name string, trust []string, ma
 	if err := g.guard(); err != nil {
 		return resources.Role{}, err
 	}
-	return g.IAM.CreateRole(ctx, name, trust, managedBy, tags)
+	role, err := g.IAM.CreateRole(ctx, name, trust, managedBy, tags)
+	var api smithy.APIError
+	if errors.As(err, &api) && api.ErrorCode() == "EntityAlreadyExists" {
+		// IAM is eventually consistent: an earlier attempt of this step created the
+		// role and GetRole did not see it yet. If it is ours, go on with it.
+		if existing, gerr := g.IAM.GetRole(ctx, name); gerr == nil && existing.ManagedBy == managedBy {
+			return existing, nil
+		}
+	}
+	return role, err
 }
 
 func (g guarded) UpdateTrust(ctx context.Context, name string, trust []string) error {

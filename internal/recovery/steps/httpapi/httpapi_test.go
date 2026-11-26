@@ -336,3 +336,54 @@ func TestStepSpanTelemetry(t *testing.T) {
 		step.RequireAttr(t, "step.seq", 2)
 	})
 }
+
+// A new owned API: CreateAPI and EnsureAPIStage are mutations too, each right
+// after a guard.
+func TestGuardRunsBeforeCreatingAnOwnedAPIAndItsStage(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.gw.apis, e.gw.active = nil, ""
+	in := newInput(false)
+	in.Desired.APIID = ""
+	res, err := e.steps(e.engine()).Reconcile(t.Context(), in)
+	if err != nil || res.Status != model.StepConfirmed {
+		t.Fatalf("res = %+v, err = %v", res, err)
+	}
+	if e.gw.count("CreateAPI") != 1 || e.gw.count("EnsureAPIStage") != 1 {
+		t.Fatalf("CreateAPI %d EnsureAPIStage %d", e.gw.count("CreateAPI"), e.gw.count("EnsureAPIStage"))
+	}
+	ev := e.log.get()
+	for i, name := range ev {
+		if (name == "CreateAPI" || name == "EnsureAPIStage") && ev[i-1] != "guard" {
+			t.Fatalf("%s is not right after a guard: %v", name, ev)
+		}
+	}
+	if d := desiredOf(t, e.ledger()[0]); d["previousDeployment"] != "" {
+		t.Fatalf("a new API has no previous deployment: %v", d)
+	}
+}
+
+// The rollback reads the "before" from the ledger of the deploy it undoes, not
+// from its own operation.
+func TestRestoreStageReadsTheDeployOperationNotItsOwn(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	in := newInput(false)
+	if _, err := e.steps(e.engine()).Reconcile(t.Context(), in); err != nil {
+		t.Fatal(err)
+	}
+	// The rollback runs as another operation (its own ledger is empty).
+	s, err := httpapi.New(httpapi.Config{Engine: e.engine(), API: e.gw, Permissions: e.perms, Ledger: e.store, PK: pk, OpID: "op-rollback", Guard: e.lease.Guard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RestoreStage(t.Context(), httpapi.RestoreInput{Desired: in.Desired, DeploymentOp: opID}); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.gw.activeDeployment(); got != "d-0" {
+		t.Fatalf("stage serves %s", got)
+	}
+	if _, err := s.RestoreStage(t.Context(), httpapi.RestoreInput{Desired: in.Desired, DeploymentOp: "op-rollback"}); !errors.Is(err, httpapi.ErrNoPreviousDeployment) {
+		t.Fatalf("an operation with no reconcile: %v", err)
+	}
+}

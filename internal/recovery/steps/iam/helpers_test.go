@@ -3,6 +3,7 @@ package iam_test
 import (
 	"context"
 	"encoding/json"
+	"github.com/aws/smithy-go"
 	"sync"
 	"testing"
 	"time"
@@ -153,6 +154,9 @@ type fakeIAM struct {
 	roles map[string]*resources.Role
 	// failOn makes the named call fail once with the error.
 	failOn map[string]error
+	// hideRole makes that many GetRole calls answer "not found" although the role
+	// exists (IAM eventual consistency).
+	hideRole int
 	// failAfter[name] = n lets n calls of name pass and then fails the next one
 	// with failOn[name] (a process that dies in the middle of a multi-call step).
 	failAfter map[string]int
@@ -209,7 +213,13 @@ func (f *fakeIAM) GetRole(_ context.Context, name string) (resources.Role, error
 	if err := f.hit("GetRole"); err != nil {
 		return resources.Role{}, err
 	}
-	if r, ok := f.role(name); ok {
+	f.mu.Lock()
+	hide := f.hideRole > 0
+	if hide {
+		f.hideRole--
+	}
+	f.mu.Unlock()
+	if r, ok := f.role(name); ok && !hide {
 		return r, nil
 	}
 	return resources.Role{}, resources.ErrNotFound
@@ -218,6 +228,9 @@ func (f *fakeIAM) GetRole(_ context.Context, name string) (resources.Role, error
 func (f *fakeIAM) CreateRole(_ context.Context, name string, trust []string, managedBy string, _ map[string]string) (resources.Role, error) {
 	if err := f.hit("CreateRole"); err != nil {
 		return resources.Role{}, err
+	}
+	if _, ok := f.role(name); ok {
+		return resources.Role{}, &smithy.GenericAPIError{Code: "EntityAlreadyExists"}
 	}
 	f.seed(name, trust, managedBy, map[string]map[string]any{})
 	r, _ := f.role(name)

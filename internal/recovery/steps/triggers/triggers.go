@@ -28,21 +28,48 @@
 // no step, zero Result. Rule parity: stale EventBridge rules are only removed when
 // the package declares at least one rule.
 //
+// # The gate, and how it differs from X5's
+//
+// The gate parses the ledger as X5's DELETE_FUNCTION does (top-level "healthcheck"
+// of the VALIDATE_SERVICE result equal to "passed"; a nested value does not count).
+// Deliberate divergence: X5 refuses any FAILED row; here a FAILED SYNC_TRIGGERS
+// row of mode remove_stale is tolerated (and SYNC_TRIGGERS may follow the
+// validation), because that step is repeatable and only deletes what is not
+// declared, and without it the one case verify can produce (cut before the
+// delete) would leave the stale trigger forever.
+//
+// # Differences from internal/deployer/events.go (deliberate)
+//
+//   - Order: the port applies by type (SQS, Kinesis, EventBridge, schedule); the
+//     original follows the order of the list (and a map's order inside an event).
+//   - ListEventSourceMappings is paginated here; the original reads the first page
+//     only, so the port can see (and delete in RemoveStale) mappings the original
+//     never saw.
+//   - Events are parsed before anything is applied: an invalid event writes
+//     nothing (the original had already applied the earlier ones).
+//   - Stale removal is a separate step after the validation (see above), the
+//     original did it inline.
+//   - Deletes treat "not found" as already done, so a cut half way is resumable.
+//
 // # Repeatable, verified, guarded
 //
 // Both modes are idempotent. A cut leaves the step INTENT; Resolve with
-// VerifySync / VerifyRemoveStale reads AWS (mappings, rules, targets, policy):
-// applied is CONFIRMED, otherwise FAILED and the caller re-runs with Retry. Every
-// mutating call runs the lease guard immediately before it (the step reads between
-// writes) and is sent with RetryMaxAttempts=1; the engine owns the retries. A
-// repeated AddPermission that finds the statement already there (conflict) is
+// VerifySync / VerifyRemoveStale reads AWS (mappings and the fields sent, rules,
+// targets, policy): applied is CONFIRMED, otherwise FAILED and the caller re-runs
+// with Retry. Every mutating call runs the lease guard immediately before it (the
+// step reads between writes) and is sent with RetryMaxAttempts=1; the engine owns
+// the retries. A guard that fails inside Call leaves the step UNKNOWN, not INTENT
+// (the engine only recognizes its own guard error); resume resolves it. A repeated
+// AddPermission that finds the statement already there (ResourceConflict) is
 // success. The ledger has digests of the event configuration, never a pattern, a
 // schedule input or an ARN; AWS error text is replaced by operation and code.
 //
-// Permissions: by default AddPermission/RemovePermission go straight to Lambda.
-// To guard them with RevisionId (X7), set Config.Permissions to an adapter over
-// lambda.Revisions; it is only used inside Spec.Call, and VerifySync reads the
-// policy.
+// # Permissions carry a RevisionId
+//
+// Config.Permissions is required: NewRevisionPermissions wraps X7's
+// lambda.Revisions (Observe before each call, guard, single attempt), used only
+// inside Spec.Call. VerifySync reads the policy and never retries a 412 blindly.
+
 package triggers
 
 import (
@@ -102,8 +129,6 @@ type LambdaAPI interface {
 	UpdateEventSourceMapping(ctx context.Context, in *lambda.UpdateEventSourceMappingInput, opts ...func(*lambda.Options)) (*lambda.UpdateEventSourceMappingOutput, error)
 	DeleteEventSourceMapping(ctx context.Context, in *lambda.DeleteEventSourceMappingInput, opts ...func(*lambda.Options)) (*lambda.DeleteEventSourceMappingOutput, error)
 	GetPolicy(ctx context.Context, in *lambda.GetPolicyInput, opts ...func(*lambda.Options)) (*lambda.GetPolicyOutput, error)
-	AddPermission(ctx context.Context, in *lambda.AddPermissionInput, opts ...func(*lambda.Options)) (*lambda.AddPermissionOutput, error)
-	RemovePermission(ctx context.Context, in *lambda.RemovePermissionInput, opts ...func(*lambda.Options)) (*lambda.RemovePermissionOutput, error)
 }
 
 // EventBridgeAPI is the part of EventBridge used (*eventbridge.Client satisfies it).
@@ -116,8 +141,9 @@ type EventBridgeAPI interface {
 	DeleteRule(ctx context.Context, in *eventbridge.DeleteRuleInput, opts ...func(*eventbridge.Options)) (*eventbridge.DeleteRuleOutput, error)
 }
 
-// Permissions writes Lambda resource policy statements. The default sends them
-// straight to Lambda; an adapter over X7's lambda.Revisions can guard them.
+// Permissions writes Lambda resource policy statements. It is REQUIRED: every
+// permission write of these steps carries a RevisionId (X7), so a frozen process
+// cannot change the function. Build it with NewRevisionPermissions.
 type Permissions interface {
 	AddPermission(ctx context.Context, in *lambda.AddPermissionInput) error
 	RemovePermission(ctx context.Context, in *lambda.RemovePermissionInput) error
@@ -128,7 +154,7 @@ type Config struct {
 	Engine      Runner
 	Lambda      LambdaAPI
 	EventBridge EventBridgeAPI
-	// Permissions is optional (see the package documentation).
+	// Permissions is required (see the package documentation).
 	Permissions Permissions
 	Ledger      Ledger
 	PK          string
@@ -151,8 +177,8 @@ type Steps struct {
 
 // New validates cfg.
 func New(cfg Config) (*Steps, error) {
-	if cfg.Engine == nil || cfg.Lambda == nil || cfg.EventBridge == nil || cfg.Ledger == nil || cfg.PK == "" || cfg.OpID == "" || cfg.Guard == nil {
-		return nil, fmt.Errorf("%w: an engine, Lambda and EventBridge clients, the ledger, the partition, the operation id and the lease guard are required", ErrInvalidInput)
+	if cfg.Engine == nil || cfg.Lambda == nil || cfg.EventBridge == nil || cfg.Permissions == nil || cfg.Ledger == nil || cfg.PK == "" || cfg.OpID == "" || cfg.Guard == nil {
+		return nil, fmt.Errorf("%w: an engine, Lambda and EventBridge clients, the permissions writer, the ledger, the partition, the operation id and the lease guard are required", ErrInvalidInput)
 	}
 	s := &Steps{run: cfg.Engine, lam: cfg.Lambda, eb: cfg.EventBridge, perms: cfg.Permissions, ledger: cfg.Ledger, pk: cfg.PK, opID: cfg.OpID, guard: cfg.Guard}
 	return s, nil
@@ -323,13 +349,13 @@ func (s *Steps) gate(ctx context.Context) error {
 	}
 	validated := false
 	for _, st := range rows {
-		repeatable := st.Kind == model.StepSyncTriggers && st.Status == model.StepFailed && strings.Contains(st.Desired, `"mode":"`+modeRemoveStale+`"`)
+		repeatable := st.Kind == model.StepSyncTriggers && st.Status == model.StepFailed && stepMode(st.Desired) == modeRemoveStale
 		if st.Status != model.StepConfirmed && !repeatable {
 			return fmt.Errorf("%w: %s is %s", ErrLedgerNotClean, st.SK, st.Status)
 		}
 		switch {
 		case st.Kind == model.StepValidateService:
-			if !strings.Contains(st.Result, `"healthcheck":"passed"`) {
+			if !validationPassed(st.Result) {
 				return fmt.Errorf("%w: %s was confirmed without a passed healthcheck", ErrValidationPending, st.SK)
 			}
 			validated = true
@@ -341,6 +367,25 @@ func (s *Steps) gate(ctx context.Context) error {
 		return ErrValidationPending
 	}
 	return nil
+}
+
+// validationPassed is X5's: the top-level "healthcheck" of the result is "passed".
+func validationPassed(result string) bool {
+	var r struct {
+		Healthcheck string `json:"healthcheck"`
+	}
+	return json.Unmarshal([]byte(result), &r) == nil && r.Healthcheck == "passed"
+}
+
+// stepMode reads the top-level "mode" of STEP.desired.
+func stepMode(desired string) string {
+	var d struct {
+		Mode string `json:"mode"`
+	}
+	if json.Unmarshal([]byte(desired), &d) != nil {
+		return ""
+	}
+	return d.Mode
 }
 
 func (s *Steps) qualified(in SyncInput) string { return in.Function + ":" + in.Alias }
@@ -499,12 +544,7 @@ func (s *Steps) putRule(ctx context.Context, in SyncInput, put *eventbridge.PutR
 	if err := s.guard(); err != nil {
 		return err
 	}
-	var perr error
-	if s.perms != nil {
-		perr = s.perms.AddPermission(ctx, add)
-	} else {
-		_, perr = s.lam.AddPermission(ctx, add, singleLambda)
-	}
+	perr := s.perms.AddPermission(ctx, add)
 	var conflict *lambdatypes.ResourceConflictException
 	if errors.As(perr, &conflict) {
 		return nil // the statement is already there
@@ -550,7 +590,7 @@ func (s *Steps) removeStale(ctx context.Context, in SyncInput, p parsed) (mappin
 		if err := s.guard(); err != nil {
 			return mappings, rules, err
 		}
-		if _, err := s.lam.DeleteEventSourceMapping(ctx, &lambda.DeleteEventSourceMappingInput{UUID: m.UUID}, singleLambda); err != nil {
+		if _, err := s.lam.DeleteEventSourceMapping(ctx, &lambda.DeleteEventSourceMappingInput{UUID: m.UUID}, singleLambda); err != nil && !isNotFound(err) {
 			return mappings, rules, safe("DeleteEventSourceMapping", err)
 		}
 		mappings++
@@ -571,8 +611,13 @@ func (s *Steps) removeStale(ctx context.Context, in SyncInput, p parsed) (mappin
 			continue
 		}
 		bus := busFromRuleARN(st.Condition.ArnLike["AWS:SourceArn"])
+		// A rule that is already gone (a cut left DeleteRule done and the permission
+		// pending) is "already removed": go on to the permission.
 		targets, err := s.eb.ListTargetsByRule(ctx, &eventbridge.ListTargetsByRuleInput{Rule: aws.String(rule), EventBusName: bus})
-		if err != nil {
+		switch {
+		case isNotFound(err):
+			targets = &eventbridge.ListTargetsByRuleOutput{}
+		case err != nil:
 			return mappings, rules, safe("ListTargetsByRule", err)
 		}
 		if len(targets.Targets) > 0 {
@@ -583,33 +628,31 @@ func (s *Steps) removeStale(ctx context.Context, in SyncInput, p parsed) (mappin
 			if err := s.guard(); err != nil {
 				return mappings, rules, err
 			}
-			if _, err := s.eb.RemoveTargets(ctx, &eventbridge.RemoveTargetsInput{Rule: aws.String(rule), EventBusName: bus, Ids: ids}, singleEventBridge); err != nil {
+			if _, err := s.eb.RemoveTargets(ctx, &eventbridge.RemoveTargetsInput{Rule: aws.String(rule), EventBusName: bus, Ids: ids}, singleEventBridge); err != nil && !isNotFound(err) {
 				return mappings, rules, safe("RemoveTargets", err)
 			}
 		}
 		if err := s.guard(); err != nil {
 			return mappings, rules, err
 		}
-		if _, err := s.eb.DeleteRule(ctx, &eventbridge.DeleteRuleInput{Name: aws.String(rule), EventBusName: bus}, singleEventBridge); err != nil {
+		if _, err := s.eb.DeleteRule(ctx, &eventbridge.DeleteRuleInput{Name: aws.String(rule), EventBusName: bus}, singleEventBridge); err != nil && !isNotFound(err) {
 			return mappings, rules, safe("DeleteRule", err)
 		}
 		rem := &lambda.RemovePermissionInput{FunctionName: aws.String(in.Function), Qualifier: aws.String(in.Alias), StatementId: aws.String(st.Sid)}
 		if err := s.guard(); err != nil {
 			return mappings, rules, err
 		}
-		var rerr error
-		if s.perms != nil {
-			rerr = s.perms.RemovePermission(ctx, rem)
-		} else {
-			_, rerr = s.lam.RemovePermission(ctx, rem, singleLambda)
-		}
-		var nf *lambdatypes.ResourceNotFoundException
-		if rerr != nil && !errors.As(rerr, &nf) {
+		if rerr := s.perms.RemovePermission(ctx, rem); rerr != nil && !isNotFound(rerr) {
 			return mappings, rules, safe("RemovePermission", rerr)
 		}
 		rules++
 	}
 	return mappings, rules, nil
+}
+
+// isNotFound: AWS says the thing is not there (the wanted state of a delete).
+func isNotFound(err error) bool {
+	return err != nil && telemetry.ClassifyError(err) == telemetry.ClassNotFound
 }
 
 func busFromRuleARN(arn string) *string {
@@ -631,13 +674,18 @@ func (s *Steps) VerifySync(in SyncInput) engine.VerifyFunc {
 			return false, "", err
 		}
 		for _, c := range p.sqs {
-			ok, err := s.mappingIs(ctx, in, c.ARN, orDefault(c.BatchSize, 10), c.MaximumBatchingWindow)
+			ok, err := s.mappingIs(ctx, in, c.ARN, orDefault(c.BatchSize, 10), c.MaximumBatchingWindow, func(m lambdatypes.EventSourceMappingConfiguration) bool {
+				if c.FunctionResponseType != "" && !(len(m.FunctionResponseTypes) == 1 && string(m.FunctionResponseTypes[0]) == c.FunctionResponseType) {
+					return false
+				}
+				return c.MaximumConcurrency == nil || (m.ScalingConfig != nil && aws.ToInt32(m.ScalingConfig.MaximumConcurrency) == int32(*c.MaximumConcurrency))
+			})
 			if !ok || err != nil {
 				return false, "", err
 			}
 		}
 		for _, c := range p.kinesis {
-			ok, err := s.mappingIs(ctx, in, c.ARN, orDefault(c.BatchSize, 100), c.MaximumBatchingWindow)
+			ok, err := s.mappingIs(ctx, in, c.ARN, orDefault(c.BatchSize, 100), c.MaximumBatchingWindow, nil)
 			if !ok || err != nil {
 				return false, "", err
 			}
@@ -672,7 +720,7 @@ func (s *Steps) VerifySync(in SyncInput) engine.VerifyFunc {
 	}
 }
 
-func (s *Steps) mappingIs(ctx context.Context, in SyncInput, arn string, batch int32, window *int) (bool, error) {
+func (s *Steps) mappingIs(ctx context.Context, in SyncInput, arn string, batch int32, window *int, extra func(lambdatypes.EventSourceMappingConfiguration) bool) (bool, error) {
 	ms, err := s.listMappings(ctx, in, arn)
 	if err != nil || len(ms) == 0 {
 		return false, err
@@ -681,7 +729,10 @@ func (s *Steps) mappingIs(ctx context.Context, in SyncInput, arn string, batch i
 	if aws.ToInt32(m.BatchSize) != batch {
 		return false, nil
 	}
-	return window == nil || aws.ToInt32(m.MaximumBatchingWindowInSeconds) == int32(*window), nil
+	if window != nil && aws.ToInt32(m.MaximumBatchingWindowInSeconds) != int32(*window) {
+		return false, nil
+	}
+	return extra == nil || extra(m), nil
 }
 
 func (s *Steps) ruleIs(ctx context.Context, in SyncInput, doc policyDoc, rule, bus string, same func(*eventbridge.DescribeRuleOutput) bool, input string) (bool, error) {

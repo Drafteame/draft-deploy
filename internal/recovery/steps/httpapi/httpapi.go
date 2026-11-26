@@ -31,6 +31,26 @@
 // AddPermission, ReimportAPI, CreateDeployment, PromoteStage, CreateAPIMapping).
 // Reads and waits are not guarded.
 //
+// # Obligations of the caller (G1 / contract)
+//
+//   - Reconcile calls httpapi.Reconcile with completeLambdas=nil: the aliases the
+//     routes point to must already be completed. G1 must order every function step
+//     (code, config, version, alias, validation of the stage) BEFORE
+//     RECONCILE_HTTP_API.
+//   - The invoke permission httpapi.Reconcile adds to each alias
+//     (AddAPIGatewayPermission, internal/httpapi, which this task may not change)
+//     is sent WITHOUT RevisionId: that package's client has no way to carry it. It
+//     is guarded by the lease and read first (EnsureLambdaPermission is
+//     idempotent), but a frozen process could still add it after the function
+//     changed. The permission only lets the API invoke the alias and is repeated
+//     without effect; closing the gap needs a contract change (a RevisionId-aware
+//     permissions client in internal/httpapi).
+//   - RestoreStage of an API that had no deployment before the deploy (a new API)
+//     returns ErrNoPreviousDeployment and restores nothing: rolling back a new API
+//     is deleting it, which this step does not do.
+//   - A guard that fails inside Call leaves the step UNKNOWN, not INTENT (the
+//     engine only recognizes its own guard error); resume resolves it.
+//
 // # Not irreversible
 //
 // Routes removed from the definition are not deleted from a live stage: the stage

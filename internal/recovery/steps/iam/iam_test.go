@@ -98,8 +98,11 @@ func TestAGuardRefusalStopsTheMutation(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = s.EnsureIAM(t.Context(), input(map[string]map[string]any{"p": policy("*", "s3:GetObject")}))
-	if !errors.Is(err, boom) && !errors.Is(err, engine.ErrResultUnknown) {
-		t.Fatalf("err = %v", err)
+	if !errors.Is(err, boom) {
+		t.Fatalf("err = %v, want the guard's error", err)
+	}
+	if rows := e.ledger(); len(rows) != 1 || rows[0].Status != model.StepFailed {
+		t.Fatalf("ledger = %+v", rows) // the guard error is not a step result: verify found nothing applied
 	}
 	if e.iam.count("CreateRole") != 0 {
 		t.Fatal("CreateRole was called after the guard refused")
@@ -387,5 +390,36 @@ func TestAFailureBetweenTwoWritesIsFinishedByTheRerun(t *testing.T) {
 	}
 	if e.iam.count("CreateRole") != 1 {
 		t.Fatalf("CreateRole calls = %d, the rerun must not create it again", e.iam.count("CreateRole"))
+	}
+}
+
+// A role the first attempt created but GetRole does not see yet: the repeated
+// CreateRole answers EntityAlreadyExists and the step goes on with our role.
+func TestEntityAlreadyExistsOfOurOwnRoleIsTolerated(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.iam.seed(roleName, []string{"lambda.amazonaws.com"}, config.ManagedBy, map[string]map[string]any{})
+	e.iam.hideRole = 2 // the rule check and EnsureRole's own read
+	in := input(map[string]map[string]any{"p": policy("*", "s3:GetObject")})
+	if _, err := e.steps(e.engine()).EnsureIAM(t.Context(), in); err != nil {
+		t.Fatal(err)
+	}
+	role, _ := e.iam.role(roleName)
+	if len(role.Policies["p"]) == 0 {
+		t.Fatalf("the policy was not applied: %+v", role)
+	}
+}
+
+func TestEntityAlreadyExistsOfSomeoneElsesRoleIsNotTolerated(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.iam.seed(roleName, []string{"lambda.amazonaws.com"}, "someone-else", map[string]map[string]any{})
+	e.iam.hideRole = 3 // also the read of the guarded CreateRole
+	_, err := e.steps(e.engine()).EnsureIAM(t.Context(), input(map[string]map[string]any{"p": policy("*", "s3:GetObject")}))
+	if err == nil {
+		t.Fatal("a role of someone else was taken over")
+	}
+	if role, _ := e.iam.role(roleName); len(role.Policies) != 0 {
+		t.Fatal("policies were written to a role that is not ours")
 	}
 }
