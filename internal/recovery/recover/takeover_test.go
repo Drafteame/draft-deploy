@@ -84,7 +84,7 @@ func newTakeoverFixture(t *testing.T, run awsapi.RunStatus) *takeoverFixture {
 	}
 	seed := []store.Write{
 		store.Create(model.Op{Key: model.Key{PK: testPK, SK: model.OpSK(testOpID)}, Kind: model.OpKindDeploy, Status: model.OpRunning,
-			Phase: model.PhaseUpdatingPublishedConfig, Direction: model.DirectionForward, Revision: 1, BaseGeneration: 3}),
+			Phase: model.PhaseUpdatingPublishedConfig, Direction: model.DirectionForward, Revision: 1, BaseGeneration: 3, ReleaseSHA: releaseSHAForTests}),
 		store.Create(model.Step{Key: model.Key{PK: testPK, SK: model.StepSK(testOpID, 1)}, Kind: model.StepUpdateCode, Status: model.StepConfirmed, LeaseEpoch: 1}),
 		store.Create(model.Step{Key: model.Key{PK: testPK, SK: model.StepSK(testOpID, 2)}, Kind: model.StepUpdateCode, Status: model.StepUnknown, LeaseEpoch: 1}),
 	}

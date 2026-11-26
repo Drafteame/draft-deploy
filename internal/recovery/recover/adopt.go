@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
@@ -82,8 +83,11 @@ const MaxAdoptReasonBytes = 512
 // (category Cc) and any format character (category Cf: bidi overrides, isolates,
 // zero-width characters, BOM...) is rejected ANYWHERE in it, including the ends,
 // so the raw value (before trimming) must be given. Accents, emoji, CJK and normal
-// spaces are accepted.
+// spaces are accepted. A value that is not valid UTF-8 is rejected first, on the raw value.
 func ValidateAdoptReason(reason string) error {
+	if !utf8.ValidString(reason) {
+		return fmt.Errorf("%w: the reason is not valid UTF-8", ErrAdoptInput)
+	}
 	trimmed := strings.TrimSpace(reason)
 	if trimmed == "" {
 		return fmt.Errorf("%w: adopt needs a reason (--reason): an adoption is not signed without one", ErrAdoptInput)
