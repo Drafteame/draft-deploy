@@ -175,7 +175,7 @@ func TestTwoFirstDeploysOneOnboards(t *testing.T) {
 	if got := e.lam.CallCount("CreateAlias"); got != 2 {
 		t.Fatalf("CreateAlias calls = %d, want 2", got)
 	}
-	if got := len(e.s3.Versions(onbBucket, baseline.Key(onbService, onbStage, 1))); got != 1 {
+	if got := len(e.s3.Versions(onbBucket, baseline.Key(onbService, onbStage, model.OnboardGeneration))); got != 1 {
 		t.Fatalf("baseline objects = %d, want 1", got)
 	}
 	e.requireOnboarded(t)
@@ -188,7 +188,7 @@ func (e *onbEnv) requireOnboarded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetState: %v", err)
 	}
-	if st.Generation != 1 || st.Availability != model.AvailabilityAvailable || st.LeaseOwner != "" || st.ActiveOperationID != "" {
+	if st.Generation != model.OnboardGeneration || st.Availability != model.AvailabilityAvailable || st.LeaseOwner != "" || st.ActiveOperationID != "" {
 		t.Fatalf("STATE = %+v, want AVAILABLE, generation 1, no lease, no active op", st)
 	}
 	if st.LeaseEpoch != 1 || st.BaselineRef == "" || st.BaselineSHA256 == "" {
@@ -198,7 +198,7 @@ func (e *onbEnv) requireOnboarded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetOp op-0: %v", err)
 	}
-	if op.Kind != model.OpKindOnboard || op.Status != model.OpAdopted || op.BaseGeneration != 1 || op.ClosedGeneration != 1 || op.ObservedRef != st.BaselineRef {
+	if op.Kind != model.OpKindOnboard || op.Status != model.OpAdopted || op.BaseGeneration != model.OnboardGeneration || op.ClosedGeneration != model.OnboardGeneration || op.ObservedRef != st.BaselineRef {
 		t.Fatalf("op-0 = %+v", op)
 	}
 }
@@ -243,7 +243,7 @@ func TestFirstDeployRollbackReturnsToServerlessState(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			doc, err := e.bl.Get(t.Context(), onbService, onbStage, 1, st.BaselineSHA256)
+			doc, err := e.bl.Get(t.Context(), onbService, onbStage, model.OnboardGeneration, st.BaselineSHA256)
 			if err != nil {
 				t.Fatalf("baseline.Get: %v", err)
 			}
@@ -398,7 +398,7 @@ func (e *onbEnv) requireUntouched(t *testing.T) {
 	if n := e.lambdaWrites() - e.created(); n != 0 {
 		t.Fatalf("%d Lambda write(s) after the setup", n)
 	}
-	if len(e.s3.Versions(onbBucket, baseline.Key(onbService, onbStage, 1))) != 0 {
+	if len(e.s3.Versions(onbBucket, baseline.Key(onbService, onbStage, model.OnboardGeneration))) != 0 {
 		t.Fatal("a baseline was written")
 	}
 }

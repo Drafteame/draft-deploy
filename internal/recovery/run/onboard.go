@@ -107,6 +107,16 @@ const maxUnknownRetries = 3
 // touching AWS. A failure after step 2 leaves the STATE reserved: another run is
 // refused until the reservation is resolved with takeover (R3).
 //
+// Interrupted onboarding: after step 2 and before step 5 the STATE is BUSY,
+// activeOperationId=op-0, generation 0 and there is no OP#op-0. Nothing is
+// compensated (the STATE is not deleted: decision of the orchestrator, pending
+// review by the owner); resume/takeover (R3) resolves it, and it must adopt an
+// existing baseline 1 with baseline.Get and the sha because Put is write-once.
+//
+// OP#op-0.observedRef points to baseline 1 (the same photo): an explicit
+// decision, accepted instead of a separate observed-op-0.json unless the G1
+// review asks otherwise. The lease epoch left is 1.
+//
 // The span recovery.onboard exists only when an onboarding is attempted.
 func Onboard(ctx context.Context, d OnboardDeps, in OnboardInput) (res OnboardResult, err error) {
 	if err := in.validate(d); err != nil {
@@ -156,7 +166,7 @@ func Onboard(ctx context.Context, d OnboardDeps, in OnboardInput) (res OnboardRe
 	if err != nil {
 		return OnboardResult{}, fmt.Errorf("onboard: observe: %w", err)
 	}
-	ref, err := d.Baseline.Put(ctx, in.Service, in.Stage, store.OnboardGeneration, snap)
+	ref, err := d.Baseline.Put(ctx, in.Service, in.Stage, model.OnboardGeneration, snap)
 	if err != nil {
 		return OnboardResult{}, fmt.Errorf("onboard: store baseline 1: %w", err)
 	}
@@ -166,7 +176,7 @@ func Onboard(ctx context.Context, d OnboardDeps, in OnboardInput) (res OnboardRe
 	if err := writeRetry(ctx, &db, func() (store.WriteInfo, error) { return d.Store.TransactInfo(ctx, ws...) }); err != nil {
 		return OnboardResult{}, fmt.Errorf("onboard: close onboarding: %w", err)
 	}
-	return OnboardResult{Onboarded: true, Generation: store.OnboardGeneration, Baseline: ref}, nil
+	return OnboardResult{Onboarded: true, Generation: model.OnboardGeneration, Baseline: ref}, nil
 }
 
 func (in OnboardInput) validate(d OnboardDeps) error {

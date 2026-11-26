@@ -78,12 +78,12 @@ func TestFinishOnboardWritesOpAndReleasesStateAtomically(t *testing.T) {
 		t.Fatalf("FinishOnboard: %+v %v", info, err)
 	}
 	st := mustGetState(t, s)
-	if st.Availability != model.AvailabilityAvailable || st.Generation != 1 || st.BaselineRef == "" || st.BaselineSHA256 != "abc123" ||
+	if st.Availability != model.AvailabilityAvailable || st.Generation != model.OnboardGeneration || st.BaselineRef == "" || st.BaselineSHA256 != "abc123" ||
 		st.LeaseOwner != "" || st.ActiveOperationID != "" || st.LeaseRunID != "" || st.LeaseEpoch != 1 {
 		t.Fatalf("STATE = %+v", st)
 	}
 	op := mustGetOp(t, s, OnboardOpID)
-	if op.Kind != model.OpKindOnboard || op.Status != model.OpAdopted || op.BaseGeneration != 1 || op.ClosedGeneration != 1 || op.Revision != 1 || op.ObservedRef == "" {
+	if op.Kind != model.OpKindOnboard || op.Status != model.OpAdopted || op.BaseGeneration != model.OnboardGeneration || op.ClosedGeneration != model.OnboardGeneration || op.Revision != 1 || op.ObservedRef == "" {
 		t.Fatalf("op-0 = %+v", op)
 	}
 	// A replay of the same transaction (lost response) is recognised as ours.

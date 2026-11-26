@@ -12,10 +12,6 @@ import (
 // service: OP#op-0, kind ONBOARD, status ADOPTED.
 const OnboardOpID = "op-0"
 
-// OnboardGeneration is the generation a service has right after its onboarding
-// (and the baseline number of the photo taken then). Generation starts at 1.
-const OnboardGeneration int64 = 1
-
 // onboardLeaseTTL is how long the reservation of an onboarding lasts. The
 // onboarding is short and does not renew; a process that dies leaves a
 // reserved STATE that takeover (R3) resolves.
@@ -37,6 +33,17 @@ func (r OnboardReservation) Fence() Fence { return Fence{Owner: r.Owner, Epoch: 
 // deploy, and nobody else can onboard, from this moment on. Of two processes
 // that call it for the same service only one succeeds; the other gets
 // ErrConditionFailed with the STATE the winner wrote.
+//
+// State left behind: if the process dies after this write and before
+// FinishOnboard, the service stays STATE BUSY, activeOperationId=op-0,
+// generation 0, with no OP#op-0 row. That is the detectable interrupted-onboarding
+// state; resuming it belongs to R3 (resume/takeover), not to S6. Resume must
+// adopt the baseline 1 that may already exist (baseline.Put is write-once: use
+// Get with the sha) instead of writing it again. The STATE is not deleted to
+// compensate (decision of the orchestrator, pending review by the owner).
+//
+// The lease epoch after the onboarding is 1 (FinishOnboardWrites keeps it, as
+// S2's ReleaseWrite does); the SPEC says 0 and is to be aligned to the code.
 //
 // To retry after an unknown result (ErrResultUnknown) use ReserveOnboardWrite and run the same
 // Write again: the own-write check then recognises a Create that was applied.
@@ -71,7 +78,7 @@ func (s *Store) ReserveOnboardWrite(pk, owner, runID string) (Write, OnboardRese
 
 // FinishOnboardWrites builds the last step of the onboarding as one transaction
 // (race rule 2): it creates OP#op-0 (ONBOARD, ADOPTED, baseGeneration and
-// closedGeneration 1, observedRef) and, under the reservation's fence, leaves
+// closedGeneration model.OnboardGeneration, observedRef) and, under the reservation's fence, leaves
 // the STATE AVAILABLE with generation 1, the baseline 1 and nobody holding the
 // lease. The epoch stays: the next acquire (S2) makes it 2.
 func FinishOnboardWrites(pk string, res OnboardReservation, baselineRef, baselineSHA256, observedRef string) []Write {
@@ -82,13 +89,13 @@ func FinishOnboardWrites(pk string, res OnboardReservation, baselineRef, baselin
 		Phase:            model.PhaseDone,
 		Direction:        model.DirectionForward,
 		Revision:         1,
-		BaseGeneration:   OnboardGeneration,
-		ClosedGeneration: OnboardGeneration,
+		BaseGeneration:   model.OnboardGeneration,
+		ClosedGeneration: model.OnboardGeneration,
 		ObservedRef:      observedRef,
 	}
 	return []Write{
 		UpdateState(pk, res.Fence(), []Change{
-			Set("generation", OnboardGeneration),
+			Set("generation", model.OnboardGeneration),
 			Set("baselineRef", baselineRef),
 			Set("baselineSha256", baselineSHA256),
 			Set("availability", model.AvailabilityAvailable),
