@@ -238,3 +238,32 @@ func TestSnapshotContract9FieldsAreOptionalAndRoundTrip(t *testing.T) {
 		t.Fatalf("round trip:\n%+v\n%+v", in, back)
 	}
 }
+
+// A snapshot without the contract-9 fields encodes exactly as before (the old
+// bytes, so the sha256 of a re-encoded baseline does not change), and one with
+// them emits every key under its documented name.
+func TestSnapshotEncodingGolden(t *testing.T) {
+	t.Parallel()
+	const old = `{"name":"f","exists":true,"published":{"runtime":"go1.x"}}`
+	b, err := json.Marshal(FunctionSnapshot{Name: "f", Exists: true, Published: PublishedConfig{Runtime: "go1.x"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) != old {
+		t.Fatalf("encoding changed:\n got %s\nwant %s", b, old)
+	}
+	full := FunctionSnapshot{Name: "f", Exists: true,
+		Latest:            PublishedConfig{Runtime: "r"},
+		VersionCodeSHA256: map[string]string{"1": "h"},
+		Published: PublishedConfig{VPCIPv6AllowedForDualStack: true, EphemeralStorageMB: 512, Tracing: "Active", DeadLetter: "d", KMSKeyArn: "k",
+			FileSystemConfigs: []FileSystemConfig{{ARN: "a", LocalMountPath: "/m"}},
+			Logging:           &LoggingConfig{LogFormat: "JSON", LogGroup: "g", ApplicationLogLevel: "INFO", SystemLogLevel: "WARN"}}}
+	b, err = json.Marshal(full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"name":"f","exists":true,"published":{"vpcIpv6AllowedForDualStack":true,"ephemeralStorageMb":512,"tracing":"Active","deadLetter":"d","kmsKeyArn":"k","fileSystemConfigs":[{"arn":"a","localMountPath":"/m"}],"logging":{"logFormat":"JSON","logGroup":"g","applicationLogLevel":"INFO","systemLogLevel":"WARN"}},"latest":{"runtime":"r"},"versionCodeSha256":{"1":"h"}}`
+	if string(b) != want {
+		t.Fatalf("encoding:\n got %s\nwant %s", b, want)
+	}
+}
