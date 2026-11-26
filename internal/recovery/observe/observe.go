@@ -458,7 +458,9 @@ func configFrom(name string, c *types.FunctionConfiguration) (model.PublishedCon
 	for _, f := range c.FileSystemConfigs {
 		p.FileSystemConfigs = append(p.FileSystemConfigs, model.FileSystemConfig{ARN: aws.ToString(f.Arn), LocalMountPath: aws.ToString(f.LocalMountPath)})
 	}
-	slices.SortFunc(p.FileSystemConfigs, func(a, b model.FileSystemConfig) int { return cmp.Compare(a.ARN, b.ARN) })
+	slices.SortFunc(p.FileSystemConfigs, func(a, b model.FileSystemConfig) int {
+		return cmp.Or(cmp.Compare(a.ARN, b.ARN), cmp.Compare(a.LocalMountPath, b.LocalMountPath))
+	})
 	if l := c.LoggingConfig; l != nil {
 		p.Logging = &model.LoggingConfig{
 			LogFormat:           string(l.LogFormat),

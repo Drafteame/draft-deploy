@@ -257,3 +257,41 @@ func TestObservedFieldsMatchTheModel(t *testing.T) {
 		t.Error("ObservedFields must return a copy")
 	}
 }
+
+func TestObserveFileSystemsSameARNOrderIsDeterministic(t *testing.T) {
+	t.Parallel()
+	a := types.FileSystemConfig{Arn: aws.String("arn:aws:efs:x"), LocalMountPath: aws.String("/mnt/a")}
+	b := types.FileSystemConfig{Arn: aws.String("arn:aws:efs:x"), LocalMountPath: aws.String("/mnt/b")}
+	var snaps []model.Snapshot
+	for _, in := range [][]types.FileSystemConfig{{a, b}, {b, a}} {
+		l, _ := liveFn(t, "fn")
+		h := withConfig(l, nil, func(c *types.FunctionConfiguration) { c.FileSystemConfigs = in })
+		s, err := observe.Observe(t.Context(), h, aliasLive, []observe.Target{{Key: "fn", Name: "fn"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		snaps = append(snaps, s)
+	}
+	got := snaps[0].Functions["fn"].Published.FileSystemConfigs
+	want := []model.FileSystemConfig{{ARN: "arn:aws:efs:x", LocalMountPath: "/mnt/a"}, {ARN: "arn:aws:efs:x", LocalMountPath: "/mnt/b"}}
+	if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(snaps[0].Functions["fn"].Published, snaps[1].Functions["fn"].Published) {
+		t.Errorf("order depends on input: %+v vs %+v", got, snaps[1].Functions["fn"].Published.FileSystemConfigs)
+	}
+}
+
+func TestObserveEmptyLogFormatDefaultsToText(t *testing.T) {
+	t.Parallel()
+	l, _ := liveFn(t, "fn")
+	set := func(c *types.FunctionConfiguration) {
+		c.LoggingConfig = &types.LoggingConfig{LogGroup: aws.String("/g"), SystemLogLevel: types.SystemLogLevelInfo}
+	}
+	s, err := observe.Observe(t.Context(), withConfig(l, set, set), aliasLive, []observe.Target{{Key: "fn", Name: "fn"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := &model.LoggingConfig{LogFormat: "Text", LogGroup: "/g", SystemLogLevel: "INFO"}
+	fs := s.Functions["fn"]
+	if !reflect.DeepEqual(fs.Published.Logging, want) || !reflect.DeepEqual(fs.Latest.Logging, want) {
+		t.Errorf("logging: %+v / %+v, want %+v", fs.Published.Logging, fs.Latest.Logging, want)
+	}
+}
