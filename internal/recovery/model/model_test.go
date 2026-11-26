@@ -289,12 +289,23 @@ func TestEnvValuesAreNeverSerialized(t *testing.T) {
 			t.Fatalf("missing %s in %s", want, b)
 		}
 	}
-	av, err := attributevalue.Marshal(fn.Published)
+	// dynamodbav: a COMPLETE snapshot, walked recursively (fmt would print the
+	// nested members as pointers and hide a leak).
+	m, err := attributevalue.MarshalMap(fn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s := fmt.Sprintf("%v", av); strings.Contains(s, secret) || strings.Contains(s, "plain") {
-		t.Fatalf("env values leaked into dynamodbav: %s", s)
+	var leaks []string
+	walkAVMap(m, "", &leaks, secret)
+	if len(leaks) > 0 {
+		t.Fatalf("env leaked into dynamodbav: %v", leaks)
+	}
+	var avBack FunctionSnapshot
+	if err := attributevalue.UnmarshalMap(m, &avBack); err != nil {
+		t.Fatal(err)
+	}
+	if avBack.Published.Env != nil || avBack.Latest.Env != nil {
+		t.Fatalf("dynamodbav round trip must carry no env values: %+v", avBack)
 	}
 	var back FunctionSnapshot
 	if err := json.Unmarshal(b, &back); err != nil {
@@ -328,5 +339,37 @@ func TestEnvKeysAndRevisionGolden(t *testing.T) {
 	}
 	if string(old) != `{"runtime":"go","memoryMb":128}` {
 		t.Fatalf("old encoding changed: %s", old)
+	}
+}
+
+// walkAV walks an AttributeValue tree and reports every key named env (any case)
+// and every string equal to or containing the forbidden value.
+func walkAV(v types.AttributeValue, path string, leaks *[]string, forbidden string) {
+	switch x := v.(type) {
+	case *types.AttributeValueMemberM:
+		walkAVMap(x.Value, path, leaks, forbidden)
+	case *types.AttributeValueMemberL:
+		for i, e := range x.Value {
+			walkAV(e, fmt.Sprintf("%s[%d]", path, i), leaks, forbidden)
+		}
+	case *types.AttributeValueMemberS:
+		if strings.Contains(x.Value, forbidden) || strings.Contains(x.Value, "plain") {
+			*leaks = append(*leaks, path+"="+x.Value)
+		}
+	case *types.AttributeValueMemberSS:
+		for _, e := range x.Value {
+			if strings.Contains(e, forbidden) || strings.Contains(e, "plain") {
+				*leaks = append(*leaks, path+"="+e)
+			}
+		}
+	}
+}
+
+func walkAVMap(m map[string]types.AttributeValue, path string, leaks *[]string, forbidden string) {
+	for k, e := range m {
+		if strings.EqualFold(k, "env") {
+			*leaks = append(*leaks, path+"/"+k)
+		}
+		walkAV(e, path+"/"+k, leaks, forbidden)
 	}
 }

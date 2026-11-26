@@ -82,7 +82,7 @@ persisted: not in S3, not in DynamoDB, not in spans, not in logs. This is a rule
 
 - `model.PublishedConfig.EnvKeys []string` (`envKeys`, sorted) and `RevisionID string` (`revisionId`: the RevisionId of the
   published configuration, of the version the alias points to; not the function-level `FunctionSnapshot.RevisionID`).
-- `PublishedConfig.Env` (the values) is `json:"-" dynamodbav:"-"`: the type itself cannot persist them. The in-memory snapshot still
+- `PublishedConfig.Env` (the values) is `json:"-" dynamodbav:"-"`: the type itself cannot persist them (pinned by `TestEnvValuesAreNeverSerialized`, which walks the whole dynamodbav tree of a full snapshot and fails if either tag is removed or changed). The in-memory snapshot still
   carries them, so X3 can compare `$LATEST` against what is expected and the current deploy can decide. After a decode `Env` is nil.
 - **L1** fills `Env` (memory), `EnvKeys` (sorted) and `RevisionID`, and decides which other observable fields explain a RevisionId
   change. If the RevisionId changed and no observable field explains it, that is drift with the reason
@@ -90,6 +90,13 @@ persisted: not in S3, not in DynamoDB, not in spans, not in logs. This is a rule
 - **S4** persists only `EnvKeys` and `RevisionID` (it gets that for free from the type; its tests must stop expecting values).
 - **L3** compares keys and RevisionId (not values). A baseline without `EnvKeys`/`RevisionID` is not comparable in them (see the L3
   obligation above): no drift is reported from their absence.
+- **Warning:** `fmt` with `%v`/`%+v` of an in-memory `PublishedConfig` (or a `FunctionSnapshot`) DOES print `Env`: Go does not hide
+  a field by its tag. Logging one is forbidden, as part of "env values never in logs".
+- **Affected branches (they depend on `Env` being serialized):** S4 (`rd/s4-baseline`, 2805235) and everything that inherits its
+  `baseline_test.go`, in particular S5 (`rd/s5-close`) and S6 (`rd/s6-onboard`): `internal/recovery/baseline/baseline_test.go:51` builds
+  `Env: {"A":"1","SECRET":"ssm:/svc/secret:7"}` and `TestBaselineRoundTrip` (DeepEqual, "env ref lost" ~96/104) FAILS with C10 until they
+  receive the S4 round. Until L1 (`rd/l1-observe`, 91247d1) is merged, the snapshots of x2/x5/s6/preview do not fill
+  `EnvKeys`/`RevisionID` (L3 treats them as not comparable).
 - **X3/G1** use the values only in memory. Nobody logs them, puts them in a span or writes them to a ledger (the ledger keeps keys only).
 - The literal, non-secret values that the manifest needs to DEPLOY (`ManifestField.Value`; secrets only as `Ref`) are another
   thing: the manifest is the desired state, not the baseline. Open note: pending confirmation with Nico whether the manifest may
