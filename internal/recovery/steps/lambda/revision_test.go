@@ -3,14 +3,19 @@ package lambda_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awslambda "github.com/aws/aws-sdk-go-v2/service/lambda"
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 
+	"github.com/aws/smithy-go"
+
+	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/lambda"
@@ -64,8 +69,140 @@ func (p *permFake) RemovePermission(_ context.Context, in *awslambda.RemovePermi
 
 func (e *env) revisions() (*lambda.Revisions, *lambda.Steps) {
 	e.t.Helper()
-	s := e.steps()
-	return lambda.NewRevisions(s), s
+	return e.revisionsOn(e.lam)
+}
+
+// revisionsOn builds the steps with the OnRevision callback wired to the tracker.
+func (e *env) revisionsOn(api awsapi.Lambda) (*lambda.Revisions, *lambda.Steps) {
+	e.t.Helper()
+	r := lambda.NewRevisions()
+	s, err := lambda.New(lambda.Config{Engine: e.engine(), Lambda: api, OpID: opID, Guard: e.stepGuard, OnRevision: r.OnRevision,
+		Clock: e.clock, PollInterval: 2 * time.Second, ReadyTimeout: 10 * time.Second})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return r.Bind(s), s
+}
+
+// afterMutation runs hook right after each update call, before any later read.
+type afterMutation struct {
+	*probe
+	hook func()
+	outs []string
+}
+
+func (a *afterMutation) UpdateFunctionConfiguration(ctx context.Context, in *awslambda.UpdateFunctionConfigurationInput, opts ...func(*awslambda.Options)) (*awslambda.UpdateFunctionConfigurationOutput, error) {
+	out, err := a.probe.UpdateFunctionConfiguration(ctx, in, opts...)
+	if err == nil {
+		a.outs = append(a.outs, aws.ToString(out.RevisionId))
+		a.hook()
+	}
+	return out, err
+}
+
+func (a *afterMutation) UpdateFunctionCode(ctx context.Context, in *awslambda.UpdateFunctionCodeInput, opts ...func(*awslambda.Options)) (*awslambda.UpdateFunctionCodeOutput, error) {
+	out, err := a.probe.UpdateFunctionCode(ctx, in, opts...)
+	if err == nil {
+		a.outs = append(a.outs, aws.ToString(out.RevisionId))
+		a.hook()
+	}
+	return out, err
+}
+
+type statusOnly struct{}
+
+func (statusOnly) Error() string       { return "status only" }
+func (statusOnly) HTTPStatusCode() int { return 412 }
+
+type status500 struct{ statusOnly }
+
+func (status500) HTTPStatusCode() int { return 500 }
+
+func TestIsStaleRevisionFallsBackToTheHTTPStatus(t *testing.T) {
+	t.Parallel()
+	if !lambda.IsStaleRevision(statusOnly{}) || !lambda.IsStaleRevision(fmt.Errorf("wrapped: %w", statusOnly{})) {
+		t.Fatal("an error that only exposes HTTPStatusCode()==412 is a stale revision")
+	}
+	if lambda.IsStaleRevision(status500{}) || lambda.IsStaleRevision(errors.New("x")) {
+		t.Fatal("only 412 is a stale revision")
+	}
+}
+
+// The refresh after our own code or config change is the revision of the OUTPUT
+// of our call. If somebody else changes the function right after it, the next
+// step carries OUR revision and is refused (412); it must not adopt theirs.
+func TestRefreshAfterOwnChangeIgnoresAnotherActorsRevision(t *testing.T) {
+	t.Parallel()
+	for name, first := range map[string]func(r *lambda.Revisions, e *env) error{
+		"config": func(r *lambda.Revisions, e *env) error {
+			_, err := r.UpdateSettings(t.Context(), lambda.SettingsChange{Function: fnName, Settings: lambda.Settings{MemoryMB: 256}})
+			return err
+		},
+		"code": func(r *lambda.Revisions, e *env) error {
+			_, err := r.UpdateCode(t.Context(), e.code("ver-1"))
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			am := &afterMutation{probe: e.lam}
+			r, _ := e.revisionsOn(am)
+			r.Seed(fnName, aws.ToString(e.latest().RevisionId))
+			am.hook = func() { // another actor, between our mutation and any later read
+				if _, err := e.lam.Lambda.UpdateFunctionConfiguration(t.Context(), &awslambda.UpdateFunctionConfigurationInput{
+					FunctionName: aws.String(fnName), Description: aws.String("other"),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := first(r, e); err != nil {
+				t.Fatal(err)
+			}
+			theirs := aws.ToString(e.latest().RevisionId)
+			if got := r.Current(fnName); got != am.outs[0] || got == theirs {
+				t.Fatalf("saved %q, want our output %q and not theirs %q", got, am.outs[0], theirs)
+			}
+			am.hook = func() {}
+			// The next step is refused: it does not overwrite the other actor's change.
+			_, err := r.UpdateSettings(t.Context(), lambda.SettingsChange{Function: fnName, Settings: lambda.Settings{TimeoutSec: 20}})
+			if !lambda.IsStaleRevision(err) {
+				t.Fatalf("err = %v, want a stale RevisionId", err)
+			}
+			if aws.ToInt32(e.latest().Timeout) == 20 {
+				t.Fatal("the stale step must not change the function")
+			}
+		})
+	}
+}
+
+func TestPermissionErrorsKeepOrDropTheRevision(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		err  error
+		keep bool
+	}{
+		"throttle": {&smithy.GenericAPIError{Code: "TooManyRequestsException"}, true},
+		"conflict": {&smithy.GenericAPIError{Code: "ResourceConflictException"}, true},
+		"stale":    {&lambdatypes.PreconditionFailedException{Message: aws.String("x")}, false},
+		"server":   {&smithy.GenericAPIError{Code: "ServiceException"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			r, _ := e.revisions()
+			perm := &permFake{e: e, err: tc.err}
+			rev := aws.ToString(e.latest().RevisionId)
+			r.Seed(fnName, rev)
+			err := r.RemovePermission(t.Context(), perm, lambda.PermissionRevoke{Function: fnName, StatementID: "s"})
+			if err == nil {
+				t.Fatal("want an error")
+			}
+			if got := r.Current(fnName); (got == rev) != tc.keep || (!tc.keep && got != "") {
+				t.Fatalf("Current = %q, keep = %v", got, tc.keep)
+			}
+		})
+	}
 }
 
 // otherProcessChangesTheFunction is what happens while the first process is

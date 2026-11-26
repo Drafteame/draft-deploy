@@ -33,9 +33,18 @@ import (
 //  3. Send: the step carries it (Code, SettingsChange, Publish: RevisionID) and
 //     so do AddPermission and RemovePermission. The Guard and the single attempt
 //     (RetryMaxAttempts=1) are the ones of X3: nothing but the call after Guard.
-//  4. Refresh: after a CONFIRMED step the value is re-read from $LATEST (every
-//     change moves it, and the answer of PublishVersion carries the revision of
-//     the new version, not of $LATEST). If the read fails the value is dropped.
+//  4. Refresh: after UpdateFunctionCode and UpdateFunctionConfiguration the value
+//     is the RevisionId of the OUTPUT of our own call, delivered by X3 through
+//     Config.OnRevision (Revisions.OnRevision): no read, so it cannot be the
+//     revision of somebody else who changed the function in between, and the
+//     next step with it gets a 412 instead of overwriting that change. Only if
+//     the callback did not arrive (a step that Verify closed, an output without
+//     RevisionId) the value is re-read from $LATEST.
+//     RESIDUAL WINDOW: PublishVersion returns the RevisionId of the NEW VERSION
+//     and AddPermission/RemovePermission return none, so after them the refresh
+//     is a read of $LATEST, which can adopt the revision of another actor that
+//     changed the function between our call and the read. If the read fails the
+//     value is dropped.
 //  5. After a 412, or any step that did not end CONFIRMED, the value is dropped.
 //     A 412 is never retried with the same RevisionId (the engine does not either).
 //     The step is FAILED, or CONFIRMED if Verify finds that AWS already has what
@@ -50,7 +59,12 @@ import (
 //
 // Permissions have no step kind of their own: X8 runs them inside its steps
 // (RECONCILE_HTTP_API, SYNC_TRIGGERS), in Spec.Call, and owns their Spec.Verify.
-// Revisions.AddPermission and RemovePermission are the guarded calls it uses.
+// Revisions.AddPermission and RemovePermission are the guarded calls it uses,
+// ONLY inside the Spec.Call of an engine step, with a Spec.Verify that READS the
+// resource policy. Do not retry them blindly: an AddPermission whose response was
+// lost and is sent again answers ResourceConflictException ("statement id already
+// exists"), which the engine classifies as a retryable conflict although the
+// permission is there; and a RemovePermission sent again answers not found.
 // ASSUMPTION, not verified against real AWS: a permission change moves the
 // function RevisionId and the RevisionId sent with a Qualifier is compared with
 // that of $LATEST.
@@ -85,14 +99,45 @@ func IsStaleRevision(err error) bool {
 // Revisions tracks the RevisionId of each function of ONE operation. Steps of an
 // operation run one at a time; the mutex only protects the map.
 type Revisions struct {
-	s   *Steps
-	mu  sync.Mutex
-	rev map[string]string
+	s         *Steps
+	mu        sync.Mutex
+	rev       map[string]string
+	delivered map[string]bool // OnRevision gave the value during the current step
 }
 
-// NewRevisions returns the tracker over the steps of an operation.
-func NewRevisions(s *Steps) *Revisions {
-	return &Revisions{s: s, rev: map[string]string{}}
+// NewRevisions returns an empty tracker. Build the steps with
+// Config.OnRevision = r.OnRevision and then call Bind(steps).
+func NewRevisions() *Revisions {
+	return &Revisions{rev: map[string]string{}, delivered: map[string]bool{}}
+}
+
+// Bind sets the steps that the wrappers and Observe use. It returns r.
+func (r *Revisions) Bind(s *Steps) *Revisions {
+	r.s = s
+	return r
+}
+
+// OnRevision is the Config.OnRevision of the steps: it saves the RevisionId of the
+// output of our own UpdateFunctionCode or UpdateFunctionConfiguration.
+func (r *Revisions) OnRevision(function, revisionID string) {
+	if revisionID == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.rev[function], r.delivered[function] = revisionID, true
+}
+
+func (r *Revisions) resetDelivered(function string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.delivered, function)
+}
+
+func (r *Revisions) wasDelivered(function string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.delivered[function]
 }
 
 // Seed saves the RevisionId a caller observed (Snapshot.RevisionID). An empty
@@ -148,6 +193,9 @@ func (r *Revisions) after(ctx context.Context, function string, res engine.Resul
 		r.Forget(function)
 		return
 	}
+	if r.wasDelivered(function) {
+		return // the revision of our own output, no read
+	}
 	if _, err := r.Observe(ctx, function); err != nil {
 		r.Forget(function) // not fatal: the next mutation asks for Observe
 	}
@@ -160,6 +208,7 @@ func (r *Revisions) UpdateCode(ctx context.Context, c Code) (engine.Result, erro
 		return engine.Result{}, err
 	}
 	c.RevisionID = id
+	r.resetDelivered(c.Function)
 	res, err := r.s.UpdateCode(ctx, c)
 	r.after(ctx, c.Function, res)
 	return res, err
@@ -172,6 +221,7 @@ func (r *Revisions) UpdateSettings(ctx context.Context, c SettingsChange) (engin
 		return engine.Result{}, err
 	}
 	c.RevisionID = id
+	r.resetDelivered(c.Function)
 	res, err := r.s.UpdateSettings(ctx, c)
 	r.after(ctx, c.Function, res)
 	return res, err
@@ -184,6 +234,7 @@ func (r *Revisions) Publish(ctx context.Context, p Publish) (PublishResult, erro
 		return PublishResult{}, err
 	}
 	p.RevisionID = id
+	r.resetDelivered(p.Function)
 	res, err := r.s.Publish(ctx, p)
 	r.after(ctx, p.Function, res.Result)
 	return res, err
