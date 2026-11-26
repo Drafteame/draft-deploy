@@ -218,3 +218,41 @@ func TestContractAdditionsAreInTheCatalog(t *testing.T) {
 		t.Error("event onboard.stack_gone missing from the catalog")
 	}
 }
+
+func TestStepAlreadyAppliedAndWaitConstructors(t *testing.T) {
+	t.Parallel()
+	rec, ctx := telemetrytest.NewRecorder(t)
+	_, endV := telemetry.Start(ctx, telemetry.SpanStepVerify, telemetry.StepAlreadyApplied(true))
+	endV(nil)
+	_, endW := telemetry.Start(ctx, telemetry.SpanStepWait, telemetry.StepWait(1500, 7))
+	endW(nil)
+	v := rec.One(t, telemetry.SpanStepVerify)
+	v.RequireAttr(t, "step.already_applied", true)
+	v.RequireNoAttr(t, "step.attempts") // no StepResult counters
+	w := rec.One(t, telemetry.SpanStepWait)
+	w.RequireAttr(t, "step.wait_ms", int64(1500))
+	w.RequireAttr(t, "step.wait.polls", int64(7))
+
+	rec, ctx = telemetrytest.NewRecorder(t)
+	sctx, end := telemetry.Start(ctx, telemetry.SpanStep)
+	telemetry.Event(sctx, telemetry.EventVerifyAlreadyDone, telemetry.StepAlreadyApplied(true))
+	end(nil)
+	ev := rec.One(t, telemetry.SpanStep).Events
+	if len(ev) != 1 || ev[0].Attrs["step.already_applied"].AsBool() != true || len(ev[0].Attrs) != 1 {
+		t.Fatalf("event = %+v", ev)
+	}
+}
+
+func TestCapacityClassIsInTheClosedEnum(t *testing.T) {
+	t.Parallel()
+	if telemetry.ClassCapacity != "capacity" || !telemetry.IsClass("capacity") {
+		t.Fatal("capacity must be in the closed enum")
+	}
+	if got := len(telemetry.Classes()); got != 12 {
+		t.Fatalf("classes = %d, want 12", got)
+	}
+	rec, ctx := telemetrytest.NewRecorder(t)
+	_, end := telemetry.Start(ctx, telemetry.SpanStepWait, telemetry.ErrorClass("capacity"))
+	end(nil)
+	rec.One(t, telemetry.SpanStepWait).RequireAttr(t, "error.class", "capacity")
+}

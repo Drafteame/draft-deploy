@@ -327,7 +327,7 @@ func TestCatalogNamesAreWellFormedAndUnique(t *testing.T) {
 	for _, c := range telemetry.Classes() {
 		add("class", c)
 	}
-	if len(telemetry.SpanNames()) < 20 || len(telemetry.EventNames()) != 11 || len(telemetry.Classes()) != 11 {
+	if len(telemetry.SpanNames()) < 20 || len(telemetry.EventNames()) != 11 || len(telemetry.Classes()) != 12 {
 		t.Fatalf("catalog sizes: %d spans, %d events, %d classes", len(telemetry.SpanNames()), len(telemetry.EventNames()), len(telemetry.Classes()))
 	}
 }

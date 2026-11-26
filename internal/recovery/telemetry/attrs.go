@@ -356,6 +356,23 @@ func ErrorClass(class string) Attr {
 // ErrorClassOf classifies err (see ClassifyError) and writes error.class.
 func ErrorClassOf(err error) Attr { return ErrorClass(ClassifyError(err)) }
 
+// StepAlreadyApplied writes step.already_applied alone, for the
+// verify.already_applied event and the verify phase, without a StepResult whose
+// counters would all read zero.
+func StepAlreadyApplied(v bool) Attr { return flag(AttrStepAlreadyApplied, v) }
+
+// StepWait writes step.wait_ms and step.wait.polls alone (the wait phase), with
+// the same attributes StepResult writes when the step waited.
+func StepWait(ms, polls int64) WaitInfo { return WaitInfo{ms, polls} }
+
+// WaitInfo is what StepWait returns: an Attributer with the two wait attributes.
+type WaitInfo struct{ MS, Polls int64 }
+
+// Attrs implements Attributer.
+func (w WaitInfo) Attrs() []Attr {
+	return []Attr{num(AttrStepWaitMS, w.MS), num(AttrStepWaitPolls, w.Polls)}
+}
+
 // DBInfo describes one DynamoDB write (intent, confirm, close).
 type DBInfo struct {
 	ConditionFailed  bool // the condition failed (a lost race or an own write)

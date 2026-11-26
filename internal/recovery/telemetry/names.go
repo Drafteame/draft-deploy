@@ -218,6 +218,7 @@ const (
 	ClassPermission        = "permission"
 	ClassNotFound          = "not_found"
 	ClassConflict          = "conflict"
+	ClassCapacity          = "capacity" // provisioned concurrency FAILED or timed out waiting for capacity
 	ClassCanceled          = "canceled"
 	ClassUnknown           = "unknown"
 )
@@ -226,7 +227,7 @@ const (
 func Classes() []string {
 	return []string{
 		ClassThrottle, ClassTimeout, ClassServer5xx, ClassConditionalFailed, ClassLostResponse,
-		ClassValidation, ClassPermission, ClassNotFound, ClassConflict, ClassCanceled, ClassUnknown,
+		ClassValidation, ClassPermission, ClassNotFound, ClassConflict, ClassCapacity, ClassCanceled, ClassUnknown,
 	}
 }
 

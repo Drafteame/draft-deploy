@@ -365,7 +365,7 @@ decision of a task.
    String attribute values are bounded to 256 bytes (`MaxAttrStringBytes`, rune-safe, marked `…[truncated]`); this does not
    apply to `error.message` (1 KiB) and `error.stack` (4 KiB).
 7. `error.class` is the closed enum `throttle`, `timeout`, `server_5xx`, `conditional_failed`, `lost_response`,
-   `validation`, `permission`, `not_found`, `conflict`, `canceled`, `unknown` (`telemetry.Class*`, `telemetry.IsClass`).
+   `validation`, `permission`, `not_found`, `conflict`, `capacity` (provisioned concurrency FAILED or timed out), `canceled`, `unknown` (`telemetry.Class*`, `telemetry.IsClass`).
    `ClassifyError(nil)` returns `""`. Order: canceled; registered classifiers and lost-response sentinels; DynamoDB
    transaction cancellation reasons (ConditionalCheckFailed, then TransactionConflict, then throttling, then
    ValidationError); smithy API error code; HTTP status (5xx, 429, 408, 401/403, 404, 409/412, 400); timeouts
@@ -488,6 +488,8 @@ Spans: `recovery.baseline.put`, `recovery.baseline.get` (S4), `recovery.takeover
 `baseline.bytes`; event-only: `attempt`, `backoff_ms`. `recovery.run` is reused for rollback (direction ROLLBACK) and for
 every command that acts on an operation; there is no `recovery.rollback` span. The eleven events are the PLAN's addition
 requested by the orchestrator, not part of the original tree.
+
+Also requested by X1/X4: `telemetry.StepAlreadyApplied(bool)` and `telemetry.StepWait(ms, polls)` (single-purpose attributes for the verify and wait phases, instead of a `StepResult` with zeroed counters) and the error class `capacity`.
 
 Contract additions (PR `rd/o0-contract-1`, requested by the task reports): `deploy.request.resolution` (S3), `onboard.stack.checked`,
 `onboard.stack.state` and event `onboard.stack_gone` (M1, run by S6 inside `recovery.onboard`), `OutcomeCanceled`
