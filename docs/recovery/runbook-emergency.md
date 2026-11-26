@@ -7,9 +7,10 @@ Source of truth: SPEC "Deploy urgente con drift" (last row: "only going back is 
 move the alias by hand and run `adopt` afterwards"), SPEC "Adoptar" and "Tomar el control" (takeover), and the code
 (`cmd/commands/adopt`, `internal/recovery/recover/adopt*.go`, `internal/recovery/run/result.go`).
 
-> **Scope of this version.** It documents only what exists in the tree it was written against: `status`, `takeover`,
-> `adopt` and `deploy --adopt-drift --reason`. `rollback` (R4) and `resume` (R3) are NOT in that tree: when they are
-> available **see their runbooks**, because they are the preferred way out (section 1). Every `draft-deploy` command below
+> **Scope of this version.** It documents what works in the tree it was written against: `status`, `takeover`, `adopt` and
+> `deploy --adopt-drift --reason`. `rollback` (R4, PR #76) and `resume` (R3, PR #77) exist in `cmd/commands/` only as
+> **stubs that return `ErrNotImplemented`**: until those PRs land they cannot be used, and when they do **see their
+> runbooks**, because they are the preferred way out (section 1). Every `draft-deploy` command below
 > is checked against the real command tree by `internal/recovery/docs/runbook_emergency_test.go`, so a renamed or removed
 > flag breaks a test instead of this page.
 
@@ -22,15 +23,19 @@ Legend:
 
 Prefer, in this order:
 
-1. `draft-deploy rollback` (R4) when the service is BLOCKED or FAILED by a deploy and the baseline is still good: it goes
-   back with the ledger, the lease and the telemetry. See its runbook when it is available.
-2. `draft-deploy resume` (R3) when the block says the deploy can continue (`AWS_ERROR`, `AWS_RESULT_UNKNOWN`...).
+1. `draft-deploy rollback` (R4, a stub today) when the service is BLOCKED by a deploy and the baseline is still good: it
+   goes back with the ledger, the lease and the telemetry. See its runbook when it is available.
+2. `draft-deploy resume` (R3, a stub today) when the block says the deploy can continue (`AWS_ERROR`, `AWS_RESULT_UNKNOWN`...).
 3. `draft-deploy deploy --adopt-drift --reason "..."` when the service is free, AWS has drift and what AWS holds is what you
    want to keep. It is the same adoption plus a deploy in one run (section 8).
 
 Use this runbook only when going back to a known good version is urgent and the tool cannot do it (the state table is
-unreachable, `rollback` is not available, the run that holds the service is gone, or the system is down and every minute
-counts). Moving an alias by hand is a change outside the ledger: `adopt` is what makes draft-deploy aware of it afterwards.
+unreachable, `rollback` is not available yet, the run that holds the service is gone, or the system is down and every minute
+counts).
+
+MVP decision (Nico): a plan whose `DELETE` was cut at a re-executable step and whose close is FAILED (`PREFLIGHT`,
+`VALIDATE_*`, `ENSURE_IAM`, `RECONCILE_HTTP_API`, `SYNC_TRIGGERS`) leaves the service **BLOCKED**, not FAILED. The way out is
+`rollback` (R4) or `adopt` (this runbook, R5): there is no automatic close. Moving an alias by hand is a change outside the ledger: `adopt` is what makes draft-deploy aware of it afterwards.
 
 ## 2. Hard rules
 
@@ -38,6 +43,8 @@ counts). Moving an alias by hand is a change outside the ledger: `adopt` is what
   alias and the two writers corrupt each other (a rollout step can move the alias back to the bad version after you
   moved it). "Live" means `status` shows `Reservation:` with `expires at` in the future. Wait until it says `expired at`
   (at most 5 minutes after the last renewal, `store.LeaseDuration`), or cancel the run in GitHub and wait the same.
+  An expired lease is not proof that the run ended: also check in GitHub Actions (repository, workflow runs for the
+  service) that the run named in `Reservation:` is completed, and re-read `status` right before the alias move.
 - Do not print the environment of a function. The commands below use `--query` so no environment value reaches your
   terminal or your ticket.
 - One function at a time. A service with several functions needs sections 4 to 6 for each of them.
@@ -50,6 +57,7 @@ counts). Moving an alias by hand is a change outside the ledger: `adopt` is what
 export AWS_PAGER=""                        # no pager
 export AWS_PROFILE=<profile-of-the-account>
 export REGION=<region>                     # the region of the service, not the shell default
+export AWS_REGION="$REGION"                # status, adopt and deploy resolve the region from here (or the profile)
 export SERVICE=<service-name>
 export STAGE=<stage>
 export FUNCTION=<lambda-function-name>     # as shown in the console or service.pkl
@@ -59,6 +67,20 @@ export PKG_BUCKET=<package-bucket>         # DRAFT_DEPLOY_PACKAGE_BUCKET of the 
 ```
 
 Every `aws` command carries `--region "$REGION"`: a wrong region answers "not found" for something that is alive elsewhere.
+`draft-deploy` does not read `$REGION`: `status`, `adopt` and `deploy` take the region of the AWS config (`AWS_REGION` or the
+profile). That is why `AWS_REGION` is exported above and why they carry `--region "$REGION"` too. In `adopt`, `--region`
+only changes which state row (partition key) is read: the Lambda, DynamoDB and S3 clients still use the region of the AWS config.
+
+Permissions the operator needs (a role that lacks one fails with `AccessDenied`; read the error, do not retry blindly):
+
+- Lambda: `GetAlias`, `ListVersionsByFunction`, `GetFunctionConfiguration`, `UpdateAlias` (the last one only to move the
+  alias). For `adopt` (it observes): `GetFunction`, `GetFunctionConcurrency`, `GetProvisionedConcurrencyConfig`,
+  `GetFunctionEventInvokeConfig`, `ListTags`, plus the Lambda reads above.
+- DynamoDB on the state table: reads, writes and transactions (`GetItem`, `Query`, `PutItem`, `UpdateItem`, `TransactWriteItems`).
+- S3 on the package bucket: `GetObject` and `PutObject` on `baselines/*`, `GetObject` on `packages/*`; for section 11 also
+  `ListBucketVersions`, `DeleteObject` and `DeleteObjectVersion`.
+- STS `GetCallerIdentity` (needs no policy).
+- GitHub token (BLOCKED service only): `actions: write`, because adopt may **cancel** the blocked run (section 7).
 
 1. Who you are and where (stop if the account is not the intended one):
 
@@ -71,7 +93,7 @@ Every `aws` command carries `--region "$REGION"`: a wrong region answers "not fo
 2. What draft-deploy thinks (READ; it reads the state table only, never Lambda):
 
    ```bash
-   draft-deploy status --service-name "$SERVICE" --stage "$STAGE" --state-table "$STATE_TABLE" --package-bucket "$PKG_BUCKET"
+   draft-deploy status --service-name "$SERVICE" --stage "$STAGE" --region "$REGION" --state-table "$STATE_TABLE" --package-bucket "$PKG_BUCKET"
    ```
 
    Expected, a service blocked by drift (fields vary):
@@ -81,22 +103,36 @@ Every `aws` command carries `--region "$REGION"`: a wrong region answers "not fo
    Availability: BLOCKED
    Generation:   3
    Reservation:  owner <run>/<attempt>/<exec-id>, run <run>/<attempt>, epoch 5, expired at 2026-01-01T12:00:00Z
-   Operation:    op-<id> DEPLOY, BLOCKED, direction forward, phase RECONCILING
+   Operation:    op-<id> DEPLOY, BLOCKED, direction FORWARD, phase OBSERVING
    Blocked:      AWS no longer matches what was recorded (drift): someone changed the functions outside draft-deploy
    Next:         draft-deploy adopt --service-name <service> --stage <stage> --reason "<why>"
    ```
 
-   Read it like this, and decide before touching AWS:
+   (`phase RECONCILING` appears only after a takeover.) Read it like this, and decide before touching AWS:
 
    | `Availability` | `Reservation` | What it means for this runbook |
    |---|---|---|
    | `AVAILABLE` | none | Nobody holds the service. You may move the alias, then adopt (an emergency change by hand). |
    | `BLOCKED` | `expired at ...` | Safe to move the alias. `adopt` will take the reservation over (needs `GITHUB_TOKEN`, section 7). |
    | `BLOCKED` | `expires at ...` (future) | **Wait.** The run that blocked it may still be alive. Re-run `status` until it says `expired`. |
-   | `BUSY` | any | A deploy is running (or died holding the service). `adopt` refuses a BUSY service. Do **not** move the alias: wait for it, or `takeover` and then `resume`/`rollback` (R3/R4 runbooks). |
+   | `BUSY` | `expires at ...` (future) | A deploy is running. `adopt` refuses a BUSY service. Do **not** move the alias: wait for it. |
+| `BUSY` | `expired at ...` | The deploy probably died holding the service. In this tree **nothing closes it**: `adopt` only starts from BLOCKED or AVAILABLE and refuses BUSY (exit 3) however old the lease is. The way out is `takeover` and then `resume` or `rollback` (R3/R4, stubs today). Until they exist: escalate. If the damage is live, you may move the alias (section 5) only after verifying in GitHub that the run named in `Reservation:` is completed; the service then **stays BUSY** and is closed later by `resume`/`rollback`. |
    | `not registered` | none | The service was never deployed in recoverable mode: there is nothing to adopt. |
 
    `status` does not check AWS. For the real alias, use section 4.
+
+   **`not registered` can also mean the wrong region**: `status` resolves the state row from the AWS region. Check
+   `echo "$AWS_REGION"` and the account of step 1 before concluding that there is nothing to adopt.
+
+   **If `status` fails** (the state table is down or unreachable: the SPEC "DynamoDB down" case) you cannot read the
+   reservation, so verify it from the outside before touching anything:
+
+   1. In GitHub Actions, check that no deploy of this service is running. If one is, cancel it and wait 5 minutes (a
+      cancelled run stops renewing its lease), then confirm it shows as completed.
+   2. Move the alias by hand (section 5) and check stability (section 6).
+   3. When the table is back, run `status`; then `adopt` (section 7). An **AVAILABLE** service needs no GitHub at all. A
+      **BLOCKED** one does: with GitHub down `adopt` cannot take it over, and this tree has no manual confirmation. Wait
+      for GitHub or escalate.
 
 ## 4. Find the good version and the bad one (all READ)
 
@@ -120,11 +156,11 @@ Every `aws` command carries `--region "$REGION"`: a wrong region answers "not fo
 
    ```bash
    aws lambda list-versions-by-function --region "$REGION" --function-name "$FUNCTION" \
-     --query 'Versions[?Version!=`$LATEST`].{Version:Version,LastModified:LastModified,CodeSha256:CodeSha256,Description:Description}' \
+     --query 'Versions[?Version!=`"$LATEST"`].{Version:Version,LastModified:LastModified,CodeSha256:CodeSha256,Description:Description}' \
      --output table
    ```
 
-   Expected: one row per published version. The last good version is the one that served traffic before the bad deploy:
+   (`"$LATEST"` is a JMESPath JSON literal; the CLI v2 paginates by itself.) Expected: one row per published version. The last good version is the one that served traffic before the bad deploy:
    check `LastModified` against the incident time, the `Description`, and the previous generation's deploy in CI. Do not
    guess: if two versions fit, ask who deployed. Version `N` below is the good one and `M` the bad one.
 
@@ -136,13 +172,23 @@ Every `aws` command carries `--region "$REGION"`: a wrong region answers "not fo
    ```
 
    Expected: `{"Version":"<N>","State":"Active","LastUpdateStatus":"Successful","CodeSha256":"<sha>"}`.
-   Set `GOOD_VERSION` first: `export GOOD_VERSION=<N>`.
+   Export the version **before** running the command above, and the revision of 4.1 before section 5:
+
+   ```bash
+   export GOOD_VERSION=<N>                    # numeric, e.g. 7: never $LATEST, never the bad version
+   export ALIAS_REVISION_ID=<RevisionId of 4.1>
+   ```
+
+   Versions are **per function**: every function has its own `GOOD_VERSION` and `ALIAS_REVISION_ID`. Re-export both for each.
 
 ## 5. Move the alias by hand (MUTATES, one function at a time)
 
 Preconditions: section 3 says it is safe (no live reservation) and section 4 gave you `GOOD_VERSION`.
 
-1. Save the "before" in your notes: the output of 4.1 (`Version`, `Routing`, `RevisionId`).
+1. Save the "before" in your notes: the output of 4.1 (`Version`, `Routing`, `RevisionId`). Check the target: `GOOD_VERSION`
+   must be a **number**, different from the bad version `M`, and **never `$LATEST`** (a fake or a careless call accepts it,
+   and the alias would then follow every future update of `$LATEST`). Re-read `status` now (section 3) and confirm in GitHub
+   that the run of the reservation ended.
 
 2. Point the alias at the good version with **one version and weight 1** (an empty `AdditionalVersionWeights` removes any
    split). `--revision-id` makes the call fail with `PreconditionFailedException` if someone moved the alias since you
@@ -155,7 +201,7 @@ Preconditions: section 3 says it is safe (no live reservation) and section 4 gav
      --revision-id "$ALIAS_REVISION_ID"
    ```
 
-   (`ALIAS_REVISION_ID` is the `RevisionId` of 4.1.) Expected: a JSON with `"FunctionVersion": "<N>"`, a new `RevisionId`
+   Expected: a JSON with `"FunctionVersion": "<N>"`, a new `RevisionId`
    and no `RoutingConfig` weights.
 
 3. Check it (READ):
@@ -168,7 +214,10 @@ Preconditions: section 3 says it is safe (no live reservation) and section 4 gav
    Expected: `{"Version":"<N>","Routing":{"AdditionalVersionWeights":{}}}` or `"Routing":null`: both mean weight 1 on `N`.
    Anything else: do not run `adopt`; repeat step 2 or stop and ask.
 
-4. Repeat 4.1 to 5.3 for every other function of the service. Triggers (HTTP API, SQS, schedules) bind to the alias, so
+   If the alias has **provisioned concurrency**, the update can take longer than usual or fail while Lambda moves it: read
+   the error, do not retry blindly, and check 5.3 before the next attempt.
+
+4. Repeat 4.1 to 5.3 for every other function of the service, with its own `GOOD_VERSION` and `ALIAS_REVISION_ID`. Triggers (HTTP API, SQS, schedules) bind to the alias, so
    moving the alias is enough; nothing else is touched.
 
 ## 6. Verify that AWS is stable (READ)
@@ -206,7 +255,7 @@ Requirements, checked **before** any AWS call (a missing one fails immediately a
 | the actor | `GITHUB_TRIGGERING_ACTOR`, else `GITHUB_ACTOR`: a GitHub login (letters, digits, `-`, `_`, optional `[bot]`) | `adopt needs who adopts: GITHUB_ACTOR is not set` |
 | the process identity | `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT` (positive integers), or `--run-id` / `--run-attempt` | `adopt needs --run-id and --run-attempt` |
 | the recoverable mode | `--state-table` and `--package-bucket` (or `DRAFT_DEPLOY_STATE_TABLE`, `DRAFT_DEPLOY_PACKAGE_BUCKET`) | `recoverable mode is not active: set --state-table and --package-bucket ...` |
-| `GITHUB_TOKEN` (or `GH_TOKEN`) | Only for a **BLOCKED** service: adopt asks GitHub whether the blocked run ended. Also `GITHUB_REPOSITORY` (or `--repo owner/name`) | `a BLOCKED service is taken over only after GitHub confirms its run ended: a GitHub token is required` |
+| `GITHUB_TOKEN` (or `GH_TOKEN`) | Only for a **BLOCKED** service: adopt asks GitHub whether the blocked run ended, and **cancels it if it is still running** (it then waits up to 2 minutes; if the run does not end: exit 3, `still running`). That mutates GitHub: the token needs `actions: write`. Also `GITHUB_REPOSITORY` (or `--repo owner/name`) | `a BLOCKED service is taken over only after GitHub confirms its run ended: a GitHub token is required` |
 | an expired reservation | Only for BLOCKED: `status` shows `expired at` (at most 5 minutes after the run stopped) | exit 3, `lease has not expired yet` |
 | a service that is not BUSY | `status` | exit 3, `the service is held by operation ...` |
 
@@ -215,22 +264,33 @@ by someone else is theirs). **From a laptop nothing verifies it**: anyone with A
 signature is trustworthy only in CI. If you must run it from a laptop, export **your own** login, say so in `--reason`
 ("from laptop"), and record it in the ticket. Do not export somebody else's.
 
-From a laptop there is no CI run: `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT` only name this process in the reservation. For a
-BLOCKED service use a value that is **not** the run that blocked it (adopt refuses to take over its own run), and keep
-`GITHUB_REPOSITORY` pointing at the repository of the blocked run, because that is the run GitHub is asked about.
+From a laptop there is no CI run, but the run id is **not** free text. For a BLOCKED service `adopt` takes the reservation
+(takeover) **before** it observes or validates anything, and the reservation is written in the name of `GITHUB_RUN_ID`. So:
+
+- Use a **real, COMPLETED** run id of the **same** `GITHUB_REPOSITORY`, different from the blocked run (for example a finished
+  `workflow_dispatch` run). An invented id fails with `cannot confirm that the previous run ended: run attempt not found`; the
+  blocked run's own id fails with `the lease belongs to this same run attempt`.
+- **A failure after the takeover costs time.** If anything fails later (a canary not cleared, a function `Failed`, unstable AWS,
+  an orphan baseline) the service stays BLOCKED and the reservation stays in the name of **your** run id for 5 minutes. An
+  immediate retry exits 3 with `lease has not expired yet`; after 5 minutes the same run id exits 3 with `the lease belongs to
+  this same run attempt` **forever**. Every retry needs **another** real, completed run id.
+- Therefore complete sections 5 and 6 **in full** before running `adopt`.
+
+For an AVAILABLE service no takeover happens and the run id only needs to be a positive integer.
 
 ```bash
 export GITHUB_ACTOR=<your-github-login>
-export GITHUB_RUN_ID=<run-id>          # a real workflow_dispatch run id if you use CI; see above
+export GITHUB_RUN_ID=<run-id>          # a REAL, COMPLETED run id of GITHUB_REPOSITORY, not the blocked one; see above
 export GITHUB_RUN_ATTEMPT=1
 export GITHUB_REPOSITORY=<owner>/<repo>
 # GITHUB_TOKEN must already be in your environment for a BLOCKED service. Do not echo it, do not paste it in the ticket.
 
-draft-deploy adopt --service-name "$SERVICE" --stage "$STAGE" --state-table "$STATE_TABLE" --package-bucket "$PKG_BUCKET" \
+draft-deploy adopt --service-name "$SERVICE" --stage "$STAGE" --alias "$ALIAS" --region "$REGION" \
+  --state-table "$STATE_TABLE" --package-bucket "$PKG_BUCKET" \
   --reason "alias moved by hand to v$GOOD_VERSION after <incident>, see <ticket>"
 ```
 
-Useful flags: `--alias` (default `live`), `--operation` (adopt this operation instead of the active one; a final one is
+The error of a failed `adopt` may be printed twice on stderr (cosmetic). Useful flags: `--alias` (default `live`), `--operation` (adopt this operation instead of the active one; a final one is
 refused), `--account`, `--region`, `--profile`.
 
 Expected on success (stdout), for a BLOCKED service:
@@ -245,7 +305,7 @@ For an AVAILABLE service the first words are `Adopted ADOPT operation op-<id>`. 
 Check it (READ):
 
 ```bash
-draft-deploy status --service-name "$SERVICE" --stage "$STAGE" --state-table "$STATE_TABLE" --package-bucket "$PKG_BUCKET"
+draft-deploy status --service-name "$SERVICE" --stage "$STAGE" --region "$REGION" --state-table "$STATE_TABLE" --package-bucket "$PKG_BUCKET"
 ```
 
 Expected: `Availability: AVAILABLE`, `Generation:` the previous one plus 1, `Reservation:  none`, `Operation:    none`.
@@ -258,11 +318,14 @@ both: it observes AWS, and **only if AWS differs from the baseline** adopts it (
 top.
 
 ```bash
-draft-deploy deploy --service-name "$SERVICE" --stage "$STAGE" --state-table "$STATE_TABLE" --package-bucket "$PKG_BUCKET" \
+draft-deploy deploy --service-name "$SERVICE" --stage "$STAGE" --profile "$AWS_PROFILE" \
+  --state-table "$STATE_TABLE" --package-bucket "$PKG_BUCKET" \
   --request-id "<new-request-id>" --adopt-drift --reason "alias moved by hand to v$GOOD_VERSION after <incident>"
 ```
 
-It needs the same actor and `GITHUB_RUN_ID` / `GITHUB_RUN_ATTEMPT`. Costs, from the SPEC and the code:
+It needs the same actor and `GITHUB_RUN_ID` / `GITHUB_RUN_ATTEMPT` and the region of the AWS config (`AWS_REGION`). The SPEC
+adds that in **prod** `--adopt-drift` asks for approval and announces itself in Slack (that part lives in CI, not in this
+command). Costs, from the SPEC and the code:
 
 - If that deploy fails, the rollback returns to the **adopted** state (drift included), not to the last good state before.
 - The adoption happens **before** the package is built: if the build or `prepare` fail afterwards, the drift stays adopted with
@@ -297,8 +360,8 @@ Does NOT:
 
 `adopt` closes the blocked operation as `ADOPTED`. A **re-run of the original deploy with the same request id** now ends
 `ADOPTED`, exit code **3** ("this package is not the one in AWS"): it will not deploy again, on purpose. To deploy after an
-adoption use a **new request id** (a new `DRAFT_DEPLOY_REQUEST_ID` or `--request-id`): the deploy builds a package against
-the new generation, so it needs no `reauthorize`. Do not "Re-run failed jobs" in CI with the old id and expect a deploy.
+adoption use a **new request id** (a new `DRAFT_DEPLOY_REQUEST_ID` or `--request-id`) and **prepare/build the package again**: a
+package prepared before the adoption carries the old generation and is stale (`reauthorize` is a stub in this tree). Do not "Re-run failed jobs" in CI with the old id and expect a deploy.
 
 ## 11. If `adopt` says the baseline of the next generation already exists
 
@@ -318,7 +381,8 @@ the baseline is write-once, so every new adoption with other content fails. Manu
      --query '{Versions:Versions[].VersionId,Markers:DeleteMarkers[].VersionId}' --output json
    ```
 
-3. Delete that exact key (add `--version-id <id>` for each version of a versioned bucket), then run `adopt` again:
+3. (If the earlier failure was a BLOCKED takeover, the run id rules of section 7 apply to the retry: another real,
+   completed run id.) Delete that exact key (add `--version-id <id>` for each version of a versioned bucket), then run `adopt` again:
 
    ```bash
    aws s3api delete-object --region "$REGION" --bucket "$PKG_BUCKET" --key "baselines/$SERVICE/$STAGE/<N+1>.json"
@@ -327,8 +391,9 @@ the baseline is write-once, so every new adoption with other content fails. Manu
    Expected: `{}` (or a `DeleteMarker` JSON on a versioned bucket). Never delete the object of generation `N` or lower: that one
    is the live baseline.
 
-> **See contract-13 (DEV-896).** It changes how baselines are keyed (by content), and then an orphan stops blocking. When it
-> lands this section is replaced; until then the procedure above is the only way.
+> **See contract-13 (DEV-896, PR #78).** It changes how baselines are keyed (by content). When it lands: this section is
+> replaced (an orphan is no longer deleted by hand and stops blocking), the `.../<N+1>.json` URIs shown in sections 7, 9 and
+> 11 change, and deleting a baseline that `STATE` references is **forbidden**. Until then the procedure above is the only way.
 
 ## 12. Errors and exit codes
 
@@ -340,7 +405,7 @@ else). `deploy` (and `deploy --adopt-drift`) uses the exit codes of the recovera
 | 0 | Done (adopt: adopted; deploy: SUCCEEDED). | Section 7 check. |
 | 1 | Failed or invalid input: missing `--reason` / actor / run id / token, unstable AWS, an alias that splits traffic, a FAILED or final operation, a lost reservation. Nothing was written (for adopt). | Read the message and use sections 6 and 7. `adopt` with a lost reservation (`the reservation is not ours`): run `status` and start again. |
 | 2 | BLOCKED. For `deploy --adopt-drift`: the service is blocked by a previous deploy. | `status`, then `adopt` (this runbook) or `rollback`. |
-| 3 | `adopt`: another process holds the service, its lease has not expired, or GitHub does not confirm its run ended. `deploy`: the request ended without making this package live (ROLLED_BACK, ADOPTED, CANCELLED). | `adopt`: wait for `expired` and retry. `deploy`: use a new request id (section 10). |
+| 3 | `adopt`: another process holds the service, its lease has not expired, the blocked run is still running after the cancel, GitHub does not confirm its run ended (`run attempt not found`: wrong run id or repository), or the lease belongs to your own run id (use another completed run). `deploy`: the request ended without making this package live (ROLLED_BACK, ADOPTED, CANCELLED). | `adopt`: wait for `expired` and retry. `deploy`: use a new request id (section 10). |
 | 4 | `deploy` only: an operation is still open and nobody runs it. | `status`, then `takeover` and `resume` (R3). |
 | 5 | `deploy` only: BUSY, another run holds the service. | Wait. Never move the alias meanwhile (section 2). |
 
