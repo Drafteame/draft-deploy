@@ -366,3 +366,40 @@ func TestStatusShowsTraceIDOfTheFirstRun(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+// Rule: the release SHA of the operation (Op.ReleaseSHA) is shown next to the
+// package reference in text and JSON; when empty (older OPs) nothing is printed.
+func TestStatusShowsReleaseSHAOnlyWhenSet(t *testing.T) {
+	t.Parallel()
+	render := func(sha string) (text, js string) {
+		e := newStatusEnv(t)
+		pk := statusTestPK("orders", "prod")
+		op := statusTestOp(pk, "op1", model.OpRunning)
+		op.ReleaseSHA = sha
+		e.put(statusTestState(pk, model.AvailabilityBusy, "op1"), op)
+		got, err := statusReader(e).Service(t.Context(), statusReq("orders", "prod"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var tb, jb bytes.Buffer
+		if err := got.WriteText(&tb, statusTestNow); err != nil {
+			t.Fatal(err)
+		}
+		if err := got.WriteJSON(&jb); err != nil {
+			t.Fatal(err)
+		}
+		return tb.String(), jb.String()
+	}
+	const sha = "0123456789abcdef0123456789abcdef01234567"
+	text, js := render(sha)
+	if !strings.Contains(text, "Release SHA:  "+sha+"\n") {
+		t.Errorf("text lacks the release SHA:\n%s", text)
+	}
+	if !strings.Contains(js, `"releaseSha": "`+sha+`"`) || !strings.Contains(js, `"schemaVersion": 1`) {
+		t.Errorf("JSON lacks releaseSha or changed the schema version:\n%s", js)
+	}
+	text, js = render("")
+	if strings.Contains(text, "Release SHA") || strings.Contains(js, "releaseSha") {
+		t.Errorf("an empty release SHA must print nothing:\n%s\n%s", text, js)
+	}
+}
