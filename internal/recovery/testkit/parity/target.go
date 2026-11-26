@@ -316,6 +316,12 @@ func (g *guard) apiOption(stack *middleware.Stack) error {
 		}), middleware.Before)
 }
 
+// newLambdaClient builds the Lambda client with the guard installed. The real
+// target and the wiring test both use it, so removing the guard breaks the test.
+func newLambdaClient(cfg aws.Config, g *guard) *lambda.Client {
+	return lambda.NewFromConfig(cfg, func(o *lambda.Options) { o.APIOptions = append(o.APIOptions, g.apiOption) })
+}
+
 type awsTarget struct {
 	cl    *lambda.Client
 	g     *guard
@@ -345,7 +351,7 @@ func newAWSTarget(ctx context.Context, env *awsEnv, sweep bool) (*awsTarget, err
 	}
 	g := newGuard(sweep, env.Region, env.Account)
 	return &awsTarget{
-		cl:    lambda.NewFromConfig(cfg, func(o *lambda.Options) { o.APIOptions = append(o.APIOptions, g.apiOption) }),
+		cl:    newLambdaClient(cfg, g),
 		g:     g,
 		env:   env,
 		runID: newRunID(),
@@ -390,15 +396,23 @@ func (a *awsTarget) deleteOwned(t *testing.T, name string) {
 	}
 	// Provisioned concurrency is billed: delete it explicitly instead of relying
 	// on DeleteFunction to remove it (not verified against AWS).
-	if pc, err := a.cl.ListProvisionedConcurrencyConfigs(ctx, &lambda.ListProvisionedConcurrencyConfigsInput{FunctionName: aws.String(name)}); err != nil {
-		t.Errorf("BILLABLE?: cannot list provisioned concurrency of %s, check it by hand (see runbook section 8): %v", name, err)
-	} else {
+	// No retries here: a failure is reported and the manual remedy is in the runbook.
+	var marker *string
+	for page := 0; page < 20; page++ { // capped: a function has a handful of configs at most
+		pc, err := a.cl.ListProvisionedConcurrencyConfigs(ctx, &lambda.ListProvisionedConcurrencyConfigsInput{FunctionName: aws.String(name), Marker: marker})
+		if err != nil {
+			t.Errorf("BILLABLE?: cannot list provisioned concurrency of %s, check it by hand (see runbook section 8): %v", name, err)
+			break
+		}
 		for _, cfg := range pc.ProvisionedConcurrencyConfigs {
 			q := aws.ToString(cfg.FunctionArn)
 			q = q[strings.LastIndex(q, ":")+1:]
 			if _, err := a.cl.DeleteProvisionedConcurrencyConfig(ctx, &lambda.DeleteProvisionedConcurrencyConfigInput{FunctionName: aws.String(name), Qualifier: aws.String(q)}); err != nil {
 				t.Errorf("BILLABLE: cannot delete provisioned concurrency %s:%s (see runbook section 8): %v", name, q, err)
 			}
+		}
+		if marker = pc.NextMarker; aws.ToString(marker) == "" {
+			break
 		}
 	}
 	if _, err := a.cl.DeleteFunction(ctx, &lambda.DeleteFunctionInput{FunctionName: aws.String(name)}); err != nil {

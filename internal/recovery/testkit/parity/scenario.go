@@ -141,6 +141,9 @@ func (c *Ctx) SettleQ(name, qualifier string) *types.FunctionConfiguration {
 		if cfg.State == types.StateFailed || cfg.State == types.StateInactive {
 			c.T.Fatalf("settle %s: state %s (%s)", name, cfg.State, aws.ToString(cfg.StateReason))
 		}
+		if cfg.LastUpdateStatus == types.LastUpdateStatusFailed {
+			c.T.Fatalf("settle %s: the last update failed: %s (%s)", name, aws.ToString(cfg.LastUpdateStatusReason), cfg.LastUpdateStatusReasonCode)
+		}
 		if cfg.State != types.StatePending && cfg.LastUpdateStatus != types.LastUpdateStatusInProgress {
 			return cfg
 		}

@@ -14,7 +14,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/lambda/types"
 	"github.com/aws/smithy-go"
-	"github.com/aws/smithy-go/middleware"
 )
 
 func TestParityGuardRefusesForeignFunctions(t *testing.T) {
@@ -279,10 +278,9 @@ func TestParityGuardIsWiredIntoTheSDKClient(t *testing.T) {
 	own := Prefix + "abcd1234-x"
 	g.register(own)
 	stub := &stubHTTP{}
-	cl := lambda.New(lambda.Options{
-		Region: "us-east-2", Credentials: aws.AnonymousCredentials{}, HTTPClient: stub,
-		RetryMaxAttempts: 1, APIOptions: []func(*middleware.Stack) error{g.apiOption},
-	})
+	cl := newLambdaClient(aws.Config{
+		Region: "us-east-2", Credentials: aws.AnonymousCredentials{}, HTTPClient: stub, RetryMaxAttempts: 1,
+	}, g)
 	ctx := context.Background()
 	refused := map[string]func() error{
 		"foreign name": func() error {
