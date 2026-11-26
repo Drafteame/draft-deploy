@@ -157,3 +157,25 @@ func (e *env) failStep(t *testing.T) error {
 	}
 	return err
 }
+
+// A caller that resolved a pending move (CONFIRMED by a verify) restores through
+// RestoreAfterResolvedMove: the guard on a FAILED last step does not apply.
+func TestRestoreAfterResolvedMoveRestoresAfterAConfirmedMove(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, false)
+	p, b := moveToGreen(t, e)
+	if last, _ := e.eng.Last(); last.Status != model.StepConfirmed {
+		t.Fatalf("last step is %s", last.Status)
+	}
+	cause := errors.New("cause")
+	if rb, err := e.ctl.RollbackAfterFailure(t.Context(), p, b, true, cause); rb || err != cause {
+		t.Fatalf("the guard must refuse a CONFIRMED last step: %v %v", rb, err)
+	}
+	rb, err := e.ctl.RestoreAfterResolvedMove(t.Context(), p, b, cause)
+	if !rb || !errors.Is(err, cause) {
+		t.Fatalf("rolledBack=%v err=%v", rb, err)
+	}
+	if v, w := e.aliasState(); v != e.blue || len(w) != 0 {
+		t.Fatalf("alias = %s %v", v, w)
+	}
+}
