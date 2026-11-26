@@ -22,8 +22,8 @@ func TestRequestResolutionIsAClosedEnum(t *testing.T) {
 		rec.One(t, telemetry.SpanRun).RequireAttr(t, "deploy.request.resolution", string(r))
 		rec.One(t, telemetry.SpanStep).RequireAttr(t, "deploy.request.resolution", string(r))
 	}
-	if got := len(telemetry.Resolutions()); got != 6 {
-		t.Fatalf("resolutions = %d, want 6", got)
+	if got := len(telemetry.Resolutions()); got != 7 {
+		t.Fatalf("resolutions = %d, want 7", got)
 	}
 
 	rec, ctx := telemetrytest.NewRecorder(t)

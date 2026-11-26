@@ -128,13 +128,15 @@ const (
 	ResolutionInProgress      Resolution = "in_progress"
 	ResolutionOrphan          Resolution = "orphan"
 	ResolutionPackageMismatch Resolution = "package_mismatch"
+	// ResolutionFailed: the request belongs to an operation that ended FAILED (contract-12).
+	ResolutionFailed Resolution = "failed"
 	// ResolutionUnknown is what a non-empty value outside the enum is written as.
 	ResolutionUnknown Resolution = "unknown"
 )
 
 // Resolutions lists the closed enum of deploy.request.resolution.
 func Resolutions() []Resolution {
-	return []Resolution{ResolutionNew, ResolutionResume, ResolutionDone, ResolutionInProgress, ResolutionOrphan, ResolutionPackageMismatch}
+	return []Resolution{ResolutionNew, ResolutionResume, ResolutionDone, ResolutionInProgress, ResolutionOrphan, ResolutionPackageMismatch, ResolutionFailed}
 }
 
 // IsResolution reports whether r belongs to the closed enum.

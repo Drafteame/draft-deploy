@@ -57,7 +57,7 @@ type BlockInput struct {
 }
 
 // blockable lists the op statuses that can become BLOCKED. A rollback that
-// fails also blocks (SPEC: there is no FAILED); its direction stays ROLLBACK.
+// fails also blocks (an op ends FAILED only through store.CloseFailed, when no traffic ever changed: contract-12); its direction stays ROLLBACK.
 var blockable = []model.OpStatus{model.OpPending, model.OpRunning, model.OpRollingBack}
 
 func isBlockable(s model.OpStatus) bool {

@@ -118,6 +118,87 @@ persisted: not in S3, not in DynamoDB, not in spans, not in logs. This is a rule
   `AddPermission`/`RemovePermission`, `UpdateAlias`. T0 measures which of them really change it (the scenario is added by the T0 agent);
   until then L1/L3 treat the list as suspects, not as facts.
 
+## OP FAILED (rd/k0-contract-12, DEV-895)
+
+Decision of Nico: a deploy that fails WITHOUT having changed traffic is not blocked. The step ends FAILED, the op ends FAILED,
+the service is AVAILABLE again, and traffic, generation and baseline do not change. It does NOT mean nothing changed: `$LATEST`, the
+configuration and the code already applied are not reverted, and a published version may stay orphaned. First case: an `UPDATE_ALIAS` left INTENT/UNKNOWN that a verified read of AWS
+proves NOT applied (G1: `verified_not_applied`). It is the only case for now; the proof it needs is below.
+
+- **Status**: `model.OpFailed = "FAILED"`, final (`IsFinal`): nobody resumes, takes over, cancels or adopts it; a new deploy is a new op.
+- **Transition** (`model.CanFail(from, dir)`): only FORWARD, only from PENDING or RUNNING. A ROLLBACK that fails still BLOCKS
+  (half restored), BLOCKED and ROLLING_BACK ops are a person's, final ops never change. The direction stays FORWARD.
+- **Reason**: `OP.failReason` (`FailVerifiedNotApplied` = `VERIFIED_NOT_APPLIED`, the ONLY reason) and `OP.failedStep` (ledger step to blame, 0 = none). Both `omitempty`, written only
+  with FAILED; old rows decode unchanged.
+- **Who writes it**: S5, with ONE function, `store.CloseFailed` (rd/s5-close), in one fenced transaction. G1 (`run`) calls it
+  and R4 reuses it; nobody writes status FAILED any other way. The writer owes the proof of "no traffic change" (neither
+  `CanFail` nor `FailInput` can check it): the ONLY allowed condition is that ALL alias are verified unmoved (no function with
+  an alias moved and not restored) AND the failed `UPDATE_ALIAS` step was verified NOT applied (X2 Verify with the lease
+  Guard, closed FAILED). Anything else (a step FAILED after an alias moved, an undecidable verify, a rollback) rolls back (G1)
+  or blocks. G1-B mandatory tests: a failure with any moved alias never calls `CloseFailed`; an undecidable verify blocks.
+  The `failReason` set is closed to this one reason on purpose (a "step rejected" reason was dropped because the model cannot
+  check it; adding one is a K0 change with its own proof).
+- **What does NOT change**: `STATE.generation` (no +1), `baselineRef` / `baselineSha256` (no new baseline is written, none is
+  put in S3), traffic (aliases). `leaseEpoch` is kept as in any release. STATE ends AVAILABLE with leaseOwner, leaseExpiresAt,
+  leaseRunId and activeOperationId removed, the same release as S2's `Lease.ReleaseWrite`.
+- **Step**: the blamed step is closed FAILED by the engine before the op (a closed step is never modified).
+- **Exit code** (G1 `run.ExitCodeOf`): `OpFailed` -> `ExitFailed` (1), Report.Result `FAILED`. WARNING: today `ExitCodeOf` has no
+  case for it and the default returns `ExitInProgress` (4); G1 must add the case. The remaining codes do not change.
+- **Telemetry**: no new name. `deploy.outcome = failed` (`telemetry.OutcomeFailed`, already in the catalog) on `recovery.run`;
+  the close uses the existing span `recovery.close` with `db.*` attributes (`db.own_write` implies `db.condition_failed`);
+  `step.status = FAILED` and `error.class` on the step. No `deploy.block.*` (it did not block). Request to O0 (optional, NOT
+  invented here): an attribute for `failReason` on `recovery.run`/`recovery.close` (for example `deploy.fail.reason`) and
+  `recovery.close` outcome. Until then the reason is only in the OP row and the Report.
+- **Retry of the close (G1-B)**: a write failure of `CloseFailed` is almost always transient DynamoDB. G1-B retries the SAME
+  call a bounded number of times before it gives up and blocks (`AWS_RESULT_UNKNOWN`/`LEASE_LOST`). It is safe: S5 builds
+  the same writes each time and S1's own-write recognition (rule 4) treats a re-sent `TransactInfo` whose first attempt was
+  applied as success (`info.OwnReplay`, `ErrResultUnknown` resolved). Retry only `ErrResultUnknown` and transient untyped errors; never
+  `*TransactionCanceledError` (lost fence/race) nor `ErrInvalidInput`. Rebuild nothing between attempts (same `FailInput`).
+- **Impact by task** (listed, NOT implemented here):
+  - **G1 (run)**: `ExitCodeOf`/`Report`/`doneOutcome`/`outcomeOf` get FAILED; the "verified not applied" case stops blocking
+    and calls `CloseFailed` after the bounded retry (a TODO in `doc.go` and the test
+`TestPendingAliasMoveThatDidNotApply...` carry it); the doc "there is no FAILED" is replaced. See "Re-run of a FAILED op".
+  - **R1 (block)**: unchanged behaviour (it blocks). `recover/block.go` does not exist in this branch; its comment "SPEC: there
+    is no FAILED" (rd/r1-block, and the copy in rd/g1b-run-exec) must say "a failure with traffic changed, or a ROLLBACK,
+    still blocks; only a verified no-traffic-change failure ends FAILED". Whoever merges contract-12 into those branches fixes it.
+  - **R2 (takeover)** and **R6 cancel**: already refuse any `IsFinal()` op, so FAILED is refused; the message must not say
+    "closed deploy" only. **R3 (resume)**: refuses FAILED (final); a failed op is not resumable, the next deploy is a new op.
+  - **R4 (rollback)**: nothing to roll back (no traffic change); it must refuse an op FAILED with a clear message and may use
+    `CloseFailed` only for its own failures with no traffic change (it still closes ROLLBACK with `Close`).
+  - **R5 (adopt)**: refuses FAILED (adopt starts from BLOCKED).
+  - **R6 status**: an op FAILED with AVAILABLE service is not "blocked" (`--blocked` must not list it); show `failReason`
+    and `failedStep` in the last-op view; the JSON gains the two fields (omitempty).
+  - **Guardrails**: any test or check that enumerates `OpStatus` or lists the final statuses (`TestOpStatusFinal` list,
+    exhaustive switches over `model.OpStatus`, the "final statuses" in Slack/status text, the "there is no FAILED" docs) must add
+    FAILED; `CanFail` is pinned by `TestCanFailOnlyForwardFromPendingOrRunning`.
+
+## Re-run of a FAILED op (rd/k0-contract-12)
+
+Rule: a re-run NEVER exits 0 when the deploy was not applied.
+
+- **S3 (disposition, implemented in rd/s3-request)**: `store.ResolveRequest` returns `RequestFailed` (never `RequestDone`) when
+  the REQUEST row points at an op with status FAILED, with `OperationID`, `Op`, `FailReason` and `FailedStep`. `RequestDone`
+  stays for SUCCEEDED, ROLLED_BACK, CANCELLED and ADOPTED only. `PackageMismatch` still wins over both. Nothing is written.
+- **G1 (what it does with it)**: minimum, mandatory: on `RequestFailed` the run exits `ExitFailed` (1), `Report.Result = FAILED`,
+  `Reason = failReason`, `OperationID`, and it names `failedStep`; it does not deploy again and never exits 0. G1-B mandatory test:
+  FAILED op + same request => exit code 1 (not 0), with the original reason and step.
+- **G1 switch obligations**: the switch of G1 over `res.Class` MUST have `case store.RequestFailed` (exit 1, Report `FAILED` with
+  `failReason`, `failedStep` and `operationId`; it creates NO new OP and acquires NO lease) and a `default` that is an ERROR,
+  never "proceed". Today in rd/g1b-run-exec (`run/session.go` ~245-258) an unknown class falls through to `r.proceed(s)`: a
+  `RequestFailed` would redeploy the same package, could exit 0 and the REQUEST row would still point at the FAILED op.
+  `resolutionOf` (~608) returns `ResolutionUnknown` for the new class. Mandatory G1-B test: same request + OP FAILED => exit != 0
+  AND no new OP created (no OP row, no lease). Request to O0 (not invented here): a `Resolution` "failed" in the telemetry catalog.
+- **Without K0's contract change, the re-run of the same request-id does not retry.**
+- **Target (decision of Nico, NOT implemented)**: since FAILED leaves the service AVAILABLE and the generation unchanged, the
+  re-run of the same request starts a NEW attempt reusing the package (as F10); the FAILED op stays as history. That needs the REQUEST row to move from the FAILED op to the
+  new op in the same transaction as the reservation and `Create(OP)`, under the fence: a conditional update of
+  `operationId` (condition `operationId == <failed op>`). `model.Request` has no revision and the store has no conditional
+  update for it, so it is a contract change (for example `Request.attempt`/revision) for K0, and it must keep `RequestOrphan`
+  and the "same request id resumes the same op" idempotency (two simultaneous re-runs: only the one that wins the update runs).
+  Until it exists the minimum above applies (exit 1) and the way to retry a FAILED deploy is a new `--request-id`.
+  Where it is fixed: `ResolveRequest` lives in rd/s3-request (PR #42); rd/g1a-run-plan and everything after it inherit it by merge, so the
+  disposition is changed only there; G1 (g1a/g1b) switches on `RequestFailed`.
+
 ## Package layout
 
 | Package | Owner | Content |
@@ -186,7 +267,7 @@ Secrets are never stored: only references (name and version in SSM or Secrets Ma
 | Field | What it is | Why it exists | Example |
 |---|---|---|---|
 | kind | operation type (DEPLOY, ONBOARD, ADOPT) | defines the rules and allows history filtering | DEPLOY |
-| status | PENDING, RUNNING, BLOCKED, ROLLING_BACK, SUCCEEDED, ROLLED_BACK, CANCELLED, ADOPTED | shown by status, Slack and the job summary; decides which commands are allowed | RUNNING |
+| status | PENDING, RUNNING, BLOCKED, ROLLING_BACK, SUCCEEDED, ROLLED_BACK, CANCELLED, ADOPTED, FAILED | shown by status, Slack and the job summary; decides which commands are allowed | RUNNING |
 | phase | what it is doing inside the status (reading AWS, updating code, updating config, validating, restoring...) | says where to resume without walking every step | UPDATING_CODE |
 | direction | FORWARD (applying) or ROLLBACK (going back); never back to FORWARD | a re-run cannot re-apply the package after a rollback was decided | FORWARD |
 | revision | change counter of this row; each write states the value it read and bumps it by 1 | two writes that read the same revision: only the first wins. Differs from leaseEpoch, which stops a process that is no longer the owner | 1 to 2 |
@@ -194,6 +275,7 @@ Secrets are never stored: only references (name and version in SSM or Secrets Ma
 | packageRef | S3 link to the package | every retry uses exactly the same package, no rebuild | s3://.../manifest.json |
 | blockReason | why it blocked, as a code | Slack and status translate it to words and a suggested command | AWS_RESULT_UNKNOWN |
 | blockedStep | step where it blocked | leads straight to the doubtful step | 2 |
+| failReason / failedStep | only if it ended FAILED: why (`VERIFIED_NOT_APPLIED`) and the ledger step to blame | tells `status` and CI why the deploy failed without changing anything; a FAILED op has no `closedGeneration` | VERIFIED_NOT_APPLIED / 9 |
 | closedGeneration | generation left at close | ties each deploy to the baseline it produced, for audit | 13 |
 | blockedAt | when it blocked, epoch milliseconds (UTC), written with blockReason; absent in rows from before the field (`status --blocked` shows it as `since`) | tells how long a service has been blocked (C4 alert age) | 1700000000123 |
 | cancelActor / cancelReason | who canceled and why; only if it ended CANCELLED. The actor is a hash or a role, never a name or email; the reason is short and without PII | cancel signs the closure for audit (R6) | sha256:0123456789abcdef / stuck deploy |
@@ -233,8 +315,13 @@ None of them is a Lambda version.
 
 ### Enums
 
-- Op status: `PENDING RUNNING BLOCKED ROLLING_BACK SUCCEEDED ROLLED_BACK CANCELLED ADOPTED`. Final: the last four.
-  There is no FAILED: a failure leaves the op BLOCKED until someone decides.
+- Op status: `PENDING RUNNING BLOCKED ROLLING_BACK SUCCEEDED ROLLED_BACK CANCELLED ADOPTED FAILED`. Final: the last five.
+  FAILED (contract-12) is the only failure that does not block: it is reserved for a forward deploy that ended with NO
+  traffic change (see "OP FAILED"). Every other failure leaves the op BLOCKED until someone decides.
+- Fail reason (`model.FailReason`): `VERIFIED_NOT_APPLIED` (the only one).
+  FAILED (contract-12) is written ONLY by `store.CloseFailed` for a forward deploy that ended with no traffic change (generation
+  and baseline untouched, service AVAILABLE; `$LATEST`/configuration are not reverted). Every other failure leaves the op BLOCKED
+  until someone decides. The full contract is in rd/k0-contract-12.
 - Block reason: `DRIFT UNSUPPORTED_CHANGE AWS_RESULT_UNKNOWN AWS_ERROR CHECK_FAILED LEASE_LOST ARTIFACT_UNAVAILABLE INCOMPATIBLE_EXECUTOR CODE_STORAGE_QUOTA MANUAL_INTERVENTION`.
 - Function class: `NOOP CODE_ONLY CONFIG_ONLY CODE_AND_CONFIG CREATE DELETE DRIFT UNSUPPORTED_CHANGE`.
 - Manifest field action: `SET REMOVE (only when explicit) PRESERVE`.
@@ -566,7 +653,7 @@ Common attributes (written on `recovery.run`, copied to every `recovery.step`): 
 `deploy.service`, `deploy.stage`, `deploy.op.id`, `deploy.op.kind`, `deploy.op.direction`, `deploy.request.hash`,
 `deploy.release.id`, `deploy.generation.base`, `deploy.generation.closed`, `deploy.lease.epoch`, `deploy.run.attempt`,
 `deploy.resumed`, `deploy.functions.count`, `deploy.steps.count`, and `deploy.request.resolution` (contract addition requested
-by S3: `new|resume|done|in_progress|orphan|package_mismatch`, closed enum, `RunInfo.Resolution`; a value outside the enum is not
+by S3: `new|resume|done|in_progress|orphan|package_mismatch|failed`, closed enum, `RunInfo.Resolution` (`failed` = the request belongs to an op that ended FAILED, contract-12; REQUEST TO O0: adopt `failed` in `rd/o0-*`, G1-B adds it to telemetry/attrs.go in its branch); a value outside the enum is not
 written). Zero values mean "not known yet" and are omitted;
 `deploy.resumed` is always written (`false` is a filter value) and is forced to `true` when the run has a previous
 traceparent. `deploy.outcome`, `deploy.block.reason`, `deploy.block.step` (`<op id>#STEP#<%012d>`) stay on `recovery.run`.
