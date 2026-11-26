@@ -29,7 +29,13 @@
 //
 // Naming: TestNoFlagsDeployMatchesMain covers deployer.Deploy. The flags layer
 // (actions/deploy.Exec) is covered by EXEC-SEAM (DEV-893), which BLOCKS the final
-// PR feat/recoverable-deploys -> main together with this one.
+// PR feat/recoverable-deploys -> main together with this one: exec_harness_test.go
+// and exec_test.go run the same scenarios through actions/deploy.ExecWith (fake
+// AWS config, STS, PKL and go build; everything else in Exec is production code)
+// and compare with the SAME golden (TestNoFlagsExecMatchesMain). Those two files
+// are not copied by regen-golden.sh (main has no ExecWith). The scenarios Exec
+// cannot be fed are pinned in exec_test.go (wantUnreachable); exec-mutations.sh
+// breaks Exec on purpose and requires these tests to fail.
 //
 // What this test does and does not prove.
 //   - It proves that, for these scenarios, deployer.Deployer makes the same AWS
@@ -43,23 +49,22 @@
 //     depend on it at all (TestDefaultDeployPathDoesNotDependOnRecovery). Those
 //     importers must use it only behind recovery.Resolve(...).Enabled(); a graph
 //     test cannot check that part, so it stays a review item until EXEC-SEAM.
-//   - It does NOT test the flags layer. actions/deploy.Exec cannot be run here: it
-//     loads real AWS credentials, calls STS, shells out to pkl and builds Go
-//     binaries, and main has no injection point for any of it. Until a seam in Exec
-//     exists (task EXEC-SEAM, a separate PR), nothing here exercises "Exec with
-//     empty flags", so a pass against rd/integration-preview does NOT validate G1
-//     (the wiring of --state-table/--package-bucket/--request-id into Exec). What
-//     the flag layer gets today: TestResolveWithoutRecoveryConfigIsDisabled (an
-//     unset or empty configuration resolves to "off", no error) and the import
-//     graph test.
+//   - The deployer-level test does not test the flags layer. Exec is covered by
+//     TestNoFlagsExecMatchesMain (see Naming) for 40 of the 44 scenarios; the rest
+//     are pinned as unreachable. A pass of both is the evidence that Exec without
+//     flags equals main for what the harness models; what it does not model is
+//     listed under "Not covered".
 //
 // The 79.1% statement coverage of internal/deployer (go test -coverpkg) is a
 // number about the deployer only; it says nothing about Exec.
 //
 // Not covered (no way to exercise it without touching production code, or not
 // modelled by the harness):
-//   - actions/deploy.Exec as a whole: HTTP API reconcile, IAM role ensure, SSM
-//     resolution, PKL evaluation, build, parallel deploys, summary, DryRun.
+//   - actions/deploy.Exec beyond the Lambda path: HTTP API reconcile, IAM role
+//     ensure, SSM resolution, real PKL evaluation, real go build, parallel
+//     deploys, DryRun, and the summary beyond version and "(created)". The real
+//     defaults of Deps (credentials chain, STS, pkl, go) are only checked to be
+//     the production functions (TestDefaultDepsAreTheProductionFunctions).
 //   - Log lines (Logf) are not compared.
 //   - deployer.waitForActive on a function that stays Pending (the fake creates
 //     functions Active) and the non-ready polling of provisionedPollSleep.
