@@ -56,8 +56,11 @@ func TestDeployWithoutStateTableIsUnchanged(t *testing.T) {
 	}
 
 	// The deploy command must not gain, lose or rename any local flag: the
-	// recovery switches are root persistent flags, not deploy flags.
+	// recovery switches are root persistent flags, not deploy flags. The two
+	// reauthorize flags are the one deliberate addition (G1-B, L4 point 3): they belong
+	// to deploy because they say why THIS package may deploy over a newer generation.
 	wantDeployFlags := []string{
+		"reauthorize", "reauthorize-reason",
 		"dry-run", "function", "keep-versions", "parallel", "profile",
 		"rollout", "rollout-bake-seconds", "rollout-error-threshold",
 		"rollout-evaluation-seconds", "rollout-metrics-delay-seconds",
