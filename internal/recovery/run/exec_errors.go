@@ -27,7 +27,9 @@ var ErrUnsupportedPlan = errors.New("run: plan not supported")
 // UnsupportedPlanError says why.
 type UnsupportedPlanError struct{ Reason string }
 
-func (e *UnsupportedPlanError) Error() string { return fmt.Sprintf("%v: %s", ErrUnsupportedPlan, e.Reason) }
+func (e *UnsupportedPlanError) Error() string {
+	return fmt.Sprintf("%v: %s", ErrUnsupportedPlan, e.Reason)
+}
 
 // Is makes errors.Is(err, ErrUnsupportedPlan) true.
 func (e *UnsupportedPlanError) Is(t error) bool { return t == ErrUnsupportedPlan }

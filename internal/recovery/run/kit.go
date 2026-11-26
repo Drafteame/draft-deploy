@@ -129,3 +129,13 @@ func newKit(ctx context.Context, k kitInput) (*Kit, error) {
 
 // onboardCFN is the CloudFormation client Onboard needs.
 type onboardCFN = awsapi.CloudFormation
+
+// ResolveCreate closes a CREATE_FUNCTION left INTENT or UNKNOWN (a cut process, a
+// lost answer) by reading AWS. It ALWAYS uses X5's strict verifier
+// (Lifecycle.VerifyCreate: the function must exist, be Active and carry the code
+// and the settings of the input), never X2's lenient Verifier.CreateFunction, which
+// would confirm a function that merely has the same name. R3 calls it with the
+// CreateInput of the planned step.
+func (k *Kit) ResolveCreate(ctx context.Context, in lifecycle.CreateInput) (engine.Result, error) {
+	return k.Engine.Resolve(ctx, engine.ResolveSpec{Function: in.Name, Verify: k.Lifecycle.VerifyCreate(in)})
+}

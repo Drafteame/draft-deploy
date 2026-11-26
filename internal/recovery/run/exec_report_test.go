@@ -1,0 +1,272 @@
+package run
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/service/lambda/types"
+
+	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
+	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/iam"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/lifecycle"
+	"github.com/Drafteame/draft-deploy/internal/recovery/store"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry/telemetrytest"
+)
+
+// The whole deploy under a recorder: run > steps, prune, close; the outcome and the
+// generation on the run span; no env value anywhere; every span ended (the recorder
+// fails the test otherwise); the report carries the trace id of that run.
+func TestDeploySpansReportAndNoValues(t *testing.T) {
+	rec, ctx := telemetrytest.NewRecorder(t)
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.seedService()
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+	rep, err := Deploy(ctx, e.execDeps(), e.execInput(h, "x1"))
+	if err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	run := rec.One(t, telemetry.SpanRun)
+	run.RequireAttr(t, string(telemetry.AttrDeployOutcome), "closed")
+	run.RequireAttr(t, string(telemetry.AttrDeployGenerationDone), int64(2))
+	if rep.Result != "SUCCEEDED" || rep.ExitCode != ExitOK || rep.ClosedGeneration != 2 || rep.TraceID != run.TraceID {
+		t.Fatalf("report = %+v (run trace %s)", rep, run.TraceID)
+	}
+	children := map[string]int{}
+	for _, c := range rec.Children(run) {
+		children[c.Name]++
+	}
+	for _, want := range []telemetry.SpanName{telemetry.SpanStep, telemetry.SpanPrune, telemetry.SpanClose} {
+		if children[want.String()] == 0 {
+			t.Errorf("recovery.run has no %s child: %v", want, children)
+		}
+	}
+	rec.One(t, telemetry.SpanClose).RequireAttr(t, string(telemetry.AttrDBTransactionItems), int64(2)) // STATE (fenced) and OP
+	telemetrytest.AssertNoValue(t, rec, rSecret, "exec-x1")
+}
+
+// A block ends the run span in error, with the reason and the step, and emits the
+// `blocked` event; the run ends once.
+func TestDeployBlockedSpanReasonStepAndEvent(t *testing.T) {
+	rec, ctx := telemetrytest.NewRecorder(t)
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.seedService()
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+	e.failHealth("a", "2")
+	rep, err := Deploy(ctx, e.execDeps(), e.execInput(h, "x1"))
+	var be *BlockedError
+	if !errors.As(err, &be) {
+		t.Fatalf("err = %v", err)
+	}
+	run := rec.One(t, telemetry.SpanRun)
+	run.RequireAttr(t, string(telemetry.AttrDeployOutcome), "blocked")
+	run.RequireAttr(t, string(telemetry.AttrDeployBlockReason), "CHECK_FAILED")
+	if got := run.String(string(telemetry.AttrDeployBlockStep)); !strings.HasPrefix(got, be.OpID+"#STEP#") {
+		t.Fatalf("deploy.block.step = %q", got)
+	}
+	if len(run.EventsNamed(telemetry.EventBlocked)) != 1 {
+		t.Fatalf("blocked events = %d", len(run.EventsNamed(telemetry.EventBlocked)))
+	}
+	run.RequireError(t, telemetry.ClassifyError(err))
+	if rep.Result != "BLOCKED" || rep.Reason != "CHECK_FAILED" || rep.ExitCode != ExitBlocked || rep.OperationID != be.OpID {
+		t.Fatalf("report = %+v", rep)
+	}
+	telemetrytest.AssertNoValue(t, rec, rSecret)
+}
+
+// db.own_write implies db.condition_failed on the close (DBInfo rule): a close
+// whose answer was lost is recognised as ours on the retry and the generation
+// moves once.
+func TestDeployCloseOwnWriteImpliesConditionFailed(t *testing.T) {
+	rec, ctx := telemetrytest.NewRecorder(t)
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.seedService()
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+	d := e.finalObserve(func(*model.Snapshot) { e.flaky.loseTransactAnswers(1) })(e.execDeps())
+	rep, err := Deploy(ctx, d, e.execInput(h, "x1"))
+	if err != nil || rep.ClosedGeneration != 2 {
+		t.Fatalf("report %+v err %v", rep, err)
+	}
+	closes := rec.Named(telemetry.SpanClose)
+	if len(closes) != 2 {
+		t.Fatalf("close spans = %d, want the lost attempt and the retry", len(closes))
+	}
+	c := closes[len(closes)-1]
+	c.RequireAttr(t, string(telemetry.AttrDBOwnWrite), true)
+	c.RequireAttr(t, string(telemetry.AttrDBConditionFailed), true)
+	if st, _ := e.store.GetState(t.Context(), rPK); st.Generation != 2 {
+		t.Fatalf("generation = %d", st.Generation)
+	}
+}
+
+// A request that already finished is answered from its OP; the session ends its
+// run span (the recorder checks that no span is left open) and nothing is
+// executed.
+func TestDeployDoneSessionFinishesItsRunSpan(t *testing.T) {
+	rec, ctx := telemetrytest.NewRecorder(t)
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.seedService()
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+	in := e.execInput(h, "x1")
+	in.RequestID = "req-1"
+	if _, err := Deploy(ctx, e.execDeps(), in); err != nil {
+		t.Fatal(err)
+	}
+	before := e.mutations()
+	rep, err := Deploy(ctx, e.execDeps(), in)
+	if err != nil || rep.Result != "SUCCEEDED" || rep.ExitCode != ExitOK {
+		t.Fatalf("report %+v err %v", rep, err)
+	}
+	if e.mutations() != before {
+		t.Fatal("a finished request changed AWS again")
+	}
+	if n := len(rec.Named(telemetry.SpanRun)); n != 2 {
+		t.Fatalf("run spans = %d, want 2 (both ended)", n)
+	}
+}
+
+// Exit code per Op.Status.
+func TestExitCodeOfStatus(t *testing.T) {
+	for status, want := range map[model.OpStatus]int{
+		model.OpSucceeded: ExitOK, model.OpBlocked: ExitBlocked, model.OpRolledBack: ExitNotDeployed,
+		model.OpAdopted: ExitNotDeployed, model.OpCancelled: ExitNotDeployed,
+		model.OpPending: ExitInProgress, model.OpRunning: ExitInProgress, model.OpRollingBack: ExitInProgress,
+	} {
+		if got := ExitCodeOf(status); got != want {
+			t.Errorf("ExitCodeOf(%s) = %d, want %d", status, got, want)
+		}
+	}
+}
+
+// The report of every way a run can end.
+func TestReportOfError(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err    error
+		res    *Result
+		result string
+		reason string
+		op     string
+		exit   int
+	}{
+		"closed":          {nil, &Result{OpID: "op-1", ClosedGeneration: 3}, "SUCCEEDED", "", "op-1", ExitOK},
+		"blocked":         {&BlockedError{OpID: "op-2", Reason: model.BlockDrift, Cause: errors.New("x")}, &Result{OpID: "op-2"}, "BLOCKED", "DRIFT", "op-2", ExitBlocked},
+		"lease gone":      {errors.New("no block"), &Result{OpID: "op-3", BlockReason: model.BlockLeaseLost}, "IN_PROGRESS", "LEASE_LOST", "op-3", ExitInProgress},
+		"busy":            {&BusyError{OpID: "op-4"}, nil, "BUSY", "", "op-4", ExitBusy},
+		"service blocked": {&ServiceBlockedError{OpID: "op-5"}, nil, "BLOCKED", "", "op-5", ExitBlocked},
+		"bad package":     {&PackageError{Reason: model.BlockArtifactUnavailable, Cause: errors.New("x")}, nil, "FAILED", "ARTIFACT_UNAVAILABLE", "", ExitFailed},
+		"anything else":   {errors.New("boom"), nil, "FAILED", "", "", ExitFailed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rep := reportOfError(tc.err, tc.res, "tid")
+			if rep.Result != tc.result || rep.Reason != tc.reason || rep.OperationID != tc.op || rep.ExitCode != tc.exit || rep.TraceID != "tid" {
+				t.Fatalf("report = %+v", rep)
+			}
+		})
+	}
+}
+
+// The result file: schemaVersion 1, the fields C3 reads and the trace id, atomic
+// (no temporary file left), private, written for a blocked deploy too, and without
+// anything that is not in the Report.
+func TestWriteResultFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "result.json")
+	rep := reportOfError(&BlockedError{OpID: "op-9", Reason: model.BlockAWSResultUnknown, Cause: errors.New("secret-cause")}, &Result{OpID: "op-9", Warnings: []string{"w"}}, "0af7651916cd43dd8448eb211c80319c")
+	if err := WriteResultFile(path, rep); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	for k, want := range map[string]any{
+		"schemaVersion": float64(1), "result": "BLOCKED", "reason": "AWS_RESULT_UNKNOWN", "operationId": "op-9", "traceId": "0af7651916cd43dd8448eb211c80319c",
+	} {
+		if got[k] != want {
+			t.Errorf("%s = %v, want %v", k, got[k], want)
+		}
+	}
+	if strings.Contains(string(raw), "secret-cause") || strings.Contains(string(raw), "ExitCode") {
+		t.Fatalf("the file leaks the cause or the exit code: %s", raw)
+	}
+	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o600 {
+		t.Fatalf("mode = %v", fi.Mode())
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+		t.Fatalf("temporary files left: %v", entries)
+	}
+	if err := WriteResultFile("", rep); err != nil {
+		t.Fatalf("an empty path must write nothing: %v", err)
+	}
+	if err := WriteResultFile(filepath.Join(dir, "missing", "r.json"), rep); err == nil {
+		t.Fatal("writing into a missing directory must fail")
+	}
+}
+
+// What failed, to the closed code of OP.blockReason. Each row is a rule of the
+// mapping; the lease and the unknown result come before everything else.
+func TestBlockReasonOf(t *testing.T) {
+	stepFailed := func(err error) error { return &engine.StepFailedError{Seq: 3, Err: err} }
+	for name, tc := range map[string]struct {
+		err  error
+		want model.BlockReason
+	}{
+		"lease lost":            {fmt.Errorf("x: %w", store.ErrLeaseLost), model.BlockLeaseLost},
+		"lease too short":       {store.ErrLeaseTooShort, model.BlockLeaseLost},
+		"renewal failed":        {fmt.Errorf("%w: 30s left", ErrRenewalFailed), model.BlockLeaseLost},
+		"lease beats unknown":   {errors.Join(store.ErrLeaseLost, engine.ErrResultUnknown), model.BlockLeaseLost},
+		"unknown step":          {&engine.UnknownError{Seq: 2}, model.BlockAWSResultUnknown},
+		"alias drift":           {stepFailed(alias.ErrAliasDrift), model.BlockDrift},
+		"iam removal":           {stepFailed(iam.ErrRemovalRejected), model.BlockUnsupportedChange},
+		"unsupported plan":      {&UnsupportedPlanError{Reason: "x"}, model.BlockUnsupportedChange},
+		"code storage":          {stepFailed(&types.CodeStorageExceededException{}), model.BlockCodeStorageQuota},
+		"healthcheck":           {stepFailed(&alias.HealthcheckError{}), model.BlockCheckFailed},
+		"validation":            {stepFailed(&alias.ValidationError{}), model.BlockCheckFailed},
+		"baseline unavailable":  {alias.ErrBaselineUnavailable, model.BlockCheckFailed},
+		"delete gate":           {lifecycle.ErrValidationPending, model.BlockCheckFailed},
+		"not comparable":        {&IncompleteBaselineError{Function: "a"}, model.BlockCheckFailed},
+		"throttling ran out":    {stepFailed(&types.TooManyRequestsException{}), model.BlockAWSError},
+		"anything AWS answered": {stepFailed(errors.New("InternalFailure")), model.BlockAWSError},
+		"canceled from outside": {context.Canceled, model.BlockManualIntervention},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := blockReasonOf(tc.err); got != tc.want {
+				t.Fatalf("blockReasonOf = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// Stale triggers are removed only behind a passed healthcheck; without one the
+// removal is skipped and reported, and the sync before it is untouched.
+func TestRemoveStaleIsSkippedWithoutAPassedValidation(t *testing.T) {
+	x := &executor{kit: &Kit{}, ctx: context.Background()}
+	if err := x.syncTriggers(PlanStep{Kind: model.StepSyncTriggers, Function: "a", Spec: StepSpec{RemoveStale: true}}); err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if len(x.warnings) != 1 || !strings.Contains(x.warnings[0], "not removed") {
+		t.Fatalf("warnings = %v", x.warnings)
+	}
+	x.validatedPassed = true
+	err := x.syncTriggers(PlanStep{Kind: model.StepSyncTriggers, Function: "a", Spec: StepSpec{RemoveStale: true}})
+	var mc *MissingClientError
+	if !errors.As(err, &mc) {
+		t.Fatalf("with a passed validation the removal must go to the Kit (and find it unwired here): %v", err)
+	}
+}

@@ -1,6 +1,7 @@
 package run
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -8,6 +9,7 @@ import (
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
 	"github.com/Drafteame/draft-deploy/internal/recovery/testkit/fakes"
 )
 
@@ -318,5 +320,102 @@ func TestExecuteUnknownStepBlocksAWSResultUnknown(t *testing.T) {
 	rows := e.steps(t, res.OpID)
 	if len(rows) != 1 || rows[0].Status != model.StepUnknown || res.BlockStep != 1 {
 		t.Fatalf("ledger = %+v, block step %d", rows, res.BlockStep)
+	}
+}
+
+// finalObserve wraps the observation so that, once something was published (the
+// observation after the steps), edit can change what the baseline would carry.
+func (e *env) finalObserve(edit func(*model.Snapshot)) func(Deps) Deps {
+	return func(d Deps) Deps {
+		published := e.lam.CallCount("PublishVersion") // the fixture's own, before the run
+		base := d.Observe
+		d.Observe = func(ctx context.Context, aliasName string, targets []observe.Target) (model.Snapshot, error) {
+			snap, err := base(ctx, aliasName, targets)
+			if err == nil && e.lam.CallCount("PublishVersion") > published {
+				edit(&snap)
+			}
+			return snap, err
+		}
+		return d
+	}
+}
+
+// The baseline is written from an observation taken AFTER all the steps, and a
+// function whose observation lacks the RevisionId of the published configuration
+// is NOT closed: that baseline would be "not comparable" for the next deploy,
+// which reads as no drift. The close refuses explicitly, writes no baseline and
+// leaves the generation where it was.
+func TestExecuteRefusesToCloseWithABaselineThatIsNotComparable(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.seedService()
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+	d := e.finalObserve(func(s *model.Snapshot) {
+		fs := s.Functions["a"]
+		fs.Published.RevisionID = ""
+		s.Functions["a"] = fs
+	})(e.execDeps())
+	s, err := Run(t.Context(), d, e.execInput(h, "x1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Finish(nil) })
+	res, err := s.Execute()
+	var be *BlockedError
+	var inc *IncompleteBaselineError
+	if !errors.As(err, &be) || be.Reason != model.BlockCheckFailed || !errors.As(err, &inc) || !errors.Is(err, ErrIncompleteSnapshot) {
+		t.Fatalf("err = %v", err)
+	}
+	st, _ := e.store.GetState(t.Context(), rPK)
+	if st.Generation != 1 || st.Availability != model.AvailabilityBlocked {
+		t.Fatalf("state = %+v", st)
+	}
+	if _, err := e.bl.Get(t.Context(), rService, rStage, 2, ""); err == nil {
+		t.Fatal("a baseline of generation 2 was written")
+	}
+	_ = res
+}
+
+// The new baseline comes from the observation taken after the steps: it carries
+// the version this run published, not the one the plan was made against.
+func TestExecuteBaselineIsObservedAfterTheSteps(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.seedService()
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+	s, res, err := execute(t, e, e.execInput(h, "x1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, _ := e.store.GetState(t.Context(), rPK)
+	doc, err := e.bl.Get(t.Context(), rService, rStage, 2, st.BaselineSHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := servedVersion(doc.Snapshot.Functions["a"]); got != "2" || got == servedVersion(s.Baseline.Functions["a"]) {
+		t.Fatalf("the baseline serves %q (the plan's baseline served %q)", got, servedVersion(s.Baseline.Functions["a"]))
+	}
+	_ = res
+}
+
+// The alias is where this run left it, or the close refuses.
+func TestExecuteRefusesToCloseWhenTheAliasWasMovedBySomeoneElse(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.seedService()
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+	d := e.finalObserve(func(s *model.Snapshot) {
+		fs := s.Functions["a"]
+		fs.AliasRouting = map[string]float64{"1": 1}
+		s.Functions["a"] = fs
+	})(e.execDeps())
+	s, err := Run(t.Context(), d, e.execInput(h, "x1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Finish(nil) })
+	_, err = s.Execute()
+	if !errors.Is(err, ErrAliasMismatch) {
+		t.Fatalf("err = %v", err)
 	}
 }
