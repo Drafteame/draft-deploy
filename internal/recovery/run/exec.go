@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/Drafteame/draft-deploy/internal/deployer"
@@ -992,13 +993,44 @@ func (x *executor) stepNotApplied(err error) bool {
 	return true
 }
 
-// latestIsReferenced reports whether a trigger of the plan is bound to the function
-// without an alias qualifier (so to $LATEST). Routes of the HTTP API are not inspected
-// here: they are compiled to the alias by draft-deploy; documented limit.
+// latestIsReferenced reports whether anything delivers events to a function of the plan
+// WITHOUT an alias qualifier (to $LATEST), so that restoring the aliases would leave the
+// code that was applied and not reverted receiving them. It reads the REAL event source
+// mappings of every function that remains (the lister X5 uses: Clients.Lifecycle) and
+// refuses on any whose FunctionArn has no qualifier; the triggers of the plan are a
+// complement. If the mappings cannot be read the answer is yes (it blocks).
+//
+// Residual limits, not covered: EventBridge rules (the Kit has no reverse lookup from a
+// function to its rules), direct invocations by ARN without a qualifier, S3, SNS and
+// other sources, and the routes of the HTTP API.
 func (x *executor) latestIsReferenced() bool {
 	for _, ps := range x.plan.Steps {
 		if t := ps.Spec.Triggers; t != nil && (t.Alias == "" || t.AliasARN == "") {
 			return true
+		}
+	}
+	lister := x.r.d.Clients.Lifecycle
+	if lister == nil {
+		return true
+	}
+	for _, f := range x.plan.Functions {
+		if f.Class == model.ClassDelete || f.Name == "" {
+			continue
+		}
+		var marker *string
+		for {
+			out, err := lister.ListEventSourceMappings(x.ctx, &lambda.ListEventSourceMappingsInput{FunctionName: aws.String(f.Name), Marker: marker})
+			if err != nil {
+				return true
+			}
+			for _, m := range out.EventSourceMappings {
+				if arn := aws.ToString(m.FunctionArn); arn != "" && strings.Count(arn, ":") < 7 {
+					return true // arn:aws:lambda:region:account:function:name has 6 colons: no qualifier
+				}
+			}
+			if marker = out.NextMarker; marker == nil || *marker == "" {
+				break
+			}
 		}
 	}
 	return false

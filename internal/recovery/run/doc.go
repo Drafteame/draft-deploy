@@ -80,7 +80,12 @@
 //     leaves those steps CONFIRMED and $LATEST is not reverted (SPEC), and the next deploy
 //     does not read the changed $LATEST as drift (TestNextDeployAfterARolledBackOne...,
 //     with the real L1 and L3, code and configuration); but only if no trigger of the plan
-//     points at $LATEST (the routes of the HTTP API are not inspected: documented limit).
+//     is bound to $LATEST: the REAL event source mappings of every remaining function are read
+//     through the lister of X5 (Clients.Lifecycle) and one whose FunctionArn has no qualifier,
+//     or a mapping list that cannot be read, BLOCKS; the plan's own triggers are a
+//     complement. Residual limits: EventBridge rules (no reverse lookup from a function),
+//     direct invocations by ARN without a qualifier, S3, SNS and other sources, and the
+//     routes of the HTTP API.
 //     Also provisioned concurrency that was put and did not become READY: asked for by
 //     Nico and parity with the default deploy (bluegreen.go); the traffic is back and the
 //     provisioned configuration stays as left. Reserved concurrency, tags and async invoke

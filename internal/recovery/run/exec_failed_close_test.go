@@ -80,7 +80,7 @@ func TestVerifiedNotAppliedMoveAfterAnotherAliasMovedClosesRolledBackNotFailed(t
 
 // failCloseSetup is an executor that holds the lease with a verified-not-applied move as
 // its failure, ready to close FAILED; rec counts the recovery.close spans.
-func failCloseSetup(t *testing.T, wrap func(*env)) (*env, *executor, error, *telemetrytest.Recorder) {
+func failCloseSetup(t *testing.T, wrap func(*env)) (*env, *executor, *telemetrytest.Recorder, error) {
 	t.Helper()
 	rec, ctx := telemetrytest.NewRecorder(t)
 	e := newEnv(t)
@@ -102,13 +102,13 @@ func failCloseSetup(t *testing.T, wrap func(*env)) (*env, *executor, error, *tel
 	notApplied := func(c context.Context) (bool, string, error) { return false, "", nil }
 	serr := inject(t, s, model.StepUpdateAlias, errors.New("connection reset by peer"), notApplied)
 	x.noteFailed()
-	return e, x, serr, rec
+	return e, x, rec, serr
 }
 
 // A lost answer of the failed close is re-sent (the same input, recognised as our own
 // write) and the operation still ends FAILED.
 func TestFailedCloseIsRetriedAfterALostAnswer(t *testing.T) {
-	e, x, serr, rec := failCloseSetup(t, nil)
+	e, x, rec, serr := failCloseSetup(t, nil)
 	e.flaky.loseTransactAnswers(1)
 	res, err := x.closeFailed(serr)
 	if !errors.As(err, new(*OperationFailedError)) || res.Status != model.OpFailed {
@@ -126,7 +126,7 @@ func TestFailedCloseIsRetriedAfterALostAnswer(t *testing.T) {
 // attempt, then the operation blocks with the detail (it cannot even write the block
 // without the lease, and says so).
 func TestFailedCloseIsNotRetriedWhenTheTransactionWasCanceled(t *testing.T) {
-	e, x, serr, rec := failCloseSetup(t, nil)
+	e, x, rec, serr := failCloseSetup(t, nil)
 	stealLease(t, e, x.s)
 	_, err := x.closeFailed(serr)
 	if err == nil || errors.As(err, new(*OperationFailedError)) || !errors.Is(err, store.ErrTransactionCanceled) && !errors.Is(err, store.ErrLeaseLost) {
@@ -155,7 +155,7 @@ func (f *failTransacts) TransactWriteItems(ctx context.Context, in *dynamodb.Tra
 // FAILED: it blocks, with the detail.
 func TestFailedCloseGivesUpAfterTheBoundedAttemptsAndDoesNotReportFailed(t *testing.T) {
 	var ft *failTransacts
-	e, x, serr, rec := failCloseSetup(t, func(e *env) {
+	e, x, rec, serr := failCloseSetup(t, func(e *env) {
 		ft = &failTransacts{DynamoDB: e.ddb}
 		e.flaky.DynamoDB = ft
 	})
