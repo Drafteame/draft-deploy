@@ -5,13 +5,9 @@ every command is typed by a human, in order, and each step has a check before th
 
 > **Status banner: this runbook is not fully executable yet.**
 >
-> - `draft-deploy status` and `draft-deploy rollback` are stubs today: they return `ErrNotImplemented` and have no
->   flags of their own. `--state-table` and `--package-bucket` are only persistent flags of the root command, and
->   `--service-name` / `--stage` would fail with `unknown flag`. The status and rollback commands below are
->   **pending the R tasks** (R6 `status`, R4 `rollback`). Do not invent flags: run `draft-deploy <command> --help`
->   once they land and use what it prints. The same goes for steps 4 and 5 below, which depend on them.
-> - The onboarding itself (S6) and its call to `run.CheckNoStack` also have to land before step 4 does anything.
-> - **Step 5 (test rollback) is pending R4.**
+> - `draft-deploy status` and `draft-deploy rollback` exist in this tree with their own flags (`--service-name`, `--stage`, ...).
+>   Do not invent flags: run `draft-deploy <command> --help` and use what it prints. `status` only reads the recorded
+>   state; it does not query AWS and does not print the baseline key.
 > - The state table and package bucket come from the infra PRs #4415 / #4416, which are OPEN (not applied) at the time
 >   of writing. Step 0.4 fails until they are applied.
 
@@ -468,13 +464,14 @@ Three questions: the stack is gone, every retained resource still exists, and no
 Undo: nothing to undo in this step. If a check fails after step 2 there is no stack to go back to; fix forward. Record
 the outputs in the ticket.
 
-## 4. First deploy with draft-deploy (the onboarding) (MUTATES, pending S6 and R6)
+## 4. First deploy with draft-deploy (the onboarding) (MUTATES)
 
 What happens (SPEC, step 0, case B): the onboarding first runs the stack checks (refuses if the stack exists or cannot
 be checked), then creates the `STATE` row already reserved, then takes the photo of what is in AWS as
 `observed-op-0.json`, makes sure every function has a published version and the `live` alias pointing at it (creating
 them over the code that already runs if missing; for platform-test they exist, see 3.3), and closes with
-`generation 1`, `baseline-1.json` and an `OP#op-0` of kind `ONBOARD`, status `ADOPTED`. Then the normal deploy continues.
+`generation 1`, baseline 1 (a content-addressed object, `baselines/<service>/<stage>/1-<sha256>.json`, whose exact key and hash are the
+`baselineRef` and `baselineSha256` that `STATE` holds) and an `OP#op-0` of kind `ONBOARD`, status `ADOPTED`. Then the normal deploy continues.
 
 Permissions: the identity running the onboarding needs `cloudformation:DescribeStacks`, `lambda:GetFunction` and
 `lambda:ListTags`. Without `lambda:ListTags` the second check cannot see the function tags and refuses (fail closed)
@@ -494,10 +491,11 @@ aws dynamodb query --region "$REGION" --table-name "$STATE_TABLE" \
 ```
 
 Expected: `Count: 0`. A non-zero count means the service was already onboarded or an onboarding was interrupted: do not
-run the first deploy; use `draft-deploy status` and the recover commands (when they exist).
+run the first deploy; use `draft-deploy status` and the recover commands (see the emergency runbook).
 
-Run (**MUTATES**, from the CI job `deploy.yml` of backend-ci with the draft-deploy preset, or locally with a profile
-if that is what was agreed). This is the command `scripts/bash/draft_deploy.sh` runs, with the recovery flags
+Run (**MUTATES**, from the CI job `deploy.yml` of backend-ci with the draft-deploy preset). The recoverable mode runs in CI: it refuses before
+reserving anything (nothing is written) unless `GITHUB_RUN_ID`, `GITHUB_RUN_ATTEMPT` and `GITHUB_SHA` are set; `GITHUB_SHA` must be a commit SHA of 40
+lowercase hex characters (64 for a SHA-256 repository). That SHA is recorded as `releaseSha` in the `OP#op-0` and in every later operation of the service. This is the command `scripts/bash/draft_deploy.sh` runs, with the recovery flags
 (persistent root flags, or `DRAFT_DEPLOY_STATE_TABLE` and `DRAFT_DEPLOY_PACKAGE_BUCKET`; both or none):
 
 ```bash
@@ -505,15 +503,15 @@ draft-deploy deploy --service-name "$SERVICE" --stage "$STAGE" --source CI \
   --state-table "$STATE_TABLE" --package-bucket "$PKG_BUCKET"
 ```
 
-Verify (READ). **Pending R6 (`status`)**: today it is a stub. When it lands, run
-`draft-deploy status --help` and use the flags it prints; do not guess them. Until then verify in AWS:
+Verify (READ). Run `draft-deploy status --help` and use the flags it prints, and verify in AWS:
 
 ```bash
 aws lambda get-alias --region "$REGION" --function-name <function> --name live --query '[Name,FunctionVersion]' --output text
 ```
 
 Expected: `live  <version>`, a version that exists in `list-versions-by-function`. And in DynamoDB, the `STATE` item of
-the PK above exists, with `generation` at least `1`, a `baselineRef`, and an `OP#op-0` of kind `ONBOARD`, status
+the PK above exists, with `generation` at least `1`, a `baselineRef` (the exact key `baselines/<service>/<stage>/1-<sha256>.json`; take the key from
+there, never build it from the generation) and a `baselineSha256` equal to the `<sha256>` in that key, and an `OP#op-0` of kind `ONBOARD`, status
 `ADOPTED`.
 
 Failure handling:
@@ -526,14 +524,17 @@ Failure handling:
 - `role ... exists but is not managed by ...`, or any collision with a retained resource: you skipped or got wrong the
   decision of 0.6. Fix `service.pkl` (or the resource) and run again; the stack is gone, so there is no going back.
 - The deploy fails after the onboarding wrote state: do not delete rows by hand. Use `status`, then the recover
-  commands (`resume`, `rollback`) as the emergency runbook says, when they exist. A failed first deploy is rolled back
-  to `baseline-1`, the photo of what Serverless left.
+  commands (`resume`, `rollback`) as the emergency runbook says. `resume` only runs from the commit (`GITHUB_SHA`) that created the operation; `status`
+  shows it as `Release SHA`. A failed first deploy is rolled back
+  to baseline 1, the photo of what Serverless left (the baseline that `STATE.baselineRef` names, not a fixed file name).
 - Undo: rollback (step 5) returns to baseline 1. The stack is not coming back; that is expected.
 
-## 5. Test rollback (MUTATES): pending R4
+## 5. Test rollback (MUTATES)
 
-**This whole step is pending R4 (`rollback`) and R6 (`status`).** Both are stubs today and have no flags. Do not run it,
-and do not invent flags: use `draft-deploy rollback --help` and `draft-deploy status --help` when they land.
+`rollback` and `status` have their own flags: use `draft-deploy rollback --help` and `draft-deploy status --help`, do not invent flags. A rollback
+goes back to the baseline that `STATE` references (`baselineRef` + `baselineSha256`). After the aliases are back it invokes each restored function with its
+healthcheck: if one fails the operation still ends `ROLLED_BACK` but the exit code is **6** (`--skip-healthcheck` turns the check off). The other exit
+codes are in the emergency runbook, section 12.
 
 Goal: prove, on the migrated service, that a rollback goes back to a known good state, before anyone depends on it.
 Do it in dev, once, with the service still frozen.
@@ -564,9 +565,9 @@ All of these hold (and are written in the ticket with the command outputs):
 1. `describe-stacks --stack-name "$STACK"` fails with `ValidationError ... does not exist` in the right region.
 2. Every Lambda, role, queue, mapping and API from the inventory still exists (step 3).
 3. The `STATE` item exists with `generation >= 1`, a baseline, and `OP#op-0` `ONBOARD` (and `draft-deploy status` says
-   `AVAILABLE`, once R6 lands).
+   `AVAILABLE`).
 4. Every function has the `live` alias on an existing version, and triggers point at the alias.
-5. The test rollback in dev ended `ROLLED_BACK` and AWS matches `status` (once R4 lands).
+5. The test rollback in dev ended `ROLLED_BACK` and AWS matches `status`.
 6. Nobody deploys the service with Serverless or the console from now on (CH-09.4); the Serverless pipeline for it is
    removed or skipped.
 7. The region and the account id (`$REGION`, `$ACCOUNT_ID`) are recorded in the ticket.
