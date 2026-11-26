@@ -318,3 +318,11 @@ by `go get` as a consequence). No GitHub client library was added: the `GitHub` 
   rollback R4, adopt R5) passes the stored hash to `baseline.Get(..., wantSHA256)`. An empty hash means the service has no
   baseline yet (first deploy) or a state written before the field existed; a reader must treat "baselineRef set but
   baselineSha256 empty" as a service to adopt, never as a baseline it can trust without verifying.
+
+## Contract adjustment after the L4 delivery (rd/k0-contract-6)
+
+- `model.Op` gains `ReauthorizedBy`, `ReauthorizeReason` and `ReauthorizedFromGeneration` (all `omitempty`) for `reauthorize`
+  (L4). They are separate from `AdoptActor`/`AdoptReason`: a deploy can carry an adopted drift (`--adopt-drift --reason`) and a
+  reauthorization on the same op, and each must stay as its own audit record (who, why, and the generation the package was
+  prepared against). `reauthorize` never overwrites an existing reauthorization record and never touches the adopt fields.
+  The reason and the actor are mandatory; `ReauthorizedFromGeneration` is 0 only when the record is absent (generation starts at 1).
