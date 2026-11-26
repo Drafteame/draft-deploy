@@ -111,19 +111,26 @@ func TestRejectedSingleCallStepBeforeTheAliasMovedEndsFailed(t *testing.T) {
 	}
 }
 
-// The alias move itself refused (AccessDenied on UpdateAlias) is NOT routed here: the step restores its own
-// alias inside the step, so it keeps closing ROLLED_BACK (exit 3, the service free at generation + 1).
-func TestAliasMoveRejectedByAWSStillClosesRolledBack(t *testing.T) {
+// The alias move itself refused (AccessDenied on UpdateAlias) with nothing moved: the outcome follows
+// the final state, not the path. No alias moved, so there is nothing to restore (no restore row is
+// written) and the operation closes FAILED: the service free at the SAME generation and baseline, exit 1,
+// and a plain new deploy proceeds. (It used to close ROLLED_BACK only because the no-op restore wrote a
+// CONFIRMED UPDATE_ALIAS row.)
+func TestAliasMoveRejectedByAWSWithNothingMovedClosesFailed(t *testing.T) {
 	e, h := cbvService(t)
 	before := e.cbvState(t)
 	e.lam.RejectNext("UpdateAlias", deniedErr("UpdateAlias"))
 
 	rep, err := Deploy(t.Context(), e.cbvDeps(cbvTraffic(0)), withRequest(e.execInput(h, "x1"), "req-1"))
 
-	if !errors.As(err, new(*RolledBackError)) || rep.Result != string(model.OpRolledBack) || rep.ExitCode != ExitNotDeployed {
-		t.Fatalf("err = %v, report %+v, want ROLLED_BACK with exit code 3", err, rep)
+	e.requireFailedFreeWithoutChange(t, before, rep, err)
+	if n := e.lam.CallCount("UpdateAlias"); n != 1 {
+		t.Fatalf("UpdateAlias was called %d times: an alias that never moved is not restored", n)
 	}
-	requireFree(t, e.cbvState(t), before.generation+1)
+	rep, err = Deploy(t.Context(), e.cbvDeps(cbvTraffic(0)), withRequest(e.execInput(h, "x2"), "req-2"))
+	if err != nil || rep.ExitCode != ExitOK {
+		t.Fatalf("the deploy right after: %v, report %+v", err, rep)
+	}
 }
 
 // definiteRejection decides by the kind of failure, not by which step produced it.

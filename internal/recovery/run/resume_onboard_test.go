@@ -27,7 +27,7 @@ func (e *env) onboardingDiedAfter(t *testing.T, progress int) {
 	}
 	if progress >= 1 {
 		for _, name := range e.names {
-			if err := ensureLive(t.Context(), e.lam, name, "live"); err != nil {
+			if err := ensureLive(t.Context(), e.lam, name, "live", func() error { return nil }); err != nil {
 				t.Fatal(err)
 			}
 		}

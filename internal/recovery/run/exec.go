@@ -532,6 +532,14 @@ func (x *executor) rollbackIfMoved(key string, p alias.Params, b alias.Baseline,
 	case moveIndeterminate:
 		return errors.Join(cause, rerr)
 	default:
+		if x.moveNeverApplied(key, cause) {
+			// The move of this function was verified not applied (or AWS rejected it
+			// outright) and no earlier move of it is in the ledger: the alias never left the
+			// previous version, so there is nothing to restore and no restore row to write.
+			// Whether the operation ends FAILED or ROLLED_BACK is decided in failStep by
+			// what the OTHER functions moved.
+			return cause
+		}
 		rolledBack, err = x.kit.Alias.RollbackAfterFailure(x.ctx, p, b, x.attempted[key], box)
 	}
 	if rolledBack && err == error(box) {
@@ -767,8 +775,37 @@ func (x *executor) noAliasTouched() bool {
 // noAliasTouchedIn: there is no UPDATE_ALIAS row CONFIRMED, INTENT or UNKNOWN (a FAILED one is
 // a move that AWS rejected or that a read proved not applied) and no step left INTENT or UNKNOWN.
 func noAliasTouchedIn(rows []model.Step) bool {
+	return !slices.ContainsFunc(rows, aliasMayHaveMoved)
+}
+
+// aliasMayHaveMoved is the one definition of "an alias may have left its previous version"
+// for a ledger row: a CONFIRMED UPDATE_ALIAS, or any step left INTENT or UNKNOWN.
+func aliasMayHaveMoved(r model.Step) bool {
+	return r.Status == model.StepIntent || r.Status == model.StepUnknown || (r.Kind == model.StepUpdateAlias && r.Status == model.StepConfirmed)
+}
+
+// moveNeverApplied says that the failure that reached rollbackIfMoved is the UPDATE_ALIAS of
+// this function closed FAILED because a verify read AWS and the move was not there, or
+// because AWS rejected the call outright, and that no other UPDATE_ALIAS of the function
+// is CONFIRMED, INTENT or UNKNOWN in the ledger (an earlier stage that moved, or a
+// previous process of a resumed run). Read before this run writes any restore row. A ledger
+// that cannot be read counts as "may have moved" (the restore runs, as it always did).
+func (x *executor) moveNeverApplied(key string, cause error) bool {
+	last, ok := x.kit.Engine.Last()
+	if !ok || last.Kind != model.StepUpdateAlias || last.Status != model.StepFailed || x.ctx.Err() != nil {
+		return false
+	}
+	var sf *engine.StepFailedError
+	if !errors.Is(cause, engine.ErrNotApplied) && !(errors.As(cause, &sf) && definiteRejection(cause)) {
+		return false
+	}
+	rows, err := x.r.d.Store.ListSteps(x.ctx, x.s.PK, x.opID)
+	if err != nil {
+		return false
+	}
+	name := x.nameOf(key)
 	return !slices.ContainsFunc(rows, func(r model.Step) bool {
-		return r.Status == model.StepIntent || r.Status == model.StepUnknown || (r.Kind == model.StepUpdateAlias && r.Status == model.StepConfirmed)
+		return r.Kind == model.StepUpdateAlias && r.Function == name && aliasMayHaveMoved(r)
 	})
 }
 
@@ -812,8 +849,10 @@ func definiteRejection(err error) bool {
 // every restoration was validated AND the step that failed is verified not applied
 // (see stepNotApplied). Otherwise it BLOCKS for a person (R4), with the detail of which
 // functions came back and which did not. Code, configuration and the fields outside
-// the version are NOT reverted. A failure with no alias moved closes FAILED when it is a definite rejection and blocks
-// otherwise (failBeforeAlias).
+// the version are NOT reverted. A failure with no alias moved closes FAILED when it is a verified-not-applied UPDATE_ALIAS or a
+// definite rejection and blocks otherwise (failBeforeAlias). Which of the two follows the FINAL state: a
+// move that was verified not applied or rejected is not restored (moveNeverApplied), so only a function
+// that really moved (and was restored here) makes the run ROLLED_BACK.
 func (x *executor) failStep(err error) (*Result, error) {
 	x.noteFailed()
 	// A restoration made inside the step (the failing function's own) that was left

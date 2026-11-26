@@ -455,8 +455,12 @@ changed, and the next deploy proceeds from what AWS holds.
 
 What still **BLOCKS** (section 2 onwards): any uncertain result of a mutating step (UNKNOWN, lost answer, timeout, 5xx, throttling
 that ran out), a multi-call step (`SYNC_TRIGGERS`, `RECONCILE_HTTP_API`, `ENSURE_IAM`) that failed, a function created and left broken,
-an event source delivering to `$LATEST`, and any failure while an `UPDATE_ALIAS` is pending. An alias move that AWS rejects still
-closes `ROLLED_BACK` (exit 3), as before.
+an event source delivering to `$LATEST`, and any failure while an `UPDATE_ALIAS` is pending.
+
+The outcome follows the **final state**, not the path that found it out. If no alias moved (every `UPDATE_ALIAS` was verified not applied by a
+read of AWS, or AWS rejected it outright, for example `AccessDenied`, or it was never attempted) the operation ends **FAILED** (exit 1, generation
+unchanged), whether the verifying read worked during the step or failed and was resolved afterwards. If at least one alias moved and was restored, it ends
+`ROLLED_BACK` (exit 3, generation + 1). With several functions, one that moved and was restored plus one whose move was not applied is `ROLLED_BACK`.
 
 ### 12.2 Re-running after a deploy that ended ROLLED_BACK
 

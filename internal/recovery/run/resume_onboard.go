@@ -103,7 +103,7 @@ func (r *runner) finishOnboarding(targets []observe.Target, state model.State) (
 	}
 	// 1. Version and alias where missing.
 	for _, t := range targets {
-		if err := ensureLive(ctx, d.Clients.Lambda, t.Name, in.Alias); err != nil {
+		if err := ensureLive(ctx, d.Clients.Lambda, t.Name, in.Alias, r.lease.Guard); err != nil {
 			return nil, err
 		}
 	}
