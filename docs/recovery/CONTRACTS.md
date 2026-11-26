@@ -38,33 +38,68 @@ The recoverable mode runs only when BOTH are configured:
    `baseGeneration=base` (`planner.ManifestBase`) and the condition `STATE.generation==current`. It stops with
    `*StalePackageError` unless `--reauthorize` was used (then `recovery.reauthorize` records who and why). The G1 test uses a
    `Manifest.BaseGeneration` that is not nil and goes through the real path; no path ignores the manifest (a nil base means
-   "the current generation", an explicit 0 counts). Known nit: a repeated `prepare` does not refresh `baseGeneration`.
+   "the current generation", an explicit 0 counts). A repeated `prepare` does not refresh `baseGeneration`: safe and deliberate (see "package base generation").
 
 ## Onboarding interrumpido
 
 An onboarding that dies after reserving leaves STATE `BUSY` with `activeOperationId=op-0`, `generation=0` and NO `OP#op-0` row.
 `status` and R1 show it as "onboarding interrumpido"; detection: `GetOp(activeOperationId)` returns `ErrNotFound` and
 `generation=0`. R3 owns `TestResumeInterruptedOnboarding` (row CH-04.10 of Annex A of the PLAN): it takes the turn through R2,
-re-runs the idempotent steps 2-4, ADOPTS the existing baseline 1 (Get + sha; `baseline.Put` is write-once) and closes with the
-new fence.
+re-runs what is re-executable, ADOPTS the existing baseline 1 (Get + sha; `baseline.Put` is write-once) and closes with the
+new fence. Precisely: step 2 of the onboarding (the reservation) already exists; what is re-executable is 3-4 (version/alias and
+baseline); step 5 is the closing transaction that R3 does with the new fence. Who takes the turn is takeover (R2/R3); `status`
+shows it (R6); R1 only refuses with a clear message.
 
 ## Obligaciones de G1/R3/R4 (accumulated)
 
+- **L3:** treat a baseline without `Latest`, `VersionCodeSHA256` or the new `PublishedConfig` fields as NOT comparable in those
+  fields (otherwise L1 filling them produces false drift).
 - **L4 (G1):** see point 3 of "Obligaciones de G1" above.
 - **Guards:** pass `lease.Guard` and the complete configuration `Baseline` to X3, and `lease.Guard` to X5 (`Steps.Guard`).
 - **X6 baseline:** persist `BlueVersion` and the traffic class of X6's Baseline and NEVER recompute it once the alias moved.
 - **Rollout (X6) is not resumable:** R3 resolves INTENT/UNKNOWN and continues with the rollback. R3 does NOT close
   PREFLIGHT/VALIDATE_STAGE/VALIDATE_SERVICE with a Verify (they are closed FAILED).
 - **Engine.Resolve for CREATE_FUNCTION:** ALWAYS wire X5's strict verifier (`VerifyCreate`), not X2's `Verifier.CreateFunction`.
-- **VALIDATE_SERVICE:** `CONFIRMED` implies the result `{"healthcheck":"passed"}` (X5 requires it; `skipped` blocks the forward delete).
-- **AfterFailed:** only on rollback steps. State-machine exception: only FAILED is skipped, never INTENT/UNKNOWN.
-- **Lambda client:** the production client is built with `RetryMaxAttempts=1`.
+- **VALIDATE_SERVICE:** only the result `{"healthcheck":"passed"}` counts as validation. X6 closes the step CONFIRMED with
+  `{"healthcheck":"skipped"}` when `Health.Enabled=false`; that stays CONFIRMED but BLOCKS the forward delete (X5 treats it as "not
+  validated" and refuses with `ErrValidationPending`). R3, R4 and G1 must never synthesize `passed` when they close the step by
+  Verify. One per service.
+- **AfterFailed:** only on rollback steps OR on the explicit retry of a step that verify found not applied (X1 `engine.go`). State-machine exception: only FAILED is skipped, never INTENT/UNKNOWN.
+- **Lambda client:** X3 applies a single attempt per call (`singleAttempt`); X5 recommends building the production client with
+  `RetryMaxAttempts=1`.
 - **Lease and context:** G1 must cancel the ctx before the lease expires: some reads have no Guard (CloudWatch, GetFunction/GetAlias).
 - **Step.result:** PUBLISH_VERSION `{"version":"<n>"}`, UPDATE_CODE `{"codeSha256":"..."}`. The ledger never stores env values (keys only).
 - **S6:** `OnboardInput.StackName` is passed by G1; Onboard must take `store.Owner` and `store.LeaseDuration` when S2 is integrated and
   `ReserveOnboard` must return `*Lease`.
 - **DBInfo:** `db.own_write` implies `db.condition_failed` (= error `conditional_failed` || OwnReplay) in everything that annotates
   `DBInfo` (S2, S5, S6, X1, G1).
+
+## Política de env en el baseline (rd/k0-contract-10)
+
+Decision of Nico, literal: the baseline stores ONLY the env keys (sorted) plus the RevisionId of the published configuration.
+Env drift = the keys change or the RevisionId changes (L1 decides which other fields explain the change). Env VALUES are never
+persisted: not in S3, not in DynamoDB, not in spans, not in logs. This is a rule for all the code.
+
+- `model.PublishedConfig.EnvKeys []string` (`envKeys`, sorted) and `RevisionID string` (`revisionId`: the RevisionId of the
+  published configuration, of the version the alias points to; not the function-level `FunctionSnapshot.RevisionID`).
+- `PublishedConfig.Env` (the values) is `json:"-" dynamodbav:"-"`: the type itself cannot persist them. The in-memory snapshot still
+  carries them, so X3 can compare `$LATEST` against what is expected and the current deploy can decide. After a decode `Env` is nil.
+- **L1** fills `Env` (memory), `EnvKeys` (sorted) and `RevisionID`, and decides which other observable fields explain a RevisionId
+  change. If the RevisionId changed and no observable field explains it, that is drift with the reason
+  `revision changed: unobservable change (env values?)`.
+- **S4** persists only `EnvKeys` and `RevisionID` (it gets that for free from the type; its tests must stop expecting values).
+- **L3** compares keys and RevisionId (not values). A baseline without `EnvKeys`/`RevisionID` is not comparable in them (see the L3
+  obligation above): no drift is reported from their absence.
+- **X3/G1** use the values only in memory. Nobody logs them, puts them in a span or writes them to a ledger (the ledger keeps keys only).
+- The literal, non-secret values that the manifest needs to DEPLOY (`ManifestField.Value`; secrets only as `Ref`) are another
+  thing: the manifest is the desired state, not the baseline. Open note: pending confirmation with Nico whether the manifest may
+  carry literal non-secret values.
+- The published configuration's RevisionId can change through operations that are not `UpdateFunctionConfiguration`. Suspicious
+  operations (each one may bump it and so look like env drift): `UpdateFunctionConfiguration` (any field), `UpdateFunctionCode`,
+  `PublishVersion`, `TagResource`/`UntagResource`, `PutFunctionConcurrency`/`DeleteFunctionConcurrency`,
+  `PutProvisionedConcurrencyConfig`/`DeleteProvisionedConcurrencyConfig`, `PutFunctionEventInvokeConfig`/`UpdateFunctionEventInvokeConfig`,
+  `AddPermission`/`RemovePermission`, `UpdateAlias`. T0 measures which of them really change it (the scenario is added by the T0 agent);
+  until then L1/L3 treat the list as suspects, not as facts.
 
 ## Package layout
 
@@ -181,8 +216,10 @@ None of them is a Lambda version.
 
 ### Enums
 
-- Op status: `PENDING RUNNING BLOCKED ROLLING_BACK SUCCEEDED ROLLED_BACK CANCELLED ADOPTED`. Final: the last four.
-  There is no FAILED: a failure leaves the op BLOCKED until someone decides.
+- Op status: `PENDING RUNNING BLOCKED ROLLING_BACK SUCCEEDED ROLLED_BACK CANCELLED ADOPTED FAILED`. Final: the last five.
+  FAILED (contract-12) is written ONLY by `store.CloseFailed` for a forward deploy that ended with no traffic change (generation
+  and baseline untouched, service AVAILABLE; `$LATEST`/configuration are not reverted). Every other failure leaves the op BLOCKED
+  until someone decides. The full contract is in rd/k0-contract-12.
 - Block reason: `DRIFT UNSUPPORTED_CHANGE AWS_RESULT_UNKNOWN AWS_ERROR CHECK_FAILED LEASE_LOST ARTIFACT_UNAVAILABLE INCOMPATIBLE_EXECUTOR CODE_STORAGE_QUOTA MANUAL_INTERVENTION`.
 - Function class: `NOOP CODE_ONLY CONFIG_ONLY CODE_AND_CONFIG CREATE DELETE DRIFT UNSUPPORTED_CHANGE`.
 - Manifest field action: `SET REMOVE (only when explicit) PRESERVE`.
@@ -619,3 +656,12 @@ and S1 emits the `own_write_recognized` event itself. S1 also registers its sent
 - Zero means unknown in `RunInfo`: `deploy.generation.base` and `deploy.lease.epoch` are omitted when 0. Generation and epoch
   start at 1, so a real value is never 0 and the omission is unambiguous; no pointers were used to keep the API simple.
 - `AssertNoValue` matches substrings (also each item of a list, raw and JSON-escaped): use long sentinels.
+
+## Contract adjustment: package base generation (rd/k0-contract-7)
+Closes the L4 hole (DEV-821): a package prepared before another deploy must be rejected unless reauthorized.
+
+- `model.Manifest.BaseGeneration *int64` (`baseGeneration`, omitempty). `prepare` (P1), only when `--state-table` is set, reads `STATE.generation` with a read-only `GetItem` and stores it. When the STATE row is missing, `prepare` stores `model.OnboardGeneration` (= 1, the generation the onboarding will leave), NOT 0, so the first deploy after the onboarding is not stale. G1 runs Onboard BEFORE acquiring. Mandatory test in G1/G2: `prepare` without STATE -> Onboard -> `deploy` WITHOUT `--reauthorize`.
+- A repeated `prepare` of a package that already exists in S3 does NOT refresh `baseGeneration`: the manifest is never overwritten. If the service moved on, the deploy comes out stale until `--reauthorize` or a code change (new hash). This is safe and deliberate.
+- It is **not** part of `Manifest.Hash`: same code and config keep the same hash.
+- The new OP takes `baseGeneration` from the manifest (G1/L4). If the generation moved (another deploy committed in between), L4 returns `StalePackageError`; it passes with `--reauthorize`. A second reauthorization of the same OP returns `ErrAuthorizationRecorded`.
+- Without table or without the field (older prepare): current behavior, the OP takes the generation current at its start. Documented limitation.

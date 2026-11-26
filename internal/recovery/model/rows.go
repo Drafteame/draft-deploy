@@ -43,6 +43,11 @@ type Op struct {
 	PackageRef     string      `dynamodbav:"packageRef,omitempty"` // s3://.../manifest.json
 	BlockReason    BlockReason `dynamodbav:"blockReason,omitempty"`
 	BlockedStep    int64       `dynamodbav:"blockedStep,omitempty"`
+	// FailReason and FailedStep are written together with status FAILED
+	// (contract-12): why it failed and the ledger step to blame (0 = none).
+	// Never set on another status.
+	FailReason FailReason `dynamodbav:"failReason,omitempty"`
+	FailedStep int64      `dynamodbav:"failedStep,omitempty"`
 	// BlockedAt is when the op was blocked, epoch milliseconds (UTC), written
 	// together with BlockReason. `status --blocked` (R6, C4) reports it as
 	// `since`. Zero (attribute absent) means "not recorded": rows written

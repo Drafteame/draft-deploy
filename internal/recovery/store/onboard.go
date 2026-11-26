@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 )
 
@@ -81,7 +82,15 @@ func (s *Store) ReserveOnboardWrite(pk, owner, runID string) (Write, OnboardRese
 // closedGeneration model.OnboardGeneration, observedRef) and, under the reservation's fence, leaves
 // the STATE AVAILABLE with generation 1, the baseline 1 and nobody holding the
 // lease. The epoch stays: the next acquire (S2) makes it 2.
-func FinishOnboardWrites(pk string, res OnboardReservation, baselineRef, baselineSHA256, observedRef string) []Write {
+//
+// contract-13: ref is what baseline.Put returned for baseline 1. It is checked
+// with ValidateBaselineRef (content-addressed key of this service and stage,
+// generation model.OnboardGeneration, key hash equal to ref.SHA256); an invalid
+// one is ErrInvalidInput and nothing is built.
+func FinishOnboardWrites(pk string, res OnboardReservation, ref baseline.Ref, observedRef string) ([]Write, error) {
+	if err := ValidateBaselineRef(pk, ref, model.OnboardGeneration); err != nil {
+		return nil, fmt.Errorf("%w: onboard: %v", ErrInvalidInput, err)
+	}
 	op := model.Op{
 		Key:              model.Key{PK: pk, SK: model.OpSK(OnboardOpID)},
 		Kind:             model.OpKindOnboard,
@@ -96,8 +105,8 @@ func FinishOnboardWrites(pk string, res OnboardReservation, baselineRef, baselin
 	return []Write{
 		UpdateState(pk, res.Fence(), []Change{
 			Set("generation", model.OnboardGeneration),
-			Set("baselineRef", baselineRef),
-			Set("baselineSha256", baselineSHA256),
+			Set("baselineRef", ref.URI),
+			Set("baselineSha256", ref.SHA256),
 			Set("availability", model.AvailabilityAvailable),
 			Remove("activeOperationId"),
 			Remove("leaseOwner"),
@@ -105,10 +114,14 @@ func FinishOnboardWrites(pk string, res OnboardReservation, baselineRef, baselin
 			Remove("leaseExpiresAt"),
 		}, Eq("availability", model.AvailabilityBusy), Eq("activeOperationId", OnboardOpID), Eq("generation", int64(0))),
 		Create(op),
-	}
+	}, nil
 }
 
 // FinishOnboard runs FinishOnboardWrites as one transaction.
-func (s *Store) FinishOnboard(ctx context.Context, pk string, res OnboardReservation, baselineRef, baselineSHA256, observedRef string) (WriteInfo, error) {
-	return s.TransactInfo(ctx, FinishOnboardWrites(pk, res, baselineRef, baselineSHA256, observedRef)...)
+func (s *Store) FinishOnboard(ctx context.Context, pk string, res OnboardReservation, ref baseline.Ref, observedRef string) (WriteInfo, error) {
+	ws, err := FinishOnboardWrites(pk, res, ref, observedRef)
+	if err != nil {
+		return WriteInfo{}, err
+	}
+	return s.TransactInfo(ctx, ws...)
 }
