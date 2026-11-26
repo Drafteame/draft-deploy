@@ -14,7 +14,21 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 )
 
-const testBucket = "draft-deploy-packages-dev"
+const (
+	testBucket     = "draft-deploy-packages-dev"
+	secretSentinel = "S3NTINEL-do-not-persist-9f2c"
+)
+
+// withoutEnv returns a deep-enough copy of snap with the env values dropped,
+// which is exactly what survives a serialization round trip.
+func withoutEnv(snap model.Snapshot) model.Snapshot {
+	out := model.Snapshot{Functions: map[string]model.FunctionSnapshot{}}
+	for k, f := range snap.Functions {
+		f.Published.Env = nil
+		out.Functions[k] = f
+	}
+	return out
+}
 
 func ptr(v int32) *int32 { return &v }
 
@@ -48,7 +62,8 @@ func fullSnapshot() model.Snapshot {
 			Versions:     []string{"41", "42"},
 			Published: model.PublishedConfig{
 				Runtime: "provided.al2023", Handler: "bootstrap", MemoryMB: 512, TimeoutSec: 30,
-				Layers: []string{"arn:aws:lambda:us-east-1:1:layer:x:3"}, Env: map[string]string{"A": "1", "SECRET": "ssm:/svc/secret:7"},
+				Layers: []string{"arn:aws:lambda:us-east-1:1:layer:x:3"}, Env: map[string]string{"A": "1", "SECRET": secretSentinel},
+				EnvKeys: []string{"A", "SECRET"}, RevisionID: "pub-rev-1",
 				SnapStart: "None", Role: "arn:aws:iam::1:role/r",
 			},
 			CodeSHA256:             "abc=",
@@ -91,7 +106,7 @@ func TestBaselineRoundTrip(t *testing.T) {
 	if len(got.Snapshot.Functions) != len(snap.Functions) {
 		t.Fatalf("got %d functions, want %d", len(got.Snapshot.Functions), len(snap.Functions))
 	}
-	for name, want := range snap.Functions {
+	for name, want := range withoutEnv(snap).Functions {
 		if !reflect.DeepEqual(want, got.Snapshot.Functions[name]) {
 			t.Errorf("function %s differs\nwant: %+v\ngot:  %+v", name, want, got.Snapshot.Functions[name])
 		}
@@ -100,9 +115,62 @@ func TestBaselineRoundTrip(t *testing.T) {
 	if *api.ReservedConcurrency != 10 || *api.ProvisionedConcurrency != 2 || *worker.ReservedConcurrency != 0 || worker.ProvisionedConcurrency != nil {
 		t.Errorf("concurrency not preserved: %+v %+v", api, worker)
 	}
-	if api.Published.Env["SECRET"] != "ssm:/svc/secret:7" {
-		t.Errorf("env ref lost")
+	if !reflect.DeepEqual(api.Published.EnvKeys, []string{"A", "SECRET"}) || api.Published.RevisionID != "pub-rev-1" {
+		t.Errorf("env keys / revision id lost: %+v", api.Published)
 	}
+	if api.Published.Env != nil {
+		t.Errorf("env values must not survive a round trip: %v", api.Published.Env)
+	}
+}
+
+func TestBaselineNeverPersistsEnvValues(t *testing.T) {
+	t.Parallel()
+	fake := newFakeS3()
+	b := NewS3(fake, testBucket)
+	ref, err := b.Put(t.Context(), "svc", "dev", 1, fullSnapshot())
+	noErr(t, err)
+
+	written := fake.stored(testBucket, Key("svc", "dev", 1))
+	if len(written) != 1 {
+		t.Fatalf("want 1 object, got %d", len(written))
+	}
+	if bytes.Contains(written[0], []byte(secretSentinel)) {
+		t.Fatalf("env value reached S3: %s", written[0])
+	}
+	for _, want := range []string{`"envKeys":["A","SECRET"]`, `"revisionId":"pub-rev-1"`} {
+		if !bytes.Contains(written[0], []byte(want)) {
+			t.Errorf("missing %s", want)
+		}
+	}
+	if bytes.Contains(written[0], []byte(`"env":{"A"`)) {
+		t.Errorf("no env object may be written")
+	}
+	// The hash is computed over the bytes that were written.
+	if got := sha256Hex(written[0]); got != ref.SHA256 {
+		t.Fatalf("ref hash %s, sha256 of written bytes %s", ref.SHA256, got)
+	}
+}
+
+func TestBaselineRetryIgnoresEnvValues(t *testing.T) {
+	t.Parallel()
+	b := NewS3(newFakeS3(), testBucket)
+	first, err := b.Put(t.Context(), "svc", "dev", 1, fullSnapshot())
+	noErr(t, err)
+	// Same keys and revision, other values (and none at all): same bytes, so idempotent.
+	changed := fullSnapshot()
+	f := changed.Functions["api"]
+	f.Published.Env = map[string]string{"A": "other", "SECRET": "other"}
+	changed.Functions["api"] = f
+	again, err := b.Put(t.Context(), "svc", "dev", 1, changed)
+	noErr(t, err)
+	if again.SHA256 != first.SHA256 {
+		t.Fatalf("env values changed the hash")
+	}
+	// A change in the keys is a real difference.
+	f.Published.EnvKeys = []string{"A"}
+	changed.Functions["api"] = f
+	_, err = b.Put(t.Context(), "svc", "dev", 1, changed)
+	isErr(t, err, ErrAlreadyExists)
 }
 
 func TestBaselineSecondWriteWithDifferentContentFails(t *testing.T) {
