@@ -182,6 +182,13 @@ Rule: a re-run NEVER exits 0 when the deploy was not applied.
 - **G1 (what it does with it)**: minimum, mandatory: on `RequestFailed` the run exits `ExitFailed` (1), `Report.Result = FAILED`,
   `Reason = failReason`, `OperationID`, and it names `failedStep`; it does not deploy again and never exits 0. G1-B mandatory test:
   FAILED op + same request => exit code 1 (not 0), with the original reason and step.
+- **G1 switch obligations**: the switch of G1 over `res.Class` MUST have `case store.RequestFailed` (exit 1, Report `FAILED` with
+  `failReason`, `failedStep` and `operationId`; it creates NO new OP and acquires NO lease) and a `default` that is an ERROR,
+  never "proceed". Today in rd/g1b-run-exec (`run/session.go` ~245-258) an unknown class falls through to `r.proceed(s)`: a
+  `RequestFailed` would redeploy the same package, could exit 0 and the REQUEST row would still point at the FAILED op.
+  `resolutionOf` (~608) returns `ResolutionUnknown` for the new class. Mandatory G1-B test: same request + OP FAILED => exit != 0
+  AND no new OP created (no OP row, no lease). Request to O0 (not invented here): a `Resolution` "failed" in the telemetry catalog.
+- **Without K0's contract change, the re-run of the same request-id does not retry.**
 - **Target (decision of Nico, NOT implemented)**: since FAILED leaves the service AVAILABLE and the generation unchanged, the
   re-run of the same request starts a NEW attempt reusing the package (as F10); the FAILED op stays as history. That needs the REQUEST row to move from the FAILED op to the
   new op in the same transaction as the reservation and `Create(OP)`, under the fence: a conditional update of
