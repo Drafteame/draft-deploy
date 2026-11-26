@@ -661,6 +661,13 @@ const failCloseAttempts = 3
 // the OP is no longer ours) nor ErrInvalidInput. If it cannot be closed the operation
 // BLOCKS with the detail.
 func (x *executor) closeFailed(cause error) (*Result, error) {
+	// An UPDATE_CODE or UPDATE_PUBLISHED_CONFIG that already applied to $LATEST reaches an
+	// event source mapping that is bound to it: the service must not be reported as "no
+	// traffic changed" and released. Same check as for ROLLED_BACK (F21): also when the
+	// mappings cannot be read.
+	if x.latestIsReferenced() {
+		return x.fail(errors.Join(cause, errors.New("run: not closed FAILED: an event source mapping delivers to $LATEST (or the mappings cannot be read) and the applied code or configuration is not reverted")))
+	}
 	op, err := x.r.d.Store.GetOp(x.ctx, x.s.PK, x.opID)
 	if err != nil {
 		return x.fail(errors.Join(cause, fmt.Errorf("run: read OP before the failed close: %w", err)))

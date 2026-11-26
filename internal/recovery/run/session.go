@@ -269,11 +269,24 @@ func Run(ctx context.Context, d Deps, in Input) (sess *Session, err error) {
 		// A class this code does not know must never fall through to a deploy.
 		return nil, fmt.Errorf("%w: the request resolved to an unknown class %d", ErrInvalidInput, res.Class)
 	}
+	if err := checkProceedClass(res.Class); err != nil {
+		return nil, err
+	}
 	if err := r.proceed(s); err != nil {
 		return nil, err
 	}
 	s.renewer = r.renewer
 	return s, nil
+}
+
+// checkProceedClass: only a new request, or an orphan one (its operation is created
+// now), starts an operation. Any other class (one this code does not know included)
+// must never reach the deploy.
+func checkProceedClass(c store.RequestClass) error {
+	if c == store.RequestNew || c == store.RequestOrphan {
+		return nil
+	}
+	return fmt.Errorf("%w: the request resolved to class %d, which does not start an operation", ErrInvalidInput, c)
 }
 
 // runner carries the state of one Run.

@@ -83,7 +83,9 @@
 //     is bound to $LATEST: the REAL event source mappings of every remaining function are read
 //     through the lister of X5 (Clients.Lifecycle) and one whose FunctionArn has no qualifier,
 //     or a mapping list that cannot be read, BLOCKS; the plan's own triggers are a
-//     complement. Residual limits: EventBridge rules (no reverse lookup from a function),
+//     complement. Residual limits: EventBridge rules (no reverse lookup from a function; the option
+//     would be events:ListRuleNamesByTarget, which needs a new permission in the CI role and a new
+//     interface, and is NOT done),
 //     direct invocations by ARN without a qualifier, S3, SNS and other sources, and the
 //     routes of the HTTP API.
 //     Also provisioned concurrency that was put and did not become READY: asked for by
