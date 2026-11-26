@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -44,6 +45,12 @@ var ErrFunctionVanished = errors.New("observe: function disappeared during obser
 // ErrAliasVersionNotListed is returned when the alias points to a version that
 // ListVersionsByFunction does not list, even after one reread.
 var ErrAliasVersionNotListed = errors.New("observe: alias version not in the version list")
+
+// ErrEnvironmentUnreadable is returned when Lambda reports Environment.Error
+// (for example no KMS permission to decrypt the variables). Reading the config
+// as "no variables" would be a lie, so the observation fails; X3 maps it to its
+// own ErrEnvironmentUnreadable.
+var ErrEnvironmentUnreadable = errors.New("observe: function environment is unreadable")
 
 // Error is any failure that aborts an observation. Op is the AWS call.
 type Error struct {
@@ -191,6 +198,9 @@ func observeFunction(ctx context.Context, r awsapi.LambdaReader, aliasName, name
 	fs.Exists = true
 	fs.RevisionID = aws.ToString(latest.Configuration.RevisionId)
 	fs.CodeSHA256 = aws.ToString(latest.Configuration.CodeSha256)
+	if fs.Latest, err = configFrom(name, latest.Configuration); err != nil {
+		return model.FunctionSnapshot{}, err
+	}
 	fs.State = string(latest.Configuration.State)
 	fs.LastUpdateStatus = string(latest.Configuration.LastUpdateStatus)
 	arn := aws.ToString(latest.Configuration.FunctionArn)
@@ -206,7 +216,7 @@ func observeFunction(ctx context.Context, r awsapi.LambdaReader, aliasName, name
 		if alias, err = readAlias(ctx, r, name, aliasName); err != nil {
 			return model.FunctionSnapshot{}, err
 		}
-		if fs.Versions, err = listVersions(ctx, r, name); err != nil {
+		if fs.Versions, fs.VersionCodeSHA256, err = listVersions(ctx, r, name); err != nil {
 			return model.FunctionSnapshot{}, err
 		}
 		if alias == nil || listed(fs.Versions, aws.ToString(alias.FunctionVersion)) {
@@ -304,8 +314,9 @@ func routing(a *lambda.GetAliasOutput) map[string]float64 {
 	return out
 }
 
-func listVersions(ctx context.Context, r awsapi.LambdaReader, name string) ([]string, error) {
+func listVersions(ctx context.Context, r awsapi.LambdaReader, name string) ([]string, map[string]string, error) {
 	var versions []string
+	shas := map[string]string{}
 	seen := map[string]bool{}
 	var marker *string
 	for {
@@ -313,11 +324,14 @@ func listVersions(ctx context.Context, r awsapi.LambdaReader, name string) ([]st
 			return r.ListVersionsByFunction(ctx, &lambda.ListVersionsByFunctionInput{FunctionName: aws.String(name), Marker: marker})
 		})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for _, v := range out.Versions {
 			if n := aws.ToString(v.Version); n != "" && n != "$LATEST" {
 				versions = append(versions, n)
+				if sha := aws.ToString(v.CodeSha256); sha != "" {
+					shas[n] = sha
+				}
 			}
 		}
 		next := aws.ToString(out.NextMarker)
@@ -325,7 +339,7 @@ func listVersions(ctx context.Context, r awsapi.LambdaReader, name string) ([]st
 			break
 		}
 		if seen[next] {
-			return nil, &Error{Function: name, Op: "ListVersionsByFunction", Err: fmt.Errorf("%w: %q", ErrPaginationLoop, next)}
+			return nil, nil, &Error{Function: name, Op: "ListVersionsByFunction", Err: fmt.Errorf("%w: %q", ErrPaginationLoop, next)}
 		}
 		seen[next] = true
 		marker = aws.String(next)
@@ -338,7 +352,10 @@ func listVersions(ctx context.Context, r awsapi.LambdaReader, name string) ([]st
 		}
 		return cmp.Compare(an, bn)
 	})
-	return slices.Compact(versions), nil
+	if len(shas) == 0 {
+		shas = nil
+	}
+	return slices.Compact(versions), shas, nil
 }
 
 // reserved returns nil when there is no reservation, and a pointer to 0 for an
@@ -379,30 +396,97 @@ func published(ctx context.Context, r awsapi.LambdaReader, name, version string)
 	if c == nil {
 		return model.PublishedConfig{}, "", &Error{Function: name, Op: "GetFunction", Err: errors.New("response has no configuration")}
 	}
+	p, err := configFrom(name, c)
+	return p, aws.ToString(c.CodeSha256), err
+}
+
+// configFrom maps one function configuration (a version or $LATEST) to the
+// model. What AWS omits is normalized exactly as X3 assumes (steps/lambda
+// desired.go, observe): ephemeral storage 512, tracing PassThrough, SnapStart
+// None, logging format Text; no layers, VPC, KMS key, DLQ or EFS stay empty.
+// Env keeps the VALUES in memory only (the type never serializes them).
+func configFrom(name string, c *types.FunctionConfiguration) (model.PublishedConfig, error) {
 	p := model.PublishedConfig{
-		Runtime:    string(c.Runtime),
-		Handler:    aws.ToString(c.Handler),
-		MemoryMB:   aws.ToInt32(c.MemorySize),
-		TimeoutSec: aws.ToInt32(c.Timeout),
-		Role:       aws.ToString(c.Role),
+		Runtime:            string(c.Runtime),
+		Handler:            aws.ToString(c.Handler),
+		MemoryMB:           aws.ToInt32(c.MemorySize),
+		TimeoutSec:         aws.ToInt32(c.Timeout),
+		Role:               aws.ToString(c.Role),
+		RevisionID:         aws.ToString(c.RevisionId),
+		KMSKeyArn:          aws.ToString(c.KMSKeyArn),
+		EphemeralStorageMB: 512,
+		Tracing:            "PassThrough",
+		SnapStart:          "None",
+		Logging:            &model.LoggingConfig{LogFormat: "Text"},
 	}
 	for _, l := range c.Layers {
 		p.Layers = append(p.Layers, aws.ToString(l.Arn))
 	}
-	if c.Environment != nil && len(c.Environment.Variables) > 0 {
-		p.Env = c.Environment.Variables
+	if e := c.Environment; e != nil {
+		if e.Error != nil {
+			code := aws.ToString(e.Error.ErrorCode)
+			if code == "" {
+				code = "unknown"
+			}
+			return model.PublishedConfig{}, &Error{Function: name, Op: "GetFunction", Err: fmt.Errorf("%w: %s", ErrEnvironmentUnreadable, code)}
+		}
+		if len(e.Variables) > 0 {
+			p.Env = e.Variables
+			p.EnvKeys = slices.Sorted(maps.Keys(e.Variables))
+		}
 	}
-	if c.SnapStart != nil {
+	if c.SnapStart != nil && c.SnapStart.ApplyOn != "" {
 		p.SnapStart = string(c.SnapStart.ApplyOn)
 	}
 	for _, a := range c.Architectures {
 		p.Architectures = append(p.Architectures, string(a))
 	}
-	if c.VpcConfig != nil {
-		p.VPCSubnetIDs = sortedCopy(c.VpcConfig.SubnetIds)
-		p.VPCSecurityGroupIDs = sortedCopy(c.VpcConfig.SecurityGroupIds)
+	if c.EphemeralStorage != nil && c.EphemeralStorage.Size != nil {
+		p.EphemeralStorageMB = *c.EphemeralStorage.Size
 	}
-	return p, aws.ToString(c.CodeSha256), nil
+	if c.TracingConfig != nil && c.TracingConfig.Mode != "" {
+		p.Tracing = string(c.TracingConfig.Mode)
+	}
+	if c.DeadLetterConfig != nil {
+		p.DeadLetter = aws.ToString(c.DeadLetterConfig.TargetArn)
+	}
+	if v := c.VpcConfig; v != nil {
+		p.VPCSubnetIDs = sortedCopy(v.SubnetIds)
+		p.VPCSecurityGroupIDs = sortedCopy(v.SecurityGroupIds)
+		p.VPCIPv6AllowedForDualStack = aws.ToBool(v.Ipv6AllowedForDualStack)
+	}
+	for _, f := range c.FileSystemConfigs {
+		p.FileSystemConfigs = append(p.FileSystemConfigs, model.FileSystemConfig{ARN: aws.ToString(f.Arn), LocalMountPath: aws.ToString(f.LocalMountPath)})
+	}
+	slices.SortFunc(p.FileSystemConfigs, func(a, b model.FileSystemConfig) int { return cmp.Compare(a.ARN, b.ARN) })
+	if l := c.LoggingConfig; l != nil {
+		p.Logging = &model.LoggingConfig{
+			LogFormat:           string(l.LogFormat),
+			LogGroup:            aws.ToString(l.LogGroup),
+			ApplicationLogLevel: string(l.ApplicationLogLevel),
+			SystemLogLevel:      string(l.SystemLogLevel),
+		}
+		if p.Logging.LogFormat == "" {
+			p.Logging.LogFormat = "Text"
+		}
+	}
+	return p, nil
+}
+
+// ObservedFields lists the version-level fields L1 observes, by their json
+// names in model.PublishedConfig, plus codeSha256 (the code of the version).
+// L3 uses it to tell whether a RevisionId change is explained by something
+// observable: if the RevisionId changed and none of these fields changed, the
+// change is unobservable (for example env values, which are never persisted)
+// and the drift reason is "revision changed: unobservable change (env values?)".
+// A test keeps it in sync with model.PublishedConfig. It returns a copy.
+func ObservedFields() []string {
+	return []string{
+		"runtime", "handler", "memoryMb", "timeoutSec", "layers", "envKeys", "snapStart", "role",
+		"architectures", "vpcSubnetIds", "vpcSecurityGroupIds", "vpcIpv6AllowedForDualStack",
+		"ephemeralStorageMb", "tracing", "deadLetter", "kmsKeyArn", "fileSystemConfigs", "logging",
+		"codeSha256",
+	}
 }
 
 func sortedCopy(in []string) []string {
