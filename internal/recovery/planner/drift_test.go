@@ -28,6 +28,8 @@ func driftBase() model.FunctionSnapshot {
 			Runtime: "provided.al2023", Handler: "bootstrap", MemoryMB: 128, TimeoutSec: 10,
 			Layers:        []string{"layer:a:1", "layer:b:2"},
 			Env:           map[string]string{"TOKEN": "s3cr3t-value", "MODE": "x"},
+			EnvKeys:       []string{"MODE", "TOKEN"},
+			RevisionID:    "pub-rev-1",
 			SnapStart:     "None",
 			Role:          "arn:role/r",
 			Architectures: []string{"arm64"},
@@ -61,6 +63,7 @@ func driftClone(f model.FunctionSnapshot) model.FunctionSnapshot {
 	p.Architectures = append([]string(nil), p.Architectures...)
 	p.VPCSubnetIDs = append([]string(nil), p.VPCSubnetIDs...)
 	p.VPCSecurityGroupIDs = append([]string(nil), p.VPCSecurityGroupIDs...)
+	p.EnvKeys = append([]string(nil), p.EnvKeys...)
 	p.Env = map[string]string{}
 	for k, v := range f.Published.Env {
 		p.Env[k] = v
@@ -87,9 +90,23 @@ func TestDetectDriftCountsEachField(t *testing.T) {
 		{"memoryMb", func(f *model.FunctionSnapshot) { f.Published.MemoryMB = 256 }},
 		{"timeoutSec", func(f *model.FunctionSnapshot) { f.Published.TimeoutSec = 30 }},
 		{"layers", func(f *model.FunctionSnapshot) { f.Published.Layers = []string{"layer:b:2", "layer:a:1"} }},
-		{"env.MODE", func(f *model.FunctionSnapshot) { f.Published.Env["MODE"] = "y" }},
-		{"env.NEW", func(f *model.FunctionSnapshot) { f.Published.Env["NEW"] = "v" }},
-		{"env.MODE", func(f *model.FunctionSnapshot) { delete(f.Published.Env, "MODE") }},
+		{"env.NEW", func(f *model.FunctionSnapshot) {
+			f.Published.Env["NEW"] = "v"
+			f.Published.EnvKeys = []string{"MODE", "NEW", "TOKEN"}
+		}},
+		{"env.MODE", func(f *model.FunctionSnapshot) {
+			delete(f.Published.Env, "MODE")
+			f.Published.EnvKeys = []string{"TOKEN"}
+		}},
+		{"ephemeralStorageMb", func(f *model.FunctionSnapshot) { f.Published.EphemeralStorageMB = 1024 }},
+		{"tracing", func(f *model.FunctionSnapshot) { f.Published.Tracing = "Active" }},
+		{"deadLetter", func(f *model.FunctionSnapshot) { f.Published.DeadLetter = "arn:dlq" }},
+		{"kmsKeyArn", func(f *model.FunctionSnapshot) { f.Published.KMSKeyArn = "arn:kms" }},
+		{"vpc.ipv6AllowedForDualStack", func(f *model.FunctionSnapshot) { f.Published.VPCIPv6AllowedForDualStack = true }},
+		{"fileSystemConfigs", func(f *model.FunctionSnapshot) {
+			f.Published.FileSystemConfigs = []model.FileSystemConfig{{ARN: "arn:efs", LocalMountPath: "/mnt"}}
+		}},
+		{"logging", func(f *model.FunctionSnapshot) { f.Published.Logging = &model.LoggingConfig{LogFormat: "JSON"} }},
 		{"snapStart", func(f *model.FunctionSnapshot) { f.Published.SnapStart = "PublishedVersions" }},
 		{"role", func(f *model.FunctionSnapshot) { f.Published.Role = "arn:role/other" }},
 		{"architectures", func(f *model.FunctionSnapshot) { f.Published.Architectures = []string{"x86_64"} }},
@@ -318,7 +335,8 @@ func TestUnstableErrorKeepsDriftOfOtherFunctions(t *testing.T) {
 	base := model.Snapshot{Functions: map[string]model.FunctionSnapshot{"a": driftBase(), "b": driftBase(), "c": driftBase()}}
 	a := driftClone(driftBase())
 	a.Published.MemoryMB = 999
-	a.Published.Env["TOKEN"] = "LEAKED-VALUE"
+	a.Published.Env["NEWVAR"] = "LEAKED-VALUE"
+	a.Published.EnvKeys = []string{"MODE", "NEWVAR", "TOKEN"}
 	b := driftClone(driftBase())
 	b.State = "Failed"
 	c := driftClone(driftBase())
@@ -327,7 +345,7 @@ func TestUnstableErrorKeepsDriftOfOtherFunctions(t *testing.T) {
 	rep := DetectDrift(&base, obs)
 	if rep.Status != DriftStatusUnstable || rep.BlockReason != model.BlockDrift || !rep.Drifted() ||
 		!reflect.DeepEqual(rep.Terminal, []string{"b"}) || !reflect.DeepEqual(rep.Retryable, []string{"c"}) ||
-		!reflect.DeepEqual(driftFields(rep), []string{"a/env.TOKEN", "a/memoryMb"}) {
+		!reflect.DeepEqual(driftFields(rep), []string{"a/env.NEWVAR", "a/memoryMb"}) {
 		t.Fatalf("report = %+v", rep)
 	}
 	err := CheckDrift(&base, obs)
@@ -335,7 +353,7 @@ func TestUnstableErrorKeepsDriftOfOtherFunctions(t *testing.T) {
 	if !errors.As(err, &ue) || ue.Retryable() || !errors.Is(err, ErrUnstableTerminal) || !errors.Is(err, ErrDrift) || !errors.Is(err, ErrUnstableObservation) {
 		t.Fatalf("err = %v", err)
 	}
-	for _, want := range []string{"b", "c", "a: memoryMb was 128, now 999", "a: env.TOKEN changed"} {
+	for _, want := range []string{"b", "c", "a: memoryMb was 128, now 999", "a: env.NEWVAR was added"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("message lacks %q:\n%s", want, err)
 		}
@@ -380,6 +398,7 @@ func TestDriftErrorIsReadableAndHidesEnvValues(t *testing.T) {
 	obs.Published.MemoryMB = 512
 	obs.Published.Env["TOKEN"] = "NEW-SECRET-VALUE"
 	obs.Published.Env["ADDED"] = "ADDED-SECRET"
+	obs.Published.EnvKeys = []string{"ADDED", "TOKEN"}
 	delete(obs.Published.Env, "MODE")
 	b := driftSnap(base)
 	err := CheckDrift(&b, driftSnap(obs))
@@ -388,7 +407,7 @@ func TestDriftErrorIsReadableAndHidesEnvValues(t *testing.T) {
 		t.Fatalf("err = %v, want DriftError", err)
 	}
 	msg := err.Error()
-	for _, want := range []string{"a: memoryMb was 128, now 512", "env.TOKEN changed", "env.ADDED was added", "env.MODE was removed", "--adopt-drift --reason", "adopt"} {
+	for _, want := range []string{"a: memoryMb was 128, now 512", "env.ADDED was added", "env.MODE was removed", "--adopt-drift --reason", "adopt"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("message lacks %q:\n%s", want, msg)
 		}
@@ -402,5 +421,94 @@ func TestDriftErrorIsReadableAndHidesEnvValues(t *testing.T) {
 		if d.Sensitive && (strings.Contains(d.Baseline, "secret") || strings.Contains(d.Observed, "SECRET") || strings.Contains(d.Observed, "s3cr3t")) {
 			t.Errorf("report leaks a value: %+v", d)
 		}
+	}
+}
+
+// Env values are never persisted: a baseline after a Get has no Env, only
+// EnvKeys and RevisionID. Comparing values would give false drift.
+func driftStored(f model.FunctionSnapshot) model.FunctionSnapshot {
+	c := driftClone(f)
+	c.Published.Env = nil
+	return c
+}
+
+func TestEnvValuesAreNotComparedAfterGet(t *testing.T) {
+	t.Parallel()
+	b := driftSnap(driftStored(driftBase()))
+	if rep := DetectDrift(&b, driftSnap(driftClone(driftBase()))); rep.Status != DriftStatusClean {
+		t.Fatalf("report = %+v, want clean (baseline holds no env values)", rep)
+	}
+}
+
+func TestEnvDriftByRevisionID(t *testing.T) {
+	t.Parallel()
+	b := driftSnap(driftStored(driftBase()))
+	same := driftClone(driftBase())
+	same.Published.Env["MODE"] = "changed-value" // same keys, same RevisionId
+	if rep := DetectDrift(&b, driftSnap(same)); rep.Status != DriftStatusClean {
+		t.Fatalf("same RevisionId: %+v", rep)
+	}
+	moved := driftClone(same)
+	moved.Published.RevisionID = "pub-rev-2"
+	rep := DetectDrift(&b, driftSnap(moved))
+	if !rep.Drifted() || len(rep.Drifts) != 1 || rep.Drifts[0].Reason != "revision changed: unobservable change (env values?)" || rep.BlockReason != model.BlockDrift {
+		t.Fatalf("report = %+v", rep)
+	}
+	err := CheckDrift(&b, driftSnap(moved))
+	if !errors.Is(err, ErrDrift) || !strings.Contains(err.Error(), "a: revision changed: unobservable change (env values?)") || strings.Contains(err.Error(), "changed-value") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestRevisionChangeExplainedByObservableFieldReportsOnlyThatField(t *testing.T) {
+	t.Parallel()
+	b := driftSnap(driftStored(driftBase()))
+	obs := driftClone(driftBase())
+	obs.Published.MemoryMB = 256
+	obs.Published.RevisionID = "pub-rev-2"
+	rep := DetectDrift(&b, driftSnap(obs))
+	if got, want := driftFields(rep), []string{"a/memoryMb"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("fields = %v, want %v", got, want)
+	}
+}
+
+func TestOldBaselineIsNotComparableInNewFields(t *testing.T) {
+	t.Parallel()
+	old := driftClone(driftBase())
+	old.Published.EnvKeys, old.Published.RevisionID, old.Published.Env = nil, "", nil
+	b := driftSnap(old)
+	obs := driftClone(driftBase())
+	obs.Published.Tracing = "Active"
+	obs.Published.KMSKeyArn = "arn:kms"
+	obs.Published.EphemeralStorageMB = 1024
+	obs.Published.Logging = &model.LoggingConfig{LogFormat: "JSON"}
+	obs.Published.RevisionID = "pub-rev-9"
+	obs.Published.EnvKeys = []string{"A", "B"}
+	if rep := DetectDrift(&b, driftSnap(obs)); rep.Status != DriftStatusClean {
+		t.Fatalf("report = %+v, want clean for an old baseline", rep)
+	}
+}
+
+func TestObservedWithoutRevisionIDIsNotComparable(t *testing.T) {
+	t.Parallel()
+	b := driftSnap(driftStored(driftBase()))
+	obs := driftClone(driftBase())
+	obs.Published.RevisionID = ""
+	if rep := DetectDrift(&b, driftSnap(obs)); rep.Status != DriftStatusClean {
+		t.Fatalf("report = %+v", rep)
+	}
+}
+
+func TestEnvKeysFallBackToEnvWhenObservedHasNoEnvKeys(t *testing.T) {
+	t.Parallel()
+	b := driftSnap(driftStored(driftBase()))
+	obs := driftClone(driftBase())
+	obs.Published.EnvKeys = nil // L1 has not filled EnvKeys yet
+	if rep := DetectDrift(&b, driftSnap(obs)); rep.Status != DriftStatusClean {
+		t.Fatalf("report = %+v", rep)
+	}
+	obs.Published.Env["EXTRA"] = "v"
+	if got := driftFields(DetectDrift(&b, driftSnap(obs))); !reflect.DeepEqual(got, []string{"a/env.EXTRA"}) {
+		t.Fatalf("fields = %v", got)
 	}
 }

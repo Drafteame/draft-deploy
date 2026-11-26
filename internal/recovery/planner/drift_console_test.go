@@ -2,6 +2,7 @@ package planner
 
 import (
 	"errors"
+	"sort"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -49,6 +50,21 @@ func driftDeploy(t *testing.T, l *fakes.Lambda, name string) {
 	if _, err := l.CreateAlias(ctx, &lambda.CreateAliasInput{FunctionName: aws.String(name), Name: aws.String("live"), FunctionVersion: pub.Version}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// driftFillEnvPolicy does what L1 will do (CONTRACTS "Política de env"): fill
+// EnvKeys and the published RevisionID. The function-level RevisionId stands in
+// for the published one (it changes with configuration in the fake).
+func driftFillEnvPolicy(snap model.Snapshot) model.Snapshot {
+	for k, f := range snap.Functions {
+		for name := range f.Published.Env {
+			f.Published.EnvKeys = append(f.Published.EnvKeys, name)
+		}
+		sort.Strings(f.Published.EnvKeys)
+		f.Published.RevisionID = f.RevisionID
+		snap.Functions[k] = f
+	}
+	return snap
 }
 
 // TestConsoleChangeBlocksBeforeAWS: someone changes the Lambda by hand after
@@ -104,6 +120,7 @@ func TestConsoleChangeBlocksBeforeAWS(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			good = driftFillEnvPolicy(good)
 			s3 := fakes.NewS3(nil)
 			s3.CreateBucket("state", true)
 			store := baseline.NewS3(s3, "state")
@@ -121,6 +138,7 @@ func TestConsoleChangeBlocksBeforeAWS(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			now = driftFillEnvPolicy(now)
 			doc, err := store.Get(ctx, "svc", "dev", 1, "")
 			if err != nil {
 				t.Fatal(err)
@@ -167,5 +185,39 @@ func TestNoConsoleChangeIsClean(t *testing.T) {
 	}
 	if err := CheckDrift(&good, now); err != nil {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// After a real Put and Get the baseline holds no env values: no false drift.
+func TestNoFalseEnvDriftAfterBaselineRoundTrip(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	lam := fakes.NewLambda(nil)
+	driftDeploy(t, lam, "svc-dev-api")
+	targets := []observe.Target{{Key: "api", Name: "svc-dev-api"}}
+	good, err := observe.Observe(ctx, lam, "live", targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	good = driftFillEnvPolicy(good)
+	s3 := fakes.NewS3(nil)
+	s3.CreateBucket("state", true)
+	store := baseline.NewS3(s3, "state")
+	if _, err := store.Put(ctx, "svc", "dev", 1, good); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := store.Get(ctx, "svc", "dev", 1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.Snapshot.Functions["api"].Published.Env != nil {
+		t.Fatal("the stored baseline must not carry env values")
+	}
+	now, err := observe.Observe(ctx, lam, "live", targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckDrift(&doc.Snapshot, driftFillEnvPolicy(now)); err != nil {
+		t.Fatalf("false drift after Get: %v", err)
 	}
 }

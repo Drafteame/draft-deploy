@@ -29,7 +29,12 @@ import (
 //	layers                      compared IN ORDER (order matters in Lambda)
 //	architectures               compared sorted
 //	vpc.subnetIds, vpc.securityGroupIds   compared sorted
-//	env.<NAME>                  per variable; values are NEVER reported
+//	env.<NAME>                  variable added or removed (keys only; values are
+//	                            never persisted, compared or reported)
+//	env.values                  published RevisionId changed and no observable
+//	                            field explains it (reason DriftReasonUnobservable)
+//	ephemeralStorageMb, tracing, deadLetter, kmsKeyArn, fileSystemConfigs,
+//	logging, vpc.ipv6AllowedForDualStack   only when the baseline is new format
 //	reservedConcurrency, provisionedConcurrency
 //	asyncInvoke.<key>           per key
 //	tags.<key>                  per key (a map); aws:* tags are ignored
@@ -130,6 +135,9 @@ type Drift struct {
 	// Sensitive is true for env variables: Baseline and Observed never carry the
 	// value, only (set) or (unset).
 	Sensitive bool
+	// Reason is set when the drift has no observable field behind it; it is
+	// printed instead of the field.
+	Reason string
 }
 
 // DriftReport is the result of DetectDrift.
@@ -281,12 +289,120 @@ func driftFunction(key string, b, o model.FunctionSnapshot) []Drift {
 	add("reservedConcurrency", driftInt(b.ReservedConcurrency), driftInt(o.ReservedConcurrency))
 	add("provisionedConcurrency", driftInt(b.ProvisionedConcurrency), driftInt(o.ProvisionedConcurrency))
 
-	out = append(out, driftMap(key, "env.", bp.Env, op.Env, true, false)...)
+	if driftEnvComparable(b) {
+		out = append(out, driftEnvKeys(key, bp, op)...)
+	}
+	out = append(out, driftNewFields(key, b, o)...)
 	out = append(out, driftMap(key, "asyncInvoke.", b.AsyncInvoke, o.AsyncInvoke, false, false)...)
 	out = append(out, driftMap(key, "tags.", b.Tags, o.Tags, false, true)...)
 
+	// A changed RevisionId of the published configuration that nothing above
+	// explains is a change we cannot observe (env values): drift. When an
+	// observable field explains it, only that field is reported.
+	if len(out) == 0 && driftRevisionChanged(b, o) {
+		out = append(out, Drift{Function: key, Field: "env.values", Baseline: driftHidden, Observed: driftHidden, Sensitive: true, Reason: DriftReasonUnobservable})
+	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Field < out[j].Field })
 	return out
+}
+
+// DriftReasonUnobservable is the reason of a RevisionId change that no
+// observable field explains.
+const DriftReasonUnobservable = "revision changed: unobservable change (env values?)"
+
+// driftEnvComparable: the baseline carries env keys (new format). A baseline
+// without EnvKeys and RevisionID is NOT comparable in them (CONTRACTS,
+// "Política de env en el baseline"); nothing is reported from their absence.
+func driftEnvComparable(b model.FunctionSnapshot) bool {
+	return b.Published.RevisionID != "" || len(b.Published.EnvKeys) > 0
+}
+
+func driftRevisionChanged(b, o model.FunctionSnapshot) bool {
+	return b.Published.RevisionID != "" && o.Published.RevisionID != "" && b.Published.RevisionID != o.Published.RevisionID
+}
+
+// driftEnvNames returns the variable names: EnvKeys when set, else the keys of
+// Env (a snapshot that L1 has not filled with EnvKeys yet). Values are never read.
+func driftEnvNames(p model.PublishedConfig) map[string]struct{} {
+	set := map[string]struct{}{}
+	if len(p.EnvKeys) > 0 {
+		for _, k := range p.EnvKeys {
+			set[k] = struct{}{}
+		}
+		return set
+	}
+	for k := range p.Env {
+		set[k] = struct{}{}
+	}
+	return set
+}
+
+// driftEnvKeys reports variables added or removed. Values are never compared.
+func driftEnvKeys(fn string, b, o model.PublishedConfig) []Drift {
+	bs, ns := driftEnvNames(b), driftEnvNames(o)
+	var names []string
+	for k := range bs {
+		if _, ok := ns[k]; !ok {
+			names = append(names, k)
+		}
+	}
+	for k := range ns {
+		if _, ok := bs[k]; !ok {
+			names = append(names, k)
+		}
+	}
+	sort.Strings(names)
+	var out []Drift
+	for _, k := range names {
+		d := Drift{Function: fn, Field: "env." + k, Baseline: driftUnset, Observed: driftUnset, Sensitive: true}
+		if _, ok := bs[k]; ok {
+			d.Baseline = driftHidden
+		} else {
+			d.Observed = driftHidden
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
+// driftNewFields compares the contract-9 fields. A baseline without any of the
+// new-format markers (published RevisionID or per-version hashes) predates
+// them and is NOT comparable in these fields.
+func driftNewFields(key string, b, o model.FunctionSnapshot) []Drift {
+	if b.Published.RevisionID == "" && len(b.VersionCodeSHA256) == 0 {
+		return nil
+	}
+	var out []Drift
+	add := func(field, bv, ov string) {
+		if bv != ov {
+			out = append(out, Drift{Function: key, Field: field, Baseline: bv, Observed: ov})
+		}
+	}
+	bp, op := b.Published, o.Published
+	add("ephemeralStorageMb", strconv.Itoa(int(bp.EphemeralStorageMB)), strconv.Itoa(int(op.EphemeralStorageMB)))
+	add("tracing", bp.Tracing, op.Tracing)
+	add("deadLetter", bp.DeadLetter, op.DeadLetter)
+	add("kmsKeyArn", bp.KMSKeyArn, op.KMSKeyArn)
+	add("vpc.ipv6AllowedForDualStack", strconv.FormatBool(bp.VPCIPv6AllowedForDualStack), strconv.FormatBool(op.VPCIPv6AllowedForDualStack))
+	add("fileSystemConfigs", driftFileSystems(bp.FileSystemConfigs), driftFileSystems(op.FileSystemConfigs))
+	add("logging", driftLogging(bp.Logging), driftLogging(op.Logging))
+	return out
+}
+
+func driftFileSystems(in []model.FileSystemConfig) string {
+	parts := make([]string, len(in))
+	for i, f := range in {
+		parts[i] = f.ARN + "@" + f.LocalMountPath
+	}
+	sort.Strings(parts)
+	return "[" + strings.Join(parts, ",") + "]"
+}
+
+func driftLogging(l *model.LoggingConfig) string {
+	if l == nil {
+		return driftUnset
+	}
+	return fmt.Sprintf("format=%s group=%s app=%s system=%s", l.LogFormat, l.LogGroup, l.ApplicationLogLevel, l.SystemLogLevel)
 }
 
 func driftAlias(f model.FunctionSnapshot) string {
@@ -390,6 +506,8 @@ func driftLines(r DriftReport) []string {
 	var lines []string
 	for _, d := range r.Drifts {
 		switch {
+		case d.Reason != "":
+			lines = append(lines, fmt.Sprintf("  %s: %s", d.Function, d.Reason))
 		case d.Sensitive && d.Baseline != driftUnset && d.Observed != driftUnset:
 			lines = append(lines, fmt.Sprintf("  %s: %s changed %s", d.Function, d.Field, driftHidden))
 		case d.Sensitive && d.Observed == driftUnset:
