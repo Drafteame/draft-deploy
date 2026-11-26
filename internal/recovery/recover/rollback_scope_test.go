@@ -11,6 +11,7 @@ import (
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
+	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 )
@@ -278,7 +279,7 @@ func TestRollbackDeletesTheFunctionsTheDeployCreatedAndOnlyThose(t *testing.T) {
 	if len(res.Deleted) != 1 || res.Deleted[0] != rbName("c") {
 		t.Fatalf("Deleted = %v", res.Deleted)
 	}
-	doc, err := f.bl.Get(t.Context(), "svc", "dev", 2, f.state().BaselineSHA256)
+	doc, err := f.bl.Get(t.Context(), "svc", "dev", baseline.Ref{URI: f.state().BaselineRef, SHA256: f.state().BaselineSHA256})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,7 +363,7 @@ func TestRollbackRefusesAnIrreversibleDeleteUnlessAccepted(t *testing.T) {
 		if f.aliasVersion("a") != "1" || !containsAny(res.Warnings, "cannot come back: "+rbName("d")) {
 			t.Fatalf("alias a = %s, warnings = %v", f.aliasVersion("a"), res.Warnings)
 		}
-		doc, err := f.bl.Get(t.Context(), "svc", "dev", 2, f.state().BaselineSHA256)
+		doc, err := f.bl.Get(t.Context(), "svc", "dev", baseline.Ref{URI: f.state().BaselineRef, SHA256: f.state().BaselineSHA256})
 		if err != nil {
 			t.Fatal(err)
 		}

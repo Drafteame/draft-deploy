@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 
+	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 )
@@ -200,7 +201,7 @@ func TestRollbackResolvesAPendingFieldAndDeleteAndAPI(t *testing.T) {
 			t.Fatalf("rollback: %v", err)
 		}
 		f.requireClosed(t, res)
-		doc, err := f.bl.Get(t.Context(), "svc", "dev", 2, f.state().BaselineSHA256)
+		doc, err := f.bl.Get(t.Context(), "svc", "dev", baseline.Ref{URI: f.state().BaselineRef, SHA256: f.state().BaselineSHA256})
 		if err != nil {
 			t.Fatal(err)
 		}
