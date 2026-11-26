@@ -1,0 +1,123 @@
+package alias
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"strconv"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
+
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
+)
+
+// healthClientContext flags the invocation as a health check, exactly as
+// internal/deployer/bluegreen.go does (healthClientContext is unexported there,
+// so the protocol string is repeated: the handler detects the ping with it).
+var healthClientContext = base64.StdEncoding.EncodeToString([]byte(`{"custom":{"isHealth":"true"}}`))
+
+// emptyHealthPayload is bluegreen's default event.
+const emptyHealthPayload = `{}`
+
+// Status values written when the function answered but the answer was not a
+// status: they are the HTTP meaning of "the function crashed" and "the response
+// was not an HTTP response".
+const (
+	statusFunctionError = 500
+	statusBadResponse   = 502
+)
+
+// healthcheck invokes qualifier (a version number or the alias) synchronously
+// and judges the answer like deployer.invokeHealth does. It is a read of the
+// function's health, so it runs inside a step's Call, after Lease.Guard. The
+// body of the answer is never put in an error: it can hold secrets.
+//
+// Throttling and conflicts are returned as they came so the engine retries the
+// call; every other failure is a *HealthcheckError (a definite answer).
+func (c *Controller) healthcheck(ctx context.Context, p Params, qualifier string, info *telemetry.ValidationInfo) error {
+	payload := p.Health.Payload
+	if len(payload) == 0 {
+		payload = []byte(emptyHealthPayload)
+	}
+	start := c.now()
+	out, err := c.cfg.Invoker.Invoke(ctx, &lambda.InvokeInput{
+		FunctionName:   aws.String(p.Function),
+		Qualifier:      aws.String(qualifier),
+		InvocationType: lambdatypes.InvocationTypeRequestResponse,
+		ClientContext:  aws.String(healthClientContext),
+		Payload:        payload,
+	})
+	if err != nil {
+		switch telemetry.ClassifyError(err) {
+		case telemetry.ClassThrottle, telemetry.ClassConflict, telemetry.ClassCanceled:
+			return err
+		}
+		return &HealthcheckError{Function: p.Function, Qualifier: qualifier, Reason: "invocation failed", Cause: err}
+	}
+	record := func(status int64) {
+		info.HealthcheckStatus = status
+		info.HealthcheckLatencyMS = c.now().Sub(start).Milliseconds()
+	}
+	if aws.ToString(out.FunctionError) != "" {
+		record(statusFunctionError)
+		return &HealthcheckError{Function: p.Function, Qualifier: qualifier, Reason: "function error " + aws.ToString(out.FunctionError)}
+	}
+	if !p.Health.RequireHTTPStatus {
+		record(int64(out.StatusCode))
+		return nil
+	}
+	var resp struct {
+		StatusCode int `json:"statusCode"`
+	}
+	if jerr := json.Unmarshal(out.Payload, &resp); jerr != nil {
+		record(statusBadResponse)
+		return &HealthcheckError{Function: p.Function, Qualifier: qualifier, Reason: "response is not an HTTP response"}
+	}
+	record(int64(resp.StatusCode))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return &HealthcheckError{Function: p.Function, Qualifier: qualifier, Reason: "HTTP status " + strconv.Itoa(resp.StatusCode)}
+	}
+	return nil
+}
+
+// metrics is the CloudWatch read of deployer.metrics: the same namespace,
+// dimensions, statistic and window rule.
+type metrics struct {
+	Errors      float64
+	Invocations float64
+	Datapoints  int // of Invocations
+}
+
+func (c *Controller) metrics(ctx context.Context, function, alias, version string) (metrics, error) {
+	window, delay := c.cfg.Rollout.EvaluationWindow, c.cfg.Rollout.MetricsDelay
+	end := c.now().UTC().Add(-delay)
+	start := end.Add(-window)
+	period := max(int32(window/time.Second), 60)
+	dims := metricDimensions(function, alias, version)
+	read := func(name string) (float64, int, error) {
+		out, err := c.cfg.Metrics.GetMetricStatistics(ctx, metricQuery(name, dims, start, end, period))
+		if err != nil {
+			return 0, 0, err
+		}
+		var total float64
+		for _, dp := range out.Datapoints {
+			if dp.Sum != nil {
+				total += *dp.Sum
+			}
+		}
+		return total, len(out.Datapoints), nil
+	}
+	errs, _, err := read("Errors")
+	if err != nil {
+		return metrics{}, errors.Join(errors.New("reading Lambda Errors"), err)
+	}
+	inv, dps, err := read("Invocations")
+	if err != nil {
+		return metrics{}, errors.Join(errors.New("reading Lambda Invocations"), err)
+	}
+	return metrics{Errors: errs, Invocations: inv, Datapoints: dps}, nil
+}

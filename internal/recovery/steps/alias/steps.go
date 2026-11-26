@@ -1,0 +1,441 @@
+package alias
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"regexp"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
+
+	"github.com/Drafteame/draft-deploy/internal/deployer"
+	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
+	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
+)
+
+var versionNumber = regexp.MustCompile(`^[0-9]+$`)
+
+// startValidation opens recovery.validate. The span is a sibling of the
+// recovery.step span of the step it belongs to (the step runs under ctx, not
+// under the validate span). The returned finish function, deferred AFTER
+// telemetry.EndWith, writes the final ValidationInfo before the span ends.
+func startValidation(ctx context.Context, info *telemetry.ValidationInfo, errp *error, decide bool) (end func(error), finish func()) {
+	vctx, end := telemetry.Start(ctx, telemetry.SpanValidate)
+	return end, func() {
+		if decide {
+			info.Decision = telemetry.DecisionPromote
+			if *errp != nil {
+				info.Decision = telemetry.DecisionRollback
+			}
+		}
+		telemetry.Annotate(vctx, *info)
+	}
+}
+
+func (c *Controller) trafficInfo(b Baseline) telemetry.ValidationInfo {
+	return telemetry.ValidationInfo{
+		TrafficClass: b.Traffic,
+		Invocations:  b.Invocations,
+		WindowS:      int64(c.cfg.Rollout.EvaluationWindow / time.Second),
+		Threshold:    c.cfg.Rollout.ErrorRateThreshold,
+	}
+}
+
+// Baseline reads the alias and, for a gradual rollout of an existing alias, the
+// traffic of the blue version. It runs BEFORE publishing and changes nothing: if
+// CloudWatch cannot answer (ErrBaselineUnavailable), or the traffic is low and
+// there is no healthcheck (ErrHealthcheckRequired), the deploy fails here.
+func (c *Controller) Baseline(ctx context.Context, p Params) (b Baseline, err error) {
+	info := telemetry.ValidationInfo{}
+	end, finish := startValidation(ctx, &info, &err, false)
+	defer telemetry.EndWith(end, &err)()
+	defer finish()
+
+	cur, exists, err := c.getAlias(ctx, p.Function, p.Alias)
+	if err != nil {
+		return b, fmt.Errorf("reading alias: %w", err)
+	}
+	if !exists {
+		return b, nil
+	}
+	if len(cur.weights) > 0 {
+		return b, ErrSplitTraffic
+	}
+	b.BlueVersion = cur.version
+	if p.Strategy == deployer.RolloutStrategyDirect {
+		return b, nil
+	}
+	m, err := c.metrics(ctx, p.Function, p.Alias, cur.version)
+	if err != nil {
+		info.CloudWatchError = true
+		return b, fmt.Errorf("%w: %w", ErrBaselineUnavailable, err)
+	}
+	cfg := c.cfg.Rollout
+	b.Traffic = telemetry.TrafficWithTraffic
+	if m.Datapoints == 0 || m.Invocations < cfg.MinInvocations {
+		b.Traffic = telemetry.TrafficLow
+	}
+	b.Invocations = int64(m.Invocations)
+	b.WindowS = int64(cfg.EvaluationWindow / time.Second)
+	info = c.trafficInfo(b)
+	if b.Traffic == telemetry.TrafficLow && !p.Health.Enabled {
+		return b, ErrHealthcheckRequired
+	}
+	return b, nil
+}
+
+type aliasState struct {
+	version  string
+	revision string
+	weights  map[string]float64
+}
+
+func (c *Controller) getAlias(ctx context.Context, function, name string) (aliasState, bool, error) {
+	out, err := c.cfg.Lambda.GetAlias(ctx, &lambda.GetAliasInput{FunctionName: aws.String(function), Name: aws.String(name)})
+	if err != nil {
+		var nf *lambdatypes.ResourceNotFoundException
+		if errors.As(err, &nf) {
+			return aliasState{}, false, nil
+		}
+		return aliasState{}, false, err
+	}
+	st := aliasState{version: aws.ToString(out.FunctionVersion), revision: aws.ToString(out.RevisionId)}
+	if out.RoutingConfig != nil {
+		st.weights = out.RoutingConfig.AdditionalVersionWeights
+	}
+	return st, true, nil
+}
+
+func canonical(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// Fields are declared in alphabetical order: encoding/json keeps struct order, and
+// the ledger wants canonical JSON (sorted keys).
+type preflightDesired struct {
+	Function  string `json:"function"`
+	Kind      string `json:"kind"`
+	Qualifier string `json:"qualifier"`
+}
+
+func preflightDesiredOf(function, version string) string {
+	return canonical(preflightDesired{Function: function, Kind: "healthcheck", Qualifier: version})
+}
+
+// Preflight is the PREFLIGHT step: the healthcheck invoked directly on the new
+// version, before it gets any traffic. A pass is recorded in the ledger; that
+// record is what MoveAlias requires.
+func (c *Controller) Preflight(ctx context.Context, p Params, b Baseline) (err error) {
+	info := c.trafficInfo(b)
+	end, finish := startValidation(ctx, &info, &err, true)
+	defer telemetry.EndWith(end, &err)()
+	defer finish()
+	if !p.Health.Enabled {
+		return ErrHealthcheckRequired
+	}
+	_, err = c.cfg.Engine.Run(ctx, engine.Spec{
+		Kind: kindPreflight, Function: p.Function, Desired: preflightDesiredOf(p.Function, p.Version),
+		Call: func(ctx context.Context) (string, error) {
+			telemetry.Annotate(ctx, telemetry.LambdaVersion(p.Version))
+			if err := c.healthcheck(ctx, p, p.Version, &info); err != nil {
+				return "", err
+			}
+			return canonical(struct {
+				Healthcheck string `json:"healthcheck"`
+				Status      int64  `json:"status"`
+			}{"passed", info.HealthcheckStatus}), nil
+		},
+	})
+	return err
+}
+
+// Move is one UPDATE_ALIAS: traffic to Version, with the rest (100-GreenPercent)
+// to Blue.
+type Move struct {
+	Function string
+	Alias    string
+	// Version is the target (green) version: a published version number.
+	Version string
+	// CodeSha256, when set, must be the code hash of Version (the plan's).
+	CodeSha256 string
+	// GreenPercent is the traffic of Version, 1 to 100.
+	GreenPercent int
+	// Blue keeps the rest of the traffic; required below 100.
+	Blue string
+	// From is the version the alias must point to now (or already point to
+	// Version); empty when the alias does not exist and this move creates it.
+	From string
+	// RequireHealthcheck: the ledger must show a passed PREFLIGHT for Version.
+	// Set it on every forward move; never on a rollback.
+	RequireHealthcheck bool
+	// Rollback marks the move that restores the previous version: it is the only
+	// kind allowed to start after a FAILED step (Spec.AfterFailed).
+	Rollback bool
+}
+
+type moveDesired struct {
+	Alias        string `json:"alias"`
+	Blue         string `json:"blue"`
+	Function     string `json:"function"`
+	GreenPercent int    `json:"greenPercent"`
+	Version      string `json:"version"`
+}
+
+func (m Move) check() error {
+	switch {
+	case m.Function == "" || m.Alias == "":
+		return fmt.Errorf("%w: function and alias are required", ErrInvalidMove)
+	case !versionNumber.MatchString(m.Version):
+		return fmt.Errorf("%w: %q is not a published version number", ErrInvalidMove, m.Version)
+	case m.GreenPercent < 1 || m.GreenPercent > 100:
+		return fmt.Errorf("%w: %d%% is not between 1 and 100", ErrInvalidMove, m.GreenPercent)
+	case m.GreenPercent < 100 && (!versionNumber.MatchString(m.Blue) || m.Blue == m.Version):
+		return fmt.Errorf("%w: a split needs a blue version different from the target", ErrInvalidMove)
+	case m.GreenPercent == 100 && m.Blue != "":
+		return fmt.Errorf("%w: blue only makes sense below 100%%", ErrInvalidMove)
+	case m.Rollback && m.RequireHealthcheck:
+		return fmt.Errorf("%w: a rollback restores a known version and has no healthcheck gate", ErrInvalidMove)
+	case m.From == "" && m.GreenPercent != 100:
+		return fmt.Errorf("%w: creating an alias is a 100%% move", ErrInvalidMove)
+	}
+	return nil
+}
+
+func (m Move) matches(a aliasState) bool {
+	if a.version != m.Version {
+		return false
+	}
+	if m.GreenPercent == 100 {
+		return len(a.weights) == 0
+	}
+	return len(a.weights) == 1 && math.Abs(a.weights[m.Blue]-float64(100-m.GreenPercent)/100) < 1e-9
+}
+
+// cleared reports whether the ledger holds a PREFLIGHT CONFIRMED with a passed
+// healthcheck for this version.
+func (c *Controller) cleared(ctx context.Context, function, version string) error {
+	steps, err := c.cfg.Steps.ListSteps(ctx, c.cfg.PK, c.cfg.OpID)
+	if err != nil {
+		return fmt.Errorf("alias: read the ledger: %w", err)
+	}
+	want := preflightDesiredOf(function, version)
+	for _, s := range steps {
+		if s.Kind != kindPreflight || s.Status != model.StepConfirmed || s.Desired != want {
+			continue
+		}
+		var r struct {
+			Healthcheck string `json:"healthcheck"`
+		}
+		if json.Unmarshal([]byte(s.Result), &r) == nil && r.Healthcheck == "passed" {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w (version %s)", ErrNotCleared, version)
+}
+
+// MoveAlias runs one UPDATE_ALIAS. Everything that can refuse the move runs before
+// the engine writes anything. See the package documentation.
+func (c *Controller) MoveAlias(ctx context.Context, m Move) (engine.Result, error) {
+	if err := m.check(); err != nil {
+		return engine.Result{}, err
+	}
+	if m.RequireHealthcheck {
+		if err := c.cleared(ctx, m.Function, m.Version); err != nil {
+			return engine.Result{}, err
+		}
+	}
+	// The target is the desired version: it exists and is the one asked for.
+	fn, err := c.cfg.Lambda.GetFunction(ctx, &lambda.GetFunctionInput{FunctionName: aws.String(m.Function), Qualifier: aws.String(m.Version)})
+	if err != nil {
+		var nf *lambdatypes.ResourceNotFoundException
+		if errors.As(err, &nf) {
+			return engine.Result{}, fmt.Errorf("%w: version %s of %s does not exist", ErrVersionMismatch, m.Version, m.Function)
+		}
+		return engine.Result{}, fmt.Errorf("reading version %s: %w", m.Version, err)
+	}
+	if fn.Configuration == nil || aws.ToString(fn.Configuration.Version) != m.Version ||
+		(m.CodeSha256 != "" && aws.ToString(fn.Configuration.CodeSha256) != m.CodeSha256) {
+		return engine.Result{}, fmt.Errorf("%w: version %s of %s", ErrVersionMismatch, m.Version, m.Function)
+	}
+	cur, exists, err := c.getAlias(ctx, m.Function, m.Alias)
+	if err != nil {
+		return engine.Result{}, fmt.Errorf("reading alias: %w", err)
+	}
+	switch {
+	case !exists && m.From != "":
+		return engine.Result{}, fmt.Errorf("%w: alias %s does not exist", ErrAliasDrift, m.Alias)
+	case exists && !m.matches(cur) && cur.version != m.From && cur.version != m.Version:
+		return engine.Result{}, fmt.Errorf("%w: alias %s points to %s, expected %s", ErrAliasDrift, m.Alias, cur.version, m.From)
+	case exists && m.From == "" && !m.matches(cur):
+		return engine.Result{}, fmt.Errorf("%w: alias %s already exists", ErrAliasDrift, m.Alias)
+	}
+	return c.cfg.Engine.Run(ctx, engine.Spec{
+		Kind: kindAlias, Function: m.Function, AfterFailed: m.Rollback,
+		Desired: canonical(moveDesired{Alias: m.Alias, Blue: m.Blue, Function: m.Function, GreenPercent: m.GreenPercent, Version: m.Version}),
+		Call: func(ctx context.Context) (string, error) {
+			telemetry.Annotate(ctx, telemetry.LambdaVersion(m.Version))
+			if !exists {
+				out, err := c.cfg.Lambda.CreateAlias(ctx, &lambda.CreateAliasInput{
+					FunctionName: aws.String(m.Function), Name: aws.String(m.Alias), FunctionVersion: aws.String(m.Version),
+				})
+				if err == nil {
+					telemetry.Annotate(ctx, telemetry.LambdaRevisionAfter(aws.ToString(out.RevisionId)))
+				}
+				return moveResult(m), err
+			}
+			telemetry.Annotate(ctx, telemetry.LambdaRevisionBefore(cur.revision))
+			in := &lambda.UpdateAliasInput{
+				FunctionName: aws.String(m.Function), Name: aws.String(m.Alias), FunctionVersion: aws.String(m.Version),
+				RevisionId:    aws.String(cur.revision),
+				RoutingConfig: &lambdatypes.AliasRoutingConfiguration{AdditionalVersionWeights: map[string]float64{}},
+			}
+			if m.GreenPercent < 100 {
+				in.RoutingConfig.AdditionalVersionWeights[m.Blue] = float64(100-m.GreenPercent) / 100
+			}
+			out, err := c.cfg.Lambda.UpdateAlias(ctx, in)
+			if err == nil {
+				telemetry.Annotate(ctx, telemetry.LambdaRevisionAfter(aws.ToString(out.RevisionId)))
+			}
+			return moveResult(m), err
+		},
+		Verify: func(ctx context.Context) (bool, string, error) {
+			now, ok, err := c.getAlias(ctx, m.Function, m.Alias)
+			if err != nil {
+				return false, "", err
+			}
+			if ok && m.matches(now) {
+				return true, moveResult(m), nil
+			}
+			return false, "", nil
+		},
+	})
+}
+
+func moveResult(m Move) string {
+	return canonical(struct {
+		GreenPercent int    `json:"greenPercent"`
+		Version      string `json:"version"`
+	}{m.GreenPercent, m.Version})
+}
+
+type stageDesired struct {
+	Alias    string `json:"alias"`
+	Function string `json:"function"`
+	Kind     string `json:"kind"`
+	Version  string `json:"version"`
+}
+
+// ValidateStage is the VALIDATE_STAGE step, run after each traffic shift: the
+// healthcheck through the alias and on the new version, a wait of `wait` (the
+// poll of the step, with the injected clock) and, then, the error rate of the new
+// version against the policy:
+//
+//   - low traffic: any error of the new version fails;
+//   - with traffic: no datapoints, or an error rate above the threshold, fails;
+//   - CloudWatch that cannot be read fails (ErrValidation): it is not approved blind.
+func (c *Controller) ValidateStage(ctx context.Context, p Params, b Baseline, wait time.Duration) (err error) {
+	info := c.trafficInfo(b)
+	end, finish := startValidation(ctx, &info, &err, true)
+	defer telemetry.EndWith(end, &err)()
+	defer finish()
+	_, err = c.cfg.Engine.Run(ctx, engine.Spec{
+		Kind: kindStage, Function: p.Function,
+		Desired: canonical(stageDesired{Alias: p.Alias, Function: p.Function, Kind: "stage", Version: p.Version}),
+		Call: func(ctx context.Context) (string, error) {
+			telemetry.Annotate(ctx, telemetry.LambdaVersion(p.Version))
+			if err := c.checkBoth(ctx, p, &info); err != nil {
+				return "", err
+			}
+			if wait > 0 {
+				wctx, endWait := engine.StartWait(ctx)
+				werr := c.cfg.Clock.Sleep(wctx, wait)
+				endWait(1, werr)
+				if werr != nil {
+					return "", werr
+				}
+				if err := c.checkBoth(ctx, p, &info); err != nil {
+					return "", err
+				}
+			}
+			return c.judge(ctx, p, b, &info)
+		},
+	})
+	return err
+}
+
+func (c *Controller) checkBoth(ctx context.Context, p Params, info *telemetry.ValidationInfo) error {
+	if !p.Health.Enabled {
+		return nil
+	}
+	if err := c.healthcheck(ctx, p, p.Alias, info); err != nil {
+		return err
+	}
+	return c.healthcheck(ctx, p, p.Version, info)
+}
+
+// judge applies the policy of deployer.rolloutFailed to the new version.
+func (c *Controller) judge(ctx context.Context, p Params, b Baseline, info *telemetry.ValidationInfo) (string, error) {
+	cfg := c.cfg.Rollout
+	m, err := c.metrics(ctx, p.Function, p.Alias, p.Version)
+	if err != nil {
+		info.CloudWatchError = true
+		return "", &ValidationError{Function: p.Function, Version: p.Version, Reason: "CloudWatch cannot be read; real traffic is not approved blind", Cause: err}
+	}
+	info.Invocations = int64(m.Invocations)
+	rate := 0.0
+	if m.Invocations > 0 {
+		rate = m.Errors / m.Invocations
+	}
+	info.ErrorRate = rate
+	low := b.Traffic == telemetry.TrafficLow
+	var reason string
+	switch {
+	case low && m.Errors > 0:
+		reason = fmt.Sprintf("green had %.0f errors with low traffic", m.Errors)
+	case !low && m.Datapoints == 0:
+		reason = "no invocation datapoints for green"
+	case !low && rate > cfg.ErrorRateThreshold:
+		reason = fmt.Sprintf("green error rate %.4f exceeded policy (errors=%.0f invocations=%.0f)", rate, m.Errors, m.Invocations)
+	}
+	if reason != "" {
+		return "", &ValidationError{Function: p.Function, Version: p.Version, Reason: reason}
+	}
+	return canonical(struct {
+		Decision    string `json:"decision"`
+		Errors      int64  `json:"errors"`
+		Invocations int64  `json:"invocations"`
+	}{"promote", int64(m.Errors), int64(m.Invocations)}), nil
+}
+
+// ValidateService is the VALIDATE_SERVICE step: the healthcheck through the alias,
+// on whatever version it points to now. It closes a rollout and a rollback.
+func (c *Controller) ValidateService(ctx context.Context, p Params, b Baseline) (err error) {
+	info := c.trafficInfo(b)
+	end, finish := startValidation(ctx, &info, &err, true)
+	defer telemetry.EndWith(end, &err)()
+	defer finish()
+	_, err = c.cfg.Engine.Run(ctx, engine.Spec{
+		Kind: kindService, Function: p.Function,
+		Desired: canonical(stageDesired{Alias: p.Alias, Function: p.Function, Kind: "service"}),
+		Call: func(ctx context.Context) (string, error) {
+			if !p.Health.Enabled {
+				return `{"healthcheck":"skipped"}`, nil
+			}
+			if err := c.healthcheck(ctx, p, p.Alias, &info); err != nil {
+				return "", err
+			}
+			return `{"healthcheck":"passed"}`, nil
+		},
+	})
+	return err
+}
