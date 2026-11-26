@@ -127,11 +127,26 @@ func (c *Controller) rollbackAfterFailure(ctx context.Context, p Params, b Basel
 	if !attempted || !ok || last.Status != model.StepFailed {
 		return false, false, cause
 	}
+	rolledBack, err = c.restore(ctx, p, b, cause)
+	return true, rolledBack, err
+}
+
+// RestoreAfterResolvedMove is the second half of RollbackAfterFailure for a caller
+// that resolved a pending UPDATE_ALIAS itself (INTENT or UNKNOWN, closed CONFIRMED by a
+// verify that saw the alias moved): the guard on the last step does not apply to it,
+// the move is a closed, confirmed step. Same restore, validation and error join.
+func (c *Controller) RestoreAfterResolvedMove(ctx context.Context, p Params, b Baseline, cause error) (rolledBack bool, err error) {
+	return c.restore(ctx, p, b, cause)
+}
+
+// restore puts the previous version back and validates the service; it is the one
+// implementation behind both entry points.
+func (c *Controller) restore(ctx context.Context, p Params, b Baseline, cause error) (rolledBack bool, err error) {
 	if _, err := c.RollbackAlias(ctx, p, b); err != nil {
-		return true, false, errors.Join(cause, fmt.Errorf("rollback: %w", err))
+		return false, errors.Join(cause, fmt.Errorf("rollback: %w", err))
 	}
 	if err := c.ValidateService(ctx, p, b); err != nil {
-		return true, true, errors.Join(cause, fmt.Errorf("rollback: %w", err))
+		return true, errors.Join(cause, fmt.Errorf("rollback: %w", err))
 	}
-	return true, true, cause
+	return true, cause
 }
