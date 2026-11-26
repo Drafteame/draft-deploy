@@ -36,9 +36,12 @@ Use this runbook only when going back to a known good version is urgent and the 
 unreachable, `rollback` cannot run, the run that holds the service is gone, or the system is down and every minute
 counts).
 
-MVP decision (Nico): a plan whose `DELETE` was cut at a re-executable step and whose close is FAILED (`PREFLIGHT`,
-`VALIDATE_*`, `ENSURE_IAM`, `RECONCILE_HTTP_API`, `SYNC_TRIGGERS`) leaves the service **BLOCKED**, not FAILED. The way out is
-`rollback` or `adopt` (this runbook): there is no automatic close (contract-14). Moving an alias by hand is a change outside the ledger: `adopt` is what makes draft-deploy aware of it afterwards.
+Design rule for a plan that deletes functions: if its `DELETE` step was cut at ANY re-executable step before validation (`PREFLIGHT`,
+`VALIDATE_*`, `ENSURE_IAM`, `RECONCILE_HTTP_API`, `SYNC_TRIGGERS`; not only near the `DELETE`) and the close is FAILED, the service
+stays **BLOCKED**, not FAILED. A deleted function cannot be brought back by the tool, so no automatic close is allowed. The ways out
+are `rollback --accept-irreversible` (it refuses without that flag when the deploy deleted functions) or `adopt` (this runbook); there
+is no automatic close (contract-14). Moving an alias by hand is a change outside the ledger: `adopt` is what makes draft-deploy aware
+of it afterwards.
 
 ## 2. Hard rules
 
@@ -454,6 +457,30 @@ What still **BLOCKS** (section 2 onwards): any uncertain result of a mutating st
 that ran out), a multi-call step (`SYNC_TRIGGERS`, `RECONCILE_HTTP_API`, `ENSURE_IAM`) that failed, a function created and left broken,
 an event source delivering to `$LATEST`, and any failure while an `UPDATE_ALIAS` is pending. An alias move that AWS rejects still
 closes `ROLLED_BACK` (exit 3), as before.
+
+### 12.2 Re-running after a deploy that ended ROLLED_BACK
+
+A deploy that ends `ROLLED_BACK` (exit 3) closes the service at generation `N+1` with the previous versions live and a baseline
+that records what was observed in AWS after the rollback (normally generation `N`'s content; after `rollback --accept-irreversible` with deleted
+functions it can differ). The package of that deploy was prepared against generation `N`. Running **the same package again with a new
+request id** (for example after the transient cause, such as S3 or CloudWatch, is fixed) is accepted: it is not rejected as stale,
+it does not need `reauthorize`, and it does not need a new `prepare`. The new operation is based on generation `N+1`, the plan is
+computed against the current baseline and the live state (the drift check applies), and a successful run closes generation `N+2`.
+
+The exception is narrow. A package prepared against `N` is accepted at `N+1` only when the operation that closed `N+1` is the
+`ROLLED_BACK` operation of that same package. It is still rejected with `ErrStalePackage` when the generation was moved by another
+package, when the last close was `SUCCEEDED` or `ADOPTED`, or when the service is two or more generations ahead (two rollbacks in a
+row). Re-running with the **same request id** is unchanged: it answers with the stored `ROLLED_BACK` result (exit 3) and does not run.
+
+**When a cut leaves the alias splitting traffic (a canary).** If the run was cut while an alias still sends part of the traffic to
+the new version, `adopt` is refused with `ErrAdoptIncomplete` (the observation cannot become a baseline, because the alias does not
+serve one version). The only way out is `rollback`, which moves every alias back to 100% on the baseline version. Do not try to
+`adopt` until the alias serves a single version.
+
+**S3 fails while the closing baseline is written.** If S3 stops answering when the deploy writes the baseline of the generation it is
+closing, the service ends **BLOCKED** with `AWS_ERROR`; it does not close by itself and no automatic retry follows. The way out is
+`resume` (one click: re-run the failed job from the operation's commit once S3 answers). `resume` writes the same content-addressed
+baseline (section 11) and closes. `rollback` and `adopt` also remain available.
 
 ## 13. Checklist for the person who follows this
 

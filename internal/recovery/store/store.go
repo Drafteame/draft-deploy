@@ -128,6 +128,13 @@ func getRow[T any](ctx context.Context, s *Store, key model.Key) (T, error) {
 // queryPrefix reads every row of the partition whose SK begins with prefix,
 // following LastEvaluatedKey, with ConsistentRead.
 func queryPrefix[T any](ctx context.Context, s *Store, pk, prefix string) ([]T, error) {
+	return queryPrefixFilter[T](ctx, s, pk, prefix, nil)
+}
+
+// queryPrefixFilter is queryPrefix with an optional server-side filter: filter
+// receives the expression builder and returns the FilterExpression ("" for none).
+// The filter reduces what comes back, not what is read (RCUs are per item read).
+func queryPrefixFilter[T any](ctx context.Context, s *Store, pk, prefix string, filter func(b *builder) string) ([]T, error) {
 	if _, err := checkKey(model.Key{PK: pk, SK: model.SKState}); err != nil {
 		return nil, err
 	}
@@ -135,7 +142,14 @@ func queryPrefix[T any](ctx context.Context, s *Store, pk, prefix string) ([]T, 
 	cond := fmt.Sprintf("%s = %s AND begins_with(%s, %s)",
 		b.name(attrPK), b.value(&types.AttributeValueMemberS{Value: pk}),
 		b.name(attrSK), b.value(&types.AttributeValueMemberS{Value: prefix}))
+	var filterExpr *string
+	if filter != nil {
+		if f := filter(b); f != "" {
+			filterExpr = aws.String(f)
+		}
+	}
 	in := &dynamodb.QueryInput{
+		FilterExpression:          filterExpr,
 		TableName:                 aws.String(s.table),
 		KeyConditionExpression:    aws.String(cond),
 		ExpressionAttributeNames:  b.names,
