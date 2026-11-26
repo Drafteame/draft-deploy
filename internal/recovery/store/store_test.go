@@ -17,6 +17,9 @@ import (
 
 const testTable = "draft_deploy_state"
 
+// testSHA is a valid commit SHA for model.Op.ReleaseSHA (contract-14).
+const testSHA = "0123456789abcdef0123456789abcdef01234567"
+
 var testPK = model.PartitionKey("123456789012", "us-east-1", "platform-test", "dev")
 
 // guardDB wraps the DynamoDB fake and fails the test when the store breaks a

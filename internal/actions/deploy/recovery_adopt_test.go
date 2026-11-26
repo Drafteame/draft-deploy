@@ -25,7 +25,7 @@ import (
 
 // adoptEnv is the CI environment of a recoverable deploy.
 func adoptEnv(extra map[string]string) func(string) string {
-	env := map[string]string{"GITHUB_RUN_ID": "4822", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_ACTOR": "octocat"}
+	env := map[string]string{"GITHUB_RUN_ID": "4822", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_ACTOR": "octocat", "GITHUB_SHA": testGitSHA}
 	for k, v := range extra {
 		env[k] = v
 	}

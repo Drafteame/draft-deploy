@@ -94,7 +94,7 @@ func (e *onbEnv) input(owner string) OnboardInput {
 	for i, n := range e.fnames {
 		targets[i] = observe.Target{Key: n, Name: n}
 	}
-	return OnboardInput{PK: onbPK, Service: onbService, Stage: onbStage, Alias: "live", Functions: targets, Owner: owner, RunID: "4821/1"}
+	return OnboardInput{PK: onbPK, Service: onbService, Stage: onbStage, Alias: "live", Functions: targets, Owner: owner, RunID: "4821/1", ReleaseSHA: rSHA}
 }
 
 func (e *onbEnv) lambdaWrites() int {
