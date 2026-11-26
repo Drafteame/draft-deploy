@@ -42,6 +42,11 @@ const (
 	// ExitInProgress: the lease was lost before the block could be written; the
 	// operation is still open and takeover or resume decides.
 	ExitInProgress = 4
+	// ExitRollbackUnhealthy: the rollback CLOSED (ROLLED_BACK, every alias back on its previous
+	// version) but at least one restored function failed its informative healthcheck; nothing
+	// was moved again and the report names the functions. G1's table has no 6: it is this
+	// command's own and the alignment is a request (G1 should reserve it).
+	ExitRollbackUnhealthy = 6
 	// ExitBusy: another process holds the service (or its run is not confirmed ended):
 	// nothing was changed, retry later.
 	ExitBusy = 5
@@ -55,7 +60,7 @@ type options struct {
 	Attempt                                  int
 	Alias                                    string
 	AcceptIrreversible                       bool
-	Healthcheck                              bool
+	SkipHealthcheck                          bool
 }
 
 // deps are the collaborators of the command. Tests replace newDeps with fakes so
@@ -164,15 +169,20 @@ It takes the turn through takeover: the reservation of the previous process must
 have expired and GitHub must say its run ended. This process is identified by
 --run-id and --run-attempt (default GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT).
 
-The restored alias is validated by reading it. --healthcheck also invokes the
-function with the health payload, only for services whose handlers support it.
+The aliases go straight back to the previous version at 100%: no gradual shift, no
+wait, no metrics window. Once ALL of them are back, each restored function is
+invoked once with its configured healthcheck. That check is only informative: if
+it fails nothing is moved again, the operation still closes ROLLED_BACK, the report
+names the functions and the exit code is 6. A function with no configured
+healthcheck is restored and reported. --skip-healthcheck turns it off (emergencies).
 
 Needs --state-table and --package-bucket (or their environment variables) and
 GITHUB_TOKEN.
 
-Exit codes (the same as a recoverable deploy): 0 rolled back, 2 blocked again (see
-the reason), 4 the lease was lost and the operation is still open (takeover or
-resume decides), 5 the service is busy (retry later), 1 any other error.`,
+Exit codes (those of a recoverable deploy, plus 6): 0 rolled back, 2 blocked again
+(see the reason), 4 the lease was lost and the operation is still open (takeover or
+resume decides), 5 the service is busy (retry later), 6 rolled back but a restored
+function failed its healthcheck, 1 any other error.`,
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: false,
@@ -191,7 +201,7 @@ resume decides), 5 the service is busy (retry later), 1 any other error.`,
 	f.IntVar(&o.Attempt, "run-attempt", 0, "GitHub run attempt of this process (default GITHUB_RUN_ATTEMPT)")
 	f.StringVar(&o.Alias, "alias", "live", "Production alias of the functions")
 	f.BoolVar(&o.AcceptIrreversible, "accept-irreversible", false, "Go on although the deploy deleted functions (they cannot come back)")
-	f.BoolVar(&o.Healthcheck, "healthcheck", false, "Invoke each restored function with the health payload (only if its handler supports it)")
+	f.BoolVar(&o.SkipHealthcheck, "skip-healthcheck", false, "Emergencies: do not invoke the restored functions (the healthcheck is on by default and only informative)")
 	_ = cmd.MarkFlagRequired("service-name")
 	return cmd
 }
@@ -218,7 +228,7 @@ func run(cmd *cobra.Command, o *options) error {
 	d.PollEvery, d.WaitMax = wait.poll, wait.max
 	res, err := recoverpkg.Rollback(cmd.Context(), d.RollbackDeps, recoverpkg.RollbackInput{
 		Service: o.Service, Stage: o.Stage, Account: d.Account, Region: d.Region, Repo: o.Repo, Owner: owner, Alias: o.Alias,
-		Health: alias.Health{Enabled: o.Healthcheck}, AcceptIrreversible: o.AcceptIrreversible,
+		FunctionHealth: functionHealth(), SkipHealthcheck: o.SkipHealthcheck, AcceptIrreversible: o.AcceptIrreversible,
 	})
 	report(cmd.OutOrStdout(), o, res)
 	if code := exitCodeFor(err); code != 0 && code != ExitFailed {
@@ -239,6 +249,8 @@ func exitCodeFor(err error) int {
 		return ExitBusy
 	case errors.Is(err, recoverpkg.ErrRollbackBlocked):
 		return ExitBlocked
+	case errors.Is(err, recoverpkg.ErrRollbackUnhealthy):
+		return ExitRollbackUnhealthy
 	case errors.Is(err, store.ErrLeaseLost), errors.Is(err, recoverpkg.ErrRollbackLease):
 		return ExitInProgress
 	}
@@ -263,6 +275,9 @@ func report(out io.Writer, o *options, res recoverpkg.RollbackResult) {
 	if len(res.Restored) > 0 {
 		_, _ = fmt.Fprintf(out, "Aliases back on their previous version: %s\n", strings.Join(res.Restored, ", "))
 	}
+	for _, u := range res.Unhealthy {
+		_, _ = fmt.Fprintf(out, "Healthcheck FAILED after the rollback: %s\n", u)
+	}
 	if len(res.Deleted) > 0 {
 		_, _ = fmt.Fprintf(out, "Functions created by the deploy, deleted: %s\n", strings.Join(res.Deleted, ", "))
 	}
@@ -270,6 +285,13 @@ func report(out io.Writer, o *options, res recoverpkg.RollbackResult) {
 		_, _ = fmt.Fprintf(out, "Warning: %s\n", w)
 	}
 }
+
+// functionHealth is the configured healthcheck of each function, by name. The deploy computes it
+// from the service's source (internal/actions/deploy functionHealth, unexported); this command
+// has no service directory, so none is configured and every restored function is reported
+// "no healthcheck configured". Request: export that computation (or the per-function health
+// of the baseline) so the command can fill this map. Nothing is invented meanwhile.
+func functionHealth() map[string]alias.Health { return nil }
 
 // exit ends the process; tests replace it.
 var exit = os.Exit

@@ -72,10 +72,6 @@ type ledgerView struct {
 	latestTouched bool
 	// syncApply: SYNC_TRIGGERS in mode apply was confirmed (not undone).
 	syncApply bool
-	// lastRestore and validated: per function name, the step number of the last
-	// restore move (a move whose version is the baseline one) and of the last
-	// CONFIRMED VALIDATE_SERVICE.
-	validations map[string]int64
 	// pending are the steps left INTENT or UNKNOWN, in order. A TAKEOVER row written after a
 	// pending step hides it from the engine (it only looks at the last row), so every row is
 	// looked at, not only the last one.
@@ -98,7 +94,7 @@ func stepNumber(s model.Step) int64 {
 // the kinds rollback acts on always parse (they were written by the step
 // packages), and an unknown shape must never be guessed.
 func readLedger(steps []model.Step) ledgerView {
-	v := ledgerView{steps: steps, moves: map[string][]aliasMove{}, deletedCreated: map[string]bool{}, fields: map[string]*fieldTouch{}, validations: map[string]int64{}}
+	v := ledgerView{steps: steps, moves: map[string][]aliasMove{}, deletedCreated: map[string]bool{}, fields: map[string]*fieldTouch{}}
 	for _, s := range steps {
 		seq := stepNumber(s)
 		if s.Kind != model.StepTakeover && (s.Status == model.StepIntent || s.Status == model.StepUnknown) {
@@ -166,13 +162,6 @@ func readLedger(steps []model.Step) ledgerView {
 			if json.Unmarshal([]byte(s.Desired), &d) == nil && d.Mode == "apply" && s.Status == model.StepConfirmed {
 				v.syncApply = true
 			}
-		case model.StepValidateService:
-			var d struct {
-				Function string `json:"function"`
-			}
-			if json.Unmarshal([]byte(s.Desired), &d) == nil && d.Function != "" && s.Status == model.StepConfirmed {
-				v.validations[d.Function] = seq
-			}
 		}
 	}
 	slices.SortStableFunc(v.deleted, strings.Compare)
@@ -214,12 +203,6 @@ func (v *ledgerView) readField(desired string) {
 	}
 }
 
-// rollbackStarted reports whether an earlier rollback of this operation already
-// wrote steps (a restore move is one whose version is the baseline blue one).
-func (m aliasMove) isRestoreTo(blue string) bool {
-	return blue != "" && m.Version == blue && m.GreenPercent == 100
-}
-
 // greenOf is the version the deploy published for a function: the target of its
 // first move that is not a restore to the baseline version. "" when the function
 // never moved to anything but blue.
@@ -230,17 +213,6 @@ func greenOf(moves []aliasMove, blue string) string {
 		}
 	}
 	return ""
-}
-
-// lastRestore is the number of the last CONFIRMED restore move (0: none).
-func lastRestore(moves []aliasMove, blue string) int64 {
-	var seq int64
-	for _, m := range moves {
-		if m.Status == model.StepConfirmed && m.isRestoreTo(blue) {
-			seq = m.Seq
-		}
-	}
-	return seq
 }
 
 // pendingKinds are the step kinds rollback can close when they are left INTENT or

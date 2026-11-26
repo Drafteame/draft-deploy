@@ -28,7 +28,8 @@ import (
 // is already back, so a rollback that was cut finishes by running again:
 //
 //  1. resolve the step left INTENT/UNKNOWN (X2's verify);
-//  2. the aliases, in REVERSE order of the movement, each restored and validated;
+//  2. the aliases, in REVERSE order of the movement, straight back at 100% (no wait);
+//     then the informative healthcheck of each restored function (healthchecks);
 //  3. the fields outside the version the deploy touched;
 //  4. the stage of the HTTP API (before the functions it routes to are deleted);
 //  5. the functions the deploy created are deleted;
@@ -50,6 +51,9 @@ func (r *rollbacker) execute() error {
 		if err := r.restoreAlias(name); err != nil {
 			return err
 		}
+	}
+	if err := r.healthchecks(); err != nil {
+		return err
 	}
 	if err := r.restoreFields(); err != nil {
 		return err
@@ -303,7 +307,7 @@ func (r *rollbacker) restoreAlias(name string) error {
 	if b.BlueVersion == "" {
 		return fmt.Errorf("%w: the alias baseline of %s was never recorded, so the version to go back to is unknown", errManual, name)
 	}
-	p := alias.Params{Function: name, Alias: moves[len(moves)-1].Alias, Version: green, Health: r.in.Health}
+	p := alias.Params{Function: name, Alias: moves[len(moves)-1].Alias, Version: green}
 	serves, onBlue, found, foreign, err := r.aliasState(p, b.BlueVersion)
 	if err != nil {
 		return fmt.Errorf("recover: read the alias of %s: %w", name, err)
@@ -314,27 +318,19 @@ func (r *rollbacker) restoreAlias(name string) error {
 		// drop it. Only the published and the previous version are known.
 		return fmt.Errorf("%w: the alias of %s also routes traffic to version(s) %s, neither the one the deploy published (%s) nor the previous one (%s): someone moved it", errManual, name, strings.Join(foreign, ", "), green, b.BlueVersion)
 	case serves:
-		// A nil cause: the controller returns it unchanged when the restore and its validation
-		// went through, and joins its own errors to it otherwise.
-		if rolledBack, err := r.kit.alias.RestoreAfterResolvedMove(r.work, p, b, nil); err != nil {
-			if rolledBack {
-				r.res.Restored = append(r.res.Restored, name)
-			}
+		// Straight to the previous version at 100%: no gradual shift, no wait, no metrics
+		// window and no validation BEFORE the move (those belong to the deploy). The healthcheck
+		// comes after ALL the aliases are back (healthchecks).
+		if _, err := r.kit.alias.RollbackAlias(r.work, p, b); err != nil {
 			return err
 		}
 	case onBlue:
-		// Already back. If the restore was written but its validation was not (a cut,
-		// or G1's own restore), validate now: the rollback never closes on an alias it
-		// did not see healthy.
-		if lr := lastRestore(moves, b.BlueVersion); lr > 0 && r.view.validations[name] < lr {
-			if err := r.kit.alias.ValidateService(r.work, p, b); err != nil {
-				return err
-			}
-		}
+		// Already back (a cut, or G1's own restore): nothing to move.
 	default:
 		return fmt.Errorf("%w: the alias of %s serves version %s, neither the one the deploy published (%s) nor the previous one (%s): someone moved it", errManual, name, found, green, b.BlueVersion)
 	}
 	r.res.Restored = append(r.res.Restored, name)
+	r.aliasOf[name] = p.Alias
 	return nil
 }
 

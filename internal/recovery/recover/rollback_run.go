@@ -77,7 +77,7 @@ func Rollback(ctx context.Context, d RollbackDeps, in RollbackInput) (res Rollba
 	}
 	ctx, end := telemetry.StartRun(ctx, info, previous)
 	defer telemetry.EndWith(end, &err)()
-	r := &rollbacker{d: d, in: in, pk: pk}
+	r := &rollbacker{d: d, in: in, pk: pk, aliasOf: map[string]string{}}
 	res, err = r.run(ctx)
 	if !r.finished {
 		switch {
@@ -110,6 +110,7 @@ type rollbacker struct {
 	renewal *renewal
 	kit     *rollbackKit
 	res     RollbackResult
+	aliasOf map[string]string // function name -> its alias
 }
 
 func (r *rollbacker) run(ctx context.Context) (RollbackResult, error) {
@@ -142,7 +143,13 @@ func (r *rollbacker) run(ctx context.Context) (RollbackResult, error) {
 	if err := r.execute(); err != nil {
 		return r.res, r.blockOrFail(r.failedStep(err), err)
 	}
-	return r.res, r.closeOp()
+	if err := r.closeOp(); err != nil {
+		return r.res, err
+	}
+	if len(r.res.Unhealthy) > 0 {
+		return r.res, &UnhealthyError{OpID: r.res.OpID, Functions: slices.Clone(r.res.Unhealthy)}
+	}
+	return r.res, nil
 }
 
 // prepare reads what decides, before the lease is taken: nothing here writes, so

@@ -30,8 +30,8 @@ func TestRollbackTelemetryClosedRollback(t *testing.T) {
 		t.Fatalf("recovery.run status %v on a rollback that closed", run.StatusCode)
 	}
 	steps := rec.Named(telemetry.SpanStep)
-	if len(steps) < 4 { // 2 restores, 2 validations
-		t.Fatalf("step spans = %d, want one per restore and validation", len(steps))
+	if len(steps) < 2 { // 2 restores
+		t.Fatalf("step spans = %d, want one per restore", len(steps))
 	}
 	for _, s := range steps {
 		if s.ParentID != run.SpanID {

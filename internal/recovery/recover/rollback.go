@@ -45,6 +45,9 @@ var (
 	// ErrRollbackBlocked: the rollback could not finish and the service is
 	// BLOCKED again with a reason. *RollbackBlockedError carries it.
 	ErrRollbackBlocked = errors.New("recover: rollback blocked")
+	// ErrRollbackUnhealthy: the rollback CLOSED (ROLLED_BACK) but at least one restored function
+	// failed its healthcheck. Informative: no alias was moved again. *UnhealthyError lists them.
+	ErrRollbackUnhealthy = errors.New("recover: rolled back, but a restored function is unhealthy")
 	// ErrRollbackBusy: another process holds the service and it is not expired.
 	// Wraps the takeover error (ErrLeaseNotExpired, ErrRunStillActive...).
 	ErrRollbackBusy = errors.New("recover: the service is busy")
@@ -83,6 +86,21 @@ func (e *IrreversibleError) Error() string {
 // Is makes errors.Is(err, ErrRollbackIrreversible) true.
 func (e *IrreversibleError) Is(t error) bool { return t == ErrRollbackIrreversible }
 
+// UnhealthyError is ErrRollbackUnhealthy with the functions that failed their healthcheck.
+type UnhealthyError struct {
+	OpID      string
+	Functions []string // "function: reason"
+}
+
+// Error implements error.
+func (e *UnhealthyError) Error() string {
+	return fmt.Sprintf("%v: operation %s is ROLLED_BACK and every alias is back on its previous version, but the healthcheck failed for %s; nothing was moved again",
+		ErrRollbackUnhealthy, e.OpID, strings.Join(e.Functions, "; "))
+}
+
+// Is makes errors.Is(err, ErrRollbackUnhealthy) true.
+func (e *UnhealthyError) Is(t error) bool { return t == ErrRollbackUnhealthy }
+
 // RollbackBlockedError is the service BLOCKED again after the rollback went as
 // far as it could. Restored says which functions came back.
 type RollbackBlockedError struct {
@@ -111,7 +129,7 @@ func init() {
 		case errors.Is(err, ErrNothingToRollback):
 			return telemetry.ClassNotFound, true
 		case errors.Is(err, ErrRollbackFinal), errors.Is(err, ErrRollbackNotDeploy), errors.Is(err, ErrRollbackStale), errors.Is(err, ErrRollbackIrreversible),
-			errors.Is(err, ErrRollbackPending), errors.Is(err, ErrRollbackBusy):
+			errors.Is(err, ErrRollbackPending), errors.Is(err, ErrRollbackBusy), errors.Is(err, ErrRollbackUnhealthy):
 			return telemetry.ClassConflict, true
 		}
 		return "", false
@@ -183,11 +201,12 @@ type RollbackInput struct {
 	Owner store.Owner
 	// Alias is the production alias (default "live").
 	Alias string
-	// Health is the healthcheck used to validate a function after its alias came
-	// back. The zero value (Enabled=false) validates by reading the alias only
-	// ({"healthcheck":"skipped"}): rollback has no package and cannot know whether
-	// a handler supports being invoked with a health payload.
-	Health alias.Health
+	// FunctionHealth is the configured healthcheck of each function, by function NAME, as the
+	// deploy computes it (X6 Params.Health). A function with no entry or with Enabled=false has
+	// none configured: it is restored and a warning says so. Rollback invents no payload.
+	FunctionHealth map[string]alias.Health
+	// SkipHealthcheck turns the informative healthcheck off (emergencies). Nothing is invoked.
+	SkipHealthcheck bool
 	// AcceptIrreversible lets the rollback go on although the deploy deleted
 	// functions (they cannot come back).
 	AcceptIrreversible bool
@@ -227,6 +246,9 @@ type RollbackResult struct {
 	Deleted []string
 	// Warnings are the things rollback does not undo (SPEC): say them to the operator.
 	Warnings []string
+	// Unhealthy lists, as "function: reason", the restored functions whose healthcheck failed.
+	// The rollback still closed ROLLED_BACK and nothing was moved again (informative only).
+	Unhealthy []string
 	// BlockReason and BlockStep are set when the result is a block.
 	BlockReason model.BlockReason
 	BlockStep   int64

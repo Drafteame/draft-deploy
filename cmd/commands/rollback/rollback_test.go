@@ -39,7 +39,7 @@ func TestRollbackCommandFlags(t *testing.T) {
 	cmd := newCmd()
 	for name, def := range map[string]string{
 		"service-name": "", "stage": "dev", "account": "", "region": "", "profile": "", "repo": "", "run-id": "0",
-		"run-attempt": "0", "alias": "live", "accept-irreversible": "false", "healthcheck": "false",
+		"run-attempt": "0", "alias": "live", "accept-irreversible": "false", "skip-healthcheck": "false",
 	} {
 		f := cmd.Flags().Lookup(name)
 		if f == nil || f.DefValue != def {
@@ -74,6 +74,7 @@ func TestRollbackExitCodes(t *testing.T) {
 		{fmt.Errorf("x: %w", recoverpkg.ErrRollbackBusy), 5},
 		{fmt.Errorf("x: %w", store.ErrLeaseLost), 4},
 		{&recoverpkg.RollbackBlockedError{Reason: model.BlockDrift, Cause: errors.New("boom")}, 2},
+		{&recoverpkg.UnhealthyError{OpID: "op", Functions: []string{"f: function error Unhandled"}}, 6},
 		{recoverpkg.ErrNothingToRollback, 1},
 		{&recoverpkg.FinalOpError{OpID: "op", Status: model.OpFailed}, 1},
 		{recoverpkg.ErrRollbackIrreversible, 1},
@@ -92,6 +93,12 @@ func TestExitCodesMatchRun(t *testing.T) {
 		t.Fatalf("codes %d/%d/%d/%d differ from run's %d/%d/%d/%d", ExitFailed, ExitBlocked, ExitInProgress, ExitBusy,
 			g1run.ExitFailed, g1run.ExitBlocked, g1run.ExitInProgress, g1run.ExitBusy)
 	}
+	// 6 is this command's own: it must not collide with any code of G1's table (0..5).
+	for _, c := range []int{g1run.ExitOK, g1run.ExitFailed, g1run.ExitBlocked, g1run.ExitNotDeployed, g1run.ExitInProgress, g1run.ExitBusy} {
+		if c == ExitRollbackUnhealthy {
+			t.Fatalf("ExitRollbackUnhealthy %d collides with G1's table", c)
+		}
+	}
 	for _, e := range []error{recoverpkg.ErrRollbackBusy, recoverpkg.ErrRunStillActive, recoverpkg.ErrLeaseNotExpired} {
 		if exitCodeFor(fmt.Errorf("%w: %w", recoverpkg.ErrRollbackBusy, e)) == g1run.ExitNotDeployed {
 			t.Fatalf("a busy service must never exit %d", g1run.ExitNotDeployed)
@@ -103,9 +110,9 @@ func TestRollbackReportSaysWhatHappenedAndWhatItLeaves(t *testing.T) {
 	var out bytes.Buffer
 	report(&out, &options{Service: "svc", Stage: "dev"}, recoverpkg.RollbackResult{
 		OpID: "op-9", Status: model.OpRolledBack, ClosedGeneration: 4, Resumed: true,
-		Restored: []string{"svc-dev-a"}, Deleted: []string{"svc-dev-c"}, Warnings: []string{"the IAM permissions the deploy added stay"},
+		Restored: []string{"svc-dev-a"}, Unhealthy: []string{"svc-dev-a: function error Unhandled"}, Deleted: []string{"svc-dev-c"}, Warnings: []string{"the IAM permissions the deploy added stay"},
 	})
-	for _, want := range []string{"ROLLED_BACK (generation 4)", "finished a rollback that had been cut", "svc-dev-a", "svc-dev-c", "Warning: the IAM permissions"} {
+	for _, want := range []string{"ROLLED_BACK (generation 4)", "Healthcheck FAILED after the rollback: svc-dev-a: function error Unhandled", "finished a rollback that had been cut", "svc-dev-a", "svc-dev-c", "Warning: the IAM permissions"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("report %q lacks %q", out.String(), want)
 		}

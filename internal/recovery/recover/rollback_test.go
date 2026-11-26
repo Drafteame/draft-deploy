@@ -60,18 +60,12 @@ func TestRollbackRestoresEveryAliasInReverseOrderAndCloses(t *testing.T) {
 	if !slices.Equal(res.Restored, []string{"svc-dev-b", "svc-dev-a"}) {
 		t.Fatalf("Restored = %v", res.Restored)
 	}
-	// Every function was validated after its restore, and nothing synthesized "passed" (no healthcheck asked).
-	var validations int
-	for _, s := range f.steps() {
-		if s.Kind == model.StepValidateService {
-			validations++
-			if s.Status != model.StepConfirmed || !strings.Contains(s.Result, `"skipped"`) {
-				t.Fatalf("VALIDATE_SERVICE %s = %s %q, want CONFIRMED with the healthcheck skipped", s.SK, s.Status, s.Result)
-			}
+	// Rollback writes no VALIDATE_SERVICE: the healthcheck is informative and step-less, and
+	// nothing validates BEFORE the move.
+	for _, st := range f.steps() {
+		if st.Kind == model.StepValidateService || st.Kind == model.StepPreflight {
+			t.Fatalf("rollback wrote a %s step", st.Kind)
 		}
-	}
-	if validations != 2 {
-		t.Fatalf("VALIDATE_SERVICE steps = %d, want 2 (one per restored function)", validations)
 	}
 	if op := f.op(); op.BlockReason != "" || op.BlockedStep != 0 {
 		t.Fatalf("a closed rollback keeps no block: %+v", op)

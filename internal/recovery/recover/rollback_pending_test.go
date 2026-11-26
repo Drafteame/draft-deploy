@@ -279,14 +279,13 @@ func TestRollbackAnswerLostIsResolvedWithoutBlocking(t *testing.T) {
 	_ = lambda.UpdateAliasInput{}
 }
 
-// The restore of an alias was written and CONFIRMED but its validation never was (a cut between the
-// two): rollback finds the alias already back and still validates it before it closes.
-func TestRollbackValidatesAnAliasThatIsAlreadyBack(t *testing.T) {
+// The restore of an alias was written and CONFIRMED by a process that died before closing: rollback finds
+// the alias already back, does not move it again and closes.
+func TestRollbackDoesNotMoveAnAliasThatIsAlreadyBack(t *testing.T) {
 	f := newRBFx(t, "a")
 	f.startDeploy(map[string]model.Classification{"a": model.ClassCodeOnly})
 	f.recordBaseline("a", "1", model.TrafficLow)
 	f.moveToGreen("a", model.StepConfirmed)
-	// The restore, by a process that died before validating.
 	if _, err := f.lam.UpdateAlias(t.Context(), &lambda.UpdateAliasInput{FunctionName: aws.String(rbName("a")), Name: aws.String("live"), FunctionVersion: aws.String("1")}); err != nil {
 		t.Fatal(err)
 	}
@@ -300,15 +299,6 @@ func TestRollbackValidatesAnAliasThatIsAlreadyBack(t *testing.T) {
 	f.requireClosed(t, res)
 	if f.lam.CallCount("UpdateAlias") != moves {
 		t.Fatal("the alias was already back: it must not be moved again")
-	}
-	var validated bool
-	for _, s := range f.steps() {
-		if s.Kind == model.StepValidateService && s.Status == model.StepConfirmed {
-			validated = true
-		}
-	}
-	if !validated {
-		t.Fatal("rollback closed on an alias it never validated")
 	}
 }
 
