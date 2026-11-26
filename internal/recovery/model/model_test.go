@@ -1,8 +1,11 @@
 package model
 
 import (
+	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
+
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 )
 
@@ -89,5 +92,20 @@ func TestRowsRoundTripThroughAttributeValue(t *testing.T) {
 	}
 	if _, ok := zero["leaseExpiresAt"]; ok {
 		t.Fatalf("zero leaseExpiresAt must be omitted, got %v", zero["leaseExpiresAt"])
+	}
+}
+
+// The new contract fields are omitempty: a manifest or baseline written before
+// they existed must serialize exactly as it did.
+func TestNewSnapshotFieldsAreOmittedWhenEmpty(t *testing.T) {
+	t.Parallel()
+	b, err := json.Marshal(FunctionSnapshot{Name: "f", Exists: true})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, key := range []string{"state", "lastUpdateStatus", "architectures", "vpcSubnetIds", "vpcSecurityGroupIds", "publishedCodeSha256", "provisionedStatus"} {
+		if strings.Contains(string(b), `"`+key+`"`) {
+			t.Fatalf("empty %s must be omitted, got %s", key, b)
+		}
 	}
 }

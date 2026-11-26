@@ -272,3 +272,16 @@ by `go get` as a consequence). No GitHub client library was added: the `GitHub` 
 - Mapping for G1 of the package verification errors (P2): `ErrManifestVersion` goes to `INCOMPATIBLE_EXECUTOR`;
   `ErrPackageIncomplete`, `ErrManifestTampered`, `ErrManifestIdentity`, `ErrZipKeyOutsidePrefix`, `ErrZipMissing`,
   `ErrZipTampered`, `ErrZipTooLarge` and `ErrVersionIDMissing` go to `ARTIFACT_UNAVAILABLE`.
+
+## Contract adjustments after the L1 review (rd/k0-contract-3)
+
+- `model.PublishedConfig` gains `Architectures`, `VPCSubnetIDs` and `VPCSecurityGroupIDs` (sorted, `omitempty`): draft-deploy
+  writes them (`internal/deployer`), so a drift or rollback of the architecture or the VPC must not be invisible.
+  `prepare` (P1) fills them into the manifest and `observe` (L1) reads them; both are `omitempty`, so a manifest
+  without them hashes as before.
+- `model.FunctionSnapshot` gains `State` and `LastUpdateStatus`, so a photo taken in the middle of an update is not read as stable.
+- Comparing desired with observed (L2, L3): the manifest keeps `ssm:/...` references unresolved and never stores secret
+  values, while `observe` returns the values AWS holds. Whoever compares must compare against the RESOLVED desired
+  configuration (resolution happens at deploy time, as it does today) or compare references with references. Drift (L3)
+  compares the observed state now with the baseline, which is also observed, so it does not have this problem.
+  `SnapStart` is normalized by the comparer: an empty value and `None` are the same.
