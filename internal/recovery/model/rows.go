@@ -51,6 +51,13 @@ type Op struct {
 	ClosedGeneration int64  `dynamodbav:"closedGeneration,omitempty"`
 	AdoptActor       string `dynamodbav:"adoptActor,omitempty"`
 	AdoptReason      string `dynamodbav:"adoptReason,omitempty"`
+	// ReleaseSHA is the commit (GITHUB_SHA) of the checkout that created the
+	// operation (contract-14), written once by whoever creates the OP row and
+	// never modified. `resume` runs only from that same SHA: the policy (IAM,
+	// HTTP API, healthchecks, rollout flags) comes from the checkout, not from
+	// the package. Empty means an OP created before the field or without it;
+	// there is NO fallback (resume refuses it).
+	ReleaseSHA string `json:"releaseSha,omitempty" dynamodbav:"releaseSha,omitempty"`
 	// Cancel audit (R6, `cancel`): only when the op ended CANCELLED. CancelActor
 	// is a hash or a role, never a name or an email; CancelReason is the short
 	// operational reason, without PII (telemetry bounds it to 128 bytes).
