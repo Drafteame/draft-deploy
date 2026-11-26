@@ -437,29 +437,25 @@ func (x *executor) validateStage(ps PlanStep) error {
 	return x.rollbackIfMoved(ps.Function, p, b, x.kit.Alias.ValidateStage(x.ctx, p, b, x.r.in.rolloutPolicy().Bake))
 }
 
-// rollbackIfMoved is the rollback of alias.Controller.Rollout: when a step
-// FAILED after the alias was asked to move, restore the previous version with the
-// only step allowed after a FAILED one and validate the service. A step left
-// INTENT or UNKNOWN is not rolled back (resume resolves it), and neither is a new
-// alias (there is nothing to restore). It returns cause, joined with the rollback's
-// own error if that failed too. The operation blocks either way: restoring the
-// alias does not undo the code, the configuration or the other functions, so a
-// person decides (rollback, resume or adopt).
+// rollbackIfMoved is the rollback of alias.Controller.Rollout, the SAME code
+// (Controller.RollbackAfterFailure): when a step FAILED after the alias was asked
+// to move, restore the previous version with the only step allowed after a FAILED
+// one and validate the service. A step left INTENT or UNKNOWN is not rolled back
+// (resume resolves it). What is G1-B's own: a new alias (no BlueVersion) has
+// nothing to restore, and "asked to move" is tracked per function in x.attempted.
+// It returns cause, joined with the rollback's own error if that failed too. The
+// operation blocks either way: restoring the alias does not undo the code, the
+// configuration or the other functions, so a person decides (rollback, resume or
+// adopt).
 func (x *executor) rollbackIfMoved(key string, p alias.Params, b alias.Baseline, cause error) error {
 	if cause == nil {
 		return nil
 	}
-	last, ok := x.kit.Engine.Last()
-	if !x.attempted[key] || b.BlueVersion == "" || !ok || last.Status != model.StepFailed {
+	if b.BlueVersion == "" {
 		return cause
 	}
-	if _, err := x.kit.Alias.RollbackAlias(x.ctx, p, b); err != nil {
-		return errors.Join(cause, fmt.Errorf("rollback: %w", err))
-	}
-	if err := x.kit.Alias.ValidateService(x.ctx, p, b); err != nil {
-		return errors.Join(cause, fmt.Errorf("rollback: %w", err))
-	}
-	return cause
+	_, err := x.kit.Alias.RollbackAfterFailure(x.ctx, p, b, x.attempted[key], cause)
+	return err
 }
 
 // validateService is the VALIDATE_SERVICE of L2 (see validationSet).
