@@ -323,7 +323,6 @@ func TestResumeRefusesAnOperationBlockedByDriftBeforeItsPlan(t *testing.T) {
 	}
 	e.clk.Advance(store.LeaseDuration + time.Minute)
 	in, _ := e.resumeInput(t, h)
-	op = e.op(t, op.SK[len("OP#"):]) // after the commit of the operation was recorded (see stampRelease)
 	rep, err := Resume(t.Context(), e.execDeps(), in)
 	if !errors.Is(err, recover.ErrResumeNoPlan) || rep.ExitCode != ExitFailed {
 		t.Fatalf("err = %v, report = %+v", err, rep)

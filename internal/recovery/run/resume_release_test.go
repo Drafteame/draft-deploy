@@ -104,7 +104,7 @@ func (e *env) refusedWithoutTouchingAnything(t *testing.T, opID, hash, checkout 
 	beforeState, beforeOp, beforeSteps := e.state(t), e.op(t, opID), e.steps(t, opID)
 	calls, objects := e.lambdaCalls(), e.s3.ObjectCount(rBucket)
 
-	in, gh := e.unstampedResumeInput(t, hash)
+	in, gh := e.resumeInputWithoutCommit(t, hash)
 	gh.SetError(errors.New("down"))
 	in.CheckoutSHA = checkout
 	rep, rerr := Resume(t.Context(), d, in)
@@ -138,7 +138,9 @@ func (e *env) refusedWithoutTouchingAnything(t *testing.T, opID, hash, checkout 
 func TestResumeFromAnotherCommitIsRefusedWritingNothing(t *testing.T) {
 	e := newEnv(t)
 	hash, opID := e.blockedOp(t)
-	e.setReleaseSHA(t, opID, testReleaseSHA)
+	if got := e.op(t, opID).ReleaseSHA; got != rSHA {
+		t.Fatalf("setup: the deploy recorded commit %q, want %q", got, rSHA)
+	}
 	other := "fedcba9876543210fedcba9876543210fedcba98"
 
 	rep, err := e.refusedWithoutTouchingAnything(t, opID, hash, other)
@@ -148,7 +150,7 @@ func TestResumeFromAnotherCommitIsRefusedWritingNothing(t *testing.T) {
 	if rep.Result != "FAILED" || rep.ExitCode != ExitFailed {
 		t.Fatalf("report = %+v", rep)
 	}
-	for _, want := range []string{"created from commit " + testReleaseSHA, "run resume from commit " + testReleaseSHA, "Nothing was written", other} {
+	for _, want := range []string{"created from commit " + rSHA, "run resume from commit " + rSHA, "Nothing was written", other} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("the message lacks %q: %v", want, err)
 		}
@@ -162,10 +164,9 @@ func TestResumeFromAnotherCommitIsRefusedWritingNothing(t *testing.T) {
 func TestResumeWithoutACommitIsRefusedWritingNothing(t *testing.T) {
 	e := newEnv(t)
 	hash, opID := e.blockedOp(t)
-	e.setReleaseSHA(t, opID, testReleaseSHA)
 
 	_, err := e.refusedWithoutTouchingAnything(t, opID, hash, "")
-	if !errors.Is(err, recover.ErrResumeWrongRelease) || !strings.Contains(err.Error(), testReleaseSHA) || !strings.Contains(err.Error(), "GITHUB_SHA is not set") {
+	if !errors.Is(err, recover.ErrResumeWrongRelease) || !strings.Contains(err.Error(), rSHA) || !strings.Contains(err.Error(), "GITHUB_SHA is not set") {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -179,7 +180,7 @@ func TestResumeOfAnOperationWithoutARecordedCommitIsRefusedWritingNothing(t *tes
 	if got := e.op(t, opID).ReleaseSHA; got != "" {
 		t.Fatalf("setup: releaseSha = %q", got)
 	}
-	for name, checkout := range map[string]string{"a commit": testReleaseSHA, "no commit": ""} {
+	for name, checkout := range map[string]string{"a commit": rSHA, "no commit": ""} {
 		t.Run(name, func(t *testing.T) {
 			_, err := e.refusedWithoutTouchingAnything(t, opID, hash, checkout)
 			if !errors.Is(err, recover.ErrResumeWrongRelease) {
@@ -198,17 +199,16 @@ func TestResumeOfAnOperationWithoutARecordedCommitIsRefusedWritingNothing(t *tes
 func TestResumeFromTheCommitOfTheOperationProceeds(t *testing.T) {
 	e := newEnv(t)
 	hash, opID := e.blockedOp(t)
-	e.setReleaseSHA(t, opID, testReleaseSHA)
 
 	in, _ := e.resumeInput(t, hash)
-	if in.CheckoutSHA != testReleaseSHA {
+	if in.CheckoutSHA != rSHA {
 		t.Fatalf("setup: the resume runs from %q", in.CheckoutSHA)
 	}
 	rep, err := Resume(t.Context(), e.execDeps(), in)
 	if err != nil || rep.Result != "SUCCEEDED" || rep.OperationID != opID {
 		t.Fatalf("Resume: %v (%+v)", err, rep)
 	}
-	if got := e.op(t, opID).ReleaseSHA; got != testReleaseSHA {
+	if got := e.op(t, opID).ReleaseSHA; got != rSHA {
 		t.Fatalf("the resume rewrote the commit of the operation: %q", got)
 	}
 }

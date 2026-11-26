@@ -22,42 +22,32 @@ func resumeOwner(t *testing.T) store.Owner {
 	return o
 }
 
-// testReleaseSHA is the commit the operations of these tests were created from.
-const testReleaseSHA = "0123456789abcdef0123456789abcdef01234567"
-
-// stampRelease gives the open operation the commit it was created from when the deploy did not record one, and
-// returns the commit a resume must run from (the operation's own). A service with no open operation has none to
-// stamp: the sha is only the default.
-func (e *env) stampRelease(t *testing.T) string {
+// releaseSHAOfOpenOp is the commit the open operation was created from (the deploy records it: rSHA), which is the commit a
+// resume must run from. A service with no open operation has none: rSHA is the default.
+func (e *env) releaseSHAOfOpenOp(t *testing.T) string {
 	t.Helper()
 	st, err := e.store.GetState(t.Context(), rPK)
 	if err != nil || st.ActiveOperationID == "" {
-		return testReleaseSHA
+		return rSHA
 	}
 	op, err := e.store.GetOp(t.Context(), rPK, st.ActiveOperationID)
-	if err != nil {
-		return testReleaseSHA
+	if err != nil || op.ReleaseSHA == "" {
+		return rSHA
 	}
-	if op.ReleaseSHA != "" {
-		return op.ReleaseSHA
-	}
-	if err := e.store.Do(t.Context(), store.UpdateRow(op.Key, op.Revision, []store.Change{store.Set("releaseSha", testReleaseSHA)})); err != nil {
-		t.Fatal(err)
-	}
-	return testReleaseSHA
+	return op.ReleaseSHA
 }
 
 // resumeInput is the input of a resume of the package hash, run from the commit that created the open operation.
 // GitHub says the run 4821/1 (the process that died) ended.
 func (e *env) resumeInput(t *testing.T, hash string) (ResumeInput, *fakes.GitHub) {
 	t.Helper()
-	in, gh := e.unstampedResumeInput(t, hash)
-	in.CheckoutSHA = e.stampRelease(t)
+	in, gh := e.resumeInputWithoutCommit(t, hash)
+	in.CheckoutSHA = e.releaseSHAOfOpenOp(t)
 	return in, gh
 }
 
-// unstampedResumeInput is resumeInput without touching the operation and with no commit: the test sets both.
-func (e *env) unstampedResumeInput(t *testing.T, hash string) (ResumeInput, *fakes.GitHub) {
+// resumeInputWithoutCommit is resumeInput with no commit: the test sets it.
+func (e *env) resumeInputWithoutCommit(t *testing.T, hash string) (ResumeInput, *fakes.GitHub) {
 	t.Helper()
 	in := e.execInput(hash, "x1")
 	in.Owner = resumeOwner(t)
