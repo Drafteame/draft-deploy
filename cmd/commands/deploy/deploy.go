@@ -2,6 +2,8 @@
 package deploy
 
 import (
+	"errors"
+
 	"github.com/spf13/cobra"
 
 	"github.com/Drafteame/draft-deploy/cmd/commands/internal/common"
@@ -58,6 +60,9 @@ func init() {
 	f.IntVar(&opts.EvaluationSeconds, "rollout-evaluation-seconds", 0, "CloudWatch evaluation window in seconds")
 	f.IntVar(&opts.MetricsDelaySeconds, "rollout-metrics-delay-seconds", 0, "CloudWatch metrics delay in seconds")
 
+	f.BoolVar(&opts.Reauthorize, "reauthorize", false, "Recoverable mode: deploy a package prepared against an older generation (records who and why)")
+	f.StringVar(&opts.ReauthorizeReason, "reauthorize-reason", "", "Reason recorded by --reauthorize")
+
 	deployCmd.MarkFlagsOneRequired("service-dir", "service-name")
 	deployCmd.MarkFlagsMutuallyExclusive("service-dir", "service-name")
 }
@@ -75,7 +80,13 @@ func run(cmd *cobra.Command, _ []string) {
 		*set = cmd.Flags().Changed(name)
 	}
 
-	if err := deployaction.Exec(cmd.Context(), opts); err != nil {
+	deps := deployaction.DefaultDeps()
+	deps.Recovery = recoveryHook() // inert without --state-table and --package-bucket
+	if err := deployaction.ExecWith(cmd.Context(), opts, deps); err != nil {
+		var exit *deployaction.ExitError
+		if errors.As(err, &exit) {
+			log.Exitf(exit.Code, "deploy failed: %v", err)
+		}
 		log.Exitf(1, "deploy failed: %v", err)
 	}
 }

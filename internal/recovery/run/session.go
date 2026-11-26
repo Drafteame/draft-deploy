@@ -62,6 +62,32 @@ type Input struct {
 	// Strategy and Health configure the alias rollout (X6 Params).
 	Strategy deployer.RolloutStrategy
 	Health   alias.Health
+	// FunctionHealth overrides Health for a function key: the healthcheck depends
+	// on the handler (payload, HTTP status required, whether it is supported at
+	// all), so the caller computes it per function.
+	FunctionHealth map[string]alias.Health
+	// Rollout is the blue/green policy (steps, windows, thresholds); the zero value
+	// is deployer.DefaultRolloutConfig(). Execute walks the same Steps X6 does.
+	Rollout deployer.RolloutConfig
+	// KeepVersions is how many recent versions X9 keeps per function; 0 or less
+	// turns pruning off (the CLI default is 5).
+	KeepVersions int
+}
+
+// healthFor is the healthcheck of one function key.
+func (in Input) healthFor(key string) alias.Health {
+	if h, ok := in.FunctionHealth[key]; ok {
+		return h
+	}
+	return in.Health
+}
+
+// rolloutPolicy is the policy in force (the default when none was given).
+func (in Input) rolloutPolicy() deployer.RolloutConfig {
+	if len(in.Rollout.Steps) == 0 {
+		return deployer.DefaultRolloutConfig()
+	}
+	return in.Rollout
 }
 
 func (in Input) validate() error {
@@ -146,6 +172,7 @@ type Session struct {
 	endRun  func(error)
 	renewer *renewer
 	once    sync.Once
+	r       *runner // what Execute needs from Run (Deps, Input, clock)
 }
 
 // Finish stops the renewal, cancels the work context and ends recovery.run. It
@@ -213,7 +240,7 @@ func Run(ctx context.Context, d Deps, in Input) (sess *Session, err error) {
 			endRun(err)
 		}
 	}()
-	s := &Session{Ctx: wctx, PK: pk, Resolution: res, cancel: cancel, endRun: endRun}
+	s := &Session{Ctx: wctx, PK: pk, Resolution: res, cancel: cancel, endRun: endRun, r: r}
 
 	switch res.Class {
 	case store.RequestDone:
@@ -506,7 +533,7 @@ func (r *runner) evaluate(ctx context.Context, s *Session, manifest model.Manife
 	if err := r.writeFunctions(ctx, class); err != nil {
 		return model.BlockAWSError, err
 	}
-	kit, err := newKit(r.ctx, kitInput{pk: r.pk, opID: r.opID, execID: r.in.Owner.Name, lease: r.lease, store: d.Store, clients: d.Clients, clock: r.clk, observed: observed})
+	kit, err := newKit(r.ctx, kitInput{pk: r.pk, opID: r.opID, execID: r.in.Owner.Name, lease: r.lease, store: d.Store, clients: d.Clients, clock: r.clk, observed: observed, rollout: in.rolloutPolicy()})
 	if err != nil {
 		return model.BlockCheckFailed, err
 	}
@@ -544,7 +571,7 @@ func (r *runner) observe(targets []observe.Target) (model.Snapshot, error) {
 	if r.d.Clients.Lambda == nil {
 		return model.Snapshot{}, fmt.Errorf("%w: a Lambda client is required", ErrInvalidInput)
 	}
-	return observe.Observe(r.ctx, r.d.Clients.Lambda, r.in.Alias, targets)
+	return observe.Observe(r.ctx, r.d.Clients.reader(), r.in.Alias, targets)
 }
 
 // resolved returns a copy of the manifest whose environment values are resolved
