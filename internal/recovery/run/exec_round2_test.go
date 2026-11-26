@@ -45,9 +45,10 @@ func TestExecuteProvisionedFailureAfterTheFlipRestoresTheAlias(t *testing.T) {
 	}
 }
 
-// With more than one alias moved in the run, a late failure is not a clean rollback:
-// the failing function is restored, the operation BLOCKS for R4.
-func TestExecuteFailureWithTwoAliasesMovedBlocksInsteadOfClosingRolledBack(t *testing.T) {
+// With two aliases moved and the second function failing its validation, BOTH
+// are restored (reverse order of the movement, each validated) and, since the failed
+// step is a validation (nothing applied), the operation closes ROLLED_BACK.
+func TestExecuteTwoMovedAliasesAreBothRestoredAndCloseRolledBack(t *testing.T) {
 	e := newEnv(t)
 	e.serverlessFn("a", "code-a")
 	e.serverlessFn("b", "code-b")
@@ -61,12 +62,14 @@ func TestExecuteFailureWithTwoAliasesMovedBlocksInsteadOfClosingRolledBack(t *te
 		return fakes.InvokeResult{}, nil
 	})
 	_, res, err := execute(t, e, e.execInput(h, "x1"))
-	var be *BlockedError
-	if !errors.As(err, &be) || res.Status != model.OpBlocked {
+	var rb *RolledBackError
+	if !errors.As(err, &rb) || res.Status != model.OpRolledBack {
 		t.Fatalf("err = %v result %+v", err, res)
 	}
-	if v := e.aliasVersion(t, "b"); v != "1" {
-		t.Fatalf("b is on %q: the failing function must be restored", v)
+	for _, k := range []string{"a", "b"} {
+		if v, w := aliasOf(t, e, k); v != "1" || len(w) != 0 {
+			t.Fatalf("%s alias = %s %v, want the previous version", k, v, w)
+		}
 	}
 }
 

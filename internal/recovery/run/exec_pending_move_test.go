@@ -9,7 +9,6 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 
-	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 )
 
@@ -18,6 +17,7 @@ import (
 // later read failing too (nobody can decide).
 type pendingMoveLambda struct {
 	shaLambda
+	function     string // only the moves of this function arm the fault (empty: any)
 	mu           sync.Mutex
 	armed        bool
 	failOne      bool
@@ -27,7 +27,7 @@ type pendingMoveLambda struct {
 func (l *pendingMoveLambda) UpdateAlias(ctx context.Context, in *lambda.UpdateAliasInput, o ...func(*lambda.Options)) (*lambda.UpdateAliasOutput, error) {
 	out, err := l.shaLambda.UpdateAlias(ctx, in, o...)
 	l.mu.Lock()
-	if !l.armed {
+	if !l.armed && (l.function == "" || ptrVal(in.FunctionName) == l.function) {
 		l.armed, l.failOne = true, true
 	}
 	l.mu.Unlock()
@@ -73,7 +73,9 @@ func pendingMove(t *testing.T, applied, indeterminate bool) (*env, *Result, erro
 	} else {
 		e.lam.RejectNext("UpdateAlias", errors.New("connection reset by peer")) // not applied
 	}
-	s, err := Run(t.Context(), d, e.execInput(h, "x1"))
+	in := e.execInput(h, "x1")
+	in.RequestID = "req-1"
+	s, err := Run(t.Context(), d, in)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,29 +107,42 @@ func TestPendingAliasMoveThatAppliedIsConfirmedAndRolledBack(t *testing.T) {
 	}
 }
 
-// The move was NOT applied: the step closes FAILED (verified not applied), nothing is
-// restored (nothing moved) and the service BLOCKS for R4.
-//
-// TODO(Nico's decision pending): when S5 gets a failed close (service AVAILABLE, no
-// block, generation unchanged, OP FAILED), this case should use it; until the route
-// exists it blocks, with the verified reason (CHECK_FAILED).
-func TestPendingAliasMoveThatDidNotApplyIsFailedAndBlocks(t *testing.T) {
+// The move was NOT applied and nothing else moved: the step closes FAILED (verified not
+// applied) and the operation ends FAILED through S5's CloseFailed: the service is
+// AVAILABLE again with no lease, the generation does not change, no baseline is written,
+// and the exit code is an error (1) with the failReason and the failed step.
+func TestPendingAliasMoveThatDidNotApplyEndsFailedAndReleasesTheService(t *testing.T) {
 	e, res, err := pendingMove(t, false, false)
-	var be *BlockedError
-	if !errors.As(err, &be) || be.Reason != model.BlockCheckFailed || !errors.Is(err, engine.ErrNotApplied) {
-		t.Fatalf("err = %v", err)
+	var of *OperationFailedError
+	if !errors.As(err, &of) || of.Reason != model.FailVerifiedNotApplied || res.Status != model.OpFailed || errors.As(err, new(*BlockedError)) {
+		t.Fatalf("err = %v result %+v", err, res)
 	}
-	var moveStatus model.StepStatus
+	var move model.Step
 	for _, r := range e.steps(t, res.OpID) {
 		if r.Kind == model.StepUpdateAlias {
-			moveStatus = r.Status
+			move = r
 		}
 	}
-	if moveStatus != model.StepFailed {
-		t.Fatalf("the pending move is %s, want FAILED", moveStatus)
+	if move.Status != model.StepFailed || res.FailedStep != stepSeq(move) || of.Step != stepSeq(move) {
+		t.Fatalf("the move is %s, failed step %d / %d", move.Status, res.FailedStep, of.Step)
 	}
 	if v, w := aliasOf(t, e, "a"); v != "1" || len(w) != 0 {
 		t.Fatalf("alias = %s %v: nothing may have moved", v, w)
+	}
+	st, _ := e.store.GetState(t.Context(), rPK)
+	op, _ := e.store.GetOp(t.Context(), rPK, res.OpID)
+	if st.Availability != model.AvailabilityAvailable || st.Generation != 1 || st.LeaseOwner != "" || st.ActiveOperationID != "" || st.BaselineRef == "" {
+		t.Fatalf("state = %+v", st)
+	}
+	if op.Status != model.OpFailed || op.FailReason != model.FailVerifiedNotApplied || op.FailedStep != stepSeq(move) || op.ClosedGeneration != 0 {
+		t.Fatalf("op = %+v", op)
+	}
+	if _, err := e.bl.Get(t.Context(), rService, rStage, 2, ""); err == nil {
+		t.Fatal("a failed close wrote a baseline")
+	}
+	rep := reportOfError(err, res, "")
+	if rep.Result != "FAILED" || rep.ExitCode != ExitFailed || rep.FailReason != "VERIFIED_NOT_APPLIED" || rep.FailedStep != stepSeq(move) || rep.OperationID != res.OpID {
+		t.Fatalf("report = %+v", rep)
 	}
 }
 

@@ -41,7 +41,7 @@ func (x *executor) closeWith(dir model.Direction, cause error) (*Result, error) 
 		return x.fail(err)
 	}
 	for _, f := range x.plan.Functions { // deleted: gone from AWS, so gone from the baseline
-		if f.Class == model.ClassDelete {
+		if fs := final.Functions[f.Key]; f.Class == model.ClassDelete && !fs.Exists {
 			delete(final.Functions, f.Key)
 		}
 	}
@@ -166,7 +166,7 @@ func (e *IncompleteBaselineError) Is(t error) bool { return t == ErrIncompleteSn
 // a documented limit of the final check.
 func (x *executor) checkFinal(final model.Snapshot, forward bool) error {
 	for _, f := range x.plan.Functions {
-		if f.Class == model.ClassDelete {
+		if f.Class == model.ClassDelete && forward {
 			if fs, ok := final.Functions[f.Key]; ok && fs.Exists {
 				return &FinalStateError{Reason: "a function the plan deleted still exists"}
 			}

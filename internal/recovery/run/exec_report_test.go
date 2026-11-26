@@ -147,7 +147,7 @@ func TestExitCodeOfStatus(t *testing.T) {
 	for status, want := range map[model.OpStatus]int{
 		model.OpSucceeded: ExitOK, model.OpBlocked: ExitBlocked, model.OpRolledBack: ExitNotDeployed,
 		model.OpAdopted: ExitNotDeployed, model.OpCancelled: ExitNotDeployed,
-		model.OpPending: ExitInProgress, model.OpRunning: ExitInProgress, model.OpRollingBack: ExitInProgress,
+		model.OpFailed: ExitFailed, model.OpPending: ExitInProgress, model.OpRunning: ExitInProgress, model.OpRollingBack: ExitInProgress,
 	} {
 		if got := ExitCodeOf(status); got != want {
 			t.Errorf("ExitCodeOf(%s) = %d, want %d", status, got, want)

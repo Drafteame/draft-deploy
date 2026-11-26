@@ -653,7 +653,7 @@ Common attributes (written on `recovery.run`, copied to every `recovery.step`): 
 `deploy.service`, `deploy.stage`, `deploy.op.id`, `deploy.op.kind`, `deploy.op.direction`, `deploy.request.hash`,
 `deploy.release.id`, `deploy.generation.base`, `deploy.generation.closed`, `deploy.lease.epoch`, `deploy.run.attempt`,
 `deploy.resumed`, `deploy.functions.count`, `deploy.steps.count`, and `deploy.request.resolution` (contract addition requested
-by S3: `new|resume|done|in_progress|orphan|package_mismatch`, closed enum, `RunInfo.Resolution`; a value outside the enum is not
+by S3: `new|resume|done|in_progress|orphan|package_mismatch|failed`, closed enum, `RunInfo.Resolution` (`failed` = the request belongs to an op that ended FAILED, contract-12; REQUEST TO O0: adopt `failed` in `rd/o0-*`, G1-B adds it to telemetry/attrs.go in its branch); a value outside the enum is not
 written). Zero values mean "not known yet" and are omitted;
 `deploy.resumed` is always written (`false` is a filter value) and is forced to `true` when the run has a previous
 traceparent. `deploy.outcome`, `deploy.block.reason`, `deploy.block.step` (`<op id>#STEP#<%012d>`) stay on `recovery.run`.
