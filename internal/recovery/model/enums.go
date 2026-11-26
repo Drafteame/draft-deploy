@@ -22,10 +22,13 @@ const (
 	OpKindAdopt   OpKind = "ADOPT"
 )
 
-// OpStatus is OP.status. There is no FAILED: a failure leaves the op BLOCKED.
+// OpStatus is OP.status. A failure that stopped with no traffic change and
+// that nobody has to decide on ends FAILED (contract-12); every other failure
+// leaves the op BLOCKED until someone decides.
 type OpStatus string
 
-// Operation statuses. SUCCEEDED, ROLLED_BACK, CANCELLED and ADOPTED are final.
+// Operation statuses. SUCCEEDED, ROLLED_BACK, CANCELLED, ADOPTED and FAILED are
+// final.
 const (
 	OpPending     OpStatus = "PENDING"
 	OpRunning     OpStatus = "RUNNING"
@@ -35,15 +38,31 @@ const (
 	OpRolledBack  OpStatus = "ROLLED_BACK"
 	OpCancelled   OpStatus = "CANCELLED"
 	OpAdopted     OpStatus = "ADOPTED"
+	// OpFailed: the forward deploy ended with NO traffic change (the alias of no
+	// function moved, or a verified read proved a pending move was not applied).
+	// The service is AVAILABLE again, generation and baseline are untouched, and
+	// nobody has to decide: a new deploy can start. Reached only through
+	// CanFail (PENDING or RUNNING, direction FORWARD). See CONTRACTS, "OP FAILED".
+	OpFailed OpStatus = "FAILED"
 )
 
 // IsFinal reports whether no further transition is allowed.
 func (s OpStatus) IsFinal() bool {
 	switch s {
-	case OpSucceeded, OpRolledBack, OpCancelled, OpAdopted:
+	case OpSucceeded, OpRolledBack, OpCancelled, OpAdopted, OpFailed:
 		return true
 	}
 	return false
+}
+
+// CanFail reports whether an op in status from, going in direction dir, may end
+// FAILED. Only a FORWARD op that is PENDING or RUNNING can: a ROLLBACK that
+// fails BLOCKS (the service is half restored and a person decides), BLOCKED and
+// ROLLING_BACK ops have a person or a rollback in charge, and final ops never
+// change. "No traffic change" is a fact the closer must have established (see
+// FailReason); the status machine cannot know it.
+func CanFail(from OpStatus, dir Direction) bool {
+	return dir == DirectionForward && (from == OpPending || from == OpRunning)
 }
 
 // Phase is OP.phase: what the op is doing inside its status.
@@ -87,6 +106,25 @@ const (
 	BlockCodeStorageQuota     BlockReason = "CODE_STORAGE_QUOTA"
 	BlockManualIntervention   BlockReason = "MANUAL_INTERVENTION"
 )
+
+// FailReason is OP.failReason: why an op ended FAILED (never set on another
+// status). Each reason is a closed claim that traffic did not change, and the
+// model cannot check it: the WRITER owes the proof (see each reason). The set
+// is deliberately closed to ONE reason; a new one is a K0 change with its own
+// proof obligation.
+type FailReason string
+
+// Fail reasons.
+const (
+	// FailVerifiedNotApplied: an UPDATE_ALIAS was left INTENT or UNKNOWN and a
+	// verified read of AWS proved it was NOT applied (the step is closed FAILED),
+	// AND every alias of the run was verified unmoved: no function has a moved
+	// alias that was not restored. Whoever writes it owes both facts.
+	FailVerifiedNotApplied FailReason = "VERIFIED_NOT_APPLIED"
+)
+
+// Valid reports whether r is one of the defined reasons.
+func (r FailReason) Valid() bool { return r == FailVerifiedNotApplied }
 
 // Classification is FUNCTION.classification.
 type Classification string
