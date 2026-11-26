@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
@@ -13,6 +14,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
 	"github.com/Drafteame/draft-deploy/internal/recovery/planner"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/runtime"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
@@ -99,6 +101,9 @@ func (r *runner) resumePlan(s *Session) error {
 		return r.blockAt(model.BlockCheckFailed, 0, cerr)
 	}
 	s.Observed = pre
+	if err := resumeDrift(doc.Snapshot, pre, byKey, steps, s.Manifest); err != nil {
+		return r.blockAt(model.BlockDrift, 0, err)
+	}
 
 	pctx, end := telemetry.Start(r.ctx, telemetry.SpanPlan)
 	info := planner.ClassifyTraceInfo(class)
@@ -220,4 +225,41 @@ func (p pinnedAlias) GetAlias(ctx context.Context, in *lambda.GetAliasInput, opt
 // functionKeyOf is the function key of a FUNCTION row (OP#<id>#FUNCTION#<key>).
 func functionKeyOf(sk, opID string) string {
 	return sk[len(model.FunctionSK(opID, "")):]
+}
+
+// resumeDrift re-checks, against the baseline (L3), what the operation did not touch. The state before the deploy (pre) equals the
+// baseline in everything the operation changes inside a version, so any difference there is somebody else's change, made between the
+// block and the resume: it is blocked as DRIFT, never adopted by finishing the deploy. What the ledger shows the operation touched is
+// left out: the fields outside the version (concurrency, tags, async invoke) of a function with an UPDATE_UNPUBLISHED_FIELD row, the
+// alias of a function with an UPDATE_ALIAS row, and the functions the plan creates or deletes. The error names function and field, never a value.
+func resumeDrift(base, pre model.Snapshot, rows map[string]model.FunctionRow, steps []model.Step, m model.Manifest) error {
+	touched := func(key string, kind model.StepKind) bool {
+		for _, st := range steps {
+			if st.Kind == kind && desiredString(st.Desired, "function") == m.Functions[key].Name {
+				return true
+			}
+		}
+		return false
+	}
+	var found []string
+	for _, d := range planner.DetectDrift(&base, pre).Drifts {
+		switch rows[d.Function].Classification {
+		case model.ClassCreate, model.ClassDelete:
+			continue
+		}
+		outside := strings.HasPrefix(d.Field, "reservedConcurrency") || strings.HasPrefix(d.Field, "provisionedConcurrency") ||
+			strings.HasPrefix(d.Field, "asyncInvoke") || strings.HasPrefix(d.Field, "tags")
+		switch {
+		case outside && touched(d.Function, model.StepUpdateUnpublishedField):
+			continue
+		case strings.HasPrefix(d.Field, "alias") && touched(d.Function, model.StepUpdateAlias):
+			continue
+		}
+		found = append(found, d.Function+"."+d.Field)
+	}
+	if len(found) > 0 {
+		return fmt.Errorf("%w: %d field(s) changed outside draft-deploy since the last good state: %s. Resume does not adopt a drift: "+
+			"use `adopt` with a reason, or run the deploy with --adopt-drift --reason", alias.ErrAliasDrift, len(found), strings.Join(found, ", "))
+	}
+	return nil
 }

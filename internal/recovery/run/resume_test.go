@@ -7,12 +7,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/pkgstore"
 	"github.com/Drafteame/draft-deploy/internal/recovery/recover"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 	"github.com/Drafteame/draft-deploy/internal/recovery/testkit/fakes"
 )
@@ -283,5 +285,143 @@ func TestValidationAndRepeatableStepsAreSupersededWithoutReadingAWS(t *testing.T
 		if applied, result, verr := verify(t.Context()); applied || result != "" || verr != nil {
 			t.Fatalf("%s: applied=%v result=%q err=%v", k, applied, result, verr)
 		}
+	}
+}
+
+// handEdit changes the published configuration of a function behind draft-deploy's back: a new version with another memory,
+// and the alias moved to it (what a console change leaves).
+func (e *env) handEdit(t *testing.T, key string) {
+	t.Helper()
+	name := e.names[key]
+	if _, err := e.lam.UpdateFunctionConfiguration(t.Context(), &lambdaUpdate{FunctionName: ptr(name), MemorySize: ptr(int32(256))}); err != nil {
+		t.Fatal(err)
+	}
+	pub, err := e.lam.PublishVersion(t.Context(), &lambdaPublish{FunctionName: ptr(name)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.lam.UpdateAlias(t.Context(), &lambdaAliasUpdate{FunctionName: ptr(name), Name: ptr("live"), FunctionVersion: pub.Version}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// H1-A: a deploy blocked by DRIFT stopped before it wrote its FUNCTION rows. Resume refuses it (nothing to continue), keeps the DRIFT
+// reason for status, writes nothing and does not take the turn.
+func TestResumeRefusesAnOperationBlockedByDriftBeforeItsPlan(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.seedService()
+	e.handEdit(t, "a")
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+	if s, err := Run(t.Context(), e.execDeps(), e.execInput(h, "x1")); err == nil || s != nil {
+		t.Fatalf("setup: the deploy must block on drift: %v", err)
+	}
+	st := e.state(t)
+	op := e.op(t, st.ActiveOperationID)
+	if op.Status != model.OpBlocked || op.BlockReason != model.BlockDrift {
+		t.Fatalf("setup: op = %+v", op)
+	}
+	e.clk.Advance(store.LeaseDuration + time.Minute)
+	in, _ := e.resumeInput(t, h)
+	rep, err := Resume(t.Context(), e.execDeps(), in)
+	if !errors.Is(err, recover.ErrResumeNoPlan) || rep.ExitCode != ExitFailed {
+		t.Fatalf("err = %v, report = %+v", err, rep)
+	}
+	for _, want := range []string{"DRIFT", "NEW request id", "adopt"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("the message lacks %q: %v", want, err)
+		}
+	}
+	if after := e.state(t); !reflect.DeepEqual(st, after) {
+		t.Fatalf("STATE changed: %+v -> %+v", st, after)
+	}
+	if after := e.op(t, op.SK[len("OP#"):]); after.BlockReason != model.BlockDrift || after.Status != model.OpBlocked || after.Revision != op.Revision {
+		t.Fatalf("the block was overwritten: %+v", after)
+	}
+}
+
+// H1-B: somebody changes a function the operation had not touched between the block and the resume. Finishing the deploy would
+// adopt it without --adopt-drift and without a reason: resume re-checks L3 against the baseline and blocks DRIFT instead. The
+// control (TestResumeFinishesABlockedDeploy) shows a resume with no foreign change is not blocked.
+func TestResumeBlocksDriftInFunctionsTheOperationDidNotTouch(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.serverlessFn("b", "code-b")
+	e.seedService()
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"}, pkgFn{key: "b", code: "code-b"})
+	e.failHealth("a", "2")
+	s, res, _ := execute(t, e, e.execInput(h, "x1"))
+	if res.Status != model.OpBlocked {
+		t.Fatalf("setup: %+v", res)
+	}
+	e.die(s)
+	e.lam.SetInvokeHandler(e.names["a"], "2", func(string, []byte) (fakes.InvokeResult, error) { return fakes.InvokeResult{}, nil })
+	e.handEdit(t, "b")
+
+	in, _ := e.resumeInput(t, h)
+	rep, err := Resume(t.Context(), e.execDeps(), in)
+	if !errors.Is(err, alias.ErrAliasDrift) || rep.Result != "BLOCKED" || rep.Reason != string(model.BlockDrift) || !strings.Contains(err.Error(), "b.") {
+		t.Fatalf("err = %v, report = %+v", err, rep)
+	}
+	if st := e.state(t); st.Generation != 1 || st.Availability != model.AvailabilityBlocked {
+		t.Fatalf("state = %+v", st)
+	}
+	if v := e.aliasVersion(t, "a"); v != "1" {
+		t.Fatalf("a drifted deploy moved the alias to %q", v)
+	}
+}
+
+// validationPassedResult is the only judge of "validated": a validation closed with a skipped healthcheck is not one.
+func TestOnlyAPassedHealthcheckCountsAsValidated(t *testing.T) {
+	for result, want := range map[string]bool{`{"healthcheck":"passed"}`: true, `{"healthcheck":"skipped"}`: false, ``: false, `x`: false} {
+		if got := validationPassedResult(result); got != want {
+			t.Fatalf("%q = %v", result, got)
+		}
+	}
+}
+
+// Another bucket (or key) in OP.packageRef is not the package the operation recorded: rejected before the turn is taken.
+func TestResumeRejectsAPackageRefThatIsNotTheVerifiedPackage(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.seedService()
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+	e.failHealth("a", "2")
+	s, res, _ := execute(t, e, e.execInput(h, "x1"))
+	e.die(s)
+	op := e.op(t, res.OpID)
+	other := "s3://other-bucket/" + pkgstore.ManifestKey(rService, rStage, h)
+	if err := e.store.Do(t.Context(), store.UpdateRow(op.Key, op.Revision, []store.Change{store.Set("packageRef", other)})); err != nil {
+		t.Fatal(err)
+	}
+	before := e.state(t)
+	in, _ := e.resumeInput(t, h)
+	var pe *PackageError
+	if _, err := Resume(t.Context(), e.execDeps(), in); !errors.As(err, &pe) || !errors.Is(err, pkgstore.ErrManifestTampered) {
+		t.Fatalf("err = %v", err)
+	}
+	if after := e.state(t); !reflect.DeepEqual(before, after) {
+		t.Fatalf("STATE changed: %+v -> %+v", before, after)
+	}
+}
+
+// A change outside the version (reserved concurrency) of a function the operation never touched is drift too.
+func TestResumeBlocksOutOfVersionDriftInUntouchedFunctions(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.serverlessFn("b", "code-b")
+	e.seedService()
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"}, pkgFn{key: "b", code: "code-b"})
+	e.failHealth("a", "2")
+	s, _, _ := execute(t, e, e.execInput(h, "x1"))
+	e.die(s)
+	e.lam.SetInvokeHandler(e.names["a"], "2", func(string, []byte) (fakes.InvokeResult, error) { return fakes.InvokeResult{}, nil })
+	if _, err := e.lam.PutFunctionConcurrency(t.Context(), &lambda.PutFunctionConcurrencyInput{FunctionName: ptr(e.names["b"]), ReservedConcurrentExecutions: ptr(int32(7))}); err != nil {
+		t.Fatal(err)
+	}
+	in, _ := e.resumeInput(t, h)
+	rep, err := Resume(t.Context(), e.execDeps(), in)
+	if !errors.Is(err, alias.ErrAliasDrift) || rep.Reason != string(model.BlockDrift) || !strings.Contains(err.Error(), "b.reservedConcurrency") {
+		t.Fatalf("err = %v, report = %+v", err, rep)
 	}
 }

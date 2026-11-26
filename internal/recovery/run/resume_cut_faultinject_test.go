@@ -141,20 +141,42 @@ func runUntilCut(t *testing.T, e *env, in Input) (s *Session, died bool) {
 // the operation ends as the same deploy with no cut, with the same AWS, the same generation and the same
 // baseline, and nothing is left pending.
 func TestResumeAfterACutAtEveryStepEndsLikeAnUncutDeploy(t *testing.T) {
-	ref, h := cutScenario(t)
+	cutEveryStep(t, cutScenario, 3, 15)
+}
+
+// directScenario: a function with provisioned concurrency flips directly (no stages), and another is a plain gradual rollout.
+func directScenario(t *testing.T) (*env, string) {
+	t.Helper()
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.serverlessFn("b", "code-b")
+	e.seedService()
+	cfgA := baseConfig()
+	cfgA["provisionedConcurrency"] = set(1)
+	return e, e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2", config: cfgA}, pkgFn{key: "b", code: "code-b2"})
+}
+
+// The same cut at every step for a direct flip with provisioned concurrency.
+func TestResumeAfterACutAtEveryStepOfADirectFlipWithProvisionedConcurrency(t *testing.T) {
+	cutEveryStep(t, directScenario, 2, 10)
+}
+
+func cutEveryStep(t *testing.T, scenario func(*testing.T) (*env, string), validations, minSteps int) {
+	t.Helper()
+	ref, h := scenario(t)
 	_, res, err := executeSha(t, ref, ref.execInput(h, "x1"))
 	if err != nil {
 		t.Fatalf("uncut deploy: %v", err)
 	}
 	want := ref.outcome(t, res.OpID)
 	total := len(ref.steps(t, res.OpID))
-	if total < 15 {
+	if total < minSteps {
 		t.Fatalf("the scenario has %d steps: too few to cover the plan", total)
 	}
 	for n := 1; n <= total; n++ {
 		for _, ph := range fault.Phases {
 			t.Run(fmt.Sprintf("step%02d_%s", n, ph), func(t *testing.T) {
-				e, h := cutScenario(t)
+				e, h := scenario(t)
 				hook, err := faults.NewCutHook(fmt.Sprintf("%d:%s", n, ph), func(step string, p fault.Phase) error { panic(cutPanic{step, string(p)}) })
 				if err != nil {
 					t.Fatal(err)
@@ -203,7 +225,7 @@ func TestResumeAfterACutAtEveryStepEndsLikeAnUncutDeploy(t *testing.T) {
 						passed[desiredString(row.Desired, "function")] = true
 					}
 				}
-				if len(passed) != 3 {
+				if len(passed) != validations {
 					t.Fatalf("functions with a passed VALIDATE_SERVICE = %v", passed)
 				}
 				st := e.state(t)
@@ -511,4 +533,21 @@ func executeSha(t *testing.T, e *env, in Input) (*Session, *Result, error) {
 	t.Cleanup(func() { s.Finish(nil) })
 	res, err := s.Execute()
 	return s, res, err
+}
+
+// The final check is not optional: if AWS no longer has what the package asks when the last step is done, the operation does not close.
+func TestResumeDoesNotCloseOnAFinalStateThatIsNotGood(t *testing.T) {
+	e, h, opID := cutAt(t, 23, fault.AfterCall) // the last service validation
+	if _, err := e.lam.PutFunctionConcurrency(t.Context(), &lambda.PutFunctionConcurrencyInput{FunctionName: ptr(e.names["a"]), ReservedConcurrentExecutions: ptr(int32(9))}); err != nil {
+		t.Fatal(err)
+	}
+	in, _ := e.resumeInput(t, h)
+	rep, err := Resume(t.Context(), e.shaDeps(), in)
+	var fe *FinalStateError
+	if rep.Result != "BLOCKED" || !errors.As(err, &fe) {
+		t.Fatalf("Resume: %v (%+v)", err, rep)
+	}
+	if st := e.state(t); st.Generation != 1 || e.op(t, opID).Status != model.OpBlocked {
+		t.Fatalf("state = %+v", st)
+	}
 }

@@ -143,6 +143,15 @@ func resume(ctx context.Context, d Deps, in ResumeInput) (*Session, *Result, err
 		return nil, nil, err
 	}
 
+	// An operation that never wrote its FUNCTION rows stopped before its plan was complete (G1-A blocks a drift, an unsupported change
+	// or a failed check before writing them): there is nothing to continue, and resuming it would plan from AWS as it is now, so
+	// it would adopt what caused the block. Refused, keeping the block reason.
+	if rows, ferr := d.Store.ListFunctions(ctx, pk, opID); ferr != nil {
+		return nil, nil, fmt.Errorf("resume: read the FUNCTION rows: %w", ferr)
+	} else if len(rows) == 0 {
+		return nil, nil, recover.RefuseNoPlan(opID, op)
+	}
+
 	// 2. The package of the operation, verified before anything is taken.
 	hash, err := recover.PackageHashOf(op.PackageRef)
 	if err != nil {

@@ -59,6 +59,18 @@ without them this command does nothing), GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT (t
 GitHub token in GITHUB_TOKEN (actions: write). It never reads or prints the value of an environment
 variable of the service.
 
+Known limits. (1) The policy (IAM, HTTP API, healthchecks, rollout flags) comes from the checkout this command
+runs in, not from the package, and the operation does not record the release: run it from the same commit as the
+deploy ("Re-run failed jobs" does); from a newer main it reconciles IAM and the HTTP API with the new desired state
+and the functions with the old package. (2) A plan that deletes functions, cut in a step that resume closes FAILED
+(PREFLIGHT, VALIDATE_*, ENSURE_IAM, RECONCILE_HTTP_API, SYNC_TRIGGERS, or any step cut before its call), cannot be
+finished forward (X5 refuses a delete behind a FAILED step): resume blocks before running anything; use rollback or
+adopt. (3) An operation blocked before its plan was complete (for example by DRIFT) has nothing to continue: run the
+deploy again with a new request id, or adopt with a reason. (4) The pending step is matched to the plan by what it
+asked AWS (the ledger has no function column until contract-14); two functions with identical settings may share the
+attribution of the pending row, which does not change what is applied. (5) An interrupted onboarding adopts the
+baseline 1 it finds without comparing it with AWS.
+
 Exit codes: 0 the operation closed SUCCEEDED, 1 failed or refused, 2 blocked again, 3 the
 onboarding was finished but the package was not deployed, 4 still open, 5 busy (the previous run is
 not confirmed ended, or the reservation has not expired: retry later).`,
@@ -77,7 +89,7 @@ func init() {
 	f.StringVar(&opts.Profile, "profile", "", "AWS profile (defaults to AWS_PROFILE / default credentials chain)")
 	f.IntVar(&opts.KeepVersions, "keep-versions", 5, "Number of recent versions to keep per function (0 to disable pruning)")
 	f.StringVar(&opts.Rollout, "rollout", "", "Override rollout strategy (gradual, canary, or direct): the one the deploy used")
-	f.StringVar(&opts.Source, "source", "CI", "Deployment source (local or CI)")
+	f.StringVar(&opts.Source, "source", "local", "Deployment source (local or CI)")
 	f.StringVar(&opts.RolloutSteps, "rollout-steps", "", "Rollout percentages, comma-separated: the ones the deploy used")
 	f.IntVar(&opts.StepSeconds, "rollout-step-seconds", 0, "Seconds to wait after each rollout step")
 	f.IntVar(&opts.BakeSeconds, "rollout-bake-seconds", 0, "Seconds to bake after promoting to 100% (0 disables final observation)")

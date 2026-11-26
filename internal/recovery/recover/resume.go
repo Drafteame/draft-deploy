@@ -30,6 +30,10 @@ var (
 	ErrResumeOfFailedOp = errors.New("recover: a FAILED operation is final and cannot be resumed")
 	// ErrResumeNotForward: the operation is rolling back; `rollback` (R4) resumes it.
 	ErrResumeNotForward = errors.New("recover: the operation is rolling back, resume only continues a forward deploy")
+	// ErrResumeNoPlan: the operation was blocked before its plan was completed (it has no FUNCTION rows: a drift,
+	// an unsupported change or a failed check stopped it before any step), so there is nothing to continue and the block
+	// reason (for example DRIFT) must not be overwritten or worked around.
+	ErrResumeNoPlan = errors.New("recover: the operation never completed its plan")
 	// ErrResumeNotDeploy: only a deploy can be resumed (an adopt or an onboarding is not).
 	ErrResumeNotDeploy = errors.New("recover: only a deploy can be resumed")
 )
@@ -37,11 +41,17 @@ var (
 // ResumeRefusalError carries why resume refused an operation, with what a person
 // needs to act. It never carries an environment value.
 type ResumeRefusalError struct {
-	Err        error // one of the errors above
-	OpID       string
-	Status     model.OpStatus
-	FailReason model.FailReason // FAILED operations
-	FailedStep int64            // FAILED operations (0: none)
+	Err         error // one of the errors above
+	OpID        string
+	Status      model.OpStatus
+	FailReason  model.FailReason  // FAILED operations
+	FailedStep  int64             // FAILED operations (0: none)
+	BlockReason model.BlockReason // ErrResumeNoPlan: why it is blocked (kept as it is)
+}
+
+// RefuseNoPlan is the refusal for an operation that has no FUNCTION rows. Nothing is written.
+func RefuseNoPlan(opID string, op model.Op) error {
+	return &ResumeRefusalError{Err: ErrResumeNoPlan, OpID: opID, Status: op.Status, BlockReason: op.BlockReason}
 }
 
 // Error implements error.
@@ -52,6 +62,9 @@ func (e *ResumeRefusalError) Error() string {
 			"A failed deploy is not resumed: run the deploy again with a NEW request id", e.Err, e.OpID, e.FailReason, e.FailedStep)
 	case errors.Is(e.Err, ErrResumeNotForward):
 		return fmt.Sprintf("%v: operation %s is %s; use `draft-deploy rollback` to continue it", e.Err, e.OpID, e.Status)
+	case errors.Is(e.Err, ErrResumeNoPlan):
+		return fmt.Sprintf("%v: operation %s is %s (%s) and stopped before any step ran, so there is nothing to continue and nothing changed. "+
+			"Run the deploy again with a NEW request id (after fixing the cause), or `adopt` with a reason if AWS is the state to keep", e.Err, e.OpID, e.Status, e.BlockReason)
 	case e.OpID != "":
 		return fmt.Sprintf("%v: operation %s is %s", e.Err, e.OpID, e.Status)
 	}
@@ -205,7 +218,7 @@ func TakeoverOnboarding(ctx context.Context, st TakeoverStore, gh awsapi.GitHub,
 func init() {
 	telemetry.RegisterClassifier(func(err error) (string, bool) {
 		switch {
-		case errors.Is(err, ErrNothingToResume), errors.Is(err, ErrResumeOfFailedOp), errors.Is(err, ErrResumeNotForward), errors.Is(err, ErrResumeNotDeploy):
+		case errors.Is(err, ErrNothingToResume), errors.Is(err, ErrResumeOfFailedOp), errors.Is(err, ErrResumeNotForward), errors.Is(err, ErrResumeNotDeploy), errors.Is(err, ErrResumeNoPlan):
 			return telemetry.ClassConflict, true
 		}
 		return "", false

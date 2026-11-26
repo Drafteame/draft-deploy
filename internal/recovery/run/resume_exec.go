@@ -140,11 +140,10 @@ func (x *executor) checkLedger(rows []model.Step) error {
 
 // startResume is start for a resumed operation: it loads what the first run recorded and moves the OP
 // to RUNNING in the phase of the first step that will run.
-func (x *executor) startResume(rows []model.Step, validating bool) error {
+func (x *executor) startResume(_ []model.Step, validating bool) error {
 	if err := x.checkPlan(); err != nil {
 		return err
 	}
-	moved := slices.ContainsFunc(rows, func(r model.Step) bool { return r.Kind == model.StepUpdateAlias })
 	computed := map[string]alias.Baseline{}
 	for _, ps := range x.plan.Steps {
 		if ps.Spec.Alias == nil {
@@ -165,11 +164,8 @@ func (x *executor) startResume(rows []model.Step, validating bool) error {
 			x.baselines[ps.Function] = b
 			continue
 		}
-		// Not recorded. The baseline is persisted BEFORE the first alias moves, so with no move in the
-		// ledger the alias is where it was and it can still be read; with one it cannot.
-		if moved {
-			return &BaselineLostError{Function: ps.Function}
-		}
+		// Not recorded. The baseline is persisted BEFORE the first alias moves, and resumePlan has already refused a function
+		// whose alias moved in the ledger, so here the alias is where it was and it can still be read.
 		if x.kit.Alias == nil {
 			return &MissingClientError{Kind: ps.Kind, Client: "Lambda invoker and CloudWatch"}
 		}
