@@ -30,6 +30,10 @@ var (
 	ErrRollbackFinal = errors.New("recover: the operation is already closed")
 	// ErrRollbackNotDeploy: the open operation is not a deploy.
 	ErrRollbackNotDeploy = errors.New("recover: only a deploy can be rolled back")
+	// ErrRollbackStale: the service moved to another generation since the operation
+	// started, so the baseline the rollback would go back to is no longer the last good
+	// state. Use adopt.
+	ErrRollbackStale = errors.New("recover: the operation started from an older generation")
 	// ErrRollbackIrreversible: the deploy confirmed a step that cannot be undone
 	// (a deleted function). Nothing was changed; --accept-irreversible says the
 	// operator knows. *IrreversibleError lists what.
@@ -106,7 +110,7 @@ func init() {
 			return telemetry.ClassValidation, true
 		case errors.Is(err, ErrNothingToRollback):
 			return telemetry.ClassNotFound, true
-		case errors.Is(err, ErrRollbackFinal), errors.Is(err, ErrRollbackNotDeploy), errors.Is(err, ErrRollbackIrreversible),
+		case errors.Is(err, ErrRollbackFinal), errors.Is(err, ErrRollbackNotDeploy), errors.Is(err, ErrRollbackStale), errors.Is(err, ErrRollbackIrreversible),
 			errors.Is(err, ErrRollbackPending), errors.Is(err, ErrRollbackBusy):
 			return telemetry.ClassConflict, true
 		}

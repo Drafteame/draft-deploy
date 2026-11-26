@@ -111,12 +111,27 @@ func (r *rollbacker) resolvePending() error {
 // It is not Engine.Resolve because that closes only the LAST row of the ledger, and the
 // TAKEOVER row that takeover wrote after the pending step is now the last one: the engine
 // would find "nothing to resolve" and the step would stay INTENT for ever.
-func (r *rollbacker) closePending(s model.Step, verify engine.VerifyFunc) error {
+func (r *rollbacker) closePending(s model.Step, verify engine.VerifyFunc) (err error) {
 	seq := stepNumber(s)
-	applied, result, err := verify(r.work)
-	if err != nil {
-		return &engine.UnknownError{Seq: seq, Err: err}
+	// The span of the step and its verify phase, as the engine opens them (the catalog has
+	// no other name for this close): recovery.step > recovery.step.verify, and the event
+	// verify.already_applied when AWS had the change.
+	sctx, endStep := telemetry.StartStep(r.work, telemetry.StepInfo{Seq: seq, Kind: s.Kind})
+	defer telemetry.EndWith(endStep, &err)()
+	vctx, endVerify := telemetry.Phase(sctx, telemetry.PhaseVerify)
+	if gerr := r.lease.Guard(); gerr != nil { // rule 5: right before the read of AWS
+		endVerify(gerr)
+		return gerr
 	}
+	applied, result, verr := verify(vctx)
+	if verr != nil {
+		endVerify(verr)
+		return &engine.UnknownError{Seq: seq, Err: verr}
+	}
+	if applied {
+		telemetry.Event(vctx, telemetry.EventVerifyAlreadyDone, telemetry.StepResult{AlreadyApplied: true})
+	}
+	endVerify(nil)
 	status := model.StepFailed
 	changes := []store.Change{}
 	if applied {
@@ -129,8 +144,8 @@ func (r *rollbacker) closePending(s model.Step, verify engine.VerifyFunc) error 
 	w := store.UpdateRow(s.Key, s.Revision, changes, store.Or(store.Eq("status", model.StepIntent), store.Eq("status", model.StepUnknown)))
 	for range maxResultUnknownRetries {
 		var info store.WriteInfo
-		info, err = r.lease.TransactInfo(r.work, w)
-		annotateDB(r.work, info, err)
+		info, err = r.lease.TransactInfo(sctx, w)
+		annotateDB(sctx, info, err)
 		if !errors.Is(err, store.ErrResultUnknown) {
 			break
 		}
@@ -138,6 +153,7 @@ func (r *rollbacker) closePending(s model.Step, verify engine.VerifyFunc) error 
 	if err != nil {
 		return fmt.Errorf("recover: close step %d (%s) as %s: %w", seq, s.Kind, status, err)
 	}
+	telemetry.Annotate(sctx, telemetry.StepResult{Status: status, AlreadyApplied: applied})
 	return nil
 }
 
@@ -288,11 +304,15 @@ func (r *rollbacker) restoreAlias(name string) error {
 		return fmt.Errorf("%w: the alias baseline of %s was never recorded, so the version to go back to is unknown", errManual, name)
 	}
 	p := alias.Params{Function: name, Alias: moves[len(moves)-1].Alias, Version: green, Health: r.in.Health}
-	serves, onBlue, found, err := r.aliasState(p, b.BlueVersion)
+	serves, onBlue, found, foreign, err := r.aliasState(p, b.BlueVersion)
 	if err != nil {
 		return fmt.Errorf("recover: read the alias of %s: %w", name, err)
 	}
 	switch {
+	case len(foreign) > 0:
+		// A third version takes traffic (someone split the alias): restoring "blind" would
+		// drop it. Only the published and the previous version are known.
+		return fmt.Errorf("%w: the alias of %s also routes traffic to version(s) %s, neither the one the deploy published (%s) nor the previous one (%s): someone moved it", errManual, name, strings.Join(foreign, ", "), green, b.BlueVersion)
 	case serves:
 		// A nil cause: the controller returns it unchanged when the restore and its validation
 		// went through, and joins its own errors to it otherwise.
@@ -318,22 +338,28 @@ func (r *rollbacker) restoreAlias(name string) error {
 	return nil
 }
 
-// aliasState reads the alias: serves says it still routes (part of) its traffic to
+// aliasState reads the alias: foreign lists the versions it routes to that are neither the
+// published one nor the previous one; serves says it still routes (part of) its traffic to
 // the version the deploy published; onBlue says it serves only the previous one.
-func (r *rollbacker) aliasState(p alias.Params, blue string) (serves, onBlue bool, found string, err error) {
+func (r *rollbacker) aliasState(p alias.Params, blue string) (serves, onBlue bool, found string, foreign []string, err error) {
 	out, err := r.d.Clients.reader().GetAlias(r.work, &lambda.GetAliasInput{FunctionName: aws.String(p.Function), Name: aws.String(p.Alias)})
 	if err != nil {
-		return false, false, "", err
+		return false, false, "", nil, err
 	}
 	var extra map[string]float64
 	if out.RoutingConfig != nil {
 		extra = out.RoutingConfig.AdditionalVersionWeights
 	}
 	found = aws.ToString(out.FunctionVersion)
-	if _, has := extra[p.Version]; has || found == p.Version {
-		return true, false, found, nil
+	for _, v := range append([]string{found}, sortedKeys(extra)...) {
+		if v != p.Version && v != blue {
+			foreign = append(foreign, v)
+		}
 	}
-	return false, found == blue && len(extra) == 0, found, nil
+	if _, has := extra[p.Version]; has || found == p.Version {
+		return true, false, found, foreign, nil
+	}
+	return false, found == blue && len(extra) == 0, found, foreign, nil
 }
 
 func (r *rollbacker) isCreated(name string) bool {

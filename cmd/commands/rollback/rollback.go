@@ -27,15 +27,24 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 )
 
-// Exit codes. 0 is ROLLED_BACK. A table shared by all commands belongs to main and
-// the contracts; until then these are local (takeover uses 3 the same way).
+// Exit codes: the table of G1 (run.ExitOK ... run.ExitBusy), so CI reads one set of numbers
+// for deploy, resume and rollback. They are duplicated here because the command cannot decide
+// them from recover (which cannot import run: a cycle); TestExitCodesMatchRun pins the parity.
+// 0 is ROLLED_BACK. 3 (run.ExitNotDeployed) is NOT used: it means "this package is not live"
+// for a deploy and a CI that read it as "rolled back" would confuse a busy service with a
+// success. takeover's own 3 ("not confirmed") never reaches here: it is reported as busy (5).
 const (
-	// ExitBusy: nothing was changed because the service is held by a process that
-	// is still alive (or not confirmed ended): retry later.
-	ExitBusy = 3
+	// ExitFailed: any other error; nothing was left half done that a person must decide.
+	ExitFailed = 1
 	// ExitBlocked: the rollback went as far as it could and the service is BLOCKED
 	// again with a reason.
 	ExitBlocked = 2
+	// ExitInProgress: the lease was lost before the block could be written; the
+	// operation is still open and takeover or resume decides.
+	ExitInProgress = 4
+	// ExitBusy: another process holds the service (or its run is not confirmed ended):
+	// nothing was changed, retry later.
+	ExitBusy = 5
 )
 
 // options are the flags of the command.
@@ -161,8 +170,9 @@ function with the health payload, only for services whose handlers support it.
 Needs --state-table and --package-bucket (or their environment variables) and
 GITHUB_TOKEN.
 
-Exit codes: 0 rolled back, 2 blocked again (see the reason), 3 the service is
-busy (retry later), 1 any other error.`,
+Exit codes (the same as a recoverable deploy): 0 rolled back, 2 blocked again (see
+the reason), 4 the lease was lost and the operation is still open (takeover or
+resume decides), 5 the service is busy (retry later), 1 any other error.`,
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: false,
@@ -211,16 +221,16 @@ func run(cmd *cobra.Command, o *options) error {
 		Health: alias.Health{Enabled: o.Healthcheck}, AcceptIrreversible: o.AcceptIrreversible,
 	})
 	report(cmd.OutOrStdout(), o, res)
-	if code := exitCodeFor(err); code == ExitBusy || code == ExitBlocked {
+	if code := exitCodeFor(err); code != 0 && code != ExitFailed {
 		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Error: %v\n", err)
 		exit(code)
 	}
 	return err
 }
 
-// exitCodeFor maps the error of Rollback to the exit code: 3 when the service is busy
-// (nothing changed, retry later), 2 when the rollback blocked the service again, 1 for any
-// other error and 0 for none.
+// exitCodeFor maps the error of Rollback to the exit code: 5 when the service is busy
+// (nothing changed, retry later), 2 when the rollback blocked the service again, 4 when the
+// lease was lost and nothing could be recorded, 1 for any other error and 0 for none.
 func exitCodeFor(err error) int {
 	switch {
 	case err == nil:
@@ -229,8 +239,10 @@ func exitCodeFor(err error) int {
 		return ExitBusy
 	case errors.Is(err, recoverpkg.ErrRollbackBlocked):
 		return ExitBlocked
+	case errors.Is(err, store.ErrLeaseLost), errors.Is(err, recoverpkg.ErrRollbackLease):
+		return ExitInProgress
 	}
-	return 1
+	return ExitFailed
 }
 
 // report says what the rollback did. It prints function names, step numbers and

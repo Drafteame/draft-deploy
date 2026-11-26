@@ -10,6 +10,8 @@ import (
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	recoverpkg "github.com/Drafteame/draft-deploy/internal/recovery/recover"
+	g1run "github.com/Drafteame/draft-deploy/internal/recovery/run"
+	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 )
 
 // run executes the command with the given args and environment and a newDeps that records its calls.
@@ -69,8 +71,9 @@ func TestRollbackExitCodes(t *testing.T) {
 		want int
 	}{
 		{nil, 0},
-		{fmt.Errorf("x: %w", recoverpkg.ErrRollbackBusy), ExitBusy},
-		{&recoverpkg.RollbackBlockedError{Reason: model.BlockDrift, Cause: errors.New("boom")}, ExitBlocked},
+		{fmt.Errorf("x: %w", recoverpkg.ErrRollbackBusy), 5},
+		{fmt.Errorf("x: %w", store.ErrLeaseLost), 4},
+		{&recoverpkg.RollbackBlockedError{Reason: model.BlockDrift, Cause: errors.New("boom")}, 2},
 		{recoverpkg.ErrNothingToRollback, 1},
 		{&recoverpkg.FinalOpError{OpID: "op", Status: model.OpFailed}, 1},
 		{recoverpkg.ErrRollbackIrreversible, 1},
@@ -80,8 +83,19 @@ func TestRollbackExitCodes(t *testing.T) {
 			t.Errorf("exit code of %v = %d, want %d", tc.err, got, tc.want)
 		}
 	}
-	if ExitBusy != 3 || ExitBlocked != 2 {
-		t.Fatalf("documented exit codes changed: busy %d, blocked %d", ExitBusy, ExitBlocked)
+}
+
+// One table for CI: the codes of this command are those of a recoverable deploy, and a busy
+// service is never 3 (g1run.ExitNotDeployed, "rolled back / not live").
+func TestExitCodesMatchRun(t *testing.T) {
+	if ExitFailed != g1run.ExitFailed || ExitBlocked != g1run.ExitBlocked || ExitInProgress != g1run.ExitInProgress || ExitBusy != g1run.ExitBusy {
+		t.Fatalf("codes %d/%d/%d/%d differ from run's %d/%d/%d/%d", ExitFailed, ExitBlocked, ExitInProgress, ExitBusy,
+			g1run.ExitFailed, g1run.ExitBlocked, g1run.ExitInProgress, g1run.ExitBusy)
+	}
+	for _, e := range []error{recoverpkg.ErrRollbackBusy, recoverpkg.ErrRunStillActive, recoverpkg.ErrLeaseNotExpired} {
+		if exitCodeFor(fmt.Errorf("%w: %w", recoverpkg.ErrRollbackBusy, e)) == g1run.ExitNotDeployed {
+			t.Fatalf("a busy service must never exit %d", g1run.ExitNotDeployed)
+		}
 	}
 }
 

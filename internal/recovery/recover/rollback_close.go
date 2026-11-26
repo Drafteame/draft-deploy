@@ -76,7 +76,7 @@ func (r *rollbacker) finalTargets() []observe.Target {
 		out = append(out, observe.Target{Key: key, Name: fs.Name})
 	}
 	for _, c := range r.view.created {
-		if _, inBaseline := r.keys[c.Name]; !inBaseline {
+		if !r.liveInBaseline(c.Name) {
 			out = append(out, observe.Target{Key: createdKey(c.Name), Name: c.Name})
 		}
 	}
@@ -126,8 +126,8 @@ func (r *rollbacker) observeFinal() (model.Snapshot, error) {
 // baseline blocks: a person decides).
 func (r *rollbacker) checkFinal(final model.Snapshot) error {
 	for _, c := range r.view.created {
-		if _, inBaseline := r.keys[c.Name]; inBaseline {
-			continue
+		if r.liveInBaseline(c.Name) {
+			continue // a function the baseline had: it is observed as a baseline function
 		}
 		if fs, ok := final.Functions[createdKey(c.Name)]; ok && fs.Exists {
 			return fmt.Errorf("%w: the function %s created by the deploy still exists (its create was not confirmed, or it could not be deleted)", errManual, c.Name)
@@ -161,4 +161,11 @@ func (r *rollbacker) checkFinal(final model.Snapshot) error {
 		}
 	}
 	return nil
+}
+
+// liveInBaseline: the baseline has the function AND it existed then. A function the baseline
+// lists with Exists=false did not exist before the deploy, so a create of it is a create.
+func (r *rollbacker) liveInBaseline(name string) bool {
+	key, ok := r.keys[name]
+	return ok && r.doc.Snapshot.Functions[key].Exists
 }

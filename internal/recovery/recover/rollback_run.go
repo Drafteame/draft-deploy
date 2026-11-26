@@ -124,6 +124,11 @@ func (r *rollbacker) run(ctx context.Context) (RollbackResult, error) {
 	defer cancel(nil)
 	r.renewal = startRenewal(r.work, r.lease, r.d.sleep, r.d.Store.NowMillis, cancel, store.RenewEvery, renewRetryEvery)
 	defer r.renewal.Stop()
+	// What prepare read may be stale: the previous holder could have written until the
+	// takeover. Read it all again under the lease, with every refusal.
+	if err := r.load(r.work); err != nil {
+		return r.res, err
+	}
 	r.res.OpID = r.state.ActiveOperationID
 	r.res.Resumed = r.op.Direction == model.DirectionRollback
 
@@ -141,8 +146,12 @@ func (r *rollbacker) run(ctx context.Context) (RollbackResult, error) {
 }
 
 // prepare reads what decides, before the lease is taken: nothing here writes, so
-// every refusal leaves the service exactly as it was.
-func (r *rollbacker) prepare(ctx context.Context) error {
+// every refusal leaves the service exactly as it was. It runs AGAIN right after the lease is
+// taken (load), so that what is acted on was read under the lease and not before it.
+func (r *rollbacker) prepare(ctx context.Context) error { return r.load(ctx) }
+
+// load reads STATE, the operation, the ledger and the baseline and applies every refusal.
+func (r *rollbacker) load(ctx context.Context) error {
 	var err error
 	r.state, err = r.d.Store.GetState(ctx, r.pk)
 	if errors.Is(err, store.ErrNotFound) {
@@ -166,7 +175,7 @@ func (r *rollbacker) prepare(ctx context.Context) error {
 	case r.op.Kind != model.OpKindDeploy:
 		return fmt.Errorf("%w: operation %s is a %s", ErrRollbackNotDeploy, opID, r.op.Kind)
 	case r.state.Generation != r.op.BaseGeneration:
-		return fmt.Errorf("%w: operation %s started from generation %d but the service is at %d; the last good state it would go back to is no longer the current one: use adopt", ErrRollbackNotDeploy, opID, r.op.BaseGeneration, r.state.Generation)
+		return fmt.Errorf("%w: operation %s started from generation %d but the service is at %d; the last good state it would go back to is no longer the current one: use adopt", ErrRollbackStale, opID, r.op.BaseGeneration, r.state.Generation)
 	}
 	steps, err := r.d.Store.ListSteps(ctx, r.pk, opID)
 	if err != nil {

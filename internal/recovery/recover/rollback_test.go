@@ -229,8 +229,8 @@ func TestRollbackOnAStaleBaseGenerationIsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.expire(awsapi.RunCompleted)
-	if _, err := f.rollback("exec-2"); !errors.Is(err, ErrRollbackNotDeploy) || !strings.Contains(err.Error(), "adopt") {
-		t.Fatalf("err = %v, want a refusal pointing at adopt", err)
+	if _, err := f.rollback("exec-2"); !errors.Is(err, ErrRollbackStale) || errors.Is(err, ErrRollbackNotDeploy) || !strings.Contains(err.Error(), "adopt") {
+		t.Fatalf("err = %v, want ErrRollbackStale (not NotDeploy) pointing at adopt", err)
 	}
 }
 
