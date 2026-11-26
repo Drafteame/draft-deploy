@@ -34,19 +34,24 @@ type Request struct {
 // onboard or adopt.
 type Op struct {
 	Key
-	Kind             OpKind      `dynamodbav:"kind"`
-	Status           OpStatus    `dynamodbav:"status"`
-	Phase            Phase       `dynamodbav:"phase,omitempty"`
-	Direction        Direction   `dynamodbav:"direction"`
-	Revision         int64       `dynamodbav:"revision"` // optimistic control for this row
-	BaseGeneration   int64       `dynamodbav:"baseGeneration"`
-	PackageRef       string      `dynamodbav:"packageRef,omitempty"` // s3://.../manifest.json
-	BlockReason      BlockReason `dynamodbav:"blockReason,omitempty"`
-	BlockedStep      int64       `dynamodbav:"blockedStep,omitempty"`
-	ClosedGeneration int64       `dynamodbav:"closedGeneration,omitempty"`
-	AdoptActor       string      `dynamodbav:"adoptActor,omitempty"`
-	AdoptReason      string      `dynamodbav:"adoptReason,omitempty"`
-	ObservedRef      string      `dynamodbav:"observedRef,omitempty"` // ONBOARD: s3://.../observed-<op>.json
+	Kind           OpKind      `dynamodbav:"kind"`
+	Status         OpStatus    `dynamodbav:"status"`
+	Phase          Phase       `dynamodbav:"phase,omitempty"`
+	Direction      Direction   `dynamodbav:"direction"`
+	Revision       int64       `dynamodbav:"revision"` // optimistic control for this row
+	BaseGeneration int64       `dynamodbav:"baseGeneration"`
+	PackageRef     string      `dynamodbav:"packageRef,omitempty"` // s3://.../manifest.json
+	BlockReason    BlockReason `dynamodbav:"blockReason,omitempty"`
+	BlockedStep    int64       `dynamodbav:"blockedStep,omitempty"`
+	// FailReason and FailedStep are written together with status FAILED
+	// (contract-12): why it failed and the ledger step to blame (0 = none).
+	// Never set on another status.
+	FailReason       FailReason `dynamodbav:"failReason,omitempty"`
+	FailedStep       int64      `dynamodbav:"failedStep,omitempty"`
+	ClosedGeneration int64      `dynamodbav:"closedGeneration,omitempty"`
+	AdoptActor       string     `dynamodbav:"adoptActor,omitempty"`
+	AdoptReason      string     `dynamodbav:"adoptReason,omitempty"`
+	ObservedRef      string     `dynamodbav:"observedRef,omitempty"` // ONBOARD: s3://.../observed-<op>.json
 	// Reauthorization of a package prepared against an old generation (L4,
 	// `reauthorize`). Separate from AdoptActor and AdoptReason on purpose: an op
 	// can carry an adopted drift AND a reauthorization, and each one is its own
