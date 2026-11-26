@@ -1,7 +1,10 @@
 package telemetry
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"regexp"
 	"sort"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -109,7 +112,40 @@ const (
 	OutcomeRolledBack Outcome = "rolled_back"
 	OutcomeFailed     Outcome = "failed"
 	OutcomeBusy       Outcome = "busy"
+	OutcomeCanceled   Outcome = "canceled" // R6: the operation was canceled
 )
+
+// Resolution is deploy.request.resolution: what the request id lookup (S3)
+// decided. It is a closed enum; a non-empty value outside it is written as
+// "unknown" (ResolutionUnknown, which is not in Resolutions()).
+type Resolution string
+
+// Request resolutions.
+const (
+	ResolutionNew             Resolution = "new"
+	ResolutionResume          Resolution = "resume"
+	ResolutionDone            Resolution = "done"
+	ResolutionInProgress      Resolution = "in_progress"
+	ResolutionOrphan          Resolution = "orphan"
+	ResolutionPackageMismatch Resolution = "package_mismatch"
+	// ResolutionUnknown is what a non-empty value outside the enum is written as.
+	ResolutionUnknown Resolution = "unknown"
+)
+
+// Resolutions lists the closed enum of deploy.request.resolution.
+func Resolutions() []Resolution {
+	return []Resolution{ResolutionNew, ResolutionResume, ResolutionDone, ResolutionInProgress, ResolutionOrphan, ResolutionPackageMismatch}
+}
+
+// IsResolution reports whether r belongs to the closed enum.
+func IsResolution(r Resolution) bool {
+	for _, k := range Resolutions() {
+		if k == r {
+			return true
+		}
+	}
+	return false
+}
 
 // RunInfo holds the common attributes of an operation. StartRun writes them on
 // recovery.run and every recovery.step copies them, so a step can be filtered
@@ -124,6 +160,7 @@ type RunInfo struct {
 	OpKind           model.OpKind
 	Direction        model.Direction
 	RequestHash      string
+	Resolution       Resolution // closed enum; a non-empty value outside it is written as "unknown"
 	ReleaseID        string
 	BaseGeneration   int64
 	ClosedGeneration int64
@@ -144,6 +181,13 @@ func (r RunInfo) Attrs() []Attr {
 	b.str(AttrDeployOpKind, string(r.OpKind))
 	b.str(AttrDeployOpDirection, string(r.Direction))
 	b.str(AttrDeployRequestHash, r.RequestHash)
+	if r.Resolution != "" {
+		v := r.Resolution
+		if !IsResolution(v) {
+			v = ResolutionUnknown
+		}
+		b.add(str(AttrDeployRequestResolution, string(v)))
+	}
 	b.str(AttrDeployReleaseID, r.ReleaseID)
 	b.num(AttrDeployGenerationBase, r.BaseGeneration)
 	b.num(AttrDeployGenerationDone, r.ClosedGeneration)
@@ -170,6 +214,9 @@ func (r *RunInfo) merge(o RunInfo) {
 		r.Direction = o.Direction
 	}
 	setStr(&r.RequestHash, o.RequestHash)
+	if o.Resolution != "" {
+		r.Resolution = o.Resolution
+	}
 	setStr(&r.ReleaseID, o.ReleaseID)
 	setNum(&r.BaseGeneration, o.BaseGeneration)
 	setNum(&r.ClosedGeneration, o.ClosedGeneration)
@@ -308,6 +355,23 @@ func ErrorClass(class string) Attr {
 
 // ErrorClassOf classifies err (see ClassifyError) and writes error.class.
 func ErrorClassOf(err error) Attr { return ErrorClass(ClassifyError(err)) }
+
+// StepAlreadyApplied writes step.already_applied alone, for the
+// verify.already_applied event and the verify phase, without a StepResult whose
+// counters would all read zero.
+func StepAlreadyApplied(v bool) Attr { return flag(AttrStepAlreadyApplied, v) }
+
+// StepWait writes step.wait_ms and step.wait.polls alone (the wait phase), with
+// the same attributes StepResult writes when the step waited.
+func StepWait(ms, polls int64) WaitInfo { return WaitInfo{ms, polls} }
+
+// WaitInfo is what StepWait returns: an Attributer with the two wait attributes.
+type WaitInfo struct{ MS, Polls int64 }
+
+// Attrs implements Attributer.
+func (w WaitInfo) Attrs() []Attr {
+	return []Attr{num(AttrStepWaitMS, w.MS), num(AttrStepWaitPolls, w.Polls)}
+}
 
 // DBInfo describes one DynamoDB write (intent, confirm, close).
 type DBInfo struct {
@@ -472,6 +536,11 @@ func (p PackageInfo) Attrs() []Attr {
 	return b
 }
 
+// PackageHash writes package.hash alone, for the places that know only the
+// hash (a mismatch found before the package is fetched, or the package.verified
+// event). It is the same attribute PackageInfo writes.
+func PackageHash(hash string) Attr { return str(AttrPackageHash, hash) }
+
 // PruneInfo is what recovery.prune did.
 type PruneInfo struct {
 	Deleted, KeptBaseline, KeptOpenOp int64
@@ -493,5 +562,144 @@ func (p BaselineInfo) Attrs() []Attr {
 	var b builder
 	b.str(AttrBaselineSHA256, p.SHA256)
 	b.add(num(AttrBaselineBytes, p.Bytes))
+	return b
+}
+
+// MaxReasonBytes bounds the free-text reason of a cancel or a reauthorization.
+const MaxReasonBytes = 128
+
+// emailRE catches an email-shaped token. It is a last line of defense for the
+// reason text, NOT a license to pass PII: see CancelInfo.
+var emailRE = regexp.MustCompile(`[^\s@]+@[^\s@]+`)
+
+// reason bounds and scrubs a free-text reason: email-shaped tokens are
+// replaced, then the text is cut to MaxReasonBytes (cut marked, runes intact).
+func reason(k attribute.Key, v string) Attr {
+	return Attr{k.String(truncate(emailRE.ReplaceAllString(v, "[redacted]"), MaxReasonBytes)), true}
+}
+
+// Actor identifies who canceled or reauthorized, and it is never free text: it
+// is a hash of the identity (ActorHash) or a role word (ActorRole). The zero
+// value is empty and not written. The only ways to build one are the two
+// constructors, so an email or a name cannot reach a span as an actor.
+type Actor struct{ v string }
+
+// ActorHash identifies the actor by the first 16 hex characters of a salted
+// SHA-256 of identity (an ARN, a user id, an email), written as "sha256:<hex>".
+// The identity itself is never written. An empty identity gives the zero Actor,
+// and the zero Actor is not written at all.
+//
+// This is PSEUDONYMIZATION, not anonymization: the hash is stable, so the same
+// identity always gives the same value (that is what makes it correlatable), and
+// the salt is a public constant of this code, so a guessable identity (an email,
+// a known ARN) can be recovered by a dictionary attack.
+func ActorHash(identity string) Actor {
+	if identity == "" {
+		return Actor{}
+	}
+	sum := sha256.Sum256([]byte("draft-deploy/actor/v1\x00" + identity))
+	return Actor{"sha256:" + hex.EncodeToString(sum[:8])}
+}
+
+// Role is the closed enum of actor roles. The caller passes one of these
+// constants; ActorRole never writes any other text.
+type Role string
+
+// Actor roles.
+const (
+	RoleCI       Role = "ci"
+	RoleOperator Role = "operator"
+	RoleAdmin    Role = "admin"
+	RoleSystem   Role = "system"
+)
+
+// ActorRole identifies the actor by a role from the closed enum (RoleCI,
+// RoleOperator, RoleAdmin, RoleSystem), written as "role:<role>". The caller
+// passes a constant: any other value, including a user name or an email, is
+// written as "unknown". An empty role gives the zero Actor.
+func ActorRole(role Role) Actor {
+	switch role {
+	case "":
+		return Actor{}
+	case RoleCI, RoleOperator, RoleAdmin, RoleSystem:
+		return Actor{"role:" + string(role)}
+	}
+	return Actor{"unknown"}
+}
+
+// String returns the value written in the span.
+func (a Actor) String() string { return a.v }
+
+// CancelInfo describes recovery.cancel (R6). RULES: Actor is a hash or a role,
+// never free text (see Actor); Reason is bounded to MaxReasonBytes and MUST NOT
+// contain PII (names, emails, tokens, account ids): the caller passes a short
+// operational reason, and email-shaped tokens are redacted here only as a
+// safety net.
+type CancelInfo struct {
+	Actor  Actor
+	Reason string
+}
+
+// Attrs implements Attributer.
+func (c CancelInfo) Attrs() []Attr {
+	var b builder
+	if c.Actor.v != "" {
+		b.add(rawStr(AttrDeployCancelActor, c.Actor.v))
+	}
+	if c.Reason != "" {
+		b.add(reason(AttrDeployCancelReason, c.Reason))
+	}
+	return b
+}
+
+// ReauthorizeInfo describes recovery.reauthorize (L4). Same RULES as CancelInfo:
+// Actor is a hash or a role, Reason is at most MaxReasonBytes and PII-free.
+type ReauthorizeInfo struct {
+	Actor  Actor
+	Reason string
+}
+
+// Attrs implements Attributer.
+func (r ReauthorizeInfo) Attrs() []Attr {
+	var b builder
+	if r.Actor.v != "" {
+		b.add(rawStr(AttrDeployReauthorizeActor, r.Actor.v))
+	}
+	if r.Reason != "" {
+		b.add(reason(AttrDeployReauthorizeReason, r.Reason))
+	}
+	return b
+}
+
+// StackState is onboard.stack.state, the result of M1's stack check.
+type StackState string
+
+// Stack states (closed enum; a non-empty value outside it is written as "unknown").
+const (
+	StackAbsent     StackState = "absent"     // the stack does not exist: onboarding allowed
+	StackPresent    StackState = "present"    // the stack exists: onboarding refused
+	StackUnverified StackState = "unverified" // the check could not be completed
+	// StackUnknown is what a non-empty value outside the enum is written as.
+	StackUnknown StackState = "unknown"
+)
+
+// OnboardInfo describes the stack check that runs inside recovery.onboard (M1,
+// called by S6). Checked is always written; State only when it is in the enum.
+type OnboardInfo struct {
+	StackChecked bool
+	StackState   StackState
+}
+
+// Attrs implements Attributer.
+func (o OnboardInfo) Attrs() []Attr {
+	var b builder
+	b.add(flag(AttrOnboardStackChecked, o.StackChecked))
+	switch o.StackState {
+	case "":
+	case StackAbsent, StackPresent, StackUnverified:
+		b.add(str(AttrOnboardStackState, string(o.StackState)))
+	default:
+		b.add(str(AttrOnboardStackState, string(StackUnknown)))
+	}
 	return b
 }

@@ -95,6 +95,7 @@ var (
 	EventOwnWriteRecognized = event("own_write_recognized")
 	EventVerifyAlreadyDone  = event("verify.already_applied")
 	EventPackageVerified    = event("package.verified")
+	EventOnboardStackGone   = event("onboard.stack_gone") // M1: stack gone, onboarding allowed
 )
 
 // Attribute keys. Run-level keys marked (common) are copied to every
@@ -119,6 +120,14 @@ var (
 	AttrDeployOutcome     = key("deploy.outcome")
 	AttrDeployBlockReason = key("deploy.block.reason")
 	AttrDeployBlockStep   = key("deploy.block.step")
+	// Contract additions (S3, R6, L4): request resolution and the actor/reason
+	// of a cancel or a reauthorization. Actor is a hash or a role, reason is
+	// bounded and PII-free (see Actor and MaxReasonBytes).
+	AttrDeployRequestResolution = key("deploy.request.resolution")
+	AttrDeployCancelActor       = key("deploy.cancel.actor")
+	AttrDeployCancelReason      = key("deploy.cancel.reason")
+	AttrDeployReauthorizeActor  = key("deploy.reauthorize.actor")
+	AttrDeployReauthorizeReason = key("deploy.reauthorize.reason")
 
 	AttrStepSeq            = key("step.seq")
 	AttrStepKind           = key("step.kind")
@@ -189,6 +198,10 @@ var (
 	AttrBaselineSHA256   = key("baseline.sha256")
 	AttrBaselineBytes    = key("baseline.bytes")
 
+	// Stack check of M1, inside recovery.onboard (S6).
+	AttrOnboardStackChecked = key("onboard.stack.checked")
+	AttrOnboardStackState   = key("onboard.stack.state")
+
 	// Event-only attributes.
 	AttrAttempt   = key("attempt")
 	AttrBackoffMS = key("backoff_ms")
@@ -205,6 +218,7 @@ const (
 	ClassPermission        = "permission"
 	ClassNotFound          = "not_found"
 	ClassConflict          = "conflict"
+	ClassCapacity          = "capacity" // provisioned concurrency FAILED or timed out waiting for capacity
 	ClassCanceled          = "canceled"
 	ClassUnknown           = "unknown"
 )
@@ -213,7 +227,7 @@ const (
 func Classes() []string {
 	return []string{
 		ClassThrottle, ClassTimeout, ClassServer5xx, ClassConditionalFailed, ClassLostResponse,
-		ClassValidation, ClassPermission, ClassNotFound, ClassConflict, ClassCanceled, ClassUnknown,
+		ClassValidation, ClassPermission, ClassNotFound, ClassConflict, ClassCapacity, ClassCanceled, ClassUnknown,
 	}
 }
 
