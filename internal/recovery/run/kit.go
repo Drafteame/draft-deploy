@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/Drafteame/draft-deploy/internal/deployer"
 	apiv2 "github.com/Drafteame/draft-deploy/internal/httpapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
@@ -64,6 +65,7 @@ type kitInput struct {
 	clients          Clients
 	clock            engine.Clock
 	observed         model.Snapshot
+	rollout          deployer.RolloutConfig
 	// guard overrides lease.Guard (tests only).
 	guard func() error
 }
@@ -101,7 +103,7 @@ func newKit(ctx context.Context, k kitInput) (*Kit, error) {
 	}
 	kit.Runtime = &runtime.Steps{Lambda: k.clients.Lambda, Clock: k.clock}
 	if k.clients.Invoker != nil && k.clients.Metrics != nil {
-		kit.Alias, err = alias.New(alias.Config{Engine: eng, Steps: k.store, PK: k.pk, OpID: k.opID, Lambda: k.clients.Lambda, Invoker: k.clients.Invoker, Metrics: k.clients.Metrics, Clock: k.clock})
+		kit.Alias, err = alias.New(alias.Config{Engine: eng, Steps: k.store, PK: k.pk, OpID: k.opID, Lambda: k.clients.Lambda, Invoker: k.clients.Invoker, Metrics: k.clients.Metrics, Clock: k.clock, Rollout: k.rollout})
 		if err != nil {
 			return nil, err
 		}

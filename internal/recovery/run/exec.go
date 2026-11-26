@@ -1,0 +1,548 @@
+package run
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/Drafteame/draft-deploy/internal/deployer"
+	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/recover"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
+	"github.com/Drafteame/draft-deploy/internal/recovery/store"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
+)
+
+// Result is how one execution of a plan ended. It never carries an environment
+// value: the OP, the reason and counters only.
+type Result struct {
+	OpID string
+	// Status is the status the OP has after this run: SUCCEEDED when it closed,
+	// BLOCKED when it blocked. When the block could not be written (the lease was
+	// lost) it is the last status this run wrote (RUNNING).
+	Status      model.OpStatus
+	BlockReason model.BlockReason
+	// BlockStep is the ledger step number that blocked the operation (0: none).
+	BlockStep        int64
+	ClosedGeneration int64
+	// Warnings are things the operator should know that did not stop the deploy
+	// (a trigger cleanup that was skipped, a function rolled out without a
+	// healthcheck). Names only, no values.
+	Warnings []string
+}
+
+// blockTimeout bounds the write of a block: the work context may already be
+// canceled (that is often why we are blocking), so the write gets its own.
+const blockTimeout = 30 * time.Second
+
+// Execute runs the plan of a session that Run left in DispositionProceed (G1-B):
+// the steps in order through the Kit, the validation, X9, the close (S5) and the
+// release of the lease. It does not call Finish: the caller does, after reading
+// the Result.
+//
+// A step that fails writes the block (recover.Block, with the reason mapped by
+// blockReasonOf and the number of the doubtful ledger step) and returns
+// *BlockedError. If the block cannot be written (the lease is lost, the write
+// keeps failing) the OP stays as it is and the lease expires, R2 takes the turn;
+// the error then wraps the cause and the write error and Result.Status is RUNNING.
+func (s *Session) Execute() (*Result, error) {
+	if s == nil || s.Disposition != DispositionProceed || s.Plan == nil || s.Kit == nil || s.Lease == nil || s.r == nil {
+		return nil, fmt.Errorf("%w: only a session that Run left in DispositionProceed can be executed", ErrInvalidInput)
+	}
+	x := &executor{
+		s: s, r: s.r, kit: s.Kit, plan: s.Plan, ctx: s.Ctx, opID: s.r.opID,
+		baselines: map[string]alias.Baseline{}, versions: map[string]string{}, attempted: map[string]bool{},
+		keyOfName: map[string]string{}, opRev: s.Op.Revision, status: s.Op.Status, phase: s.Op.Phase,
+	}
+	for _, f := range s.Plan.Functions {
+		x.keyOfName[f.Name] = f.Key
+	}
+	return x.execute()
+}
+
+// executor carries the state of one Execute. Steps run one at a time.
+type executor struct {
+	s    *Session
+	r    *runner
+	kit  *Kit
+	plan *Plan
+	ctx  context.Context
+	opID string
+
+	// baselines are X6's Baseline of every function that rolls out, computed ONCE
+	// before the first change and never again: after the alias moved a new one
+	// would say BlueVersion=green or ErrSplitTraffic. Held for the whole run; the
+	// ledger keeps the origin of every move (RollbackAlias falls back to it).
+	baselines map[string]alias.Baseline
+	// versions are the versions this run published, by function key.
+	versions  map[string]string
+	attempted map[string]bool // the alias of the function was asked to move
+	keyOfName map[string]string
+
+	opRev  int64
+	status model.OpStatus
+	phase  model.Phase
+	// blockStep is the ledger step to blame, noted when the first error arrives
+	// and before any rollback adds steps after it.
+	blockStep       int64
+	validatedPassed bool
+	warnings        []string
+}
+
+func (x *executor) execute() (*Result, error) {
+	if err := x.start(); err != nil {
+		return x.fail(err)
+	}
+	for _, ps := range x.plan.Steps {
+		if err := x.ctx.Err(); err != nil {
+			return x.fail(err)
+		}
+		if err := x.enterPhase(ps.Kind); err != nil {
+			return x.fail(err)
+		}
+		if err := x.step(ps); err != nil {
+			x.noteFailure(err)
+			return x.fail(err)
+		}
+	}
+	return x.finish()
+}
+
+// start checks what can be checked before any change, reads the Baseline of
+// every function that will roll out, and moves the OP to RUNNING.
+func (x *executor) start() error {
+	if err := x.checkPlan(); err != nil {
+		return err
+	}
+	for _, ps := range x.plan.Steps {
+		if ps.Spec.Alias == nil {
+			continue
+		}
+		if _, done := x.baselines[ps.Function]; done {
+			continue
+		}
+		if x.kit.Alias == nil {
+			return &MissingClientError{Kind: ps.Kind, Client: "Lambda invoker and CloudWatch"}
+		}
+		b, err := x.kit.Alias.Baseline(x.ctx, *ps.Spec.Alias)
+		if err != nil {
+			return err
+		}
+		x.baselines[ps.Function] = b
+	}
+	return x.writeOp(model.OpRunning, x.firstPhase())
+}
+
+// checkPlan refuses, before any effect, a plan that X5 or X8 would stop half way.
+func (x *executor) checkPlan() error {
+	if !x.hasKind(model.StepDeleteFunction) {
+		return nil
+	}
+	if len(x.validationSet()) == 0 {
+		return &UnsupportedPlanError{Reason: "the plan deletes functions and no function can be validated with a passed healthcheck first " +
+			"(X5 deletes only after a VALIDATE_SERVICE with a passed healthcheck): enable the healthcheck of a remaining function"}
+	}
+	return nil
+}
+
+func (x *executor) hasKind(k model.StepKind) bool {
+	return slices.ContainsFunc(x.plan.Steps, func(s PlanStep) bool { return s.Kind == k })
+}
+
+// needsValidation says that a later step (a delete, the removal of stale
+// triggers) needs a VALIDATE_SERVICE with a passed healthcheck behind it.
+func (x *executor) needsValidation() bool {
+	return x.hasKind(model.StepDeleteFunction) || slices.ContainsFunc(x.plan.Steps, func(s PlanStep) bool { return s.Spec.RemoveStale })
+}
+
+// validationSet is what the VALIDATE_SERVICE step validates, by function key.
+//
+//   - Functions that rolled out in this plan (L2's global VALIDATE_SERVICE is the
+//     aggregate of their validations: X6 validates one function per call).
+//   - When something later needs a PASSED healthcheck (a delete, the removal of
+//     stale triggers) a function without a healthcheck is left out: X6 would record
+//     {"healthcheck":"skipped"} and X5/X8 refuse to go on after such a row.
+//   - When nothing rolled out but something needs the validation (a delete-only
+//     plan), the functions that remain are validated with a real healthcheck of
+//     their alias. Nobody synthesizes a passed result.
+//   - Nothing rolled out and nothing needs it: the set is empty and the step does
+//     not run (no row).
+func (x *executor) validationSet() []keyedParams {
+	var rolled []keyedParams
+	for _, ps := range x.plan.Steps {
+		if ps.Kind != model.StepValidateService {
+			continue
+		}
+		for _, p := range ps.Spec.ValidateService {
+			rolled = append(rolled, keyedParams{key: x.keyOfName[p.Function], p: p})
+		}
+	}
+	need := x.needsValidation()
+	pick := func(in []keyedParams) []keyedParams {
+		if !need {
+			return in
+		}
+		return slices.DeleteFunc(slices.Clone(in), func(k keyedParams) bool { return !k.p.Health.Enabled })
+	}
+	if out := pick(rolled); len(out) > 0 || !need {
+		return out
+	}
+	var survivors []keyedParams
+	for _, f := range x.plan.Functions {
+		if f.Class == model.ClassDelete {
+			continue
+		}
+		fs, ok := x.s.Observed.Functions[f.Key]
+		if !ok || !fs.Exists {
+			continue
+		}
+		if f.Class == model.ClassCreate {
+			continue // validated as part of its own rollout, never a survivor
+		}
+		survivors = append(survivors, keyedParams{key: f.Key, p: alias.Params{
+			Function: f.Name, Alias: x.r.in.Alias, Strategy: x.r.in.Strategy, Health: x.r.in.healthFor(f.Key),
+		}})
+	}
+	return pick(survivors)
+}
+
+type keyedParams struct {
+	key string
+	p   alias.Params
+}
+
+// firstPhase is the phase of the first step that has one (OBSERVING otherwise).
+func (x *executor) firstPhase() model.Phase {
+	for _, ps := range x.plan.Steps {
+		if p := phaseOf(ps.Kind); p != "" {
+			return p
+		}
+	}
+	return model.PhaseObserving
+}
+
+func phaseOf(k model.StepKind) model.Phase {
+	switch k {
+	case model.StepCreateFunction, model.StepUpdateCode:
+		return model.PhaseUpdatingCode
+	case model.StepUpdatePublishedConfig:
+		return model.PhaseUpdatingPublishedConfig
+	case model.StepPreflight, model.StepUpdateAlias, model.StepValidateStage:
+		return model.PhaseRollingOut
+	case model.StepValidateService:
+		return model.PhaseValidatingService
+	}
+	return ""
+}
+
+func (x *executor) enterPhase(k model.StepKind) error {
+	p := phaseOf(k)
+	if p == "" || p == x.phase {
+		return nil
+	}
+	return x.writeOp(model.OpRunning, p)
+}
+
+// writeOp writes status and phase of the OP under the lease fence. The write is
+// conditional on the revision this run holds, so another writer is refused.
+func (x *executor) writeOp(status model.OpStatus, phase model.Phase) error {
+	w := store.UpdateRow(model.Key{PK: x.s.PK, SK: model.OpSK(x.opID)}, x.opRev,
+		[]store.Change{store.Set("status", status), store.Set("phase", phase)},
+		store.Eq("direction", model.DirectionForward))
+	var err error
+	for range maxUnknownRetries { // rule 4: a lost answer is resolved by sending the same write again
+		if _, err = x.s.Lease.TransactInfo(x.ctx, w); !errors.Is(err, store.ErrResultUnknown) {
+			break
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("run: write the operation phase: %w", err)
+	}
+	x.opRev++
+	x.status, x.phase = status, phase
+	return nil
+}
+
+// noteFailure records which ledger step to blame, before a rollback adds more.
+func (x *executor) noteFailure(err error) {
+	if x.blockStep == 0 {
+		x.blockStep = x.failedStep(err)
+	}
+}
+
+// step runs one planned step through the Kit.
+func (x *executor) step(ps PlanStep) error {
+	sp, k := ps.Spec, x.kit
+	switch ps.Kind {
+	case model.StepEnsureIAM:
+		if k.IAM == nil {
+			return &MissingClientError{Kind: ps.Kind, Client: "IAM"}
+		}
+		_, err := k.IAM.EnsureIAM(x.ctx, *sp.IAM)
+		return err
+	case model.StepCreateFunction:
+		if _, err := k.Lifecycle.CreateFunction(x.ctx, *sp.Create); err != nil {
+			return err
+		}
+		// A new function has no RevisionId in the Kit: the next mutation (X7) needs it.
+		_, err := k.Revisions.Observe(x.ctx, sp.Create.Name)
+		return err
+	case model.StepUpdateCode:
+		_, err := k.Revisions.UpdateCode(x.ctx, *sp.Code)
+		return err
+	case model.StepUpdatePublishedConfig:
+		_, err := k.Revisions.UpdateSettings(x.ctx, *sp.Settings)
+		return err
+	case model.StepUpdateUnpublishedField:
+		return x.runtimeField(ps)
+	case model.StepPublishVersion:
+		res, err := k.Revisions.Publish(x.ctx, *sp.Publish)
+		if err != nil {
+			return err
+		}
+		if res.Version == "" {
+			return fmt.Errorf("%w: the publish of %q did not say which version it made", ErrInvalidPlanOrder, ps.Function)
+		}
+		x.versions[ps.Function] = res.Version
+		return nil
+	case model.StepPreflight:
+		return x.preflight(ps)
+	case model.StepUpdateAlias:
+		return x.updateAlias(ps)
+	case model.StepValidateStage:
+		return x.validateStage(ps)
+	case model.StepReconcileHTTPAPI:
+		if k.HTTPAPI == nil {
+			return &MissingClientError{Kind: ps.Kind, Client: "HTTP API"}
+		}
+		_, err := k.HTTPAPI.Reconcile(x.ctx, *sp.HTTPAPI)
+		return err
+	case model.StepSyncTriggers:
+		return x.syncTriggers(ps)
+	case model.StepValidateService:
+		return x.validateService()
+	case model.StepDeleteFunction:
+		_, err := k.Lifecycle.DeleteFunction(x.ctx, *sp.Delete)
+		return err
+	}
+	return fmt.Errorf("%w: unknown planned step kind %q", ErrInvalidInput, ps.Kind)
+}
+
+// runtimeField runs the engine specs of an out-of-version field (reserved and
+// provisioned concurrency, async invoke, tags). Those calls carry no RevisionId
+// and may move the RevisionId of the function (T0 measures which ones do), so the
+// Kit re-reads it afterwards: the next X7 mutation would otherwise get a 412 from
+// our own change. The re-read can adopt the revision of someone else who changed
+// the function in that instant (the residual window X7 documents).
+func (x *executor) runtimeField(ps PlanStep) error {
+	for _, spec := range ps.Spec.Runtime {
+		if _, err := x.kit.Engine.Run(x.ctx, spec); err != nil {
+			return err
+		}
+	}
+	if name := x.nameOf(ps.Function); name != "" {
+		if _, err := x.kit.Revisions.Observe(x.ctx, name); err != nil {
+			return fmt.Errorf("run: re-read the revision of %q after %s: %w", ps.Function, ps.Field, err)
+		}
+	}
+	return nil
+}
+
+func (x *executor) nameOf(key string) string {
+	for _, f := range x.plan.Functions {
+		if f.Key == key {
+			return f.Name
+		}
+	}
+	return ""
+}
+
+// params is the Params of a function with the version this run published (the
+// version the alias serves, for a function that only changes runtime fields).
+func (x *executor) params(ps PlanStep) (alias.Params, alias.Baseline, error) {
+	p := *ps.Spec.Alias
+	b := x.baselines[ps.Function]
+	p.Version = x.versions[ps.Function]
+	if p.Version == "" && ps.Kind == model.StepValidateStage {
+		p.Version = b.BlueVersion
+	}
+	if p.Version == "" {
+		return p, b, fmt.Errorf("%w: step %d (%s of %q) came before the version it needs exists", ErrInvalidPlanOrder, ps.Index, ps.Kind, ps.Function)
+	}
+	return p, b, nil
+}
+
+func (x *executor) preflight(ps PlanStep) error {
+	p, b, err := x.params(ps)
+	if err != nil {
+		return err
+	}
+	if !p.Health.Enabled {
+		return nil // X6 runs no PREFLIGHT without a healthcheck (Move.NoHealthcheck is the other half)
+	}
+	return x.kit.Alias.Preflight(x.ctx, p, b)
+}
+
+// updateAlias is the UPDATE_ALIAS of L2: every move of the rollout, with the
+// stage validation between the intermediate ones, exactly the sequence of
+// alias.Controller.Rollout (a new alias moves straight to 100%).
+func (x *executor) updateAlias(ps PlanStep) error {
+	p, b, err := x.params(ps)
+	if err != nil {
+		return err
+	}
+	cfg := x.r.in.rolloutPolicy()
+	forward := func(percent int, from string) alias.Move {
+		m := alias.Move{Function: p.Function, Alias: p.Alias, Version: p.Version, GreenPercent: percent, From: from, NoHealthcheck: !p.Health.Enabled}
+		if percent < 100 {
+			m.Blue = from
+		}
+		return m
+	}
+	move := func(percent int) error {
+		x.attempted[ps.Function] = true
+		_, merr := x.kit.Alias.MoveAlias(x.ctx, forward(percent, b.BlueVersion))
+		return merr
+	}
+	switch {
+	case b.BlueVersion == "": // a new alias: nothing to roll back to
+		x.attempted[ps.Function] = true
+		_, err = x.kit.Alias.MoveAlias(x.ctx, forward(100, ""))
+		return err
+	case p.Strategy == deployer.RolloutStrategyDirect:
+		return x.rollbackIfMoved(ps.Function, p, b, move(100))
+	}
+	for _, percent := range cfg.Steps {
+		if percent == 100 {
+			break
+		}
+		if err := move(percent); err != nil {
+			return x.rollbackIfMoved(ps.Function, p, b, err)
+		}
+		if err := x.kit.Alias.ValidateStage(x.ctx, p, b, cfg.Interval); err != nil {
+			return x.rollbackIfMoved(ps.Function, p, b, err)
+		}
+	}
+	return x.rollbackIfMoved(ps.Function, p, b, move(100))
+}
+
+// validateStage is the VALIDATE_STAGE of L2: the bake after the alias is at 100%.
+func (x *executor) validateStage(ps PlanStep) error {
+	p, b, err := x.params(ps)
+	if err != nil {
+		return err
+	}
+	if p.Strategy == deployer.RolloutStrategyDirect {
+		// X6 runs no stage validation for a direct flip (Controller.Rollout does
+		// Preflight, the move and ValidateService): there is no baseline traffic to
+		// compare with. The field that needs a wait (provisioned concurrency) waits in
+		// its own step until READY.
+		return nil
+	}
+	return x.rollbackIfMoved(ps.Function, p, b, x.kit.Alias.ValidateStage(x.ctx, p, b, x.r.in.rolloutPolicy().Bake))
+}
+
+// rollbackIfMoved is the rollback of alias.Controller.Rollout: when a step
+// FAILED after the alias was asked to move, restore the previous version with the
+// only step allowed after a FAILED one and validate the service. A step left
+// INTENT or UNKNOWN is not rolled back (resume resolves it), and neither is a new
+// alias (there is nothing to restore). It returns cause, joined with the rollback's
+// own error if that failed too. The operation blocks either way: restoring the
+// alias does not undo the code, the configuration or the other functions, so a
+// person decides (rollback, resume or adopt).
+func (x *executor) rollbackIfMoved(key string, p alias.Params, b alias.Baseline, cause error) error {
+	if cause == nil {
+		return nil
+	}
+	x.noteFailure(cause)
+	last, ok := x.kit.Engine.Last()
+	if !x.attempted[key] || b.BlueVersion == "" || !ok || last.Status != model.StepFailed {
+		return cause
+	}
+	if _, err := x.kit.Alias.RollbackAlias(x.ctx, p, b); err != nil {
+		return errors.Join(cause, fmt.Errorf("rollback: %w", err))
+	}
+	if err := x.kit.Alias.ValidateService(x.ctx, p, b); err != nil {
+		return errors.Join(cause, fmt.Errorf("rollback: %w", err))
+	}
+	return cause
+}
+
+// validateService is the VALIDATE_SERVICE of L2 (see validationSet).
+func (x *executor) validateService() error {
+	for _, kp := range x.validationSet() {
+		p, b := kp.p, x.baselines[kp.key]
+		if v := x.versions[kp.key]; v != "" {
+			p.Version = v
+		}
+		if x.kit.Alias == nil {
+			return &MissingClientError{Kind: model.StepValidateService, Client: "Lambda invoker and CloudWatch"}
+		}
+		if err := x.rollbackIfMoved(kp.key, p, b, x.kit.Alias.ValidateService(x.ctx, p, b)); err != nil {
+			return err
+		}
+		if p.Health.Enabled {
+			x.validatedPassed = true
+		}
+	}
+	return nil
+}
+
+// syncTriggers runs SYNC_TRIGGERS: the sync, or the removal of stale triggers.
+// X8 removes only behind a VALIDATE_SERVICE with a passed healthcheck; without
+// one (no healthcheck anywhere) the removal is skipped and reported, never forced.
+func (x *executor) syncTriggers(ps PlanStep) error {
+	if ps.Spec.RemoveStale && !x.validatedPassed {
+		x.warn("stale triggers of " + ps.Function + " were not removed: no function was validated with a passed healthcheck")
+		return nil
+	}
+	if x.kit.Triggers == nil {
+		return &MissingClientError{Kind: ps.Kind, Client: "Lambda triggers"}
+	}
+	if !ps.Spec.RemoveStale {
+		_, err := x.kit.Triggers.Sync(x.ctx, *ps.Spec.Triggers)
+		return err
+	}
+	_, err := x.kit.Triggers.RemoveStale(x.ctx, *ps.Spec.Triggers)
+	return err
+}
+
+func (x *executor) warn(msg string) { x.warnings = append(x.warnings, msg) }
+
+// result builds the Result of this run at its current state.
+func (x *executor) result() *Result {
+	return &Result{OpID: x.opID, Status: x.status, Warnings: slices.Clone(x.warnings)}
+}
+
+// fail blocks the operation for err and returns the Result with *BlockedError.
+func (x *executor) fail(err error) (*Result, error) {
+	if cause := context.Cause(x.ctx); x.ctx.Err() != nil && cause != nil && !errors.Is(err, cause) {
+		err = errors.Join(err, cause) // the work context was canceled: say why (lease)
+	}
+	reason := blockReasonOf(err)
+	step := x.blockStep
+	if step == 0 {
+		step = x.failedStep(err)
+	}
+	return x.block(reason, step, err)
+}
+
+// block writes the block with a context of its own: the work context is often
+// already canceled when the reason is a lease that could not be renewed, and
+// GuardWrite plus the fence decide whether the write is still ours.
+func (x *executor) block(reason model.BlockReason, step int64, cause error) (*Result, error) {
+	bctx, cancel := context.WithTimeout(context.WithoutCancel(x.ctx), blockTimeout)
+	defer cancel()
+	res := x.result()
+	if berr := recover.Block(bctx, x.r.d.Store, x.s.Lease, recover.BlockInput{OpID: x.opID, Reason: reason, Step: step}); berr != nil {
+		telemetry.FinishRun(x.s.Ctx, telemetry.RunResult{Outcome: telemetry.OutcomeFailed, BlockReason: reason, BlockStep: step})
+		res.BlockReason, res.BlockStep = reason, step // what it would have written
+		return res, errors.Join(cause, fmt.Errorf("run: could not write the block (%s): %w", reason, berr))
+	}
+	telemetry.Event(x.s.Ctx, telemetry.EventBlocked)
+	telemetry.FinishRun(x.s.Ctx, telemetry.RunResult{Outcome: telemetry.OutcomeBlocked, BlockReason: reason, BlockStep: step})
+	res.Status, res.BlockReason, res.BlockStep = model.OpBlocked, reason, step
+	return res, &BlockedError{OpID: x.opID, Reason: reason, Cause: cause}
+}

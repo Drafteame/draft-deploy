@@ -1,0 +1,322 @@
+package run
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
+
+	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/testkit/fakes"
+)
+
+// A code-only deploy runs every step through the Kit, closes SUCCEEDED, moves the
+// service to generation + 1 with a new baseline and releases the lease.
+func TestExecuteCodeOnlyClosesAndReleases(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.seedService()
+	oldVersion := e.aliasVersion(t, "a")
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+	in := e.execInput(h, "x1")
+	s, res, err := execute(t, e, in)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if res.Status != model.OpSucceeded || res.ClosedGeneration != 2 {
+		t.Fatalf("result = %+v", res)
+	}
+	st, _ := e.store.GetState(t.Context(), rPK)
+	if st.Availability != model.AvailabilityAvailable || st.Generation != 2 || st.ActiveOperationID != "" || st.LeaseOwner != "" {
+		t.Fatalf("state = %+v", st)
+	}
+	op, _ := e.store.GetOp(t.Context(), rPK, res.OpID)
+	if op.Status != model.OpSucceeded || op.ClosedGeneration != 2 || op.Phase != model.PhaseDone {
+		t.Fatalf("op = %+v", op)
+	}
+	rows := e.steps(t, res.OpID)
+	requireKinds(t, stepKinds(rows), []model.StepKind{
+		model.StepUpdateCode, model.StepPublishVersion, model.StepPreflight,
+		model.StepUpdateAlias, model.StepValidateStage, // 50%
+		model.StepUpdateAlias, model.StepValidateStage, model.StepValidateService, // 100% and the bake
+	})
+	requireAllConfirmed(t, rows)
+	if v := e.aliasVersion(t, "a"); v == oldVersion || v == "" {
+		t.Fatalf("alias still on %q", v)
+	}
+	doc, err := e.bl.Get(t.Context(), rService, rStage, 2, st.BaselineSHA256)
+	if err != nil {
+		t.Fatalf("baseline of generation 2: %v", err)
+	}
+	if got := doc.Snapshot.Functions["a"].Published.RevisionID; got == "" {
+		t.Fatal("the new baseline carries no RevisionId")
+	}
+	_ = s
+}
+
+// A failure writes the block with the step that failed and returns the typed
+// error; the service stays BLOCKED, with the lease held (R2 takes the turn).
+func TestExecuteFailedStepBlocksWithReasonAndStep(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.seedService()
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+	in := e.execInput(h, "x1")
+	// The healthcheck of the new version fails: PREFLIGHT FAILED, the alias never moved.
+	e.failHealth("a", "2")
+	_, res, err := execute(t, e, in)
+	var be *BlockedError
+	if !errors.As(err, &be) || be.Reason != model.BlockCheckFailed {
+		t.Fatalf("err = %v", err)
+	}
+	if res.Status != model.OpBlocked || res.BlockReason != model.BlockCheckFailed || res.BlockStep == 0 {
+		t.Fatalf("result = %+v", res)
+	}
+	st, _ := e.store.GetState(t.Context(), rPK)
+	op, _ := e.store.GetOp(t.Context(), rPK, res.OpID)
+	if st.Availability != model.AvailabilityBlocked || op.Status != model.OpBlocked || op.BlockReason != model.BlockCheckFailed || op.BlockedStep != res.BlockStep {
+		t.Fatalf("state = %+v op = %+v", st, op)
+	}
+	if v := e.aliasVersion(t, "a"); v != "1" {
+		t.Fatalf("the alias moved to %q after a failed preflight", v)
+	}
+}
+
+// A new function is created, its RevisionId is read (X7 needs it for the publish),
+// published, rolled out to a new alias and baselined; an unchanged one is left alone.
+func TestExecuteCreateFunction(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.seedService()
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a"}, pkgFn{key: "b", code: "code-b"})
+	_, res, err := execute(t, e, e.execInput(h, "x1"))
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	rows := e.steps(t, res.OpID)
+	requireKinds(t, stepKinds(rows), []model.StepKind{
+		model.StepCreateFunction, model.StepPublishVersion, model.StepPreflight, model.StepUpdateAlias, model.StepValidateService,
+	})
+	requireAllConfirmed(t, rows)
+	e.names["b"] = rService + "-" + rStage + "-b"
+	if v := e.aliasVersion(t, "b"); v == "" {
+		t.Fatal("the new function has no alias")
+	}
+	st, _ := e.store.GetState(t.Context(), rPK)
+	doc, err := e.bl.Get(t.Context(), rService, rStage, st.Generation, st.BaselineSHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := doc.Snapshot.Functions["b"]; !ok || len(doc.Snapshot.Functions) != 2 {
+		t.Fatalf("baseline functions = %v", doc.Snapshot.Functions)
+	}
+}
+
+// Function steps of every class, then the global VALIDATE_SERVICE (one validation
+// per function that rolled out, adjacent), nothing in between: X5 and X8 refuse a
+// later step that comes after a validation.
+func TestExecuteMixedClassesAreValidatedTogetherAtTheEnd(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.serverlessFn("b", "code-b")
+	e.seedService()
+	cfg := baseConfig()
+	cfg["timeout"] = set(30)
+	h := e.uploadPkg(i64(1),
+		pkgFn{key: "a", code: "code-a2"},
+		pkgFn{key: "b", code: "code-b", config: cfg},
+		pkgFn{key: "c", code: "code-c"})
+	_, res, err := execute(t, e, e.execInput(h, "x1"))
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	kinds := stepKinds(e.steps(t, res.OpID))
+	firstValidate := -1
+	for i, k := range kinds {
+		switch {
+		case k == model.StepValidateService && firstValidate < 0:
+			firstValidate = i
+		case k != model.StepValidateService && firstValidate >= 0:
+			t.Fatalf("step %d (%s) came after the first VALIDATE_SERVICE: %v", i, k, kinds)
+		}
+	}
+	if n := len(kinds) - firstValidate; firstValidate < 0 || n != 3 {
+		t.Fatalf("want 3 VALIDATE_SERVICE rows (a, b, c) at the end, got %d: %v", n, kinds)
+	}
+	requireAllConfirmed(t, e.steps(t, res.OpID))
+}
+
+// DELETE_FUNCTION goes after VALIDATE_SERVICE and the function is gone from AWS
+// and from the baseline.
+func TestExecuteDeleteGoesAfterValidateService(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.serverlessFn("old", "code-old")
+	e.seedService()
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+	_, res, err := execute(t, e, e.execInput(h, "x1"))
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	kinds := stepKinds(e.steps(t, res.OpID))
+	n := len(kinds)
+	if kinds[n-1] != model.StepDeleteFunction || kinds[n-2] != model.StepValidateService {
+		t.Fatalf("steps = %v", kinds)
+	}
+	if _, err := e.lam.GetFunction(t.Context(), &lambda.GetFunctionInput{FunctionName: ptr(e.names["old"])}); err == nil {
+		t.Fatal("the function was not deleted")
+	}
+	st, _ := e.store.GetState(t.Context(), rPK)
+	doc, err := e.bl.Get(t.Context(), rService, rStage, st.Generation, st.BaselineSHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := doc.Snapshot.Functions["old"]; ok {
+		t.Fatal("the deleted function is still in the baseline")
+	}
+}
+
+// A plan that only deletes rolls nothing out: X5 still needs a CONFIRMED
+// VALIDATE_SERVICE with a passed healthcheck, and Execute does not make one up: it
+// runs the real healthcheck of the alias of the function that remains.
+func TestExecuteDeleteOnlyValidatesTheSurvivorsForReal(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.serverlessFn("old", "code-old")
+	e.seedService()
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a"})
+	before := len(e.lam.Invocations(e.names["a"]))
+	_, res, err := execute(t, e, e.execInput(h, "x1"))
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	rows := e.steps(t, res.OpID)
+	requireKinds(t, stepKinds(rows), []model.StepKind{model.StepValidateService, model.StepDeleteFunction})
+	if got := rows[0].Result; got != `{"healthcheck":"passed"}` {
+		t.Fatalf("VALIDATE_SERVICE result = %s", got)
+	}
+	if n := len(e.lam.Invocations(e.names["a"])) - before; n == 0 {
+		t.Fatal("no healthcheck reached the surviving function: the validation was synthesized")
+	}
+}
+
+// Deleting needs a passed healthcheck. With none possible the plan is refused
+// BEFORE any change (not half way, after the other steps ran).
+func TestExecuteDeleteWithoutAHealthcheckIsRefusedBeforeAnyEffect(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.serverlessFn("old", "code-old")
+	e.seedService()
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+	in := e.input(h, "x1") // no healthcheck
+	in.Strategy = "direct"
+	mutating := func() int {
+		n := 0
+		for _, m := range []string{"UpdateFunctionCode", "UpdateFunctionConfiguration", "PublishVersion", "UpdateAlias", "DeleteFunction"} {
+			n += e.lam.CallCount(m)
+		}
+		return n
+	}
+	before := mutating()
+	_, res, err := execute(t, e, in)
+	var be *BlockedError
+	if !errors.As(err, &be) || be.Reason != model.BlockUnsupportedChange || !errors.Is(err, ErrUnsupportedPlan) {
+		t.Fatalf("err = %v", err)
+	}
+	if res.BlockStep != 0 || mutating() != before || len(e.steps(t, res.OpID)) != 0 {
+		t.Fatalf("the plan changed something before it was refused: step %d, mutations %d -> %d", res.BlockStep, before, mutating())
+	}
+}
+
+// Provisioned concurrency lives on the alias and cannot be split: the function
+// flips directly (no intermediate stages), the field is set after UPDATE_ALIAS
+// (L2's order) and VALIDATE_STAGE waits for it.
+func TestExecuteProvisionedConcurrencyFlipsDirectlyThenAppliesTheField(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.seedService()
+	cfg := baseConfig()
+	cfg["provisionedConcurrency"] = set(2)
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2", config: cfg})
+	_, res, err := execute(t, e, e.execInput(h, "x1"))
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	rows := e.steps(t, res.OpID)
+	// VALIDATE_STAGE is planned and not run: X6 validates stages only for a gradual rollout.
+	requireKinds(t, stepKinds(rows), []model.StepKind{
+		model.StepUpdateCode, model.StepPublishVersion, model.StepPreflight, model.StepUpdateAlias,
+		model.StepUpdateUnpublishedField, model.StepValidateService,
+	})
+	requireAllConfirmed(t, rows)
+}
+
+// A validation that fails after the alias moved restores the previous version
+// with the only step allowed after a FAILED one, and the operation BLOCKS naming
+// the step that failed (not the rollback's).
+func TestExecuteValidationFailureRestoresTheAliasAndBlocksOnTheFailedStep(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.seedService()
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+	e.lam.SetRoller(func() float64 { return 0 }) // the green share gets the invocations
+	e.lam.SetInvokeHandler(e.names["a"], "live", func(version string, _ []byte) (fakes.InvokeResult, error) {
+		if version == "2" {
+			return fakes.InvokeResult{FunctionError: "Unhandled"}, nil
+		}
+		return fakes.InvokeResult{}, nil
+	})
+	_, res, err := execute(t, e, e.execInput(h, "x1"))
+	var be *BlockedError
+	if !errors.As(err, &be) || be.Reason != model.BlockCheckFailed {
+		t.Fatalf("err = %v", err)
+	}
+	rows := e.steps(t, res.OpID)
+	var failed int64
+	for i, r := range rows {
+		if r.Status == model.StepFailed {
+			failed = int64(i + 1)
+			if r.Kind != model.StepValidateStage {
+				t.Fatalf("the failed step is %s, want VALIDATE_STAGE", r.Kind)
+			}
+		}
+	}
+	if failed == 0 || res.BlockStep != failed {
+		t.Fatalf("block step = %d, failed step = %d", res.BlockStep, failed)
+	}
+	if v := e.aliasVersion(t, "a"); v != "1" {
+		t.Fatalf("the alias is on %q, want the previous version 1", v)
+	}
+	if last := rows[len(rows)-1]; last.Kind != model.StepValidateService || last.Status != model.StepConfirmed {
+		t.Fatalf("the rollback was not validated: %+v", last)
+	}
+}
+
+// A call whose answer is lost and whose verification cannot read AWS leaves the
+// step UNKNOWN: AWS_RESULT_UNKNOWN, with that step.
+func TestExecuteUnknownStepBlocksAWSResultUnknown(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.seedService()
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+	s, err := Run(t.Context(), e.execDeps(), e.execInput(h, "x1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Finish(nil) })
+	e.lam.LoseResponse("UpdateFunctionCode", 1)
+	// Every read after the lost answer fails: verify cannot say whether it applied.
+	for range 12 {
+		e.lam.RejectNext("GetFunction", &lambdatypes.ServiceException{Message: ptr("boom")})
+	}
+	res, err := s.Execute()
+	var be *BlockedError
+	if !errors.As(err, &be) || be.Reason != model.BlockAWSResultUnknown {
+		t.Fatalf("err = %v", err)
+	}
+	rows := e.steps(t, res.OpID)
+	if len(rows) != 1 || rows[0].Status != model.StepUnknown || res.BlockStep != 1 {
+		t.Fatalf("ledger = %+v, block step %d", rows, res.BlockStep)
+	}
+}
