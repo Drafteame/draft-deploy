@@ -27,7 +27,7 @@ import (
 // execute runs the rollback in a fixed order. Each phase reads AWS and skips what
 // is already back, so a rollback that was cut finishes by running again:
 //
-//  1. resolve the step left INTENT/UNKNOWN (X2's verify);
+//  1. resolve the step left INTENT/UNKNOWN (Engine.Resolve with X2's verify, by Step.Function);
 //  2. the aliases, in REVERSE order of the movement, straight back at 100% (no wait);
 //     then the informative healthcheck of each restored function (healthchecks);
 //  3. the fields outside the version the deploy touched;
@@ -73,113 +73,119 @@ func (r *rollbacker) execute() error {
 
 // --- 1. the step left pending ------------------------------------------------
 
-// resolvePending closes the last step of the ledger when it is INTENT or UNKNOWN,
-// reading AWS (the engine refuses any further step otherwise). A read that cannot
+// resolvePending closes the step left INTENT or UNKNOWN through Engine.Resolve (the engine finds
+// it behind the TAKEOVER row the takeover wrote), reading AWS with the Verifier of X2 (the
+// engine opens the step and verify spans, takes the lease Guard right before the read and
+// writes the close under the fence). The only ways a pending step is closed: applied is
+// CONFIRMED with the result the verify measured, not applied is FAILED, and a read that cannot
 // decide leaves the step as it was and the rollback blocks AWS_RESULT_UNKNOWN.
-// PREFLIGHT and VALIDATE_* only read or invoke: they are closed FAILED without
-// claiming they applied anything (never CONFIRMED by a verify, never a synthesized
-// "passed").
+// PREFLIGHT and VALIDATE_* only read or invoke: they are closed FAILED without claiming they
+// applied anything (never CONFIRMED by a verify, never a synthesized "passed").
+// Which function a step is about is Step.Function, never the Desired value.
 func (r *rollbacker) resolvePending() error {
-	for _, p := range r.view.pending {
-		var verify engine.VerifyFunc
-		var err error
-		switch p.Kind {
-		case model.StepPreflight, model.StepValidateStage, model.StepValidateService:
-			verify = func(context.Context) (bool, string, error) { return false, "", nil }
-		case model.StepUpdateAlias:
-			verify, err = r.verifyAlias(p)
-		case model.StepUpdateUnpublishedField:
-			verify, err = r.verifyField(p)
-		case model.StepDeleteFunction:
-			verify, err = r.verifyDelete(p)
-		case model.StepReconcileHTTPAPI:
-			verify, err = r.verifyAPI(p)
-		default:
-			return r.view.pendingError(r.state.ActiveOperationID) // prepare refused it before the lease
-		}
-		if err != nil {
-			return err
-		}
-		if err := r.closePending(p, verify); err != nil {
-			return err
-		}
+	if len(r.view.pending) == 0 {
+		return nil
 	}
-	return nil
-}
-
-// closePending reads AWS with verify and closes the step: applied is CONFIRMED (with the
-// result verify measured), not applied is FAILED, and a read that cannot decide leaves the
-// step as it was and says AWS_RESULT_UNKNOWN. The row changes with a write under the lease
-// fence, conditional on the step still being pending (a closed step is never modified).
-//
-// It is not Engine.Resolve because that closes only the LAST row of the ledger, and the
-// TAKEOVER row that takeover wrote after the pending step is now the last one: the engine
-// would find "nothing to resolve" and the step would stay INTENT for ever.
-func (r *rollbacker) closePending(s model.Step, verify engine.VerifyFunc) (err error) {
-	seq := stepNumber(s)
-	// The span of the step and its verify phase, as the engine opens them (the catalog has
-	// no other name for this close): recovery.step > recovery.step.verify, and the event
-	// verify.already_applied when AWS had the change.
-	sctx, endStep := telemetry.StartStep(r.work, telemetry.StepInfo{Seq: seq, Kind: s.Kind})
-	defer telemetry.EndWith(endStep, &err)()
-	vctx, endVerify := telemetry.Phase(sctx, telemetry.PhaseVerify)
-	if gerr := r.lease.Guard(); gerr != nil { // rule 5: right before the read of AWS
-		endVerify(gerr)
-		return gerr
+	p := r.view.pending[0]
+	if last, ok := r.kit.eng.Last(); len(r.view.pending) != 1 || !ok || stepNumber(last) != stepNumber(p) || last.Status.IsClosed() {
+		// The ledger moved since it was read under the lease: nothing is closed on a guess.
+		return fmt.Errorf("%w: the pending step %d (%s) is not the last step of the ledger", ErrRollbackPending, stepNumber(p), p.Kind)
 	}
-	applied, result, verr := verify(vctx)
-	if verr != nil {
-		endVerify(verr)
-		return &engine.UnknownError{Seq: seq, Err: verr}
-	}
-	if applied {
-		telemetry.Event(vctx, telemetry.EventVerifyAlreadyDone, telemetry.StepResult{AlreadyApplied: true})
-	}
-	endVerify(nil)
-	status := model.StepFailed
-	changes := []store.Change{}
-	if applied {
-		status = model.StepConfirmed
-		if result != "" {
-			changes = append(changes, store.Set("result", result))
-		}
-	}
-	changes = append(changes, store.Set("status", status))
-	w := store.UpdateRow(s.Key, s.Revision, changes, store.Or(store.Eq("status", model.StepIntent), store.Eq("status", model.StepUnknown)))
-	for range maxResultUnknownRetries {
-		var info store.WriteInfo
-		info, err = r.lease.TransactInfo(sctx, w)
-		annotateDB(sctx, info, err)
-		if !errors.Is(err, store.ErrResultUnknown) {
-			break
-		}
+	var verify engine.VerifyFunc
+	var err error
+	switch p.Kind {
+	case model.StepPreflight, model.StepValidateStage, model.StepValidateService:
+		verify = func(context.Context) (bool, string, error) { return false, "", nil }
+	case model.StepUpdateAlias:
+		verify, err = r.verifyAlias(p)
+	case model.StepUpdateUnpublishedField:
+		verify, err = r.verifyField(p)
+	case model.StepDeleteFunction:
+		verify = r.kit.life.VerifyDelete(p.Function)
+	case model.StepReconcileHTTPAPI:
+		verify, err = r.verifyAPI(p)
+	case model.StepCreateFunction:
+		verify, err = r.verifyCreate(p)
+	case model.StepUpdateCode:
+		verify, err = r.verifyCode(p)
+	case model.StepPublishVersion:
+		verify = r.verifyPublish(p)
+	default:
+		return r.view.refusal(r.state.ActiveOperationID) // prepare refused it before the lease
 	}
 	if err != nil {
-		return fmt.Errorf("recover: close step %d (%s) as %s: %w", seq, s.Kind, status, err)
+		return err
 	}
-	telemetry.Annotate(sctx, telemetry.StepResult{Status: status, AlreadyApplied: applied})
+	_, err = r.kit.eng.Resolve(r.work, engine.ResolveSpec{Function: p.Function, Verify: verify})
+	if errors.Is(err, engine.ErrNotApplied) {
+		return nil // verified not applied: the step is closed FAILED
+	}
+	return err
+}
+
+// verifier is X2's Verifier of this rollback: lease Guard before every read, settle wait.
+func (r *rollbacker) verifier() *engine.Verifier {
+	return engine.NewVerifier(r.d.Clients.reader(), r.in.aliasName(), engine.WithGuard(r.lease.Guard), engine.WithSettle(engine.DefaultSettle, r.d.clock().Sleep))
+}
+
+// desiredOf reads fields of a step's Desired value that are NOT the function (a hash, a mode).
+func desiredOf(s model.Step, into any) error {
+	if err := json.Unmarshal([]byte(s.Desired), into); err != nil {
+		return fmt.Errorf("%w: step %d (%s): unreadable desired value", ErrRollbackPending, stepNumber(s), s.Kind)
+	}
 	return nil
 }
 
-func (r *rollbacker) verifyDelete(s model.Step) (engine.VerifyFunc, error) {
+// verifyCreate: X2's CreateFunction with the code hash the step recorded. Without a hash a
+// function that exists cannot be told from somebody else's, so it is undecidable (never "applied").
+func (r *rollbacker) verifyCreate(s model.Step) (engine.VerifyFunc, error) {
 	var d struct {
-		Function string `json:"function"`
+		CodeSHA256 string `json:"codeSha256"`
 	}
-	if json.Unmarshal([]byte(s.Desired), &d) != nil || d.Function == "" {
-		return nil, fmt.Errorf("%w: step %d: unreadable desired value", ErrRollbackPending, stepNumber(s))
+	if err := desiredOf(s, &d); err != nil {
+		return nil, err
 	}
-	return r.kit.life.VerifyDelete(d.Function), nil
+	inner := r.verifier().CreateFunction(observe.Target{Key: s.Function, Name: s.Function}, d.CodeSHA256)
+	return func(ctx context.Context) (bool, string, error) {
+		applied, result, err := inner(ctx)
+		if err == nil && applied && d.CodeSHA256 == "" {
+			return false, "", fmt.Errorf("%w: function %s exists but the step recorded no code hash to tell it from another one", engine.ErrIndeterminate, s.Function)
+		}
+		return applied, result, err
+	}, nil
+}
+
+func (r *rollbacker) verifyCode(s model.Step) (engine.VerifyFunc, error) {
+	var d struct {
+		CodeSHA256 string `json:"codeSha256"`
+	}
+	if err := desiredOf(s, &d); err != nil {
+		return nil, err
+	}
+	if d.CodeSHA256 == "" {
+		return nil, fmt.Errorf("%w: step %d (UPDATE_CODE) recorded no code hash", ErrRollbackPending, stepNumber(s))
+	}
+	return r.verifier().UpdateCode(observe.Target{Key: s.Function, Name: s.Function}, d.CodeSHA256), nil
+}
+
+// verifyPublish: a version that the baseline did not have exists. The versions the baseline knows
+// are the ones before the deploy; more than one new version is indeterminate (X2).
+func (r *rollbacker) verifyPublish(s model.Step) engine.VerifyFunc {
+	var known []string
+	if key, ok := r.keys[s.Function]; ok {
+		known = r.doc.Snapshot.Functions[key].Versions
+	}
+	return r.verifier().PublishVersion(observe.Target{Key: s.Function, Name: s.Function}, known)
 }
 
 func (r *rollbacker) verifyAlias(s model.Step) (engine.VerifyFunc, error) {
 	var d struct {
 		Alias        string `json:"alias"`
 		Blue         string `json:"blue"`
-		Function     string `json:"function"`
 		GreenPercent int    `json:"greenPercent"`
 		Version      string `json:"version"`
 	}
-	if json.Unmarshal([]byte(s.Desired), &d) != nil || d.Function == "" || d.Alias == "" || d.Version == "" {
+	if json.Unmarshal([]byte(s.Desired), &d) != nil || s.Function == "" || d.Alias == "" || d.Version == "" {
 		return nil, fmt.Errorf("%w: step %d: unreadable desired value", ErrRollbackPending, stepNumber(s))
 	}
 	routing := map[string]float64{d.Version: 1}
@@ -188,37 +194,36 @@ func (r *rollbacker) verifyAlias(s model.Step) (engine.VerifyFunc, error) {
 		routing = map[string]float64{d.Blue: blue, d.Version: 1 - blue}
 	}
 	v := engine.NewVerifier(r.d.Clients.reader(), d.Alias, engine.WithGuard(r.lease.Guard), engine.WithSettle(engine.DefaultSettle, r.d.clock().Sleep))
-	return v.UpdateAlias(observe.Target{Key: d.Function, Name: d.Function}, routing), nil
+	return v.UpdateAlias(observe.Target{Key: s.Function, Name: s.Function}, routing), nil
 }
 
 // verifyField rebuilds the spec of the pending field step from its desired value
 // and returns its Verify.
 func (r *rollbacker) verifyField(s model.Step) (engine.VerifyFunc, error) {
 	var d struct {
-		Field    string            `json:"field"`
-		Function string            `json:"function"`
-		Alias    string            `json:"alias"`
-		Value    *int32            `json:"value"`
-		Config   map[string]string `json:"config"`
-		Set      map[string]string `json:"set"`
-		Remove   []string          `json:"remove"`
+		Field  string            `json:"field"`
+		Alias  string            `json:"alias"`
+		Value  *int32            `json:"value"`
+		Config map[string]string `json:"config"`
+		Set    map[string]string `json:"set"`
+		Remove []string          `json:"remove"`
 	}
-	if json.Unmarshal([]byte(s.Desired), &d) != nil || d.Function == "" {
+	if json.Unmarshal([]byte(s.Desired), &d) != nil || s.Function == "" {
 		return nil, fmt.Errorf("%w: step %d: unreadable desired value", ErrRollbackPending, stepNumber(s))
 	}
 	var spec engine.Spec
 	var err error
 	switch d.Field {
 	case "reserved_concurrency":
-		spec, err = r.kit.runtime.ReservedConcurrency(d.Function, d.Value)
+		spec, err = r.kit.runtime.ReservedConcurrency(s.Function, d.Value)
 	case "provisioned_concurrency":
-		spec, err = r.kit.runtime.ProvisionedConcurrency(d.Function, d.Alias, d.Value)
+		spec, err = r.kit.runtime.ProvisionedConcurrency(s.Function, d.Alias, d.Value)
 	case "async_invoke":
-		spec, err = r.kit.runtime.AsyncInvoke(d.Function, d.Alias, d.Config)
+		spec, err = r.kit.runtime.AsyncInvoke(s.Function, d.Alias, d.Config)
 	case "tags_set":
-		spec, err = r.kit.runtime.TagsSet(r.functionARN(d.Function), d.Set)
+		spec, err = r.kit.runtime.TagsSet(r.functionARN(s.Function), d.Set)
 	case "tags_remove":
-		spec, err = r.kit.runtime.TagsRemove(r.functionARN(d.Function), d.Remove)
+		spec, err = r.kit.runtime.TagsRemove(r.functionARN(s.Function), d.Remove)
 	default:
 		err = fmt.Errorf("unknown field %q", d.Field)
 	}

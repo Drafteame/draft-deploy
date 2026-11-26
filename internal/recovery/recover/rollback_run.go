@@ -189,7 +189,7 @@ func (r *rollbacker) load(ctx context.Context) error {
 		return fmt.Errorf("recover: read the steps of %s: %w", opID, err)
 	}
 	r.view = readLedger(steps)
-	if err := r.view.pendingError(opID); err != nil {
+	if err := r.view.refusal(opID); err != nil {
 		return err
 	}
 	if len(r.view.deleted) > 0 && !r.in.AcceptIrreversible {
