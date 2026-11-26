@@ -108,8 +108,9 @@ func WithBuildFlags(fn func() error) error {
 // Result is what prepare produced. Manifest is the manifest built by this run.
 // ReleaseID is not part of the hash, so if the package already existed the
 // manifest stored in S3 keeps the ReleaseID and BaseGeneration of the first
-// prepare. A later deploy of that package then sees an older base generation
-// and is rejected as stale (safe) until reauthorized or the code changes.
+// prepare: a repeated prepare never refreshes baseGeneration. A later deploy of
+// that package then sees an older base generation and is rejected as stale
+// until --reauthorize or a code change (new hash). This is deliberate.
 type Result struct {
 	Manifest    model.Manifest
 	ManifestKey string
@@ -375,7 +376,8 @@ func sortedCopy(in []string) []string {
 
 // readGeneration reads STATE.generation with one consistent, read-only
 // GetItem. A missing STATE row (service never deployed in recoverable mode)
-// is generation 0.
+// returns model.OnboardGeneration, the generation the onboarding will leave, so
+// the first deploy after the onboarding is not stale.
 func readGeneration(ctx context.Context, c StateReader, table, pk string) (int64, error) {
 	out, err := c.GetItem(ctx, &dynamodb.GetItemInput{
 		TableName: awssdk.String(table),
@@ -389,7 +391,7 @@ func readGeneration(ctx context.Context, c StateReader, table, pk string) (int64
 		return 0, fmt.Errorf("reading state generation from table %q: %w", table, err)
 	}
 	if len(out.Item) == 0 {
-		return 0, nil
+		return model.OnboardGeneration, nil
 	}
 	var st model.State
 	if err := attributevalue.UnmarshalMap(out.Item, &st); err != nil {

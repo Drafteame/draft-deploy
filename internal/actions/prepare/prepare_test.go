@@ -406,14 +406,14 @@ func TestPrepareStoresBaseGenerationWithTable(t *testing.T) {
 	}
 }
 
-func TestPrepareMissingStateIsGenerationZero(t *testing.T) {
+func TestPrepareMissingStateIsOnboardGeneration(t *testing.T) {
 	t.Parallel()
 	res, err := runGen(t, "tbl", &fakeDDB{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if g := res.Manifest.BaseGeneration; g == nil || *g != 0 {
-		t.Fatalf("BaseGeneration = %v", g)
+	if g := res.Manifest.BaseGeneration; g == nil || *g != model.OnboardGeneration {
+		t.Fatalf("BaseGeneration = %v, want OnboardGeneration", g)
 	}
 }
 
