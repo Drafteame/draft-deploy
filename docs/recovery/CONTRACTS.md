@@ -473,6 +473,22 @@ row stays. The op ends BLOCKED. The way out is rollback (R4) or adopt (R5), neve
 in the MVP (relaxing the gate for a retried re-executable step is post-MVP). R3 must not try to run a delete after such a FAILED step, and
 the emergency runbook (T2, written separately) documents the exits.
 
+## Resume does not skip to the validation unless AWS proves the rollout
+
+`resume` treats a `VALIDATE_SERVICE` row in the ledger as "the steps before it were done" and does not repeat them. The forward run's own
+restore writes such a row after it puts an alias back on the previous version (X6 records it on purpose; rollback uses it), so the row alone does not
+prove the rollout. `resume` therefore refuses to skip to the validation unless both hold: (1) for every function that has an `UPDATE_ALIAS` in the plan, the ledger has a
+CONFIRMED `PUBLISH_VERSION` row (the last one is the version this operation published; a reused publish leaves its row too, the restore never writes
+one) and the alias currently has no weighted split and serves exactly that version, which is not the baseline version of the function; a function with no
+such row, an alias on another version (the baseline, or a third one somebody set), a split or a missing alias all fail; (2) no step before the validation
+ended FAILED without a later CONFIRMED row of the same kind and function (a row `resume` itself closed FAILED without reading AWS, "superseded", is run again
+and is followed by one; `PREFLIGHT`, `VALIDATE_STAGE` and `VALIDATE_SERVICE` are exempt because `resume` runs them again behind their own FAILED row, and a
+validation without a CONFIRMED passed row is run again). Otherwise the operation BLOCKS `MANUAL_INTERVENTION` (exit 2) before any step runs, writing only
+what the block writes, and the exits are `rollback` or `adopt`, never a forward re-run from that ledger. When it goes on, the version each function's alias
+must serve is taken from that `PUBLISH_VERSION` result (not from the alias), so the final check also compares against what this operation published. No
+contract or persisted field changes (`run/resume_exec.go`, `checkRolloutProven`, `publishedVersions`). A process killed after a forward validation that passed, with the aliases on the new version, is still
+finished by `resume`.
+
 ## Package layout
 
 | Package | Owner | Content |

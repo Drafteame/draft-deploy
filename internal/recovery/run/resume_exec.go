@@ -14,6 +14,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
+	lambdasteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/lambda"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/lifecycle"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
@@ -73,6 +74,10 @@ func (x *executor) executeResume() (*Result, error) {
 		var lost *BaselineLostError
 		if errors.As(err, &lost) {
 			return x.block(model.BlockManualIntervention, 0, err) // a person decides: rollback or adopt
+		}
+		var restored *RestoredLedgerError
+		if errors.As(err, &restored) {
+			return x.block(model.BlockManualIntervention, restored.Step, err) // rollback or adopt, never forward
 		}
 		return x.fail(err)
 	}
@@ -138,7 +143,7 @@ func (x *executor) checkLedger(rows []model.Step) error {
 
 // startResume is start for a resumed operation: it loads what the first run recorded and moves the OP
 // to RUNNING in the phase of the first step that will run.
-func (x *executor) startResume(_ []model.Step, validating bool) error {
+func (x *executor) startResume(rows []model.Step, validating bool) error {
 	if err := x.checkPlan(); err != nil {
 		return err
 	}
@@ -184,7 +189,10 @@ func (x *executor) startResume(_ []model.Step, validating bool) error {
 	}
 	phase := x.firstPhase()
 	if validating {
-		x.adoptRolledOut()
+		if err := x.checkRolloutProven(rows); err != nil {
+			return err
+		}
+		x.adoptRolledOut(rows)
 		phase = model.PhaseValidatingService
 	}
 	return x.writeOp(model.OpRunning, phase)
@@ -200,20 +208,92 @@ func (x *executor) classOf(key string) model.Classification {
 	return ""
 }
 
-// adoptRolledOut is what the steps before the validation leave in memory, rebuilt from AWS when the
-// validation already started: the version each function's alias serves is the one this operation
-// published, and the alias moved (so a failure restores it).
-func (x *executor) adoptRolledOut() {
+// RestoredLedgerError: the ledger shows a service validation, which resume reads as "the rollout is done, go on to
+// the validation", but AWS does not show a rollout that is done: an alias is back on its baseline version (or does not
+// serve one version only), or a step ended FAILED and was never run again. The forward run's own restore writes exactly
+// that (UPDATE_ALIAS back to the previous version, then a VALIDATE_SERVICE that passes), so a resume that skipped to the
+// validation would close SUCCEEDED having deployed nothing. Nothing is written: a person uses `rollback` or `adopt`.
+type RestoredLedgerError struct {
+	Step   int64 // the FAILED step that was never run again; 0 when the evidence is an alias
+	Detail string
+}
+
+func (e *RestoredLedgerError) Error() string {
+	return "run: the ledger shows a restored alias or a failed step that never ran again (" + e.Detail + "), so the deploy did not finish and resume " +
+		"will not skip to the validation: use `draft-deploy rollback`, or `draft-deploy adopt` after checking AWS; never run the deploy forward again from this ledger"
+}
+
+// checkRolloutProven is the condition for skipping the steps before the service validation: AWS proves the rollout is
+// there. (1) for every function the plan moves an alias for, the ledger has a CONFIRMED PUBLISH_VERSION (the last one
+// is the version this operation published; the restore never writes one) and the alias has no weights and
+// serves exactly that version, which is not its baseline version; (2) no step before the validation ended FAILED
+// without a later CONFIRMED row of the same kind and function (a row the resume itself closed FAILED without reading
+// AWS, "superseded", is run again and so is followed by one; PREFLIGHT, VALIDATE_STAGE and VALIDATE_SERVICE are
+// exempt: resume runs them again behind their own FAILED row).
+func (x *executor) checkRolloutProven(rows []model.Step) error {
+	for i, r := range rows {
+		if r.Status != model.StepFailed {
+			continue
+		}
+		switch r.Kind {
+		case model.StepPreflight, model.StepValidateStage, model.StepValidateService:
+			continue
+		}
+		reran := slices.ContainsFunc(rows[i+1:], func(n model.Step) bool {
+			return n.Kind == r.Kind && n.Function == r.Function && n.Status == model.StepConfirmed
+		})
+		if !reran {
+			return &RestoredLedgerError{Step: stepSeq(r), Detail: fmt.Sprintf("step %d %s ended FAILED", stepSeq(r), r.Kind)}
+		}
+	}
 	for _, ps := range x.plan.Steps {
 		if ps.Kind != model.StepUpdateAlias {
 			continue
 		}
-		cur, err := x.readAlias(x.nameOf(ps.Function))
-		b := x.baselines[ps.Function]
-		if err != nil || !cur.exists || len(cur.weights) > 0 || cur.version == b.BlueVersion {
-			continue // validation will fail on it and say why
+		want, ok := publishedVersions(rows, x.nameOf(ps.Function))
+		if !ok {
+			return &RestoredLedgerError{Detail: fmt.Sprintf("the ledger has no CONFIRMED PUBLISH_VERSION for %q, so the version the alias must serve is unknown", ps.Function)}
 		}
-		x.versions[ps.Function] = cur.version
+		cur, err := x.readAlias(x.nameOf(ps.Function))
+		if err != nil {
+			return fmt.Errorf("resume: read the alias of %q: %w", ps.Function, err)
+		}
+		// A missing alias fails the equality (want is never empty); the baseline check is kept in case a reused publish made the baseline version.
+		if b := x.baselines[ps.Function]; len(cur.weights) > 0 || cur.version != want || cur.version == b.BlueVersion {
+			return &RestoredLedgerError{Detail: fmt.Sprintf("alias of %q serves %q (weights %v), not the version %q this operation published", ps.Function, cur.version, cur.weights, want)}
+		}
+	}
+	return nil
+}
+
+// publishedVersions is the version this operation published for a function: the result of its LAST CONFIRMED
+// PUBLISH_VERSION row (a reused publish leaves its row too). The restore never writes one, so it cannot fake it.
+func publishedVersions(rows []model.Step, function string) (string, bool) {
+	for i := len(rows) - 1; i >= 0; i-- {
+		r := rows[i]
+		if r.Kind != model.StepPublishVersion || r.Status != model.StepConfirmed || r.Function != function {
+			continue
+		}
+		if v, err := lambdasteps.VersionOf(r.Result); err == nil {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+// adoptRolledOut is what the steps before the validation leave in memory, rebuilt from the ledger when the
+// validation already started: the version each function's alias serves is the one this operation
+// published (its PUBLISH_VERSION result, checked against AWS by checkRolloutProven), and the alias moved (so a failure restores it).
+func (x *executor) adoptRolledOut(rows []model.Step) {
+	for _, ps := range x.plan.Steps {
+		if ps.Kind != model.StepUpdateAlias {
+			continue
+		}
+		v, ok := publishedVersions(rows, x.nameOf(ps.Function))
+		if !ok {
+			continue // checkRolloutProven refused this before
+		}
+		x.versions[ps.Function] = v
 		x.markAttempt(ps.Function)
 	}
 }

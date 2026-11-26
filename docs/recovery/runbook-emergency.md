@@ -536,6 +536,15 @@ has none). It only reads `STATE`/`OP` rows; it does not query AWS. Use it to kno
 (`engine.AllowAfterFailed`, spent once, resume only); a plan that deletes functions cut at a step `resume` closes FAILED is blocked before running
 anything (use `rollback` or `adopt`). `resume --help` lists the known limits.
 
+**`resume` says "the ledger shows a restored alias".** The deploy failed after it moved an alias, and its own restore put the alias back on the
+previous version and validated it, so the ledger holds a `VALIDATE_SERVICE` that passed although the rollout never finished (typical causes: a
+permission denied in `RECONCILE_HTTP_API`, or the service validation failed after the HTTP API step). `resume` verifies, before it skips to the validation, that (1) for every function whose alias the plan moves, the ledger has a CONFIRMED
+`PUBLISH_VERSION` and the alias in AWS has no traffic split and serves exactly that published version (not the previous one, and not a third version
+set by hand or by another tool), and (2) no step before the validation ended FAILED without being run again. If any check fails it blocks
+`MANUAL_INTERVENTION` (exit 2), writes nothing but the block and moves nothing in AWS. Do **not** deploy forward again from this ledger. The way out is `draft-deploy rollback` (it closes the operation `ROLLED_BACK`, the aliases and the
+stage back on the previous version), or `draft-deploy adopt` after checking that AWS is in the state you want to record. A resume of a process
+that was killed after a forward validation that passed (aliases on the new version) is not affected and finishes the deploy.
+
 ## 15. The operation row was deleted (`resume` says "row not found", `adopt` says "use resume")
 
 Symptom: `status` shows the service `BLOCKED` (or `BUSY`) and names an operation (`activeOperationId` in the STATE row), but the
@@ -612,4 +621,3 @@ function (section 4) before `resume`.
 and `resume` has nothing to resume. A plain `deploy` of a package for a service that was never deployed (a package with no base
 generation) finds no STATE and re-onboards the service as a new one: it reads what AWS holds, records it as generation 1 (`OP#op-0`,
 `ADOPTED`) and deploys over it. The history of the old operations is lost; Lambda is untouched.
-
