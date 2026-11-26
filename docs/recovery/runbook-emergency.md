@@ -461,10 +461,11 @@ closes `ROLLED_BACK` (exit 3), as before.
 ### 12.2 Re-running after a deploy that ended ROLLED_BACK
 
 A deploy that ends `ROLLED_BACK` (exit 3) closes the service at generation `N+1` with the previous versions live and a baseline
-that records them. The package of that deploy was prepared against generation `N`. Running **the same package again with a new
+that records what was observed in AWS after the rollback (normally generation `N`'s content; after `rollback --accept-irreversible` with deleted
+functions it can differ). The package of that deploy was prepared against generation `N`. Running **the same package again with a new
 request id** (for example after the transient cause, such as S3 or CloudWatch, is fixed) is accepted: it is not rejected as stale,
 it does not need `reauthorize`, and it does not need a new `prepare`. The new operation is based on generation `N+1`, the plan is
-computed against the current baseline and the live state, and a successful run closes generation `N+2`.
+computed against the current baseline and the live state (the drift check applies), and a successful run closes generation `N+2`.
 
 The exception is narrow. A package prepared against `N` is accepted at `N+1` only when the operation that closed `N+1` is the
 `ROLLED_BACK` operation of that same package. It is still rejected with `ErrStalePackage` when the generation was moved by another

@@ -447,7 +447,7 @@ func (r *runner) acquire(s *Session, state model.State, base int64) error {
 		telemetry.Annotate(actx, telemetry.LeaseInfo{Outcome: telemetry.LeaseAcquired, Epoch: lease.Epoch})
 		end(nil)
 	default:
-		berr := r.busyOrErr(actx, err, state, base)
+		berr := r.busyOrErr(actx, err, state, s.Manifest)
 		end(berr)
 		return berr
 	}
@@ -459,7 +459,7 @@ func (r *runner) acquire(s *Session, state model.State, base int64) error {
 
 // busyOrErr turns a lost reservation into BusyError (someone else holds the
 // service, or the same request) and leaves any other error as it is.
-func (r *runner) busyOrErr(ctx context.Context, err error, seen model.State, base int64) error {
+func (r *runner) busyOrErr(ctx context.Context, err error, seen model.State, m model.Manifest) error {
 	if r.hash != "" {
 		if again, rerr := r.d.Store.ResolveRequest(ctx, r.pk, r.hash); rerr == nil && again.Class != store.RequestNew && again.Class != store.RequestOrphan {
 			telemetry.Annotate(ctx, telemetry.LeaseInfo{Outcome: telemetry.LeaseBusy, HolderRunID: again.RunID})
@@ -474,7 +474,10 @@ func (r *runner) busyOrErr(ctx context.Context, err error, seen model.State, bas
 		return &BusyError{OpID: cur.ActiveOperationID, RunID: cur.LeaseRunID, LeaseExpiresAt: cur.LeaseExpiresAt}
 	}
 	if cur, ok := store.CurrentState(err); ok && cur.Availability == model.AvailabilityAvailable && cur.Generation != seen.Generation {
-		// Another deploy closed between the read and the reservation.
+		// Another deploy closed between the read and the reservation. Base is the
+		// generation the package was prepared against (not the one a re-run after a
+		// rollback may have rebased the OP to).
+		base, _ := planner.ManifestBase(m, seen.Generation)
 		return &planner.StalePackageError{Base: base, Current: cur.Generation}
 	}
 	return fmt.Errorf("run: reserve the service: %w", err)

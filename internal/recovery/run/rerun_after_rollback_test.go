@@ -7,11 +7,16 @@ package run
 // the fakes of the testkit and check the rows, not only the error.
 
 import (
+	"context"
 	"errors"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+
+	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/planner"
+	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 )
 
 // rarDeploy runs a deploy of hash with the given request id; errPct is the number of errors out of
@@ -248,4 +253,61 @@ func TestIsRerunAfterRollback_EmptyRefNeverMatches(t *testing.T) {
 	if planner.IsRerunAfterRollback(1, 2, &model.Op{Status: model.OpRolledBack, ClosedGeneration: 2}, "") {
 		t.Fatal("an empty package reference matched an OP without one")
 	}
+}
+
+// rarQueryFail makes every Query answer err (the read of the OP rows of a partition).
+type rarQueryFail struct {
+	awsapi.DynamoDB
+	err error
+}
+
+func (q rarQueryFail) Query(context.Context, *dynamodb.QueryInput, ...func(*dynamodb.Options)) (*dynamodb.QueryOutput, error) {
+	return nil, q.err
+}
+
+// rarDeployWith is rarDeploy with a hook on the deps (a Store over another DynamoDB, for instance).
+func rarDeployWith(t *testing.T, e *env, hash, req string, tweak func(*Deps)) (Report, error) {
+	t.Helper()
+	d := e.cbvDeps(cbvTraffic(0))
+	tweak(&d)
+	return Deploy(t.Context(), d, withRequest(e.execInput(hash, "x-"+req), req))
+}
+
+// Fail closed: two OP rows that closed generation 2 (a corrupted ledger, both ROLLED_BACK of the same package)
+// must not be read as "the" last OP: the package stays stale and nothing is written.
+func TestRerunAfterRollback_TwoOpsClosedAtTheSameGenerationStaysStale(t *testing.T) {
+	e, h := cbvService(t)
+	rep, err := rarDeploy(t, e, h, "req-1", 100)
+	rarRequireRolledBack(t, rep, err)
+	twin := e.op(t, rep.OperationID)
+	twin.SK = model.OpSK("op-twin")
+	if err := e.store.Do(t.Context(), store.Create(twin)); err != nil {
+		t.Fatal(err)
+	}
+	mutations, rows := e.mutations(), e.ddb.Len()
+
+	rep, err = rarDeploy(t, e, h, "req-2", 0)
+	rarRequireStale(t, e, rep, err, mutations, rows, 2)
+}
+
+// Fail closed: when the read of the OP rows fails the package is NOT accepted. The error is stale (so a caller
+// that tests errors.Is(ErrStalePackage) never sees an acceptance) and carries the read error.
+func TestRerunAfterRollback_QueryErrorStaysStale(t *testing.T) {
+	e, h := cbvService(t)
+	rep, err := rarDeploy(t, e, h, "req-1", 100)
+	rarRequireRolledBack(t, rep, err)
+	mutations, rows := e.mutations(), e.ddb.Len()
+	boom := errors.New("dynamodb: query exploded")
+
+	rep, err = rarDeployWith(t, e, h, "req-2", func(d *Deps) {
+		st, serr := store.New(rarQueryFail{DynamoDB: e.flaky, err: boom}, rTable, store.WithClock(e.clk.Now))
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		d.Store = st
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("err = %v, want the read error in the chain", err)
+	}
+	rarRequireStale(t, e, rep, err, mutations, rows, 2)
 }
