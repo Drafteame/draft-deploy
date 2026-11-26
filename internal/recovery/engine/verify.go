@@ -7,8 +7,9 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"reflect"
 	"slices"
-	"strconv"
+	"time"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
@@ -42,6 +43,12 @@ import (
 //     between the two reads (new RevisionId, an update started) the answer is
 //     indeterminate. If the second photo shows the change, it is applied.
 //
+// The second photo is taken after a settle wait (WithSettle, 2 s by default) and
+// behind the lease guard (WithGuard). The wait gives a request that a timeout left
+// queued in AWS time to land. It is NOT a guarantee: a synchronous call (alias,
+// concurrency, tags...) has no "in flight" signal, so a very late request can still
+// land after two "not applied" photos. The engine's backoff and G1 complement it.
+//
 // An indeterminate step is resolved later: resume calls Engine.Resolve again, when
 // AWS is stable. Rule 5 (Guard before the read) is the engine's.
 //
@@ -68,6 +75,10 @@ func init() {
 	telemetry.RegisterLostResponse(ErrIndeterminate)
 }
 
+// Note on emptiness: UpdateAlias, AsyncInvoke and ProvisionedConcurrency with an
+// empty want, and a function without alias, answer "applied" by vacuity. The
+// steps always run with the alias present, so this cannot happen in a real run.
+
 // ObserveFunc reads AWS. The default is observe.Observe over a LambdaReader.
 type ObserveFunc func(ctx context.Context, aliasName string, targets []observe.Target) (model.Snapshot, error)
 
@@ -81,12 +92,35 @@ func WithObserver(f ObserveFunc) VerifierOption { return func(v *Verifier) { v.o
 type Verifier struct {
 	alias   string
 	observe ObserveFunc
+	settle  time.Duration
+	sleep   func(time.Duration)
+	guard   func() error
 }
+
+// DefaultSettle is the wait between the two photos of a "not applied" answer.
+const DefaultSettle = 2 * time.Second
+
+// WithSettle sets the wait between the first "not applied" photo and the second
+// one, and the function that waits (inject one that does not sleep in tests).
+// A nil sleep keeps time.Sleep.
+func WithSettle(d time.Duration, sleep func(time.Duration)) VerifierOption {
+	return func(v *Verifier) {
+		v.settle = d
+		if sleep != nil {
+			v.sleep = sleep
+		}
+	}
+}
+
+// WithGuard sets the lease guard (rule 5). The engine runs Guard once before the
+// VerifyFunc; the verifier runs it again before every photo after the first. A
+// refusal is indeterminate, never "not applied", and no further read is made.
+func WithGuard(g func() error) VerifierOption { return func(v *Verifier) { v.guard = g } }
 
 // NewVerifier returns a Verifier that reads AWS through r (read-only: it cannot
 // mutate anything). aliasName is the production alias (live).
 func NewVerifier(r awsapi.LambdaReader, aliasName string, opts ...VerifierOption) *Verifier {
-	v := &Verifier{alias: aliasName}
+	v := &Verifier{alias: aliasName, settle: DefaultSettle, sleep: time.Sleep}
 	v.observe = func(ctx context.Context, a string, ts []observe.Target) (model.Snapshot, error) {
 		return observe.Observe(ctx, r, a, ts)
 	}
@@ -136,7 +170,14 @@ func (v *Verifier) check(t observe.Target, decide func(model.FunctionSnapshot) d
 		if d.applied {
 			return true, canonical(d.result), nil
 		}
-		// Not applied: only with a stable photo.
+		// Not applied: wait, re-check the guard and take a second photo; only a
+		// stable one says "not applied".
+		v.sleep(v.settle)
+		if v.guard != nil {
+			if gerr := v.guard(); gerr != nil {
+				return false, "", fmt.Errorf("%w: lease guard before the second read: %w", ErrIndeterminate, gerr)
+			}
+		}
 		again, err := v.photo(ctx, t)
 		if err != nil {
 			return false, "", err
@@ -161,10 +202,8 @@ func judge(t observe.Target, fs model.FunctionSnapshot, decide func(model.Functi
 	return decide(fs)
 }
 
-func moved(a, b model.FunctionSnapshot) bool {
-	return a.Exists != b.Exists || a.RevisionID != b.RevisionID || a.AliasRevID != b.AliasRevID ||
-		a.State != b.State || a.LastUpdateStatus != b.LastUpdateStatus
-}
+// moved: the two photos differ in anything.
+func moved(a, b model.FunctionSnapshot) bool { return !reflect.DeepEqual(a, b) }
 
 // canonical is STEP.result: JSON with sorted keys and no spaces (CONTRACTS,
 // Conventions). nil gives no result.
@@ -185,12 +224,16 @@ func applied(kv ...string) decision {
 }
 
 // CreateFunction (CREATE_FUNCTION): the function exists. A function that exists
-// but is in State=Failed was created and is broken: a person decides.
-func (v *Verifier) CreateFunction(t observe.Target) VerifyFunc {
+// but is in State=Failed was created and is broken: a person decides. When
+// wantCodeSHA256 is not empty, a function with another $LATEST code is not ours:
+// indeterminate, never "applied" on a function somebody else made.
+func (v *Verifier) CreateFunction(t observe.Target, wantCodeSHA256 string) VerifyFunc {
 	return v.check(t, func(fs model.FunctionSnapshot) decision {
 		switch {
 		case !fs.Exists:
 			return decision{}
+		case wantCodeSHA256 != "" && fs.CodeSHA256 != wantCodeSHA256:
+			return decision{err: fmt.Errorf("%w: function %s exists with other code", ErrIndeterminate, t.Name)}
 		case fs.State == "Failed":
 			return decision{err: fmt.Errorf("%w: function %s exists in State=Failed", ErrIndeterminate, t.Name)}
 		}
@@ -215,25 +258,26 @@ func (v *Verifier) UpdateCode(t observe.Target, codeSHA256 string) VerifyFunc {
 }
 
 // PublishVersion (PUBLISH_VERSION): a version that was not in known (the
-// versions before the step) exists. The highest new one is the result:
-// {"version": ...}. The photo has no per-version code, so this proves the
-// version was published, not what it contains: X3 publishes only a $LATEST it
-// has already verified.
+// versions before the step) exists. Exactly one new version is the result:
+// {"version": ...}; more than one is indeterminate (one may be another process's
+// and UpdateAlias would route traffic to it). The photo has no per-version code,
+// so this proves a version was published, not what it contains. Contract request:
+// FunctionSnapshot.VersionCodeSHA256[version], to compare with the expected $LATEST.
 func (v *Verifier) PublishVersion(t observe.Target, known []string) VerifyFunc {
 	return v.check(t, func(fs model.FunctionSnapshot) decision {
-		best, bestN := "", int64(-1)
+		var fresh []string
 		for _, ver := range fs.Versions {
-			if slices.Contains(known, ver) {
-				continue
-			}
-			if n, err := strconv.ParseInt(ver, 10, 64); err == nil && n > bestN {
-				best, bestN = ver, n
+			if !slices.Contains(known, ver) {
+				fresh = append(fresh, ver)
 			}
 		}
-		if !fs.Exists || best == "" {
+		switch {
+		case !fs.Exists || len(fresh) == 0:
 			return decision{}
+		case len(fresh) > 1:
+			return decision{err: fmt.Errorf("%w: %d new versions of %s, one may not be ours", ErrIndeterminate, len(fresh), t.Name)}
 		}
-		return applied("version", best)
+		return applied("version", fresh[0])
 	})
 }
 

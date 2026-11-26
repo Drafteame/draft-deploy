@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
@@ -25,7 +26,11 @@ var target = observe.Target{Key: "handler", Name: fnName}
 // asks for more.
 var _ = engine.NewVerifier(awsapi.LambdaReader(nil), alias)
 
-func (e *env) verifier() *engine.Verifier { return engine.NewVerifier(e.lam, alias) }
+func noSleep(time.Duration) {}
+
+func (e *env) verifier() *engine.Verifier {
+	return engine.NewVerifier(e.lam, alias, engine.WithSettle(0, noSleep))
+}
 
 // scripted returns the given photos in order (the last one repeats) and counts
 // the reads.
@@ -41,7 +46,7 @@ func (s *scripted) observe(context.Context, string, []observe.Target) (model.Sna
 }
 
 func (s *scripted) verifier() *engine.Verifier {
-	return engine.NewVerifier(nil, alias, engine.WithObserver(s.observe))
+	return engine.NewVerifier(nil, alias, engine.WithObserver(s.observe), engine.WithSettle(0, noSleep))
 }
 
 func active(mod func(*model.FunctionSnapshot)) model.FunctionSnapshot {
@@ -205,10 +210,14 @@ func TestNotAppliedNeedsAStablePhoto(t *testing.T) {
 		applied bool
 		err     error
 	}{
-		"stable and different":              {snaps: []model.FunctionSnapshot{stable, stable}},
-		"update started between the reads":  {snaps: []model.FunctionSnapshot{stable, moved}, err: engine.ErrIndeterminate},
-		"revision moved between the reads":  {snaps: []model.FunctionSnapshot{stable, movedDone}, err: engine.ErrIndeterminate},
-		"applied between the reads is fine": {snaps: []model.FunctionSnapshot{stable, active(func(f *model.FunctionSnapshot) { f.CodeSHA256 = "sha-new"; f.RevisionID = "r2" })}, applied: true},
+		"function deleted between the reads": {snaps: []model.FunctionSnapshot{stable, {Name: fnName}}, err: engine.ErrIndeterminate},
+		"alias revision moved between reads": {snaps: []model.FunctionSnapshot{stable, active(func(f *model.FunctionSnapshot) { f.AliasRevID = "a2" })}, err: engine.ErrIndeterminate},
+		"a version appeared between reads":   {snaps: []model.FunctionSnapshot{stable, active(func(f *model.FunctionSnapshot) { f.Versions = []string{"9"} })}, err: engine.ErrIndeterminate},
+		"tags changed between reads":         {snaps: []model.FunctionSnapshot{stable, active(func(f *model.FunctionSnapshot) { f.Tags = map[string]string{"x": "y"} })}, err: engine.ErrIndeterminate},
+		"stable and different":               {snaps: []model.FunctionSnapshot{stable, stable}},
+		"update started between the reads":   {snaps: []model.FunctionSnapshot{stable, moved}, err: engine.ErrIndeterminate},
+		"revision moved between the reads":   {snaps: []model.FunctionSnapshot{stable, movedDone}, err: engine.ErrIndeterminate},
+		"applied between the reads is fine":  {snaps: []model.FunctionSnapshot{stable, active(func(f *model.FunctionSnapshot) { f.CodeSHA256 = "sha-new"; f.RevisionID = "r2" })}, applied: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -233,15 +242,28 @@ func TestVerifiersAgainstASnapshot(t *testing.T) {
 		result  string
 		err     error
 	}{
-		{"create: exists", active(nil), func(v *engine.Verifier) engine.VerifyFunc { return v.CreateFunction(target) }, true, "", nil},
-		{"create: absent", model.FunctionSnapshot{Name: fnName}, func(v *engine.Verifier) engine.VerifyFunc { return v.CreateFunction(target) }, false, "", nil},
-		{"create: failed state needs a person", active(func(f *model.FunctionSnapshot) { f.State = "Failed" }), func(v *engine.Verifier) engine.VerifyFunc { return v.CreateFunction(target) }, false, "", engine.ErrIndeterminate},
+		{"create: exists", active(nil), func(v *engine.Verifier) engine.VerifyFunc { return v.CreateFunction(target, "") }, true, "", nil},
+		{"create: absent", model.FunctionSnapshot{Name: fnName}, func(v *engine.Verifier) engine.VerifyFunc { return v.CreateFunction(target, "") }, false, "", nil},
+		{"create: failed state needs a person", active(func(f *model.FunctionSnapshot) { f.State = "Failed" }), func(v *engine.Verifier) engine.VerifyFunc { return v.CreateFunction(target, "") }, false, "", engine.ErrIndeterminate},
 		{"delete: gone", model.FunctionSnapshot{Name: fnName}, func(v *engine.Verifier) engine.VerifyFunc { return v.DeleteFunction(target) }, true, "", nil},
 		{"delete: still there", active(nil), func(v *engine.Verifier) engine.VerifyFunc { return v.DeleteFunction(target) }, false, "", nil},
 		{"code: same hash", active(nil), func(v *engine.Verifier) engine.VerifyFunc { return v.UpdateCode(target, "sha-old") }, true, `{"codeSha256":"sha-old"}`, nil},
 		{"code: other hash", active(nil), func(v *engine.Verifier) engine.VerifyFunc { return v.UpdateCode(target, "sha-new") }, false, "", nil},
 		{"code: function gone", model.FunctionSnapshot{Name: fnName}, func(v *engine.Verifier) engine.VerifyFunc { return v.UpdateCode(target, "sha-new") }, false, "", nil},
 		{"publish: new version appeared", active(func(f *model.FunctionSnapshot) { f.Versions = []string{"1", "2", "10"} }), func(v *engine.Verifier) engine.VerifyFunc { return v.PublishVersion(target, []string{"1", "2"}) }, true, `{"version":"10"}`, nil},
+		{"publish: two new versions, one may be foreign", active(func(f *model.FunctionSnapshot) { f.Versions = []string{"1", "2", "3"} }), func(v *engine.Verifier) engine.VerifyFunc { return v.PublishVersion(target, []string{"1"}) }, false, "", engine.ErrIndeterminate},
+		{"create: same code", active(nil), func(v *engine.Verifier) engine.VerifyFunc { return v.CreateFunction(target, "sha-old") }, true, "", nil},
+		{"create: preexisting function with other code", active(nil), func(v *engine.Verifier) engine.VerifyFunc { return v.CreateFunction(target, "sha-mine") }, false, "", engine.ErrIndeterminate},
+		{"provisioned: other amount", active(func(f *model.FunctionSnapshot) { f.ProvisionedConcurrency, f.ProvisionedStatus = i32(2), "READY" }), func(v *engine.Verifier) engine.VerifyFunc { return v.ProvisionedConcurrency(target, i32(3)) }, false, "", nil},
+		{"provisioned: set when removing", active(func(f *model.FunctionSnapshot) { f.ProvisionedConcurrency, f.ProvisionedStatus = i32(2), "READY" }), func(v *engine.Verifier) engine.VerifyFunc { return v.ProvisionedConcurrency(target, nil) }, false, "", nil},
+		{"async: empty want, observed not empty", active(func(f *model.FunctionSnapshot) { f.AsyncInvoke = map[string]string{observe.AsyncMaxRetryAttempts: "1"} }), func(v *engine.Verifier) engine.VerifyFunc { return v.AsyncInvoke(target, nil) }, false, "", nil},
+		{"async: extra observed key (equality, not subset)", active(func(f *model.FunctionSnapshot) {
+			f.AsyncInvoke = map[string]string{observe.AsyncMaxRetryAttempts: "1", observe.AsyncOnFailure: "arn"}
+		}), func(v *engine.Verifier) engine.VerifyFunc {
+			return v.AsyncInvoke(target, map[string]string{observe.AsyncMaxRetryAttempts: "1"})
+		}, false, "", nil},
+		{"reserved: function gone", model.FunctionSnapshot{Name: fnName, ReservedConcurrency: i32(5)}, func(v *engine.Verifier) engine.VerifyFunc { return v.ReservedConcurrency(target, i32(5)) }, false, "", nil},
+		{"tags: function gone", model.FunctionSnapshot{Name: fnName, Tags: map[string]string{"a": "1"}}, func(v *engine.Verifier) engine.VerifyFunc { return v.Tags(target, map[string]string{"a": "1"}, nil) }, false, "", nil},
 		{"publish: no new version", active(func(f *model.FunctionSnapshot) { f.Versions = []string{"1", "2"} }), func(v *engine.Verifier) engine.VerifyFunc { return v.PublishVersion(target, []string{"1", "2"}) }, false, "", nil},
 		{"alias: routing matches", active(func(f *model.FunctionSnapshot) {
 			f.AliasName, f.AliasRouting = alias, map[string]float64{"42": 0.9, "43": 0.1}
@@ -313,7 +335,7 @@ func TestVerifiersAgainstTheFakeLambda(t *testing.T) {
 			t.Fatalf("%s: applied = %v err = %v, want %v", name, applied, err, want)
 		}
 	}
-	ok("create", v.CreateFunction(target), true)
+	ok("create", v.CreateFunction(target, ""), true)
 	ok("code", v.UpdateCode(target, codeOf(t, e)), true)
 	ok("code (other)", v.UpdateCode(target, "nope"), false)
 	ok("reserved", v.ReservedConcurrency(target, aws.Int32(7)), true)
@@ -326,7 +348,7 @@ func TestVerifiersAgainstTheFakeLambda(t *testing.T) {
 		t.Fatal(err)
 	}
 	ok("delete", v.DeleteFunction(target), true)
-	ok("create (gone)", v.CreateFunction(target), false)
+	ok("create (gone)", v.CreateFunction(target, ""), false)
 }
 
 // Verify only reads: a full pass makes no write call.
@@ -342,7 +364,7 @@ func TestVerifyNeverWrites(t *testing.T) {
 	}
 	v := e.verifier()
 	for _, f := range []engine.VerifyFunc{
-		v.CreateFunction(target), v.DeleteFunction(target), v.UpdateCode(target, "x"), v.PublishVersion(target, nil),
+		v.CreateFunction(target, ""), v.DeleteFunction(target), v.UpdateCode(target, "x"), v.PublishVersion(target, nil),
 		v.ReservedConcurrency(target, nil), v.ProvisionedConcurrency(target, nil), v.AsyncInvoke(target, nil), v.Tags(target, nil, nil),
 		v.UpdateAlias(target, map[string]float64{"1": 1}),
 	} {
@@ -368,7 +390,7 @@ func TestGuardRunsBeforeTheVerifyRead(t *testing.T) {
 		e.log.add("read")
 		return model.Snapshot{Functions: map[string]model.FunctionSnapshot{target.Key: active(func(f *model.FunctionSnapshot) { f.CodeSHA256 = want })}}, nil
 	}
-	v := engine.NewVerifier(nil, alias, engine.WithObserver(read))
+	v := engine.NewVerifier(nil, alias, engine.WithObserver(read), engine.WithSettle(0, noSleep))
 	_, err := e.engine().Run(t.Context(), engine.Spec{
 		Kind: model.StepUpdateCode, Function: fnName, Desired: "{}",
 		Call:   func(ctx context.Context) (string, error) { e.log.add("aws"); return updateCode(e, "v2")(ctx) },
@@ -439,4 +461,69 @@ func TestVerifyTelemetry(t *testing.T) {
 		}
 		telemetrytest.AssertNoValue(t, rec, secret)
 	})
+}
+
+// I1: the second photo is taken after a settle wait; a change that lands during
+// the wait is "applied".
+func TestSettleWaitsBetweenPhotosAndSeesALateLanding(t *testing.T) {
+	t.Parallel()
+	s := &scripted{snaps: []model.FunctionSnapshot{active(nil), active(func(f *model.FunctionSnapshot) { f.CodeSHA256 = "sha-new" })}}
+	var waits []time.Duration
+	v := engine.NewVerifier(nil, alias, engine.WithObserver(s.observe),
+		engine.WithSettle(3*time.Second, func(d time.Duration) { waits = append(waits, d) }))
+	applied, _, err := v.UpdateCode(target, "sha-new")(t.Context())
+	if err != nil || !applied {
+		t.Fatalf("applied = %v err = %v, want applied (it landed during the wait)", applied, err)
+	}
+	if len(waits) != 1 || waits[0] != 3*time.Second || s.reads != 2 {
+		t.Fatalf("waits = %v reads = %d", waits, s.reads)
+	}
+}
+
+func TestSettleOrderAndOnlyAfterANotAppliedPhoto(t *testing.T) {
+	t.Parallel()
+	var log []string
+	s := &scripted{snaps: []model.FunctionSnapshot{active(nil)}}
+	obs := func(ctx context.Context, a string, ts []observe.Target) (model.Snapshot, error) {
+		log = append(log, "read")
+		return s.observe(ctx, a, ts)
+	}
+	v := engine.NewVerifier(nil, alias, engine.WithObserver(obs),
+		engine.WithSettle(time.Second, func(time.Duration) { log = append(log, "wait") }),
+		engine.WithGuard(func() error { log = append(log, "guard"); return nil }))
+	if applied, _, err := v.UpdateCode(target, "sha-new")(t.Context()); err != nil || applied {
+		t.Fatalf("applied = %v err = %v", applied, err)
+	}
+	if want := []string{"read", "wait", "guard", "read"}; !slices.Equal(log, want) {
+		t.Fatalf("order = %v, want %v", log, want)
+	}
+	// Applied on the first photo, or pending: no wait, no guard, one read.
+	for name, snap := range map[string]model.FunctionSnapshot{
+		"applied": active(func(f *model.FunctionSnapshot) { f.CodeSHA256 = "sha-new" }),
+		"pending": active(func(f *model.FunctionSnapshot) { f.LastUpdateStatus = "InProgress" }),
+	} {
+		log = nil
+		s = &scripted{snaps: []model.FunctionSnapshot{snap}}
+		_, _, _ = v.UpdateCode(target, "sha-new")(t.Context())
+		if !slices.Equal(log, []string{"read"}) {
+			t.Fatalf("%s: log = %v, want a single read", name, log)
+		}
+	}
+}
+
+// I2: a guard that refuses before the second photo is indeterminate and no
+// extra read is made.
+func TestGuardRefusalBeforeTheSecondPhotoIsIndeterminate(t *testing.T) {
+	t.Parallel()
+	s := &scripted{snaps: []model.FunctionSnapshot{active(nil)}}
+	refused := errors.New("lease too short")
+	v := engine.NewVerifier(nil, alias, engine.WithObserver(s.observe), engine.WithSettle(0, noSleep),
+		engine.WithGuard(func() error { return refused }))
+	applied, _, err := v.UpdateCode(target, "sha-new")(t.Context())
+	if applied || !errors.Is(err, engine.ErrIndeterminate) || !errors.Is(err, refused) {
+		t.Fatalf("applied = %v err = %v", applied, err)
+	}
+	if s.reads != 1 {
+		t.Fatalf("reads = %d, want 1 (no read after the guard refused)", s.reads)
+	}
 }
