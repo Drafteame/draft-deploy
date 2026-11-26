@@ -20,9 +20,16 @@ const (
 	// right now: resume OperationID instead of opening another operation.
 	RequestResume
 	// RequestDone: the OP is closed (SUCCEEDED, ROLLED_BACK, CANCELLED or
-	// ADOPTED). A re-run of something already finished does not deploy again;
+	// ADOPTED; FAILED is RequestFailed). A re-run of something already finished does not deploy again;
 	// report Op.Status and Op.ClosedGeneration.
 	RequestDone
+	// RequestFailed (contract-12): the OP ended FAILED (a forward deploy that
+	// changed no traffic). It is NEVER RequestDone and a re-run must never exit
+	// 0: report FailReason and FailedStep, exit with an error. The service is
+	// AVAILABLE and the generation did not move; starting a new attempt for the
+	// same request needs the REQUEST row replaced (see CONTRACTS, "Re-run of a
+	// FAILED op"); this store does not do it.
+	RequestFailed
 	// RequestInProgress: the OP is held by a live lease: another run is
 	// executing it. Report "already running in run RunID" and stop (CH-04.8).
 	RequestInProgress
@@ -48,6 +55,8 @@ func (c RequestClass) String() string {
 		return "RESUME"
 	case RequestDone:
 		return "DONE"
+	case RequestFailed:
+		return "FAILED"
 	case RequestInProgress:
 		return "IN_PROGRESS"
 	case RequestOrphan:
@@ -74,6 +83,9 @@ type RequestResolution struct {
 	// == OperationID before using State.LeaseRunID or State.LeaseOwner (the
 	// takeover, S6, asks GitHub about that run).
 	State model.State
+	// FailReason and FailedStep are the OP's (RequestFailed only).
+	FailReason model.FailReason
+	FailedStep int64
 	// RunID is the live lease holder's "<run>/<attempt>" (RequestInProgress only).
 	RunID string
 	// LeaseExpiresAt is when that lease expires, epoch milliseconds
@@ -104,7 +116,8 @@ func WithExpectedPackage(ref string) ResolveOption {
 //
 //   - no REQUEST row: RequestNew.
 //   - row whose OP does not exist: RequestOrphan.
-//   - OP closed (Op.Status.IsFinal): RequestDone.
+//   - OP FAILED: RequestFailed (never RequestDone).
+//   - any other closed OP (Op.Status.IsFinal): RequestDone.
 //   - otherwise, if STATE.activeOperationId is this operation, STATE has a
 //     leaseOwner and leaseExpiresAt is later than now: RequestInProgress with
 //     State.LeaseRunID as RunID. Both a missing STATE and an expired, released
@@ -164,6 +177,10 @@ func (s *Store) ResolveRequest(ctx context.Context, pk, hash string, opts ...Res
 	if cfg.expectedPackage != "" && op.PackageRef != "" && op.PackageRef != cfg.expectedPackage {
 		res.Class = RequestPackageMismatch
 		res.ExpectedPackage = cfg.expectedPackage
+		return res, nil
+	}
+	if op.Status == model.OpFailed {
+		res.Class, res.FailReason, res.FailedStep = RequestFailed, op.FailReason, op.FailedStep
 		return res, nil
 	}
 	if op.Status.IsFinal() {
