@@ -1,0 +1,176 @@
+{
+  "scenario": "http-healthcheck-payload-and-status-required",
+  "calls": [
+    {
+      "service": "lambda",
+      "operation": "GetFunction",
+      "params": {
+        "FunctionName": "svc-dev-handler"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "UpdateFunctionCode",
+      "params": {
+        "Architectures": [
+          "arm64"
+        ],
+        "FunctionName": "svc-dev-handler",
+        "ZipFile": "\u003czip:6:5734c118\u003e"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "GetFunction",
+      "params": {
+        "FunctionName": "svc-dev-handler"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "UpdateFunctionConfiguration",
+      "params": {
+        "Environment": {
+          "Variables": {
+            "LOG_LEVEL": "info"
+          }
+        },
+        "FunctionName": "svc-dev-handler",
+        "MemorySize": 256,
+        "Role": "arn:aws:iam::123456789012:role/svc-dev-role",
+        "Timeout": 30
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "GetFunction",
+      "params": {
+        "FunctionName": "svc-dev-handler"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "ListTags",
+      "params": {
+        "Resource": "arn:aws:lambda:us-east-1:123456789012:function:svc-dev-handler"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "DeleteFunctionConcurrency",
+      "params": {
+        "FunctionName": "svc-dev-handler"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "GetAlias",
+      "params": {
+        "FunctionName": "svc-dev-handler",
+        "Name": "live"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "GetProvisionedConcurrencyConfig",
+      "params": {
+        "FunctionName": "svc-dev-handler",
+        "Qualifier": "live"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "GetAlias",
+      "params": {
+        "FunctionName": "svc-dev-handler",
+        "Name": "live"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "PublishVersion",
+      "params": {
+        "FunctionName": "svc-dev-handler"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "Invoke",
+      "params": {
+        "ClientContext": "eyJjdXN0b20iOnsiaXNIZWFsdGgiOiJ0cnVlIn19",
+        "FunctionName": "svc-dev-handler",
+        "InvocationType": "RequestResponse",
+        "Payload": "{\"version\":\"2.0\",\"routeKey\":\"$default\",\"rawPath\":\"/.health\",\"rawQueryString\":\"\",\"headers\":{},\"requestContext\":{\"http\":{\"method\":\"GET\",\"path\":\"/.health\",\"protocol\":\"HTTP/1.1\",\"sourceIp\":\"127.0.0.1\",\"userAgent\":\"draft-deploy\"},\"requestId\":\"draft-deploy-health\",\"routeKey\":\"$default\"},\"body\":\"\",\"isBase64Encoded\":false}",
+        "Qualifier": "2"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "UpdateAlias",
+      "params": {
+        "FunctionName": "svc-dev-handler",
+        "FunctionVersion": "2",
+        "Name": "live",
+        "RevisionId": "\u003crevision\u003e",
+        "RoutingConfig": {
+          "AdditionalVersionWeights": {}
+        }
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "Invoke",
+      "params": {
+        "ClientContext": "eyJjdXN0b20iOnsiaXNIZWFsdGgiOiJ0cnVlIn19",
+        "FunctionName": "svc-dev-handler",
+        "InvocationType": "RequestResponse",
+        "Payload": "{\"version\":\"2.0\",\"routeKey\":\"$default\",\"rawPath\":\"/.health\",\"rawQueryString\":\"\",\"headers\":{},\"requestContext\":{\"http\":{\"method\":\"GET\",\"path\":\"/.health\",\"protocol\":\"HTTP/1.1\",\"sourceIp\":\"127.0.0.1\",\"userAgent\":\"draft-deploy\"},\"requestId\":\"draft-deploy-health\",\"routeKey\":\"$default\"},\"body\":\"\",\"isBase64Encoded\":false}",
+        "Qualifier": "live"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "Invoke",
+      "params": {
+        "ClientContext": "eyJjdXN0b20iOnsiaXNIZWFsdGgiOiJ0cnVlIn19",
+        "FunctionName": "svc-dev-handler",
+        "InvocationType": "RequestResponse",
+        "Payload": "{\"version\":\"2.0\",\"routeKey\":\"$default\",\"rawPath\":\"/.health\",\"rawQueryString\":\"\",\"headers\":{},\"requestContext\":{\"http\":{\"method\":\"GET\",\"path\":\"/.health\",\"protocol\":\"HTTP/1.1\",\"sourceIp\":\"127.0.0.1\",\"userAgent\":\"draft-deploy\"},\"requestId\":\"draft-deploy-health\",\"routeKey\":\"$default\"},\"body\":\"\",\"isBase64Encoded\":false}",
+        "Qualifier": "live"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "Invoke",
+      "params": {
+        "ClientContext": "eyJjdXN0b20iOnsiaXNIZWFsdGgiOiJ0cnVlIn19",
+        "FunctionName": "svc-dev-handler",
+        "InvocationType": "RequestResponse",
+        "Payload": "{\"version\":\"2.0\",\"routeKey\":\"$default\",\"rawPath\":\"/.health\",\"rawQueryString\":\"\",\"headers\":{},\"requestContext\":{\"http\":{\"method\":\"GET\",\"path\":\"/.health\",\"protocol\":\"HTTP/1.1\",\"sourceIp\":\"127.0.0.1\",\"userAgent\":\"draft-deploy\"},\"requestId\":\"draft-deploy-health\",\"routeKey\":\"$default\"},\"body\":\"\",\"isBase64Encoded\":false}",
+        "Qualifier": "live"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "ListAliases",
+      "params": {
+        "FunctionName": "svc-dev-handler"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "ListVersionsByFunction",
+      "params": {
+        "FunctionName": "svc-dev-handler"
+      }
+    }
+  ],
+  "result": {
+    "BlueVersion": "1",
+    "Created": false,
+    "PrunedCount": 0,
+    "RollbackReason": "",
+    "Strategy": "direct",
+    "Version": "2"
+  }
+}

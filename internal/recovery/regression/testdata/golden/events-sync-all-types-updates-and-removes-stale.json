@@ -1,0 +1,373 @@
+{
+  "scenario": "events-sync-all-types-updates-and-removes-stale",
+  "calls": [
+    {
+      "service": "lambda",
+      "operation": "GetFunction",
+      "params": {
+        "FunctionName": "svc-dev-handler"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "UpdateFunctionCode",
+      "params": {
+        "Architectures": [
+          "arm64"
+        ],
+        "FunctionName": "svc-dev-handler",
+        "ZipFile": "\u003czip:6:5734c118\u003e"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "GetFunction",
+      "params": {
+        "FunctionName": "svc-dev-handler"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "UpdateFunctionConfiguration",
+      "params": {
+        "Environment": {
+          "Variables": {
+            "LOG_LEVEL": "info"
+          }
+        },
+        "FunctionName": "svc-dev-handler",
+        "MemorySize": 256,
+        "Role": "arn:aws:iam::123456789012:role/svc-dev-role",
+        "Timeout": 30
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "GetFunction",
+      "params": {
+        "FunctionName": "svc-dev-handler"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "ListTags",
+      "params": {
+        "Resource": "arn:aws:lambda:us-east-1:123456789012:function:svc-dev-handler"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "DeleteFunctionConcurrency",
+      "params": {
+        "FunctionName": "svc-dev-handler"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "GetAlias",
+      "params": {
+        "FunctionName": "svc-dev-handler",
+        "Name": "live"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "GetProvisionedConcurrencyConfig",
+      "params": {
+        "FunctionName": "svc-dev-handler",
+        "Qualifier": "live"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "GetAlias",
+      "params": {
+        "FunctionName": "svc-dev-handler",
+        "Name": "live"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "PublishVersion",
+      "params": {
+        "FunctionName": "svc-dev-handler"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "UpdateAlias",
+      "params": {
+        "FunctionName": "svc-dev-handler",
+        "FunctionVersion": "2",
+        "Name": "live",
+        "RevisionId": "\u003crevision\u003e",
+        "RoutingConfig": {
+          "AdditionalVersionWeights": {}
+        }
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "ListEventSourceMappings",
+      "params": {
+        "EventSourceArn": "arn:aws:sqs:us-east-1:123456789012:orders",
+        "FunctionName": "svc-dev-handler:live"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "UpdateEventSourceMapping",
+      "params": {
+        "BatchSize": 5,
+        "FunctionName": "svc-dev-handler:live",
+        "FunctionResponseTypes": [
+          "ReportBatchItemFailures"
+        ],
+        "MaximumBatchingWindowInSeconds": 10,
+        "ScalingConfig": {
+          "MaximumConcurrency": 4
+        },
+        "UUID": "esm-1"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "ListEventSourceMappings",
+      "params": {
+        "EventSourceArn": "arn:aws:kinesis:us-east-1:123456789012:stream/clicks",
+        "FunctionName": "svc-dev-handler:live"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "CreateEventSourceMapping",
+      "params": {
+        "BatchSize": 100,
+        "Enabled": true,
+        "EventSourceArn": "arn:aws:kinesis:us-east-1:123456789012:stream/clicks",
+        "FunctionName": "svc-dev-handler:live",
+        "MaximumBatchingWindowInSeconds": 5,
+        "StartingPosition": "LATEST"
+      }
+    },
+    {
+      "service": "events",
+      "operation": "PutRule",
+      "params": {
+        "EventPattern": "{\"source\":[\"orders\"]}",
+        "Name": "svc-dev-handler-eb-orders",
+        "State": "ENABLED"
+      }
+    },
+    {
+      "service": "events",
+      "operation": "PutTargets",
+      "params": {
+        "Rule": "svc-dev-handler-eb-orders",
+        "Targets": [
+          {
+            "Arn": "arn:aws:lambda:us-east-1:123456789012:function:svc-dev-handler:live",
+            "Id": "svc-dev-handler-eb-orders-target"
+          }
+        ]
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "AddPermission",
+      "params": {
+        "Action": "lambda:InvokeFunction",
+        "FunctionName": "svc-dev-handler",
+        "Principal": "events.amazonaws.com",
+        "Qualifier": "live",
+        "SourceArn": "arn:aws:events:us-east-1:123456789012:rule/svc-dev-handler-eb-orders",
+        "StatementId": "eb-svc-dev-handler-eb-orders"
+      }
+    },
+    {
+      "service": "events",
+      "operation": "PutRule",
+      "params": {
+        "EventBusName": "billing-bus",
+        "EventPattern": "{\"detail-type\":[\"invoice\"]}",
+        "Name": "svc-dev-handler-eb-billing",
+        "State": "ENABLED"
+      }
+    },
+    {
+      "service": "events",
+      "operation": "PutTargets",
+      "params": {
+        "EventBusName": "billing-bus",
+        "Rule": "svc-dev-handler-eb-billing",
+        "Targets": [
+          {
+            "Arn": "arn:aws:lambda:us-east-1:123456789012:function:svc-dev-handler:live",
+            "Id": "svc-dev-handler-eb-billing-target"
+          }
+        ]
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "AddPermission",
+      "params": {
+        "Action": "lambda:InvokeFunction",
+        "FunctionName": "svc-dev-handler",
+        "Principal": "events.amazonaws.com",
+        "Qualifier": "live",
+        "SourceArn": "arn:aws:events:us-east-1:123456789012:rule/billing-bus/svc-dev-handler-eb-billing",
+        "StatementId": "eb-svc-dev-handler-eb-billing"
+      }
+    },
+    {
+      "service": "events",
+      "operation": "PutRule",
+      "params": {
+        "Name": "svc-dev-handler-schedule-nightly",
+        "ScheduleExpression": "rate(1 day)",
+        "State": "ENABLED"
+      }
+    },
+    {
+      "service": "events",
+      "operation": "PutTargets",
+      "params": {
+        "Rule": "svc-dev-handler-schedule-nightly",
+        "Targets": [
+          {
+            "Arn": "arn:aws:lambda:us-east-1:123456789012:function:svc-dev-handler:live",
+            "Id": "svc-dev-handler-schedule-nightly-target",
+            "Input": "{\"job\":\"cleanup\"}"
+          }
+        ]
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "AddPermission",
+      "params": {
+        "Action": "lambda:InvokeFunction",
+        "FunctionName": "svc-dev-handler",
+        "Principal": "events.amazonaws.com",
+        "Qualifier": "live",
+        "SourceArn": "arn:aws:events:us-east-1:123456789012:rule/svc-dev-handler-schedule-nightly",
+        "StatementId": "eb-svc-dev-handler-schedule-nightly"
+      }
+    },
+    {
+      "service": "events",
+      "operation": "PutRule",
+      "params": {
+        "Name": "svc-dev-handler-schedule-hourly",
+        "ScheduleExpression": "rate(1 hour)",
+        "State": "ENABLED"
+      }
+    },
+    {
+      "service": "events",
+      "operation": "PutTargets",
+      "params": {
+        "Rule": "svc-dev-handler-schedule-hourly",
+        "Targets": [
+          {
+            "Arn": "arn:aws:lambda:us-east-1:123456789012:function:svc-dev-handler:live",
+            "Id": "svc-dev-handler-schedule-hourly-target"
+          }
+        ]
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "AddPermission",
+      "params": {
+        "Action": "lambda:InvokeFunction",
+        "FunctionName": "svc-dev-handler",
+        "Principal": "events.amazonaws.com",
+        "Qualifier": "live",
+        "SourceArn": "arn:aws:events:us-east-1:123456789012:rule/svc-dev-handler-schedule-hourly",
+        "StatementId": "eb-svc-dev-handler-schedule-hourly"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "ListEventSourceMappings",
+      "params": {
+        "FunctionName": "svc-dev-handler:live"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "DeleteEventSourceMapping",
+      "params": {
+        "UUID": "esm-2"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "GetPolicy",
+      "params": {
+        "FunctionName": "svc-dev-handler",
+        "Qualifier": "live"
+      }
+    },
+    {
+      "service": "events",
+      "operation": "ListTargetsByRule",
+      "params": {
+        "EventBusName": "audit-bus",
+        "Rule": "svc-dev-handler-eb-old"
+      }
+    },
+    {
+      "service": "events",
+      "operation": "RemoveTargets",
+      "params": {
+        "EventBusName": "audit-bus",
+        "Ids": [
+          "svc-dev-handler-eb-old-target"
+        ],
+        "Rule": "svc-dev-handler-eb-old"
+      }
+    },
+    {
+      "service": "events",
+      "operation": "DeleteRule",
+      "params": {
+        "EventBusName": "audit-bus",
+        "Name": "svc-dev-handler-eb-old"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "RemovePermission",
+      "params": {
+        "FunctionName": "svc-dev-handler",
+        "Qualifier": "live",
+        "StatementId": "eb-svc-dev-handler-eb-old"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "ListAliases",
+      "params": {
+        "FunctionName": "svc-dev-handler"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "ListVersionsByFunction",
+      "params": {
+        "FunctionName": "svc-dev-handler"
+      }
+    }
+  ],
+  "result": {
+    "BlueVersion": "1",
+    "Created": false,
+    "PrunedCount": 0,
+    "RollbackReason": "",
+    "Strategy": "direct",
+    "Version": "2"
+  }
+}
