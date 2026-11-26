@@ -304,13 +304,11 @@ func TestChaos_CH05_2_LostResponseOfAnAppliedCallIsVerifiedBeforeAnyRetry(t *tes
 // the function is read and the change is not there. The call is NOT repeated blindly (one call
 // only) and the traffic never left version 1.
 //
-// DIVERGES from Annex A CH-05.2: the Annex says the level is "alone" (nothing to do), but when the
-// read finds the change missing the step closes FAILED (ErrNotApplied) and, for a PUBLISH_VERSION
-// (a step before any alias moved that is not the alias itself), the operation BLOCKS
-// CHECK_FAILED: the service stays blocked until `resume` retries the step. A move of the alias verified
-// not applied closes ROLLED_BACK with the service free. This test pins
-// the first one and then its way out (resume), so the owner decides whether the Annex or
-// the routing changes.
+// For a PUBLISH_VERSION (a step before any alias moved that is not the alias itself) the step
+// closes FAILED (ErrNotApplied) and the operation BLOCKS CHECK_FAILED: the service stays blocked
+// until `resume` retries the step. A move of the alias verified not applied moved no alias, so the
+// operation closes FAILED with the service free and the generation unchanged (the outcome follows
+// the final state, whichever path found it out). This test pins both and the way out of the first.
 func TestChaos_CH05_2_LostResponseOfACallThatDidNotApplyIsVerifiedNotRepeatedBlind(t *testing.T) {
 	timeout := func() error {
 		return errors.New("net/http: request canceled (Client.Timeout exceeded while awaiting headers)")
@@ -353,9 +351,10 @@ func TestChaos_CH05_2_LostResponseOfACallThatDidNotApplyIsVerifiedNotRepeatedBli
 		}
 	})
 
-	// A move of the alias that was verified not applied: the step restores the alias by itself
-	// (nothing to restore here) and the operation closes ROLLED_BACK, the service free at generation + 1.
-	t.Run("UpdateAlias closes ROLLED_BACK with the service free", func(t *testing.T) {
+	// A move of the alias that was verified not applied: no alias moved, so there is nothing to
+	// restore (no restore row) and the operation closes FAILED, the service free at the SAME
+	// generation, and a plain new deploy proceeds.
+	t.Run("UpdateAlias closes FAILED with the service free and the generation unchanged", func(t *testing.T) {
 		e, h := clmService(t)
 		before := e.state(t)
 		e.lam.RejectNext("UpdateAlias", timeout())
@@ -363,12 +362,12 @@ func TestChaos_CH05_2_LostResponseOfACallThatDidNotApplyIsVerifiedNotRepeatedBli
 
 		rep, err := Deploy(t.Context(), d, withRequest(e.execInput(h, "x1"), "req-1"))
 
-		var rb *RolledBackError
-		if !errors.As(err, &rb) || rep.Result != string(model.OpRolledBack) || rep.ExitCode != ExitNotDeployed {
-			t.Fatalf("err = %v, report %+v, want ROLLED_BACK with exit code 3", err, rep)
+		var of *OperationFailedError
+		if !errors.As(err, &of) || of.Reason != model.FailVerifiedNotApplied || rep.Result != string(model.OpFailed) || rep.ExitCode != ExitFailed {
+			t.Fatalf("err = %v, report %+v, want FAILED / VERIFIED_NOT_APPLIED with exit code %d", err, rep, ExitFailed)
 		}
-		// One FAILED move (verified, not repeated) and then the restore of the previous version, validated.
-		want := []string{"UPDATE_CODE:CONFIRMED", "PUBLISH_VERSION:CONFIRMED", "PREFLIGHT:CONFIRMED", "UPDATE_ALIAS:FAILED", "UPDATE_ALIAS:CONFIRMED", "VALIDATE_SERVICE:CONFIRMED"}
+		// One FAILED move (verified, not repeated) and nothing after it: no restore of an alias that never moved.
+		want := []string{"UPDATE_CODE:CONFIRMED", "PUBLISH_VERSION:CONFIRMED", "PREFLIGHT:CONFIRMED", "UPDATE_ALIAS:FAILED"}
 		if got := e.clmShape(t, rep).steps; !equalStrings(got, want) {
 			t.Fatalf("ledger = %v, want %v", got, want)
 		}
@@ -376,8 +375,16 @@ func TestChaos_CH05_2_LostResponseOfACallThatDidNotApplyIsVerifiedNotRepeatedBli
 			t.Fatal("no read of Lambda happened with the step in UNKNOWN")
 		}
 		e.clmServes(t, "1")
-		if st := e.state(t); st.Availability != model.AvailabilityAvailable || st.ActiveOperationID != "" || st.LeaseOwner != "" || st.Generation != before.Generation+1 {
-			t.Fatalf("STATE = %+v, want the service free at generation %d", st, before.Generation+1)
+		if st := e.state(t); st.Availability != model.AvailabilityAvailable || st.ActiveOperationID != "" || st.LeaseOwner != "" ||
+			st.Generation != before.Generation || st.BaselineRef != before.BaselineRef || st.BaselineSHA256 != before.BaselineSHA256 {
+			t.Fatalf("STATE = %+v, want the service free, generation and baseline unchanged (before %+v)", st, before)
+		}
+		rep, err = Deploy(t.Context(), e.execDeps(), withRequest(e.execInput(h, "x2"), "req-2"))
+		if err != nil || rep.ExitCode != ExitOK {
+			t.Fatalf("the deploy right after: %v, %+v", err, rep)
+		}
+		if v := e.aliasVersion(t, "a"); v != "2" {
+			t.Fatalf("the alias serves %q after the second deploy, want 2", v)
 		}
 	})
 }
