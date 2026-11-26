@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -286,5 +287,110 @@ func TestOpTraceParentIsOmittedWhenEmptyAndRoundTrips(t *testing.T) {
 	var back Op
 	if err := attributevalue.UnmarshalMap(av, &back); err != nil || back.TraceParent != tp {
 		t.Fatalf("round trip: %v %q", err, back.TraceParent)
+	}
+}
+
+// Env values never leave memory: neither the JSON (baseline in S3) nor the
+// dynamodbav encoding carries them, while EnvKeys and RevisionID do.
+func TestEnvValuesAreNeverSerialized(t *testing.T) {
+	t.Parallel()
+	const secret = "SENTINEL-SECRET-VALUE-9f3a"
+	fn := FunctionSnapshot{Name: "f", Exists: true,
+		Published: PublishedConfig{Runtime: "go", Env: map[string]string{"TOKEN": secret, "A": "plain"}, EnvKeys: []string{"A", "TOKEN"}, RevisionID: "rev-1"},
+		Latest:    PublishedConfig{Env: map[string]string{"X": secret}, EnvKeys: []string{"X"}, RevisionID: "rev-2"}}
+	b, err := json.Marshal(fn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), secret) || strings.Contains(string(b), "plain") || strings.Contains(string(b), `"env"`) {
+		t.Fatalf("env values leaked into JSON: %s", b)
+	}
+	for _, want := range []string{`"envKeys":["A","TOKEN"]`, `"revisionId":"rev-1"`, `"envKeys":["X"]`, `"revisionId":"rev-2"`} {
+		if !strings.Contains(string(b), want) {
+			t.Fatalf("missing %s in %s", want, b)
+		}
+	}
+	// dynamodbav: a COMPLETE snapshot, walked recursively (fmt would print the
+	// nested members as pointers and hide a leak).
+	m, err := attributevalue.MarshalMap(fn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var leaks []string
+	walkAVMap(m, "", &leaks, secret)
+	if len(leaks) > 0 {
+		t.Fatalf("env leaked into dynamodbav: %v", leaks)
+	}
+	var avBack FunctionSnapshot
+	if err := attributevalue.UnmarshalMap(m, &avBack); err != nil {
+		t.Fatal(err)
+	}
+	if avBack.Published.Env != nil || avBack.Latest.Env != nil {
+		t.Fatalf("dynamodbav round trip must carry no env values: %+v", avBack)
+	}
+	var back FunctionSnapshot
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.Published.Env != nil || back.Latest.Env != nil {
+		t.Fatalf("decoded snapshot must carry no env values: %+v", back)
+	}
+	if !reflect.DeepEqual(back.Published.EnvKeys, []string{"A", "TOKEN"}) || back.Published.RevisionID != "rev-1" {
+		t.Fatalf("keys/revision not round-tripped: %+v", back.Published)
+	}
+	// The in-memory value is untouched by encoding.
+	if fn.Published.Env["TOKEN"] != secret {
+		t.Fatal("encoding must not alter the in-memory snapshot")
+	}
+}
+
+// Golden of the key names (L1, S4 and L3 reference them) and of the old encoding.
+func TestEnvKeysAndRevisionGolden(t *testing.T) {
+	t.Parallel()
+	b, err := json.Marshal(PublishedConfig{EnvKeys: []string{"A"}, RevisionID: "r"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) != `{"envKeys":["A"],"revisionId":"r"}` {
+		t.Fatalf("key names changed: %s", b)
+	}
+	old, err := json.Marshal(PublishedConfig{Runtime: "go", MemoryMB: 128})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(old) != `{"runtime":"go","memoryMb":128}` {
+		t.Fatalf("old encoding changed: %s", old)
+	}
+}
+
+// walkAV walks an AttributeValue tree and reports every key named env (any case)
+// and every string equal to or containing the forbidden value.
+func walkAV(v types.AttributeValue, path string, leaks *[]string, forbidden string) {
+	switch x := v.(type) {
+	case *types.AttributeValueMemberM:
+		walkAVMap(x.Value, path, leaks, forbidden)
+	case *types.AttributeValueMemberL:
+		for i, e := range x.Value {
+			walkAV(e, fmt.Sprintf("%s[%d]", path, i), leaks, forbidden)
+		}
+	case *types.AttributeValueMemberS:
+		if strings.Contains(x.Value, forbidden) || strings.Contains(x.Value, "plain") {
+			*leaks = append(*leaks, path+"="+x.Value)
+		}
+	case *types.AttributeValueMemberSS:
+		for _, e := range x.Value {
+			if strings.Contains(e, forbidden) || strings.Contains(e, "plain") {
+				*leaks = append(*leaks, path+"="+e)
+			}
+		}
+	}
+}
+
+func walkAVMap(m map[string]types.AttributeValue, path string, leaks *[]string, forbidden string) {
+	for k, e := range m {
+		if strings.EqualFold(k, "env") {
+			*leaks = append(*leaks, path+"/"+k)
+		}
+		walkAV(e, path+"/"+k, leaks, forbidden)
 	}
 }
