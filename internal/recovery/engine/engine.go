@@ -209,9 +209,12 @@ type VerifyFunc func(ctx context.Context) (applied bool, result string, err erro
 // Spec describes one step.
 type Spec struct {
 	Kind model.StepKind
-	// Function is the plain name of the function the step is about; empty for a
-	// global step (ENSURE_IAM, RECONCILE_HTTP_API). The engine stores it in
-	// STEP.function (contract-14) and in the span.
+	// Function is the plain name of the function the step is about (no ARN, no
+	// name:alias, no path: Run refuses it); empty for a global step (ENSURE_IAM,
+	// RECONCILE_HTTP_API) and allowed empty for some kinds; required for
+	// CREATE_FUNCTION, UPDATE_CODE, UPDATE_PUBLISHED_CONFIG, PUBLISH_VERSION and
+	// DELETE_FUNCTION. The engine stores it in STEP.function (contract-14) and in
+	// the span.
 	Function string
 	// Desired is what AWS is asked, canonical JSON (CONTRACTS, Conventions).
 	Desired string
