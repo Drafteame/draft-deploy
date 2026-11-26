@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	ebtypes "github.com/aws/aws-sdk-go-v2/service/eventbridge/types"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 	"github.com/aws/smithy-go"
@@ -248,10 +249,8 @@ func TestPermissionsAreRequired(t *testing.T) {
 	}
 }
 
-// The adapter over X7's Revisions reads the revision before EVERY call and sends it.
-func TestRevisionPermissionsCarryTheCurrentRevisionId(t *testing.T) {
-	t.Parallel()
-	e := newEnv(t)
+func newLambda(t *testing.T, e *env) *fakes.Lambda {
+	t.Helper()
 	lam := fakes.NewLambda(e.clock.Now)
 	if _, err := lam.CreateFunction(t.Context(), &lambda.CreateFunctionInput{
 		FunctionName: aws.String(fn), Runtime: lambdatypes.RuntimeProvidedal2023, Handler: aws.String("bootstrap"),
@@ -260,52 +259,221 @@ func TestRevisionPermissionsCarryTheCurrentRevisionId(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	return lam
+}
+
+func newPerms(t *testing.T, e *env, lam *fakes.Lambda) triggers.Permissions {
+	t.Helper()
 	rev := lambdasteps.NewRevisions()
 	st, err := lambdasteps.New(lambdasteps.Config{Engine: e.engine(), Lambda: lam, OpID: opID, Guard: e.lease.Guard, OnRevision: rev.OnRevision})
 	if err != nil {
 		t.Fatal(err)
 	}
-	rev.Bind(st)
-	perms := triggers.NewRevisionPermissions(rev, e.aws)
-	current := func() string {
+	return triggers.NewRevisionPermissions(rev.Bind(st), e.aws, e.lease.Guard)
+}
+
+func addIn(sid, q string) *lambda.AddPermissionInput {
+	in := &lambda.AddPermissionInput{
+		FunctionName: aws.String(fn), StatementId: aws.String(sid), Action: aws.String("lambda:InvokeFunction"),
+		Principal: aws.String("events.amazonaws.com"), SourceArn: aws.String("arn:rule/" + sid),
+	}
+	if q != "" {
+		in.Qualifier = aws.String(q)
+	}
+	return in
+}
+
+// SUPPOSITION (not verified against AWS): the RevisionId of a permission change
+// with a Qualifier is the one of the policy of that qualified resource, never the
+// one of $LATEST. The fake rejects any other value with a 412.
+func TestQualifiedPermissionsCarryTheRevisionOfThatPolicy(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	lam := newLambda(t, e)
+	perms := newPerms(t, e, lam)
+	latest := func() string {
 		out, err := lam.GetFunction(t.Context(), &lambda.GetFunctionInput{FunctionName: aws.String(fn)})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return aws.ToString(out.Configuration.RevisionId)
 	}
-	add := func(sid string) {
-		if err := perms.AddPermission(t.Context(), &lambda.AddPermissionInput{
-			FunctionName: aws.String(fn), Qualifier: aws.String("live"), StatementId: aws.String(sid), Action: aws.String("lambda:InvokeFunction"),
-			Principal: aws.String("events.amazonaws.com"), SourceArn: aws.String("arn:rule/" + sid),
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	first := current()
-	add("eb-a")
-	if got := aws.ToString(e.aws.added[0].RevisionId); got != first {
-		t.Fatalf("first RevisionId = %q, want %q", got, first)
-	}
-	// Someone changes the function: the next call carries the NEW revision.
-	if _, err := lam.UpdateFunctionConfiguration(t.Context(), &lambda.UpdateFunctionConfigurationInput{FunctionName: aws.String(fn), MemorySize: aws.Int32(256)}); err != nil {
+	// The first statement of a qualified resource has no policy yet: no RevisionId.
+	if err := perms.AddPermission(t.Context(), addIn("eb-a", "live")); err != nil {
 		t.Fatal(err)
 	}
-	second := current()
-	if second == first {
-		t.Fatal("the fake did not move the revision")
+	if e.aws.added[0].RevisionId != nil {
+		t.Fatalf("first statement sent RevisionId %q", aws.ToString(e.aws.added[0].RevisionId))
 	}
-	add("eb-b")
-	if got := aws.ToString(e.aws.added[1].RevisionId); got != second {
-		t.Fatalf("second RevisionId = %q, want %q (re-read before every call)", got, second)
+	// The second one carries the revision of the policy (pol-live-1), not $LATEST's.
+	if err := perms.AddPermission(t.Context(), addIn("eb-b", "live")); err != nil {
+		t.Fatalf("a qualified permission must carry the policy revision: %v", err)
+	}
+	got := aws.ToString(e.aws.added[1].RevisionId)
+	if got != "pol-live-1" || got == latest() {
+		t.Fatalf("RevisionId = %q (latest %q)", got, latest())
 	}
 	if e.aws.sentWith("AddPermission") != 1 {
-		t.Fatal("the permission call was not sent with a single attempt")
+		t.Fatal("not a single attempt")
 	}
-	// A 412 is returned as it is and is not hidden.
+	// The guard is right before the call and the revision was read first.
+	ev := e.log.get()
+	for i, name := range ev {
+		if name == "AddPermission" && (ev[i-1] != "guard" || ev[i-2] != "GetPolicy") {
+			t.Fatalf("AddPermission is not guard after GetPolicy: %v", ev)
+		}
+	}
+	// RemovePermission reads the policy first and carries its CURRENT revision.
+	e.log.mu.Lock()
+	e.log.ev = nil
+	e.log.mu.Unlock()
+	if err := perms.RemovePermission(t.Context(), &lambda.RemovePermissionInput{FunctionName: aws.String(fn), Qualifier: aws.String("live"), StatementId: aws.String("eb-a")}); err != nil {
+		t.Fatal(err)
+	}
+	if got := aws.ToString(e.aws.removedPerms[0].RevisionId); got != "pol-live-2" {
+		t.Fatalf("remove RevisionId = %q", got)
+	}
+	ev = e.log.get()
+	for i, name := range ev {
+		if name == "RemovePermission" && (ev[i-1] != "guard" || ev[i-2] != "GetPolicy") {
+			t.Fatalf("RemovePermission is not guard after GetPolicy: %v", ev)
+		}
+	}
+	if e.aws.sentWith("RemovePermission") != 1 {
+		t.Fatal("not a single attempt")
+	}
+	// A 412 is returned as it is.
 	e.aws.failOn = map[string]error{"AddPermission": &smithy.GenericAPIError{Code: "PreconditionFailedException"}}
-	err = perms.AddPermission(t.Context(), &lambda.AddPermissionInput{FunctionName: aws.String(fn), StatementId: aws.String("eb-c"), Action: aws.String("lambda:InvokeFunction"), Principal: aws.String("events.amazonaws.com")})
-	if !lambdasteps.IsStaleRevision(err) {
+	if err := perms.AddPermission(t.Context(), addIn("eb-c", "live")); !lambdasteps.IsStaleRevision(err) {
 		t.Fatalf("err = %v, want the 412", err)
+	}
+}
+
+func TestQualifiedRemoveDistinguishesGoneFromRealErrors(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	perms := newPerms(t, e, newLambda(t, e))
+	rm := func(sid string) error {
+		return perms.RemovePermission(t.Context(), &lambda.RemovePermissionInput{FunctionName: aws.String(fn), Qualifier: aws.String("live"), StatementId: aws.String(sid)})
+	}
+	if err := rm("eb-x"); !errors.Is(err, triggers.ErrStatementGone) { // no policy at all
+		t.Fatalf("no policy: %v", err)
+	}
+	e.aws.seedRule(fn + "-eb-other")
+	if err := rm("eb-x"); !errors.Is(err, triggers.ErrStatementGone) { // no such statement
+		t.Fatalf("no statement: %v", err)
+	}
+	e.aws.failOn = map[string]error{"GetPolicy": &smithy.GenericAPIError{Code: "ServiceException"}}
+	if err := rm("eb-x"); err == nil || errors.Is(err, triggers.ErrStatementGone) {
+		t.Fatalf("a failed read must not look like gone: %v", err)
+	}
+}
+
+// Without a Qualifier the permission goes through X7 (Observe, the $LATEST
+// revision); a NotFound from that read is NOT "the statement is gone".
+func TestUnqualifiedPermissionsUseX7AndItsNotFoundIsARealError(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	lam := newLambda(t, e)
+	perms := newPerms(t, e, lam)
+	out, _ := lam.GetFunction(t.Context(), &lambda.GetFunctionInput{FunctionName: aws.String(fn)})
+	if err := perms.AddPermission(t.Context(), addIn("eb-u", "")); err != nil {
+		t.Fatal(err)
+	}
+	if got := aws.ToString(e.aws.added[0].RevisionId); got != aws.ToString(out.Configuration.RevisionId) {
+		t.Fatalf("RevisionId = %q, want the function's %q", got, aws.ToString(out.Configuration.RevisionId))
+	}
+	err := perms.RemovePermission(t.Context(), &lambda.RemovePermissionInput{FunctionName: aws.String("no-such-function"), StatementId: aws.String("eb-u")})
+	if err == nil || errors.Is(err, triggers.ErrStatementGone) {
+		t.Fatalf("err = %v, want a real error from the read of the function", err)
+	}
+}
+
+// ResourceConflict means "the statement is there" only after reading the policy.
+func TestAConflictIsSuccessOnlyIfTheStatementIsThere(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	// Lambda says conflict (an update in progress) and the statement is NOT there.
+	e.aws.failAlways = map[string]error{"AddPermission": &lambdatypes.ResourceConflictException{Message: aws.String("update in progress")}}
+	in := inputWith(events()[1:2]) // one schedule rule
+	_, err := e.steps(e.engine()).Sync(t.Context(), in)
+	if err == nil {
+		t.Fatal("a conflict without the statement was taken as success")
+	}
+	if len(e.aws.statements) != 0 {
+		t.Fatal("the statement should not exist")
+	}
+	// And with the statement already there it is success.
+	e2 := newEnv(t)
+	e2.aws.seedRule(fn + "-schedule-nightly")
+	if _, err := e2.steps(e2.engine()).Sync(t.Context(), in); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// NotFound on a delete means it is already gone: the rest goes on.
+func TestRemoveStaleToleratesNotFoundOnEveryDelete(t *testing.T) {
+	t.Parallel()
+	notFound := func() error { return &ebtypes.ResourceNotFoundException{Message: aws.String("gone")} }
+	lamNotFound := func() error { return &lambdatypes.ResourceNotFoundException{Message: aws.String("gone")} }
+	for name, err := range map[string]func() error{
+		"RemoveTargets": notFound, "DeleteRule": notFound, "DeleteEventSourceMapping": lamNotFound, "RemovePermission": lamNotFound,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			e.aws.seedMapping("arn:aws:sqs:us-east-1:123456789012:old", 10)
+			e.aws.seedRule(fn + "-eb-old")
+			en := e.engine()
+			s := e.steps(en)
+			in := syncInput()
+			if _, err := s.Sync(t.Context(), in); err != nil {
+				t.Fatal(err)
+			}
+			e.validate(en, `{"healthcheck":"passed"}`)
+			e.aws.failOn = map[string]error{name: err()}
+			if _, err := s.RemoveStale(t.Context(), in); err != nil {
+				t.Fatalf("a NotFound on %s must be taken as already done: %v", name, err)
+			}
+			if e.aws.count(name) == 0 {
+				t.Fatalf("%s was never called", name)
+			}
+		})
+	}
+}
+
+func TestAnUnknownEventTypeIsRefusedBeforeAnyMutation(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.aws.seedMapping("arn:aws:sqs:us-east-1:123456789012:old", 10)
+	en := e.engine()
+	in := inputWith([]map[string]any{{"sqs": map[string]any{"arn": queue}}, {"websocket": map[string]any{"x": 1}}})
+	for _, f := range []func() error{
+		func() error { _, err := e.steps(en).Sync(t.Context(), in); return err },
+		func() error { _, err := e.steps(en).RemoveStale(t.Context(), in); return err },
+	} {
+		if err := f(); !errors.Is(err, triggers.ErrInvalidInput) {
+			t.Fatalf("err = %v", err)
+		}
+	}
+	if len(e.aws.calls) != 0 || len(e.ledger()) != 0 {
+		t.Fatalf("something was called or written: %v", e.aws.calls)
+	}
+}
+
+// httpApi events are the function's routes, not triggers: skipped. A function
+// with only those does nothing (no step, no deletion of its mappings).
+func TestHTTPEventsAreSkippedAndAloneDoNothing(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.aws.seedMapping(queue, 10)
+	only := inputWith([]map[string]any{{"httpApi": map[string]any{"path": "/x", "method": "GET"}}})
+	res, err := e.steps(e.engine()).Sync(t.Context(), only)
+	if err != nil || res.Seq != 0 || len(e.ledger()) != 0 || len(e.aws.calls) != 0 {
+		t.Fatalf("res = %+v, err = %v, calls = %v", res, err, e.aws.calls)
+	}
+	mixed := inputWith(append(sqsFull(), only.Events...))
+	if _, err := e.steps(e.engine()).Sync(t.Context(), mixed); err != nil {
+		t.Fatal(err)
 	}
 }

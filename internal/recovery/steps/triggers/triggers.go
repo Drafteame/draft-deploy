@@ -64,6 +64,21 @@
 // success. The ledger has digests of the event configuration, never a pattern, a
 // schedule input or an ARN; AWS error text is replaced by operation and code.
 //
+// # Known limits of the port
+//
+//   - Removing a field from an event (functionResponseType, maximumConcurrency, the
+//     batching window) is neither applied nor verified: UpdateEventSourceMapping with
+//     a nil field does not clear it, same as the original.
+//   - Unknown event types are refused with ErrInvalidInput BEFORE anything is
+//     mutated (deliberate divergence: the original skips them, and with only unknown
+//     types it would then delete every mapping of the function as "stale"). "httpApi"
+//     is skipped (its routes belong to RECONCILE_HTTP_API). A package with no
+//     trigger this step manages does nothing, no step and no deletions, like a
+//     function with no events today.
+//   - ResourceConflict on AddPermission is success only after reading the policy and
+//     finding the statement; otherwise it is the error (Lambda also uses it for
+//     "update in progress").
+//
 // # Permissions carry a RevisionId
 //
 // Config.Permissions is required: NewRevisionPermissions wraps X7's
@@ -140,6 +155,12 @@ type EventBridgeAPI interface {
 	RemoveTargets(ctx context.Context, in *eventbridge.RemoveTargetsInput, opts ...func(*eventbridge.Options)) (*eventbridge.RemoveTargetsOutput, error)
 	DeleteRule(ctx context.Context, in *eventbridge.DeleteRuleInput, opts ...func(*eventbridge.Options)) (*eventbridge.DeleteRuleOutput, error)
 }
+
+// ErrStatementGone is what Permissions.RemovePermission returns (wrapped) when the
+// statement, or the whole policy of the qualified resource, is not there: the wanted
+// state of a remove. Any other error, including a NotFound that comes from reading
+// the function or its revision, is a real failure.
+var ErrStatementGone = errors.New("trigger steps: the permission statement is already gone")
 
 // Permissions writes Lambda resource policy statements. It is REQUIRED: every
 // permission write of these steps carries a RevisionId (X7), so a frozen process
@@ -236,6 +257,16 @@ type parsed struct {
 	rules    map[string]bool
 }
 
+// skippedEventTypes are event types of the function that are not triggers of this
+// step (the HTTP routes are reconciled by RECONCILE_HTTP_API). Any other unknown
+// type is refused.
+var skippedEventTypes = map[string]bool{"httpApi": true}
+
+// actionable: the package declares at least one trigger this step manages.
+func (p parsed) actionable() bool {
+	return len(p.sqs)+len(p.kinesis)+len(p.eb)+len(p.schedule) > 0
+}
+
 func (s SyncInput) parse() (parsed, error) {
 	switch {
 	case s.Function == "" || s.Alias == "":
@@ -272,6 +303,10 @@ func (s SyncInput) parse() (parsed, error) {
 				if perr = json.Unmarshal(b, &c); perr == nil {
 					p.schedule, p.rules[s.Function+"-schedule-"+c.Name] = append(p.schedule, c), true
 				}
+			default:
+				if !skippedEventTypes[kind] {
+					return p, fmt.Errorf("%w: event %d has the unknown type %q", ErrInvalidInput, i, kind)
+				}
 			}
 			if perr != nil {
 				return p, fmt.Errorf("%w: event %d (%s) does not parse", ErrInvalidInput, i, kind)
@@ -300,7 +335,7 @@ func (s *Steps) Sync(ctx context.Context, in SyncInput) (engine.Result, error) {
 	if err != nil {
 		return engine.Result{}, err
 	}
-	if len(in.Events) == 0 {
+	if !p.actionable() {
 		return engine.Result{}, nil
 	}
 	return s.run.Run(ctx, engine.Spec{
@@ -322,7 +357,7 @@ func (s *Steps) RemoveStale(ctx context.Context, in SyncInput) (engine.Result, e
 	if err != nil {
 		return engine.Result{}, err
 	}
-	if len(in.Events) == 0 {
+	if !p.actionable() {
 		return engine.Result{}, nil
 	}
 	if err := s.gate(ctx); err != nil {
@@ -547,7 +582,17 @@ func (s *Steps) putRule(ctx context.Context, in SyncInput, put *eventbridge.PutR
 	perr := s.perms.AddPermission(ctx, add)
 	var conflict *lambdatypes.ResourceConflictException
 	if errors.As(perr, &conflict) {
-		return nil // the statement is already there
+		// Lambda also answers ResourceConflict for "an update is in progress", so
+		// the statement is only taken as there after reading the policy.
+		doc, gerr := s.policy(ctx, in)
+		if gerr != nil {
+			return gerr
+		}
+		for _, st := range doc.Statement {
+			if st.Sid == "eb-"+rule {
+				return nil
+			}
+		}
 	}
 	return safe("AddPermission", perr)
 }
@@ -642,7 +687,7 @@ func (s *Steps) removeStale(ctx context.Context, in SyncInput, p parsed) (mappin
 		if err := s.guard(); err != nil {
 			return mappings, rules, err
 		}
-		if rerr := s.perms.RemovePermission(ctx, rem); rerr != nil && !isNotFound(rerr) {
+		if rerr := s.perms.RemovePermission(ctx, rem); rerr != nil && !errors.Is(rerr, ErrStatementGone) {
 			return mappings, rules, safe("RemovePermission", rerr)
 		}
 		rules++

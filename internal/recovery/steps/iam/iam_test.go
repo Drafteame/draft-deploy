@@ -414,7 +414,7 @@ func TestEntityAlreadyExistsOfSomeoneElsesRoleIsNotTolerated(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
 	e.iam.seed(roleName, []string{"lambda.amazonaws.com"}, "someone-else", map[string]map[string]any{})
-	e.iam.hideRole = 3 // also the read of the guarded CreateRole
+	e.iam.hideRole = 2 // the guarded CreateRole then SEES a role of someone else
 	_, err := e.steps(e.engine()).EnsureIAM(t.Context(), input(map[string]map[string]any{"p": policy("*", "s3:GetObject")}))
 	if err == nil {
 		t.Fatal("a role of someone else was taken over")

@@ -3,6 +3,7 @@ package triggers_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -157,25 +158,30 @@ func (e *env) ledger() []model.Step {
 
 // fakeAWS is Lambda (mappings, policy) and EventBridge (rules, targets) in memory.
 type fakeAWS struct {
-	mu        sync.Mutex
-	log       *eventLog
-	failOn    map[string]error
-	failAfter map[string]int
-	calls     map[string]int
+	mu         sync.Mutex
+	log        *eventLog
+	failOn     map[string]error
+	failAlways map[string]error // fails every call of the name
+	failAfter  map[string]int
+	calls      map[string]int
 	// attempts[name] is the RetryMaxAttempts the last call of name was sent with.
 	attempts map[string]int
 
-	mappings   map[string]*lambdatypes.EventSourceMappingConfiguration // by uuid
-	rules      map[string]*eventbridge.DescribeRuleOutput
-	targets    map[string][]ebtypes.Target
-	statements map[string]string // sid -> rule ARN
-	next       int
-	created    []*lambda.CreateEventSourceMappingInput
-	updated    []*lambda.UpdateEventSourceMappingInput
-	puts       []*eventbridge.PutRuleInput
-	putTargets []*eventbridge.PutTargetsInput
-	removed    []*eventbridge.RemoveTargetsInput
-	added      []*lambda.AddPermissionInput
+	mappings     map[string]*lambdatypes.EventSourceMappingConfiguration // by uuid
+	rules        map[string]*eventbridge.DescribeRuleOutput
+	targets      map[string][]ebtypes.Target
+	statements   map[string]string // sid -> rule ARN, of the qualified resource "live"
+	quals        map[string]map[string]string
+	revs         map[string]int
+	getPolicyFor []string
+	removedPerms []*lambda.RemovePermissionInput
+	next         int
+	created      []*lambda.CreateEventSourceMappingInput
+	updated      []*lambda.UpdateEventSourceMappingInput
+	puts         []*eventbridge.PutRuleInput
+	putTargets   []*eventbridge.PutTargetsInput
+	removed      []*eventbridge.RemoveTargetsInput
+	added        []*lambda.AddPermissionInput
 }
 
 func newFakeAWS(log *eventLog) *fakeAWS {
@@ -188,6 +194,9 @@ func (f *fakeAWS) hit(name string) error {
 	defer f.mu.Unlock()
 	f.calls[name]++
 	f.log.add(name)
+	if err := f.failAlways[name]; err != nil {
+		return err
+	}
 	if n := f.failAfter[name]; n > 0 {
 		f.failAfter[name]--
 		return nil
@@ -219,7 +228,8 @@ func (f *fakeAWS) seedRule(name string) {
 	arn := "arn:aws:events:us-east-1:123456789012:rule/" + name
 	f.rules[name] = &eventbridge.DescribeRuleOutput{Name: aws.String(name), State: ebtypes.RuleStateEnabled, ScheduleExpression: aws.String("rate(1 hour)")}
 	f.targets[name] = []ebtypes.Target{{Id: aws.String(name + "-target"), Arn: aws.String(aliasARN)}}
-	f.statements["eb-"+name] = arn
+	f.stmts("live")["eb-"+name] = arn
+	f.revs["live"]++
 }
 
 func (f *fakeAWS) mappingArns() []string {
@@ -306,18 +316,47 @@ func (f *fakeAWS) DeleteEventSourceMapping(_ context.Context, in *lambda.DeleteE
 	return &lambda.DeleteEventSourceMappingOutput{}, nil
 }
 
-func (f *fakeAWS) GetPolicy(_ context.Context, _ *lambda.GetPolicyInput, _ ...func(*lambda.Options)) (*lambda.GetPolicyOutput, error) {
+// stmts is the policy of one qualified resource ("live" is f.statements).
+func (f *fakeAWS) stmts(q string) map[string]string {
+	if f.quals == nil {
+		f.quals = map[string]map[string]string{"live": f.statements}
+		f.revs = map[string]int{}
+	}
+	if f.quals[q] == nil {
+		f.quals[q] = map[string]string{}
+	}
+	return f.quals[q]
+}
+
+func (f *fakeAWS) policyRevision(q string) string { return fmt.Sprintf("pol-%s-%d", q, f.revs[q]) }
+
+func (f *fakeAWS) GetPolicy(_ context.Context, in *lambda.GetPolicyInput, _ ...func(*lambda.Options)) (*lambda.GetPolicyOutput, error) {
 	if err := f.hit("GetPolicy"); err != nil {
 		return nil, err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	var st []map[string]any
-	for sid, arn := range f.statements {
-		st = append(st, map[string]any{"Sid": sid, "Condition": map[string]any{"ArnLike": map[string]any{"AWS:SourceArn": arn}}})
+	q := aws.ToString(in.Qualifier)
+	f.getPolicyFor = append(f.getPolicyFor, q)
+	st := f.stmts(q)
+	if len(st) == 0 {
+		return nil, &lambdatypes.ResourceNotFoundException{Message: aws.String("no policy")}
 	}
-	b, _ := json.Marshal(map[string]any{"Statement": st})
-	return &lambda.GetPolicyOutput{Policy: aws.String(string(b))}, nil
+	var out []map[string]any
+	for sid, arn := range st {
+		out = append(out, map[string]any{"Sid": sid, "Condition": map[string]any{"ArnLike": map[string]any{"AWS:SourceArn": arn}}})
+	}
+	b, _ := json.Marshal(map[string]any{"Statement": out})
+	return &lambda.GetPolicyOutput{Policy: aws.String(string(b)), RevisionId: aws.String(f.policyRevision(q))}, nil
+}
+
+// checkRevision is Lambda's 412: the RevisionId must be the one of the policy of
+// that qualified resource.
+func (f *fakeAWS) checkRevision(q string, rev *string) error {
+	if q != "" && rev != nil && *rev != f.policyRevision(q) { // unqualified: X7's $LATEST revision, accepted
+		return &lambdatypes.PreconditionFailedException{Message: aws.String("revision")}
+	}
+	return nil
 }
 
 func (f *fakeAWS) AddPermission(_ context.Context, in *lambda.AddPermissionInput, opts ...func(*lambda.Options)) (*lambda.AddPermissionOutput, error) {
@@ -327,10 +366,16 @@ func (f *fakeAWS) AddPermission(_ context.Context, in *lambda.AddPermissionInput
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if _, ok := f.statements[aws.ToString(in.StatementId)]; ok {
+	q := aws.ToString(in.Qualifier)
+	st := f.stmts(q)
+	if err := f.checkRevision(q, in.RevisionId); err != nil {
+		return nil, err
+	}
+	if _, ok := st[aws.ToString(in.StatementId)]; ok {
 		return nil, &lambdatypes.ResourceConflictException{Message: aws.String("exists")}
 	}
-	f.statements[aws.ToString(in.StatementId)] = aws.ToString(in.SourceArn)
+	st[aws.ToString(in.StatementId)] = aws.ToString(in.SourceArn)
+	f.revs[q]++
 	f.added = append(f.added, in)
 	return &lambda.AddPermissionOutput{}, nil
 }
@@ -342,7 +387,17 @@ func (f *fakeAWS) RemovePermission(_ context.Context, in *lambda.RemovePermissio
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	delete(f.statements, aws.ToString(in.StatementId))
+	q := aws.ToString(in.Qualifier)
+	st := f.stmts(q)
+	if err := f.checkRevision(q, in.RevisionId); err != nil {
+		return nil, err
+	}
+	if _, ok := st[aws.ToString(in.StatementId)]; !ok {
+		return nil, &lambdatypes.ResourceNotFoundException{Message: aws.String("no statement")}
+	}
+	delete(st, aws.ToString(in.StatementId))
+	f.revs[q]++
+	f.removedPerms = append(f.removedPerms, in)
 	return &lambda.RemovePermissionOutput{}, nil
 }
 
@@ -484,6 +539,10 @@ func (p permsFake) AddPermission(ctx context.Context, in *lambda.AddPermissionIn
 
 func (p permsFake) RemovePermission(ctx context.Context, in *lambda.RemovePermissionInput) error {
 	_, err := p.f.RemovePermission(ctx, in, func(o *lambda.Options) { o.RetryMaxAttempts = 1 })
+	var nf *lambdatypes.ResourceNotFoundException
+	if errors.As(err, &nf) {
+		return fmt.Errorf("%w: %v", triggers.ErrStatementGone, err)
+	}
 	return err
 }
 
