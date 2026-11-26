@@ -121,8 +121,9 @@ persisted: not in S3, not in DynamoDB, not in spans, not in logs. This is a rule
 ## OP FAILED (rd/k0-contract-12, DEV-895)
 
 Decision of Nico: a deploy that fails WITHOUT having changed traffic is not blocked. The step ends FAILED, the op ends FAILED,
-the service is AVAILABLE again, nothing else moves. First case: an `UPDATE_ALIAS` left INTENT/UNKNOWN that a verified read of AWS
-proves NOT applied (G1: `verified_not_applied`). It extends to any failed close with no traffic change.
+the service is AVAILABLE again, and traffic, generation and baseline do not change. It does NOT mean nothing changed: `$LATEST`, the
+configuration and the code already applied are not reverted, and a published version may stay orphaned. First case: an `UPDATE_ALIAS` left INTENT/UNKNOWN that a verified read of AWS
+proves NOT applied (G1: `verified_not_applied`). It is the only case for now; the proof it needs is below.
 
 - **Status**: `model.OpFailed = "FAILED"`, final (`IsFinal`): nobody resumes, takes over, cancels or adopts it; a new deploy is a new op.
 - **Transition** (`model.CanFail(from, dir)`): only FORWARD, only from PENDING or RUNNING. A ROLLBACK that fails still BLOCKS
@@ -181,13 +182,15 @@ Rule: a re-run NEVER exits 0 when the deploy was not applied.
 - **G1 (what it does with it)**: minimum, mandatory: on `RequestFailed` the run exits `ExitFailed` (1), `Report.Result = FAILED`,
   `Reason = failReason`, `OperationID`, and it names `failedStep`; it does not deploy again and never exits 0. G1-B mandatory test:
   FAILED op + same request => exit code 1 (not 0), with the original reason and step.
-- **Target, NOT implemented (obligation of S3 + G1)**: since FAILED leaves the service AVAILABLE and the generation unchanged, the
-  re-run could start a NEW attempt reusing the package (as F10). That needs the REQUEST row to move from the FAILED op to the
+- **Target (decision of Nico, NOT implemented)**: since FAILED leaves the service AVAILABLE and the generation unchanged, the
+  re-run of the same request starts a NEW attempt reusing the package (as F10); the FAILED op stays as history. That needs the REQUEST row to move from the FAILED op to the
   new op in the same transaction as the reservation and `Create(OP)`, under the fence: a conditional update of
   `operationId` (condition `operationId == <failed op>`). `model.Request` has no revision and the store has no conditional
   update for it, so it is a contract change (for example `Request.attempt`/revision) for K0, and it must keep `RequestOrphan`
   and the "same request id resumes the same op" idempotency (two simultaneous re-runs: only the one that wins the update runs).
-  Until then the way to retry a FAILED deploy is a new `--request-id`.
+  Until it exists the minimum above applies (exit 1) and the way to retry a FAILED deploy is a new `--request-id`.
+  Where it is fixed: `ResolveRequest` lives in rd/s3-request (PR #42); rd/g1a-run-plan and everything after it inherit it by merge, so the
+  disposition is changed only there; G1 (g1a/g1b) switches on `RequestFailed`.
 
 ## Package layout
 

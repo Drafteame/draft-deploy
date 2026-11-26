@@ -48,7 +48,7 @@ func TestStepStateMachine(t *testing.T) {
 
 func TestOpStatusFinal(t *testing.T) {
 	t.Parallel()
-	for _, s := range []OpStatus{OpSucceeded, OpRolledBack, OpCancelled, OpAdopted} {
+	for _, s := range []OpStatus{OpSucceeded, OpRolledBack, OpCancelled, OpAdopted, OpFailed} {
 		if !s.IsFinal() {
 			t.Errorf("%s must be final", s)
 		}
