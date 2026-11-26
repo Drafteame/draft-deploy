@@ -58,8 +58,8 @@ import (
 // (UPDATE_ALIAS, fields, DELETE, RECONCILE_HTTP_API, CREATE_FUNCTION, UPDATE_CODE,
 // PUBLISH_VERSION), closed FAILED without reading AWS (PREFLIGHT, VALIDATE_*,
 // UPDATE_PUBLISHED_CONFIG, ENSURE_IAM: the last two marked as superseded, with a
-// warning), or blocking MANUAL_INTERVENTION (SYNC_TRIGGERS: it may have added an
-// event source the previous code would receive).
+// warning), or refused before the lease (SYNC_TRIGGERS: it may have added an
+// event source the previous code would receive; the operation stays forward).
 //
 // Telemetry: recovery.run with deploy.command=rollback and direction ROLLBACK
 // (there is no recovery.rollback span), the step spans of the engine, and the

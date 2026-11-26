@@ -265,7 +265,8 @@ func perFunctionPending(k model.StepKind) bool {
 // refusal says why rollback cannot read the ledger, before it takes the turn: a row it must act
 // on names no function, a pending step is of a kind rollback never closes, a per-function pending
 // step names no function, or more than one step is pending (the engine resolves only the last).
-// A pending SYNC_TRIGGERS is not refused here: it blocks MANUAL_INTERVENTION once the turn is taken.
+// A pending SYNC_TRIGGERS is refused here too, BEFORE the lease and writing nothing: the operation
+// stays FORWARD, so `resume` and `adopt` remain available (taking the turn would make it ROLLBACK for ever).
 func (v ledgerView) refusal(opID string) error {
 	if len(v.unnamed) > 0 {
 		s := v.unnamed[0]
@@ -274,7 +275,9 @@ func (v ledgerView) refusal(opID string) error {
 	}
 	for _, p := range v.pending {
 		switch {
-		case !resolvableKind(p.Kind) && p.Kind != model.StepSyncTriggers:
+		case p.Kind == model.StepSyncTriggers:
+			return syncPendingError(p, opID)
+		case !resolvableKind(p.Kind):
 			return fmt.Errorf("%w: step %d (%s) of %s is %s and rollback has nothing to close it with; a person has to decide (`draft-deploy resume` completes the deploy forward, it does not revert it)",
 				ErrRollbackPending, stepNumber(p), p.Kind, opID, p.Status)
 		case perFunctionPending(p.Kind) && p.Function == "":
@@ -288,9 +291,9 @@ func (v ledgerView) refusal(opID string) error {
 	return nil
 }
 
-// syncPendingError is the block of a SYNC_TRIGGERS left pending: it may have added an event source
+// syncPendingError is the refusal of a SYNC_TRIGGERS left pending: it may have ADDED an event source
 // that the previous code would receive (F18), and the ledger does not say which.
 func syncPendingError(s model.Step, opID string) error {
-	return fmt.Errorf("%w: step %d (SYNC_TRIGGERS) of %s is %s: it may have added an event source, filter or batch size that the previous code would receive, and the ledger does not say what was added; a person has to decide manually which sources to remove (`draft-deploy resume` completes the deploy forward, it does not revert it)",
+	return fmt.Errorf("%w: step %d (SYNC_TRIGGERS) of %s is %s: it may have added an event source that the previous code would receive, and the ledger does not say which one; a person has to decide. `draft-deploy resume` completes the deploy forward (the operation stays in the forward direction); `draft-deploy adopt` records whatever AWS has now",
 		ErrRollbackPending, stepNumber(s), opID, s.Status)
 }

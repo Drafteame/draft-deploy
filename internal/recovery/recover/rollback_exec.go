@@ -95,7 +95,7 @@ func (r *rollbacker) resolvePending() error {
 	var err error
 	switch p.Kind {
 	case model.StepSyncTriggers:
-		return syncPendingError(p, r.state.ActiveOperationID)
+		return syncPendingError(p, r.state.ActiveOperationID) // prepare refused it before the lease
 	case model.StepUpdatePublishedConfig, model.StepEnsureIAM, model.StepPreflight, model.StepValidateStage, model.StepValidateService:
 		verify = func(context.Context) (bool, string, error) { return false, "", nil }
 	case model.StepUpdateAlias:
@@ -130,7 +130,7 @@ func (r *rollbacker) resolvePending() error {
 
 // markSuperseded writes the mark on a step closed FAILED without reading AWS and warns: the
 // engine cannot set a result on a FAILED step, so the row is updated under the lease fence,
-// only while it is FAILED and still has no result.
+// only while it is FAILED (the engine closed it without a result).
 func (r *rollbacker) markSuperseded(p model.Step) error {
 	last, ok := r.kit.eng.Last()
 	if !ok || stepNumber(last) != stepNumber(p) || last.Status != model.StepFailed {

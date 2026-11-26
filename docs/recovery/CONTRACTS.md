@@ -77,8 +77,9 @@ shows it (R6); R1 only refuses with a clear message.
   observation, so whatever stayed is recorded). For the last two the row is marked (`result` = `superseded by rollback; effect not
   verified`) and the rollback result carries a warning. Every other kind is closed only from a verify (X2's `Verifier`, by
   `Step.Function`): applied CONFIRMED, not applied FAILED, undecidable leaves the step and blocks AWS_RESULT_UNKNOWN. A pending
-  SYNC_TRIGGERS is NOT closed: it may have added an event source the previous code would receive, so rollback blocks
-  MANUAL_INTERVENTION (`resume` completes the deploy forward, it does not revert it). R4 also compares `Doc.Generation` of the baseline
+  SYNC_TRIGGERS is NOT closed: it may have added an event source the previous code would receive, so rollback REFUSES it before taking
+  the lease and writes nothing (the operation stays FORWARD: `resume` completes the deploy forward and `adopt` records what AWS has).
+  R4 also compares `Doc.Generation` of the baseline
   read with `STATE.generation` (`ErrIntegrity`, CHECK_FAILED).
 - **Engine.Resolve for CREATE_FUNCTION:** ALWAYS wire X5's strict verifier (`VerifyCreate`), not X2's `Verifier.CreateFunction`.
 - **VALIDATE_SERVICE:** only the result `{"healthcheck":"passed"}` counts as validation. X6 closes the step CONFIRMED with

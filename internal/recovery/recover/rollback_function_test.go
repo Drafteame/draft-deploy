@@ -284,9 +284,9 @@ func TestRollbackClosesAPendingConfigOrIAMStepSupersededWithoutReadingAWS(t *tes
 	}
 }
 
-// A SYNC_TRIGGERS left pending may have added an event source the previous code would receive: rollback
-// blocks MANUAL_INTERVENTION and changes nothing in AWS or in the step.
-func TestRollbackBlocksOnAPendingSyncTriggers(t *testing.T) {
+// A SYNC_TRIGGERS left pending may have added an event source the previous code would receive: rollback refuses
+// BEFORE the lease, writes nothing, changes nothing in AWS and leaves the operation FORWARD, so resume still accepts it.
+func TestRollbackRefusesAPendingSyncTriggersAndLeavesTheOperationForward(t *testing.T) {
 	for _, status := range []model.StepStatus{model.StepIntent, model.StepUnknown} {
 		t.Run(string(status), func(t *testing.T) {
 			f := newRBFx(t, "a")
@@ -295,24 +295,54 @@ func TestRollbackBlocksOnAPendingSyncTriggers(t *testing.T) {
 			f.moveToGreen("a", model.StepConfirmed)
 			seq := f.stepFn(model.StepSyncTriggers, status, map[string]any{"mode": "apply", "function": rbName("a")}, rbName("a"))
 			f.block()
-			moves := f.lam.CallCount("UpdateAlias")
+			before := f.op()
+			writes, calls := f.db.writes.Load(), f.lam.CallCount("UpdateAlias")
 			_, err := f.rollback("exec-2")
-			var blocked *RollbackBlockedError
-			if !errors.As(err, &blocked) || blocked.Reason != model.BlockManualIntervention || blocked.Step != seq || !errors.Is(err, ErrRollbackBlocked) {
-				t.Fatalf("err = %v, want blocked MANUAL_INTERVENTION on step %d", err, seq)
+			if !errors.Is(err, ErrRollbackPending) {
+				t.Fatalf("err = %v, want ErrRollbackPending", err)
 			}
-			for _, want := range []string{"event source", "manually", "forward"} {
+			for _, want := range []string{"event source", "person", "resume", "forward", "adopt"} {
 				if !strings.Contains(err.Error(), want) {
 					t.Fatalf("message %q lacks %q", err.Error(), want)
 				}
 			}
-			if got := f.stepRow(seq); got.Status != status || got.Result != "" {
-				t.Fatalf("step = %s %q, want it left %s", got.Status, got.Result, status)
+			f.requireUntouched(t, writes) // zero DynamoDB writes, the lease is still the old owner's
+			after := f.op()
+			if after.Direction != model.DirectionForward || after.Status != before.Status || after.BlockReason != before.BlockReason || after.Revision != before.Revision {
+				t.Fatalf("op = %+v, want it untouched (%+v)", after, before)
 			}
-			if f.lam.CallCount("UpdateAlias") != moves || f.aliasVersion("a") == "1" {
-				t.Fatal("rollback changed AWS on a ledger it could not read")
+			if got := f.stepRow(seq); got.Status != status {
+				t.Fatalf("step = %s, want it left %s", got.Status, status)
+			}
+			if f.lam.CallCount("UpdateAlias") != calls {
+				t.Fatal("rollback changed AWS")
+			}
+			if err := CheckResume(f.state(), after); err != nil {
+				t.Fatalf("CheckResume = %v: resume must still accept the operation", err)
 			}
 		})
+	}
+}
+
+// A pending UPDATE_CODE that the verify measures NOT applied is closed FAILED by the verify, never marked as superseded.
+func TestRollbackDoesNotMarkAVerifiedPendingStepSuperseded(t *testing.T) {
+	f := newRBFx(t, "a")
+	f.startDeploy(map[string]model.Classification{"a": model.ClassCodeOnly})
+	f.recordBaseline("a", "1", model.TrafficLow)
+	seq := f.stepFn(model.StepUpdateCode, model.StepIntent, map[string]any{"codeSha256": "not-the-code"}, rbName("a"))
+	f.block()
+	res, err := f.rollback("exec-2")
+	if err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	f.requireClosed(t, res)
+	if got := f.stepRow(seq); got.Status != model.StepFailed || got.Result != "" {
+		t.Fatalf("step = %s %q, want FAILED with no mark", got.Status, got.Result)
+	}
+	for _, w := range res.Warnings {
+		if strings.Contains(w, supersededResult) {
+			t.Fatalf("warning %q says superseded for a step that was verified", w)
+		}
 	}
 }
 
