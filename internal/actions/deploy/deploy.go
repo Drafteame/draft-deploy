@@ -58,6 +58,11 @@ type Options struct {
 	// package that was prepared against an older generation (recoverable mode only).
 	Reauthorize       bool
 	ReauthorizeReason string
+	// AdoptDrift and AdoptReason (--adopt-drift, --reason) adopt what AWS holds, when
+	// it differs from the baseline, as the starting point of this deploy: who and why
+	// are recorded (recoverable mode only).
+	AdoptDrift  bool
+	AdoptReason string
 }
 
 // Deps is everything Exec reaches for that lives outside the process: the AWS
@@ -127,6 +132,10 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 	// before any AWS call (evaluated only when one of them is set).
 	if (opts.Reauthorize || opts.ReauthorizeReason != "") && !rec.Enabled() {
 		return fmt.Errorf("--reauthorize needs --state-table and --package-bucket (the recoverable mode)")
+	}
+	// Same for --adopt-drift and its reason: refused before any AWS call.
+	if (opts.AdoptDrift || opts.AdoptReason != "") && !rec.Enabled() {
+		return fmt.Errorf("--adopt-drift needs --state-table and --package-bucket (the recoverable mode)")
 	}
 	serviceDir, err := resolveService(opts.ServiceDir, opts.ServiceName)
 	if err != nil {

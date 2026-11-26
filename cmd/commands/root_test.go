@@ -57,10 +57,13 @@ func TestDeployWithoutStateTableIsUnchanged(t *testing.T) {
 
 	// The deploy command must not gain, lose or rename any local flag: the
 	// recovery switches are root persistent flags, not deploy flags. The two
-	// reauthorize flags are the one deliberate addition (G1-B, L4 point 3): they belong
+	// reauthorize flags are a deliberate addition (G1-B, L4 point 3): they belong
 	// to deploy because they say why THIS package may deploy over a newer generation.
+	// --adopt-drift and --reason (R5) are the other one: they say why what AWS holds
+	// is the starting point of THIS deploy. All of them are refused before any AWS call
+	// unless the recoverable mode is on (internal/actions/deploy tests).
 	wantDeployFlags := []string{
-		"reauthorize", "reauthorize-reason",
+		"reauthorize", "reauthorize-reason", "adopt-drift", "reason",
 		"dry-run", "function", "keep-versions", "parallel", "profile",
 		"rollout", "rollout-bake-seconds", "rollout-error-threshold",
 		"rollout-evaluation-seconds", "rollout-metrics-delay-seconds",
