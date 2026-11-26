@@ -16,7 +16,7 @@ import (
 )
 
 func (e *env) publish(s *lambda.Steps, memory int32) (lambda.PublishResult, error) {
-	return s.Publish(e.t.Context(), lambda.Publish{Function: fnName, Want: e.want(memory)})
+	return s.Publish(e.t.Context(), e.pub(memory))
 }
 
 // The ficha: repeating the publish step must not create a second version.
@@ -42,7 +42,7 @@ func TestRepeatPublishDoesNotDuplicate(t *testing.T) {
 	}
 	steps := e.ledger()
 	last := steps[len(steps)-1]
-	if last.Kind != model.StepPublishVersion || last.Status != model.StepConfirmed || last.Result != "1" {
+	if last.Kind != model.StepPublishVersion || last.Status != model.StepConfirmed || last.Result != `{"version":"1"}` {
 		t.Fatalf("the repeated step must close CONFIRMED with the version: %+v", last)
 	}
 }
@@ -66,12 +66,13 @@ func TestPublishComparesCodeAndConfigurationWithTheLastVersion(t *testing.T) {
 	if _, err := s.UpdateCode(t.Context(), e.code("ver-2")); err != nil {
 		t.Fatal(err)
 	}
-	w := lambda.Published{CodeSHA256: fakeSha(zipKey, "ver-2"), Settings: lambda.Settings{MemoryMB: 512}}
-	if r, err := s.Publish(t.Context(), lambda.Publish{Function: fnName, Want: w}); err != nil || r.Version != "3" || r.Reused {
+	p3 := e.pub(512)
+	p3.Want.CodeSHA256 = fakeSha(zipKey, "ver-2")
+	if r, err := s.Publish(t.Context(), p3); err != nil || r.Version != "3" || r.Reused {
 		t.Fatalf("code change: %+v %v", r, err)
 	}
 	// Nothing changed: reused.
-	if r, err := s.Publish(t.Context(), lambda.Publish{Function: fnName, Want: w}); err != nil || r.Version != "3" || !r.Reused {
+	if r, err := s.Publish(t.Context(), p3); err != nil || r.Version != "3" || !r.Reused {
 		t.Fatalf("no change: %+v %v", r, err)
 	}
 	if got := e.lam.CallCount("PublishVersion"); got != 3 {
@@ -119,13 +120,13 @@ func TestPublishConfirmsOnlyIfThePublishedVersionHasTheDesiredConfig(t *testing.
 
 	// The same check, on its own, for the step that moves the alias (X6).
 	e.lam.tamper = nil
-	if err := s.CheckPublishedVersion(t.Context(), fnName, "1", e.want(256)); err != nil {
+	if err := s.CheckPublishedVersion(t.Context(), fnName, "1", e.pub(256).Expected()); err != nil {
 		t.Fatalf("a published version with the desired config must pass: %v", err)
 	}
-	if err := s.CheckPublishedVersion(t.Context(), fnName, "1", e.want(512)); !errors.Is(err, lambda.ErrPublishedMismatch) {
+	if err := s.CheckPublishedVersion(t.Context(), fnName, "1", e.pub(512).Expected()); !errors.Is(err, lambda.ErrPublishedMismatch) {
 		t.Fatalf("err = %v", err)
 	}
-	if err := s.CheckPublishedVersion(t.Context(), fnName, "$LATEST", e.want(256)); !errors.Is(err, lambda.ErrInvalidParams) {
+	if err := s.CheckPublishedVersion(t.Context(), fnName, "$LATEST", e.pub(256).Expected()); !errors.Is(err, lambda.ErrInvalidParams) {
 		t.Fatalf("$LATEST is not a published version: %v", err)
 	}
 }
@@ -166,7 +167,7 @@ func TestResumeResolvesAnUnknownPublishWithoutDuplicating(t *testing.T) {
 	e.prepare(e.steps(), 256)
 	cut := e.stepsOn(noVerify{e.engine()}, e.lam)
 	e.lam.LoseResponse("PublishVersion", 1)
-	p := lambda.Publish{Function: fnName, Want: e.want(256)}
+	p := e.pub(256)
 	r, err := cut.Publish(t.Context(), p)
 	if !errors.Is(err, engine.ErrResultUnknown) || r.Status != model.StepUnknown {
 		t.Fatalf("publish = %+v, %v", r, err)
@@ -175,8 +176,8 @@ func TestResumeResolvesAnUnknownPublishWithoutDuplicating(t *testing.T) {
 	// A new process: it reads the ledger, finds the UNKNOWN step and resolves it.
 	en := e.engine()
 	next := e.stepsOn(en, e.lam)
-	res, err := en.Resolve(t.Context(), engine.ResolveSpec{Function: fnName, Verify: next.VerifyPublish(p, r.Seq)})
-	if err != nil || res.Status != model.StepConfirmed || res.Result != "1" {
+	res, err := next.ResolvePublish(t.Context(), en, p)
+	if err != nil || res.Status != model.StepConfirmed || res.Result != `{"version":"1"}` {
 		t.Fatalf("resolve = %+v, %v", res, err)
 	}
 	if got := len(e.versions()); got != 1 {
@@ -276,13 +277,14 @@ func TestSettingsLedgerNeverHoldsEnvironmentValues(t *testing.T) {
 	if strings.Contains(st.Desired, secret) || strings.Contains(st.Result, secret) {
 		t.Fatalf("a secret reached the ledger: %+v", st)
 	}
-	if !strings.Contains(st.Desired, `"DB_PASSWORD"`) || !strings.Contains(st.Desired, `"sha256":`) {
-		t.Fatalf("the ledger keeps the keys and a digest: %s", st.Desired)
+	if !strings.Contains(st.Desired, `"envKeys":["DB_PASSWORD"]`) || strings.Contains(strings.ToLower(st.Desired), "sha256") {
+		t.Fatalf("the ledger keeps only the sorted keys, no hash: %s", st.Desired)
 	}
 	// And a mismatch error names fields, not values.
-	_, err := s.Publish(t.Context(), lambda.Publish{Function: fnName, Want: lambda.Published{
-		CodeSHA256: aws.ToString(e.latest().CodeSha256), Settings: lambda.Settings{Env: map[string]string{"DB_PASSWORD": secret + "x"}},
-	}})
+	bad := e.pub(0)
+	bad.Want.CodeSHA256 = aws.ToString(e.latest().CodeSha256)
+	bad.Want.Settings = lambda.Settings{Env: map[string]string{"DB_PASSWORD": secret + "x"}}
+	_, err := s.Publish(t.Context(), bad)
 	if err == nil || strings.Contains(err.Error(), secret) {
 		t.Fatalf("err must not carry the value: %v", err)
 	}

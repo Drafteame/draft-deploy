@@ -27,7 +27,9 @@ func TestStepsEmitTheCatalogAttributes(t *testing.T) {
 	if _, err := s.UpdateSettings(ctx, lambda.SettingsChange{Function: fnName, Settings: st}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Publish(ctx, lambda.Publish{Function: fnName, Want: lambda.Published{CodeSHA256: fakeSha(zipKey, "ver-1"), Settings: st}}); err != nil {
+	pb := e.pub(0)
+	pb.Want.Settings = st
+	if _, err := s.Publish(ctx, pb); err != nil {
 		t.Fatal(err)
 	}
 
@@ -69,8 +71,9 @@ func TestStepErrorsCarryTheirClass(t *testing.T) {
 	e.prepare(s, 256)
 
 	// $LATEST is not what the package asks: validation, and the value stays out.
-	st := lambda.Settings{MemoryMB: 999, Env: map[string]string{"TOKEN": secretValue}}
-	if _, err := s.Publish(ctx, lambda.Publish{Function: fnName, Want: lambda.Published{CodeSHA256: fakeSha(zipKey, "ver-1"), Settings: st}}); err == nil {
+	pb := e.pub(999)
+	pb.Want.Settings.Env = map[string]string{"TOKEN": secretValue}
+	if _, err := s.Publish(ctx, pb); err == nil {
 		t.Fatal("want an error")
 	}
 	sp := rec.One(t, telemetry.SpanStep)

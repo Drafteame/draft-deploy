@@ -3,6 +3,7 @@ package lambda_test
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -98,12 +99,44 @@ type probe struct {
 	mutated  bool
 	tamper   func(*lambdatypes.FunctionConfiguration) // applied to reads of a published version
 	attempts map[string]int
+	log      func(string)
+	onSettle func() // runs on the first read that finds the function ready after being busy
+	armed    bool
+
+	lastPublish *awslambda.PublishVersionInput
+	pageSize    int   // ListVersionsByFunction pages of this size (0: one page)
+	readErr     error // after a mutation, reads of $LATEST fail with it
+	readErrSkip int   // ...after this many reads that succeed
+	envErr      bool  // reads report that the environment cannot be decrypted
+}
+
+func (p *probe) ListVersionsByFunction(ctx context.Context, in *awslambda.ListVersionsByFunctionInput, opts ...func(*awslambda.Options)) (*awslambda.ListVersionsByFunctionOutput, error) {
+	if p.pageSize == 0 {
+		return p.Lambda.ListVersionsByFunction(ctx, in, opts...)
+	}
+	all, err := p.Lambda.ListVersionsByFunction(ctx, &awslambda.ListVersionsByFunctionInput{FunctionName: in.FunctionName})
+	if err != nil {
+		return nil, err
+	}
+	start := 0
+	if in.Marker != nil {
+		start, _ = strconv.Atoi(*in.Marker)
+	}
+	end := min(start+p.pageSize, len(all.Versions))
+	out := &awslambda.ListVersionsByFunctionOutput{Versions: all.Versions[start:end]}
+	if end < len(all.Versions) {
+		out.NextMarker = aws.String(strconv.Itoa(end))
+	}
+	return out, nil
 }
 
 func (p *probe) record(method string, opts []func(*awslambda.Options)) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.mutated = true
+	if p.log != nil {
+		p.log("mutate:" + method)
+	}
 	var o awslambda.Options
 	for _, f := range opts {
 		f(&o)
@@ -126,6 +159,9 @@ func (p *probe) UpdateFunctionConfiguration(ctx context.Context, in *awslambda.U
 
 func (p *probe) PublishVersion(ctx context.Context, in *awslambda.PublishVersionInput, opts ...func(*awslambda.Options)) (*awslambda.PublishVersionOutput, error) {
 	p.record("PublishVersion", opts)
+	p.mu.Lock()
+	p.lastPublish = in
+	p.mu.Unlock()
 	return p.Lambda.PublishVersion(ctx, in, opts...)
 }
 
@@ -137,8 +173,22 @@ func (p *probe) GetFunction(ctx context.Context, in *awslambda.GetFunctionInput,
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	q := aws.ToString(in.Qualifier)
+	if p.envErr {
+		out.Configuration.Environment = &lambdatypes.EnvironmentResponse{Error: &lambdatypes.EnvironmentError{ErrorCode: aws.String("AccessDeniedException"), Message: aws.String("secret text")}}
+	}
+	if (q == "" || q == "$LATEST") && p.mutated && p.readErr != nil {
+		if p.readErrSkip == 0 {
+			return nil, p.readErr
+		}
+		p.readErrSkip--
+	}
 	if q == "" || q == "$LATEST" {
 		switch {
+		case p.armed && p.busy == 0:
+			p.armed = false
+			if p.onSettle != nil {
+				p.onSettle()
+			}
 		case p.mutated && p.stuck:
 			out.Configuration.LastUpdateStatus = lambdatypes.LastUpdateStatusInProgress
 		case p.mutated && p.failed:
@@ -147,6 +197,7 @@ func (p *probe) GetFunction(ctx context.Context, in *awslambda.GetFunctionInput,
 		case p.busy > 0:
 			p.busy--
 			out.Configuration.LastUpdateStatus = lambdatypes.LastUpdateStatusInProgress
+			p.armed = p.busy == 0
 		}
 	} else if p.tamper != nil {
 		p.tamper(out.Configuration)
@@ -161,6 +212,36 @@ type env struct {
 	store *store.Store
 	lease *guardLease
 	lam   *probe
+
+	evMu   sync.Mutex
+	events []string
+	gerr   error // what the Guard of the steps answers
+}
+
+func (e *env) logEvent(ev string) {
+	e.evMu.Lock()
+	defer e.evMu.Unlock()
+	e.events = append(e.events, ev)
+}
+
+func (e *env) eventLog() []string {
+	e.evMu.Lock()
+	defer e.evMu.Unlock()
+	return append([]string(nil), e.events...)
+}
+
+// stepGuard is the Guard the steps get: it logs and answers e.gerr.
+func (e *env) stepGuard() error {
+	e.logEvent("guard")
+	e.evMu.Lock()
+	defer e.evMu.Unlock()
+	return e.gerr
+}
+
+func (e *env) setGuardErr(err error) {
+	e.evMu.Lock()
+	defer e.evMu.Unlock()
+	e.gerr = err
 }
 
 func newEnv(t *testing.T) *env {
@@ -186,11 +267,11 @@ func newEnv(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	e.lease = &guardLease{Lease: l}
-	e.lam = &probe{Lambda: fakes.NewLambda(e.clock.Now)}
+	e.lam = &probe{Lambda: fakes.NewLambda(e.clock.Now), log: e.logEvent}
 	if _, err := e.lam.CreateFunction(t.Context(), &awslambda.CreateFunctionInput{
 		FunctionName: aws.String(fnName), Runtime: lambdatypes.RuntimeProvidedal2023, Handler: aws.String("bootstrap"),
 		Role: aws.String("arn:aws:iam::123456789012:role/r"), MemorySize: aws.Int32(128), Timeout: aws.Int32(10),
-		Code: &lambdatypes.FunctionCode{ZipFile: []byte("v1")},
+		Code: &lambdatypes.FunctionCode{ZipFile: []byte("v1")}, Architectures: []lambdatypes.Architecture{lambdatypes.ArchitectureArm64},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +294,7 @@ func (e *env) steps() *lambda.Steps { return e.stepsOn(e.engine(), e.lam) }
 
 func (e *env) stepsOn(r lambda.Runner, api awsapi.Lambda) *lambda.Steps {
 	e.t.Helper()
-	s, err := lambda.New(lambda.Config{Engine: r, Lambda: api, OpID: opID, Clock: e.clock, PollInterval: 2 * time.Second, ReadyTimeout: 10 * time.Second})
+	s, err := lambda.New(lambda.Config{Engine: r, Lambda: api, OpID: opID, Guard: e.stepGuard, Clock: e.clock, PollInterval: 2 * time.Second, ReadyTimeout: 10 * time.Second})
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -258,8 +339,20 @@ func (e *env) versions() []lambdatypes.FunctionConfiguration {
 	return vs
 }
 
-func (e *env) want(memory int32) lambda.Published {
-	return lambda.Published{CodeSHA256: fakeSha(zipKey, "ver-1"), Settings: lambda.Settings{MemoryMB: memory}}
+// baseline is the full configuration the function had before the deploy.
+func baseline() lambda.Settings {
+	return lambda.Settings{
+		Runtime: "provided.al2023", Handler: "bootstrap", Role: "arn:aws:iam::123456789012:role/r", Architecture: "arm64",
+		MemoryMB: 128, TimeoutSec: 10, EphemeralMB: 512,
+	}
+}
+
+// pub is the publish of the code of ver-1 with the memory the plan changes.
+func (e *env) pub(memory int32) lambda.Publish {
+	return lambda.Publish{
+		Function: fnName, Baseline: baseline(),
+		Want: lambda.Published{CodeSHA256: fakeSha(zipKey, "ver-1"), Settings: lambda.Settings{MemoryMB: memory}},
+	}
 }
 
 // prepare puts the verified code and the memory on $LATEST.
