@@ -1,9 +1,13 @@
 package run
 
 import (
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
+
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -65,7 +69,7 @@ func (s *Session) Execute() (*Result, error) {
 func newExecutor(s *Session) *executor {
 	x := &executor{
 		s: s, r: s.r, kit: s.Kit, plan: s.Plan, ctx: s.Ctx, opID: s.r.opID,
-		baselines: map[string]alias.Baseline{}, versions: map[string]string{}, attempted: map[string]bool{}, restored: map[string]bool{}, lastMove: map[string]alias.Move{},
+		baselines: map[string]alias.Baseline{}, versions: map[string]string{}, attempted: map[string]bool{}, restored: map[string]bool{}, lastMove: map[string]alias.Move{}, unvalidated: map[string]bool{},
 		keyOfName: map[string]string{}, opRev: s.Op.Revision, status: s.Op.Status, phase: s.Op.Phase,
 	}
 	for _, f := range s.Plan.Functions {
@@ -95,6 +99,9 @@ type executor struct {
 	// after a failure.
 	restored     map[string]bool
 	lastMove     map[string]alias.Move // the move being attempted, by function key
+	moveOrder    []string              // function keys in the order their alias was first asked to move
+	unvalidated  map[string]bool       // restored, but the validation after the restore failed
+	failedRow    *model.Step           // the ledger step that was failing when the first error arrived
 	justRestored string                // the function restored by the step that is failing
 	keyOfName    map[string]string
 
@@ -443,7 +450,7 @@ func (x *executor) updateAlias(ps PlanStep) error {
 		return m
 	}
 	move := func(percent int) error {
-		x.attempted[ps.Function] = true
+		x.markAttempt(ps.Function)
 		m := forward(percent, b.BlueVersion)
 		x.lastMove[ps.Function] = m
 		_, merr := x.kit.Alias.MoveAlias(x.ctx, m)
@@ -451,7 +458,7 @@ func (x *executor) updateAlias(ps PlanStep) error {
 	}
 	switch {
 	case b.BlueVersion == "": // a new alias: nothing to roll back to
-		x.attempted[ps.Function] = true
+		x.markAttempt(ps.Function)
 		_, err = x.kit.Alias.MoveAlias(x.ctx, forward(100, ""))
 		return err
 	case p.Strategy == deployer.RolloutStrategyDirect:
@@ -501,6 +508,7 @@ func (x *executor) rollbackIfMoved(key string, p alias.Params, b alias.Baseline,
 	if cause == nil {
 		return nil
 	}
+	x.noteFailed()
 	if b.BlueVersion == "" {
 		return cause
 	}
@@ -530,6 +538,9 @@ func (x *executor) rollbackIfMoved(key string, p alias.Params, b alias.Baseline,
 	}
 	if err == error(box) {
 		return cause
+	}
+	if rolledBack {
+		x.unvalidated[key] = true // the alias is back, the validation after it failed
 	}
 	return err
 }
@@ -562,6 +573,9 @@ func (x *executor) resolvePendingMove(key string) (moveOutcome, error) {
 	v := engine.NewVerifier(x.r.d.Clients.reader(), x.r.in.Alias, engine.WithGuard(x.s.Lease.Guard), engine.WithSettle(engine.DefaultSettle, x.r.clk.Sleep))
 	_, err := x.kit.Engine.Resolve(x.ctx, engine.ResolveSpec{Function: m.Function, Verify: v.UpdateAlias(observe.Target{Key: key, Name: m.Function}, routing)})
 	var failed *engine.StepFailedError
+	if last, ok := x.kit.Engine.Last(); ok && last.Status.IsClosed() {
+		x.failedRow = &last // the step that was pending is closed now: judge it as it is
+	}
 	switch {
 	case err == nil:
 		return moveConfirmed, nil
@@ -623,23 +637,202 @@ func (x *executor) result() *Result {
 	return &Result{OpID: x.opID, Status: x.status, Warnings: slices.Clone(x.warnings)}
 }
 
-// failStep ends a plan whose step failed. When the failure came after the alias of a
-// function moved, that function was restored (and validated) and it is the ONLY
-// function whose alias moved in this run, the previous version is back everywhere the
-// run touched an alias: the operation turns to ROLLBACK and closes ROLLED_BACK (S5,
-// with the fence), as the default deploy ends restored and failed. Everything else
-// blocks for a person (R4): a failure with more than one alias moved, a step left
-// INTENT or UNKNOWN (resume resolves it), a rollback that failed, a failure of a step
-// that is not about one function (HTTP API, triggers). Code, configuration and the
-// fields outside the version are NOT reverted.
+// markAttempt records that the alias of a function was asked to move (and the order).
+func (x *executor) markAttempt(key string) {
+	if !x.attempted[key] {
+		x.moveOrder = append(x.moveOrder, key)
+	}
+	x.attempted[key] = true
+}
+
+// noteFailed remembers the ledger step that was failing when the first error arrived,
+// before a rollback adds steps after it.
+func (x *executor) noteFailed() {
+	if x.failedRow != nil {
+		return
+	}
+	if last, ok := x.kit.Engine.Last(); ok {
+		x.failedRow = &last
+	}
+}
+
+// failStep ends a plan whose step failed. When an alias moved (the alias of ANY
+// function of this run), every moved function is restored, in REVERSE order of the
+// movement and without stopping at the first restoration that fails, each one
+// validated (alias.Controller.RestoreAfterResolvedMove: the restore, VALIDATE_SERVICE
+// and the join of errors); a pending UPDATE_ALIAS (INTENT/UNKNOWN) is resolved with X2's
+// Verify first. The operation then turns to ROLLBACK and closes ROLLED_BACK ONLY when
+// every restoration was validated AND the step that failed is verified not applied
+// (see stepNotApplied). Otherwise it BLOCKS for a person (R4), with the detail of which
+// functions came back and which did not. Code, configuration and the fields outside
+// the version are NOT reverted. A failure with no alias moved blocks as always.
 func (x *executor) failStep(err error) (*Result, error) {
-	if x.justRestored != "" && len(x.attempted) == 1 && x.attempted[x.justRestored] && x.ctx.Err() == nil {
+	x.noteFailed()
+	if len(x.moveOrder) == 0 || x.ctx.Err() != nil {
+		return x.fail(err)
+	}
+	if last, ok := x.kit.Engine.Last(); ok && (last.Status == model.StepIntent || last.Status == model.StepUnknown) {
+		// A pending UPDATE_ALIAS was resolved by rollbackIfMoved when it was the step of
+		// a function; anything still pending (the engine refuses further steps after it)
+		// cannot be restored from here: resume resolves it.
+		return x.fail(errors.Join(err, &RestoreError{Pending: true}))
+	}
+	rerr, did := x.restoreAll()
+	if rerr == nil && !did {
+		// No alias had actually moved (the pending move verified not applied): nothing was
+		// restored and there is no rollback to close. It blocks until S5 has a failed
+		// close (pending decision of Nico, contract-12).
+		return x.fail(err)
+	}
+	if rerr == nil && x.stepNotApplied(err) {
 		if werr := x.writeOpDir(model.OpRollingBack, model.PhaseRestoring, model.DirectionRollback); werr != nil {
 			return x.fail(errors.Join(err, werr))
 		}
 		return x.closeWith(model.DirectionRollback, err)
 	}
-	return x.fail(err)
+	if rerr == nil {
+		rerr = &RestoreError{Restored: slices.Clone(x.moveOrder), StepNotVerified: true}
+	}
+	return x.fail(errors.Join(err, rerr))
+}
+
+// RestoreError says what the restoration of the aliases left: which functions came
+// back validated and which did not, or why nothing was tried. It carries keys only.
+type RestoreError struct {
+	Restored        []string
+	NotRestored     map[string]string // function key -> why
+	Pending         bool              // the failing step is INTENT/UNKNOWN: nothing was tried
+	StepNotVerified bool              // everything came back, but the failed step may have applied something
+}
+
+func (e *RestoreError) Error() string {
+	switch {
+	case e.Pending:
+		return "aliases not restored: the failing step is INTENT or UNKNOWN and must be resolved first"
+	case e.StepNotVerified:
+		return fmt.Sprintf("aliases restored and validated (%v), but the failed step cannot be verified as not applied", e.Restored)
+	}
+	keys := slices.Sorted(maps.Keys(e.NotRestored))
+	parts := make([]string, len(keys))
+	for i, k := range keys {
+		parts[i] = k + ": " + e.NotRestored[k]
+	}
+	return fmt.Sprintf("alias restoration: restored and validated %v; NOT restored or not validated: %v", e.Restored, parts)
+}
+
+// restoreAll restores every moved function in reverse order and reports (nil when all
+// of them came back validated).
+func (x *executor) restoreAll() (_ *RestoreError, did bool) {
+	res := &RestoreError{NotRestored: map[string]string{}}
+	for i := len(x.moveOrder) - 1; i >= 0; i-- {
+		key := x.moveOrder[i]
+		switch {
+		case x.restored[key]:
+			res.Restored, did = append(res.Restored, key), true
+			continue
+		case x.unvalidated[key]:
+			res.NotRestored[key] = "the alias came back but its validation failed"
+			continue
+		}
+		ps, ok := x.aliasStep(key)
+		if !ok {
+			res.NotRestored[key] = "no UPDATE_ALIAS in the plan"
+			continue
+		}
+		p, b, perr := x.params(ps)
+		if perr != nil {
+			res.NotRestored[key] = "no published version"
+			continue
+		}
+		if b.BlueVersion == "" {
+			res.NotRestored[key] = "a new alias has nothing to restore"
+			continue
+		}
+		if x.resolveBeforeRestore(key) {
+			res.NotRestored[key] = "its pending move could not be verified"
+			continue
+		}
+		serves, rerr := x.aliasServes(p)
+		switch {
+		case rerr != nil:
+			res.NotRestored[key] = "the alias could not be read"
+		case !serves:
+			res.Restored = append(res.Restored, key) // nothing moved or already back: nothing to restore
+		default:
+			box := &causeBox{}
+			rolledBack, err := x.kit.Alias.RestoreAfterResolvedMove(x.ctx, p, b, box)
+			switch {
+			case rolledBack && err == error(box):
+				x.restored[key], did = true, true
+				res.Restored = append(res.Restored, key)
+			case rolledBack:
+				res.NotRestored[key] = "the alias came back but its validation failed"
+			default:
+				res.NotRestored[key] = "the restore failed"
+			}
+		}
+	}
+	if len(res.NotRestored) == 0 {
+		return nil, did
+	}
+	return res, did
+}
+
+// resolveBeforeRestore closes a pending UPDATE_ALIAS of this function with X2's Verify
+// (true: it could not be decided).
+func (x *executor) resolveBeforeRestore(key string) bool {
+	outcome, _ := x.resolvePendingMove(key)
+	return outcome == moveIndeterminate
+}
+
+func (x *executor) aliasStep(key string) (PlanStep, bool) {
+	for _, ps := range x.plan.Steps {
+		if ps.Kind == model.StepUpdateAlias && ps.Function == key {
+			return ps, true
+		}
+	}
+	return PlanStep{}, false
+}
+
+// aliasServes reports whether the alias still routes (part of) its traffic to the
+// version this run published.
+func (x *executor) aliasServes(p alias.Params) (bool, error) {
+	out, err := x.r.d.Clients.reader().GetAlias(x.ctx, &lambda.GetAliasInput{FunctionName: aws.String(p.Function), Name: aws.String(p.Alias)})
+	if err != nil {
+		return false, err
+	}
+	if aws.ToString(out.FunctionVersion) == p.Version {
+		return true, nil
+	}
+	if out.RoutingConfig != nil {
+		_, has := out.RoutingConfig.AdditionalVersionWeights[p.Version]
+		return has, nil
+	}
+	return false, nil
+}
+
+// stepNotApplied says whether the step that failed is known to have applied nothing:
+// no failing step, or one that FAILED (a definite rejection) and is a single call, or
+// one that X1's verify closed as not applied. A step that is INTENT/UNKNOWN, or a
+// multi-call step (RECONCILE_HTTP_API, SYNC_TRIGGERS, ENSURE_IAM) whose FAILED did not
+// come from a verify that read AWS, may have applied part of its work and cannot be
+// verified from here: the operation blocks.
+func (x *executor) stepNotApplied(err error) bool {
+	row := x.failedRow
+	if row == nil || row.Status == model.StepConfirmed {
+		return true
+	}
+	if row.Status != model.StepFailed {
+		return false
+	}
+	if errors.Is(err, engine.ErrNotApplied) {
+		return true
+	}
+	switch row.Kind {
+	case model.StepReconcileHTTPAPI, model.StepSyncTriggers, model.StepEnsureIAM:
+		return false
+	}
+	return true
 }
 
 // fail blocks the operation for err and returns the Result with *BlockedError.

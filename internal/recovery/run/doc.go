@@ -58,23 +58,25 @@
 // all the steps. The renewal stops right before the close (the close releases the
 // lease; a renewal after it would be refused by the fence and report a lost lease).
 //
-// Failure, by where it came from (decided by Nico):
+// Failure (decided by Nico): when a step fails after the alias of ANY function moved
+// (a validation, a runtime field, RECONCILE_HTTP_API, SYNC_TRIGGERS, a delete, any later
+// step), every moved function is restored, in REVERSE order of the movement and without
+// stopping at a restoration that fails, each one validated (the restore of
+// alias.Controller, VALIDATE_SERVICE included). The OP turns to ROLLBACK and closes
+// ROLLED_BACK through S5 (generation+1, a baseline observed after the restore, exit code
+// 3) ONLY if every restoration was validated AND the step that failed is known to have
+// applied nothing. Otherwise it BLOCKS for a person (R4) and says which functions came
+// back and which did not (RestoreError). Code, configuration and the fields outside
+// the version are NOT reverted.
 //
-//   - A step FAILED after the alias of a function moved (stage or service validation,
-//     provisioned concurrency or another runtime field of that function) and that
-//     function is the ONLY one whose alias moved in this run: the previous version is
-//     restored with alias.Controller.RollbackAfterFailure (the same code Rollout uses),
-//     the service is validated, the OP turns to ROLLBACK and closes ROLLED_BACK
-//     through S5 (a ROLLBACK close: generation+1 and a baseline observed after the
-//     restore). Exit code 3. Code, configuration and fields outside the version are
-//     NOT reverted.
-//   - Everything else BLOCKS for a person (R4), with recover.Block, the reason of
-//     blockReasonOf and the ledger step to blame: more than one alias moved (the failing
-//     function is still restored), a step left INTENT or UNKNOWN (RollbackAfterFailure
-//     never reverts those: resume resolves them against AWS), a rollback that failed, a
-//     failure of a step that is not about one function (RECONCILE_HTTP_API, triggers),
-//     a failure before any alias moved. When the block cannot be written (the lease is
-//     gone) the OP stays as it is and R2 takes the turn.
+// "Applied nothing" is decided from the ledger, not guessed: no failing step, or a step
+// that FAILED and is a single call (alias moves, validations, code, configuration,
+// publish, runtime fields, create, delete), or one whose verify read AWS and found it not
+// applied (engine.ErrNotApplied). NOT verifiable, so they block: a step left INTENT or
+// UNKNOWN (the engine refuses further steps after it: nothing is restored, resume
+// resolves it), and a multi-call step that FAILED without such a verify: RECONCILE_HTTP_API,
+// SYNC_TRIGGERS and ENSURE_IAM may have applied part of their work. With no alias actually
+// moved (a pending move verified not applied) there is nothing to restore and it blocks.
 //
 // An UPDATE_ALIAS left INTENT or UNKNOWN is resolved BEFORE deciding, with X2's alias
 // Verify (lease Guard, double photo, settle): applied -> the step is CONFIRMED, the
@@ -84,25 +86,21 @@
 // else is touched; undecidable -> the step stays and the service blocks
 // AWS_RESULT_UNKNOWN for resume. RollbackAfterFailure itself never reverts INTENT/UNKNOWN.
 //
-// Two points wait for a decision of Nico:
+// One point waits for a decision of Nico (contract-12, DEV-895):
 //
 //  1. A failed close with no block (service AVAILABLE, generation unchanged, OP FAILED)
 //     does not exist: S5's Close always raises the generation and needs a new baseline,
 //     and the model has no OP FAILED status ("there is no FAILED"). Until it does, the
 //     "verified not applied" case above blocks. (TestPendingAliasMoveThatDidNotApply...
 //     carries the TODO.)
-//  2. Several functions: when more than one alias moved in the run and a step fails, the
-//     failing function is restored and the OP BLOCKS for R4; it does not close
-//     ROLLED_BACK, because the functions that finished their rollout stay on the new
-//     version.
 //
 // A failure of persistBaselines after its retries ran out on ErrResultUnknown blocks
 // without harm instead of resolving its own write (R3 resolves it).
 //
 // Known limits of the tests: the fake of Lambda does not move a function's RevisionId
-// on concurrency, tags or async calls, so removing the re-read after a runtime field
-// (M23) is not caught here (T0 measures it against AWS); and a publish with no Version
-// (M25) is unreachable through X3, whose own checks fail first, so that guard is
+// on concurrency, tags or async calls (T0 measures that against AWS), so the re-read after
+// a runtime field is covered with a test double that does move it; and a publish with no
+// Version is unreachable through X3, whose own checks fail first, so that guard is
 // defensive.
 //
 // The close itself checks AWS after the steps: every function of the package exists and
