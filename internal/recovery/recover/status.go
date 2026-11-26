@@ -264,48 +264,56 @@ func statusWriteJSON(w io.Writer, v any) error {
 
 // WriteText writes the human readable status.
 func (s ServiceStatus) WriteText(w io.Writer, now time.Time) error {
-	var b strings.Builder
-	fmt.Fprintf(&b, "Service:      %s (stage %s, account %s, %s)\n", s.Service, s.Stage, s.Account, s.Region)
+	var b statusBuf
+	b.f("Service:      %s (stage %s, account %s, %s)\n", s.Service, s.Stage, s.Account, s.Region)
 	if !s.Registered {
-		b.WriteString("State:        not registered (no deploy has been recorded for this service)\n")
+		b.s("State:        not registered (no deploy has been recorded for this service)\n")
 		return statusWrite(w, b.String())
 	}
-	fmt.Fprintf(&b, "Availability: %s\n", s.Availability)
-	fmt.Fprintf(&b, "Generation:   %d\n", s.Generation)
+	b.f("Availability: %s\n", s.Availability)
+	b.f("Generation:   %d\n", s.Generation)
 	if l := s.Lease; l != nil {
-		fmt.Fprintf(&b, "Reservation:  owner %s, run %s, epoch %d, %s\n", l.Owner, statusOr(l.RunID, "unknown"), l.Epoch, statusExpiry(l, now))
+		b.f("Reservation:  owner %s, run %s, epoch %d, %s\n", l.Owner, statusOr(l.RunID, "unknown"), l.Epoch, statusExpiry(l, now))
 	} else {
-		b.WriteString("Reservation:  none\n")
+		b.s("Reservation:  none\n")
 	}
 	if o := s.Operation; o != nil {
-		fmt.Fprintf(&b, "Operation:    %s %s, %s, direction %s, phase %s\n", o.ID, o.Kind, o.Status, o.Direction, statusOr(string(o.Phase), "-"))
+		b.f("Operation:    %s %s, %s, direction %s, phase %s\n", o.ID, o.Kind, o.Status, o.Direction, statusOr(string(o.Phase), "-"))
 		if o.TraceID != "" {
-			fmt.Fprintf(&b, "Trace:        %s\n", o.TraceID)
+			b.f("Trace:        %s\n", o.TraceID)
 		}
 	} else {
-		b.WriteString("Operation:    none\n")
+		b.s("Operation:    none\n")
 	}
 	if s.InterruptedOnboarding {
-		b.WriteString("Onboarding:   interrupted (the first deploy of this service died after reserving it; nothing was recorded)\n")
-		fmt.Fprintf(&b, "Next:         %s\n", s.SuggestedCommand)
+		b.s("Onboarding:   interrupted (the first deploy of this service died after reserving it; nothing was recorded)\n")
+		b.f("Next:         %s\n", s.SuggestedCommand)
 	}
 	if k := s.Block; k != nil {
-		fmt.Fprintf(&b, "Blocked:      %s\n", k.Message)
+		b.f("Blocked:      %s\n", k.Message)
 		if k.Step != nil {
-			fmt.Fprintf(&b, "At step:      %d %s (%s)\n", k.Step.Number, k.Step.Kind, k.Step.Status)
+			b.f("At step:      %d %s (%s)\n", k.Step.Number, k.Step.Kind, k.Step.Status)
 		} else if k.BlockedStep != 0 {
-			fmt.Fprintf(&b, "At step:      %d (not recorded)\n", k.BlockedStep)
+			b.f("At step:      %d (not recorded)\n", k.BlockedStep)
 		}
-		fmt.Fprintf(&b, "Next:         %s\n", k.SuggestedCommand)
+		b.f("Next:         %s\n", k.SuggestedCommand)
 	}
 	for _, st := range s.Steps {
-		fmt.Fprintf(&b, "  step %d  %s  %s\n", st.Number, st.Kind, st.Status)
+		b.f("  step %d  %s  %s\n", st.Number, st.Kind, st.Status)
 	}
 	for _, w := range s.Warnings {
-		fmt.Fprintf(&b, "Warning:      %s\n", w)
+		b.f("Warning:      %s\n", w)
 	}
 	return statusWrite(w, b.String())
 }
+
+// statusBuf builds text. A strings.Builder never fails, so its write errors are
+// dropped here, in one place.
+type statusBuf struct{ strings.Builder }
+
+func (b *statusBuf) f(format string, args ...any) { _, _ = fmt.Fprintf(&b.Builder, format, args...) }
+
+func (b *statusBuf) s(str string) { _, _ = b.Builder.WriteString(str) }
 
 func statusExpiry(l *StatusLease, now time.Time) string {
 	exp := time.UnixMilli(l.ExpiresAtMs).UTC().Format(time.RFC3339)
