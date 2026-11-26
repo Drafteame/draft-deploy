@@ -1,0 +1,109 @@
+package rollback
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	recoverpkg "github.com/Drafteame/draft-deploy/internal/recovery/recover"
+)
+
+// run executes the command with the given args and environment and a newDeps that records its calls.
+func execute(t *testing.T, env map[string]string, args ...string) (stdout string, built int, err error) {
+	t.Helper()
+	for _, k := range []string{"GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"} {
+		t.Setenv(k, env[k])
+	}
+	old := newDeps
+	t.Cleanup(func() { newDeps = old })
+	newDeps = func(context.Context, options) (deps, error) {
+		built++
+		return deps{}, errors.New("no deps in a test")
+	}
+	cmd := newCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs(args)
+	err = cmd.ExecuteContext(t.Context())
+	return out.String(), built, err
+}
+
+func TestRollbackCommandFlags(t *testing.T) {
+	cmd := newCmd()
+	for name, def := range map[string]string{
+		"service-name": "", "stage": "dev", "account": "", "region": "", "profile": "", "repo": "", "run-id": "0",
+		"run-attempt": "0", "alias": "live", "accept-irreversible": "false", "healthcheck": "false",
+	} {
+		f := cmd.Flags().Lookup(name)
+		if f == nil || f.DefValue != def {
+			t.Fatalf("flag --%s = %+v, want default %q", name, f, def)
+		}
+	}
+	if GetCmd().Use != "rollback" || GetCmd().Short == "" {
+		t.Fatalf("command = %+v", GetCmd())
+	}
+}
+
+func TestRollbackCommandNeedsTheServiceAndWhoIAm(t *testing.T) {
+	if _, built, err := execute(t, nil); err == nil || built != 0 {
+		t.Fatalf("no --service-name: err = %v, built = %d", err, built)
+	}
+	_, built, err := execute(t, nil, "--service-name", "svc")
+	if err == nil || !strings.Contains(err.Error(), "--repo, --run-id and --run-attempt") || built != 0 {
+		t.Fatalf("err = %v, built = %d: without a run identity no AWS client may be built", err, built)
+	}
+	_, built, err = execute(t, map[string]string{"GITHUB_REPOSITORY": "Drafteame/x", "GITHUB_RUN_ID": "12", "GITHUB_RUN_ATTEMPT": "1"}, "--service-name", "svc")
+	if err == nil || !strings.Contains(err.Error(), "no deps in a test") || built != 1 {
+		t.Fatalf("err = %v, built = %d, want the deps to be built once the identity is known", err, built)
+	}
+}
+
+func TestRollbackExitCodes(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want int
+	}{
+		{nil, 0},
+		{fmt.Errorf("x: %w", recoverpkg.ErrRollbackBusy), ExitBusy},
+		{&recoverpkg.RollbackBlockedError{Reason: model.BlockDrift, Cause: errors.New("boom")}, ExitBlocked},
+		{recoverpkg.ErrNothingToRollback, 1},
+		{&recoverpkg.FinalOpError{OpID: "op", Status: model.OpFailed}, 1},
+		{recoverpkg.ErrRollbackIrreversible, 1},
+		{errors.New("other"), 1},
+	} {
+		if got := exitCodeFor(tc.err); got != tc.want {
+			t.Errorf("exit code of %v = %d, want %d", tc.err, got, tc.want)
+		}
+	}
+	if ExitBusy != 3 || ExitBlocked != 2 {
+		t.Fatalf("documented exit codes changed: busy %d, blocked %d", ExitBusy, ExitBlocked)
+	}
+}
+
+func TestRollbackReportSaysWhatHappenedAndWhatItLeaves(t *testing.T) {
+	var out bytes.Buffer
+	report(&out, &options{Service: "svc", Stage: "dev"}, recoverpkg.RollbackResult{
+		OpID: "op-9", Status: model.OpRolledBack, ClosedGeneration: 4, Resumed: true,
+		Restored: []string{"svc-dev-a"}, Deleted: []string{"svc-dev-c"}, Warnings: []string{"the IAM permissions the deploy added stay"},
+	})
+	for _, want := range []string{"ROLLED_BACK (generation 4)", "finished a rollback that had been cut", "svc-dev-a", "svc-dev-c", "Warning: the IAM permissions"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("report %q lacks %q", out.String(), want)
+		}
+	}
+	out.Reset()
+	report(&out, &options{Service: "svc", Stage: "dev"}, recoverpkg.RollbackResult{OpID: "op-9", BlockReason: model.BlockAWSResultUnknown, BlockStep: 6})
+	if !strings.Contains(out.String(), "BLOCKED (AWS_RESULT_UNKNOWN, step 6)") {
+		t.Fatalf("report %q", out.String())
+	}
+	out.Reset()
+	report(&out, &options{}, recoverpkg.RollbackResult{})
+	if out.Len() != 0 {
+		t.Fatalf("a refusal before any operation prints nothing, got %q", out.String())
+	}
+}

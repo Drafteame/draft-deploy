@@ -211,17 +211,26 @@ func run(cmd *cobra.Command, o *options) error {
 		Health: alias.Health{Enabled: o.Healthcheck}, AcceptIrreversible: o.AcceptIrreversible,
 	})
 	report(cmd.OutOrStdout(), o, res)
-	switch {
-	case err == nil:
-		return nil
-	case errors.Is(err, recoverpkg.ErrRollbackBusy):
+	if code := exitCodeFor(err); code == ExitBusy || code == ExitBlocked {
 		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Error: %v\n", err)
-		exit(ExitBusy)
-	case errors.Is(err, recoverpkg.ErrRollbackBlocked):
-		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Error: %v\n", err)
-		exit(ExitBlocked)
+		exit(code)
 	}
 	return err
+}
+
+// exitCodeFor maps the error of Rollback to the exit code: 3 when the service is busy
+// (nothing changed, retry later), 2 when the rollback blocked the service again, 1 for any
+// other error and 0 for none.
+func exitCodeFor(err error) int {
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, recoverpkg.ErrRollbackBusy):
+		return ExitBusy
+	case errors.Is(err, recoverpkg.ErrRollbackBlocked):
+		return ExitBlocked
+	}
+	return 1
 }
 
 // report says what the rollback did. It prints function names, step numbers and

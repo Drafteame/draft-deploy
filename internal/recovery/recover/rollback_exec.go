@@ -20,6 +20,7 @@ import (
 	httpapisteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/httpapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/lifecycle"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/runtime"
+	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
@@ -35,6 +36,15 @@ import (
 func (r *rollbacker) execute() error {
 	if err := r.resolvePending(); err != nil {
 		return err
+	}
+	if len(r.view.pending) > 0 {
+		// What was left pending is closed now: read the ledger again, so that a delete that
+		// verify found NOT applied is not taken for one that was.
+		steps, err := r.d.Store.ListSteps(r.work, r.pk, r.state.ActiveOperationID)
+		if err != nil {
+			return fmt.Errorf("recover: read the steps of %s: %w", r.state.ActiveOperationID, err)
+		}
+		r.view = readLedger(steps)
 	}
 	for _, name := range slices.Backward(r.view.order) {
 		if err := r.restoreAlias(name); err != nil {
@@ -66,43 +76,82 @@ func (r *rollbacker) execute() error {
 // claiming they applied anything (never CONFIRMED by a verify, never a synthesized
 // "passed").
 func (r *rollbacker) resolvePending() error {
-	last, ok := r.kit.eng.Last()
-	if !ok || last.Status.IsClosed() {
-		return nil
-	}
-	rs := engine.ResolveSpec{}
-	var err error
-	switch last.Kind {
-	case model.StepPreflight, model.StepValidateStage, model.StepValidateService:
-		rs.Verify = func(context.Context) (bool, string, error) { return false, "", nil }
-	case model.StepUpdateAlias:
-		rs.Verify, rs.Function, err = r.verifyAlias(last)
-	case model.StepUpdateUnpublishedField:
-		rs.Verify, rs.Function, err = r.verifyField(last)
-	case model.StepDeleteFunction:
-		var d struct {
-			Function string `json:"function"`
+	for _, p := range r.view.pending {
+		var verify engine.VerifyFunc
+		var err error
+		switch p.Kind {
+		case model.StepPreflight, model.StepValidateStage, model.StepValidateService:
+			verify = func(context.Context) (bool, string, error) { return false, "", nil }
+		case model.StepUpdateAlias:
+			verify, err = r.verifyAlias(p)
+		case model.StepUpdateUnpublishedField:
+			verify, err = r.verifyField(p)
+		case model.StepDeleteFunction:
+			verify, err = r.verifyDelete(p)
+		case model.StepReconcileHTTPAPI:
+			verify, err = r.verifyAPI(p)
+		default:
+			return r.view.pendingError(r.state.ActiveOperationID) // prepare refused it before the lease
 		}
-		if json.Unmarshal([]byte(last.Desired), &d) != nil || d.Function == "" {
-			return fmt.Errorf("%w: step %d: unreadable desired value", ErrRollbackPending, stepNumber(last))
+		if err != nil {
+			return err
 		}
-		rs.Verify, rs.Function = r.kit.life.VerifyDelete(d.Function), d.Function
-	case model.StepReconcileHTTPAPI:
-		rs.Verify, err = r.verifyAPI(last)
-	default:
-		return r.view.pendingError(r.state.ActiveOperationID) // prepare refused it before the lease
+		if err := r.closePending(p, verify); err != nil {
+			return err
+		}
 	}
-	if err != nil {
-		return err
-	}
-	_, err = r.kit.eng.Resolve(r.work, rs)
-	if err == nil || errors.Is(err, engine.ErrNotApplied) {
-		return nil
-	}
-	return err
+	return nil
 }
 
-func (r *rollbacker) verifyAlias(s model.Step) (engine.VerifyFunc, string, error) {
+// closePending reads AWS with verify and closes the step: applied is CONFIRMED (with the
+// result verify measured), not applied is FAILED, and a read that cannot decide leaves the
+// step as it was and says AWS_RESULT_UNKNOWN. The row changes with a write under the lease
+// fence, conditional on the step still being pending (a closed step is never modified).
+//
+// It is not Engine.Resolve because that closes only the LAST row of the ledger, and the
+// TAKEOVER row that takeover wrote after the pending step is now the last one: the engine
+// would find "nothing to resolve" and the step would stay INTENT for ever.
+func (r *rollbacker) closePending(s model.Step, verify engine.VerifyFunc) error {
+	seq := stepNumber(s)
+	applied, result, err := verify(r.work)
+	if err != nil {
+		return &engine.UnknownError{Seq: seq, Err: err}
+	}
+	status := model.StepFailed
+	changes := []store.Change{}
+	if applied {
+		status = model.StepConfirmed
+		if result != "" {
+			changes = append(changes, store.Set("result", result))
+		}
+	}
+	changes = append(changes, store.Set("status", status))
+	w := store.UpdateRow(s.Key, s.Revision, changes, store.Or(store.Eq("status", model.StepIntent), store.Eq("status", model.StepUnknown)))
+	for range maxResultUnknownRetries {
+		var info store.WriteInfo
+		info, err = r.lease.TransactInfo(r.work, w)
+		annotateDB(r.work, info, err)
+		if !errors.Is(err, store.ErrResultUnknown) {
+			break
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("recover: close step %d (%s) as %s: %w", seq, s.Kind, status, err)
+	}
+	return nil
+}
+
+func (r *rollbacker) verifyDelete(s model.Step) (engine.VerifyFunc, error) {
+	var d struct {
+		Function string `json:"function"`
+	}
+	if json.Unmarshal([]byte(s.Desired), &d) != nil || d.Function == "" {
+		return nil, fmt.Errorf("%w: step %d: unreadable desired value", ErrRollbackPending, stepNumber(s))
+	}
+	return r.kit.life.VerifyDelete(d.Function), nil
+}
+
+func (r *rollbacker) verifyAlias(s model.Step) (engine.VerifyFunc, error) {
 	var d struct {
 		Alias        string `json:"alias"`
 		Blue         string `json:"blue"`
@@ -111,7 +160,7 @@ func (r *rollbacker) verifyAlias(s model.Step) (engine.VerifyFunc, string, error
 		Version      string `json:"version"`
 	}
 	if json.Unmarshal([]byte(s.Desired), &d) != nil || d.Function == "" || d.Alias == "" || d.Version == "" {
-		return nil, "", fmt.Errorf("%w: step %d: unreadable desired value", ErrRollbackPending, stepNumber(s))
+		return nil, fmt.Errorf("%w: step %d: unreadable desired value", ErrRollbackPending, stepNumber(s))
 	}
 	routing := map[string]float64{d.Version: 1}
 	if d.GreenPercent < 100 {
@@ -119,12 +168,12 @@ func (r *rollbacker) verifyAlias(s model.Step) (engine.VerifyFunc, string, error
 		routing = map[string]float64{d.Blue: blue, d.Version: 1 - blue}
 	}
 	v := engine.NewVerifier(r.d.Clients.reader(), d.Alias, engine.WithGuard(r.lease.Guard), engine.WithSettle(engine.DefaultSettle, r.d.clock().Sleep))
-	return v.UpdateAlias(observe.Target{Key: d.Function, Name: d.Function}, routing), d.Function, nil
+	return v.UpdateAlias(observe.Target{Key: d.Function, Name: d.Function}, routing), nil
 }
 
 // verifyField rebuilds the spec of the pending field step from its desired value
 // and returns its Verify.
-func (r *rollbacker) verifyField(s model.Step) (engine.VerifyFunc, string, error) {
+func (r *rollbacker) verifyField(s model.Step) (engine.VerifyFunc, error) {
 	var d struct {
 		Field    string            `json:"field"`
 		Function string            `json:"function"`
@@ -135,7 +184,7 @@ func (r *rollbacker) verifyField(s model.Step) (engine.VerifyFunc, string, error
 		Remove   []string          `json:"remove"`
 	}
 	if json.Unmarshal([]byte(s.Desired), &d) != nil || d.Function == "" {
-		return nil, "", fmt.Errorf("%w: step %d: unreadable desired value", ErrRollbackPending, stepNumber(s))
+		return nil, fmt.Errorf("%w: step %d: unreadable desired value", ErrRollbackPending, stepNumber(s))
 	}
 	var spec engine.Spec
 	var err error
@@ -154,9 +203,9 @@ func (r *rollbacker) verifyField(s model.Step) (engine.VerifyFunc, string, error
 		err = fmt.Errorf("unknown field %q", d.Field)
 	}
 	if err != nil || spec.Verify == nil {
-		return nil, "", fmt.Errorf("%w: step %d: %v", ErrRollbackPending, stepNumber(s), err)
+		return nil, fmt.Errorf("%w: step %d: %v", ErrRollbackPending, stepNumber(s), err)
 	}
-	return spec.Verify, d.Function, nil
+	return spec.Verify, nil
 }
 
 func (r *rollbacker) verifyAPI(s model.Step) (engine.VerifyFunc, error) {
@@ -190,20 +239,27 @@ func (r *rollbacker) functionARN(name string) string {
 
 // --- 2. the aliases ----------------------------------------------------------
 
-// aliasBaseline rebuilds X6's Baseline from the FUNCTION row of the operation
-// (written once, before the first move, by G1-B) and NEVER recomputes it: once the
-// alias moved, alias.Controller.Baseline would answer the green version. An
-// unknown or unrecorded class reads as low traffic (the stricter one), an empty
-// BlueVersion as a new alias. It is the same rule as run.ReadAliasBaseline
-// (TestAliasBaselineMatchesRun pins it).
+// aliasBaseline is ReadAliasBaselineOf for the operation being rolled back.
 func (r *rollbacker) aliasBaseline(key string) (alias.Baseline, error) {
-	row, err := r.d.Store.GetFunction(r.work, r.pk, r.state.ActiveOperationID, key)
+	return ReadAliasBaselineOf(r.work, r.d.Store, r.pk, r.state.ActiveOperationID, key)
+}
+
+// ReadAliasBaselineOf rebuilds X6's Baseline of a function from the FUNCTION row of the
+// operation (written once, before the first move, by G1-B) and NEVER recomputes it: once the
+// alias moved, alias.Controller.Baseline would answer the green version. An unknown or
+// unrecorded class reads as low traffic (the stricter one), an empty BlueVersion as a new
+// alias. It is the rule of run.ReadAliasBaseline, which this package cannot import (run
+// imports recover); a test in recover_test pins that the two answer the same.
+func ReadAliasBaselineOf(ctx context.Context, s *store.Store, pk, opID, functionKey string) (alias.Baseline, error) {
+	row, err := s.GetFunction(ctx, pk, opID, functionKey)
 	if err != nil {
-		return alias.Baseline{}, fmt.Errorf("recover: read the alias baseline of %q: %w", key, err)
+		return alias.Baseline{}, fmt.Errorf("recover: read the alias baseline of %q: %w", functionKey, err)
 	}
 	ab := row.AliasBaseline()
 	traffic := telemetry.TrafficClass(ab.Traffic)
 	if ab.BlueVersion != "" && traffic == "" {
+		// Not recorded for an alias that existed: X6 reads an empty class as "with traffic"
+		// (the laxer judgement), so read it as low, the stricter one.
 		traffic = telemetry.TrafficLow
 	}
 	return alias.Baseline{BlueVersion: ab.BlueVersion, Traffic: traffic}, nil
@@ -238,9 +294,9 @@ func (r *rollbacker) restoreAlias(name string) error {
 	}
 	switch {
 	case serves:
-		box := &causeBox{}
-		rolledBack, err := r.kit.alias.RestoreAfterResolvedMove(r.work, p, b, box)
-		if err != error(box) {
+		// A nil cause: the controller returns it unchanged when the restore and its validation
+		// went through, and joins its own errors to it otherwise.
+		if rolledBack, err := r.kit.alias.RestoreAfterResolvedMove(r.work, p, b, nil); err != nil {
 			if rolledBack {
 				r.res.Restored = append(r.res.Restored, name)
 			}
@@ -261,12 +317,6 @@ func (r *rollbacker) restoreAlias(name string) error {
 	r.res.Restored = append(r.res.Restored, name)
 	return nil
 }
-
-// causeBox carries "no error" through Controller.RestoreAfterResolvedMove, which
-// returns its cause unchanged when the restore and its validation went through.
-type causeBox struct{}
-
-func (*causeBox) Error() string { return "recover: restored" }
 
 // aliasState reads the alias: serves says it still routes (part of) its traffic to
 // the version the deploy published; onBlue says it serves only the previous one.

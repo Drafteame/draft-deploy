@@ -261,6 +261,13 @@ func (f *rbFx) recordBaseline(key, blue string, class model.TrafficClass) {
 // records the UPDATE_ALIAS CONFIRMED step. Returns the version.
 func (f *rbFx) moveToGreen(key string, status model.StepStatus) string {
 	f.t.Helper()
+	return f.green(key, status, status != model.StepFailed)
+}
+
+// green publishes a new version and records an UPDATE_ALIAS in the given status; the alias
+// is moved in AWS only when moved is true (a step left INTENT whose call never landed).
+func (f *rbFx) green(key string, status model.StepStatus, moved bool) string {
+	f.t.Helper()
 	ctx, name := f.t.Context(), rbName(key)
 	// New code in $LATEST first: Lambda publishes no new version for an unchanged $LATEST.
 	if _, err := f.lam.UpdateFunctionCode(ctx, &lambda.UpdateFunctionCodeInput{FunctionName: aws.String(name), ZipFile: []byte("deployed-" + key + "v2")}); err != nil {
@@ -271,7 +278,7 @@ func (f *rbFx) moveToGreen(key string, status model.StepStatus) string {
 		f.t.Fatal(err)
 	}
 	v := aws.ToString(pub.Version)
-	if status != model.StepFailed {
+	if moved {
 		if _, err := f.lam.UpdateAlias(ctx, &lambda.UpdateAliasInput{FunctionName: aws.String(name), Name: aws.String("live"), FunctionVersion: pub.Version}); err != nil {
 			f.t.Fatal(err)
 		}
@@ -315,8 +322,7 @@ func (f *rbFx) nextTurn(ended, next int64) store.Owner {
 
 // rollbackAs runs rollback as the given owner.
 func (f *rbFx) rollbackAs(o store.Owner) (RollbackResult, error) {
-	in := f.input("")
-	in.Owner = o
+	in := RollbackInput{Service: "svc", Stage: "dev", Account: "123456789012", Region: "us-east-1", Repo: rbRepo, Owner: o}
 	return Rollback(f.t.Context(), f.deps(), in)
 }
 

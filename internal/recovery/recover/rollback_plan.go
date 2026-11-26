@@ -76,8 +76,10 @@ type ledgerView struct {
 	// restore move (a move whose version is the baseline one) and of the last
 	// CONFIRMED VALIDATE_SERVICE.
 	validations map[string]int64
-	// pending is the last step when it is INTENT or UNKNOWN.
-	pending *model.Step
+	// pending are the steps left INTENT or UNKNOWN, in order. A TAKEOVER row written after a
+	// pending step hides it from the engine (it only looks at the last row), so every row is
+	// looked at, not only the last one.
+	pending []model.Step
 }
 
 func stepNumber(s model.Step) int64 {
@@ -97,11 +99,10 @@ func stepNumber(s model.Step) int64 {
 // packages), and an unknown shape must never be guessed.
 func readLedger(steps []model.Step) ledgerView {
 	v := ledgerView{steps: steps, moves: map[string][]aliasMove{}, deletedCreated: map[string]bool{}, fields: map[string]*fieldTouch{}, validations: map[string]int64{}}
-	for i, s := range steps {
+	for _, s := range steps {
 		seq := stepNumber(s)
-		if i == len(steps)-1 && (s.Status == model.StepIntent || s.Status == model.StepUnknown) {
-			last := s
-			v.pending = &last
+		if s.Kind != model.StepTakeover && (s.Status == model.StepIntent || s.Status == model.StepUnknown) {
+			v.pending = append(v.pending, s)
 		}
 		switch s.Kind {
 		case model.StepUpdateAlias:
@@ -132,12 +133,17 @@ func readLedger(steps []model.Step) ledgerView {
 				Function string `json:"function"`
 				Mode     string `json:"mode"`
 			}
-			if json.Unmarshal([]byte(s.Desired), &d) != nil || d.Function == "" || s.Status != model.StepConfirmed {
+			if json.Unmarshal([]byte(s.Desired), &d) != nil || d.Function == "" || s.Status == model.StepFailed {
 				continue
 			}
-			if d.Mode == lifecycle.DeleteCreated.String() {
-				v.deletedCreated[d.Function] = true
-			} else if !slices.Contains(v.deleted, d.Function) {
+			// A delete left INTENT or UNKNOWN may have gone through: it counts as one that
+			// did until it is resolved (the view is read again after that).
+			switch {
+			case d.Mode == lifecycle.DeleteCreated.String():
+				if s.Status == model.StepConfirmed {
+					v.deletedCreated[d.Function] = true
+				}
+			case !slices.Contains(v.deleted, d.Function):
 				v.deleted = append(v.deleted, d.Function)
 			}
 		case model.StepUpdateUnpublishedField:
@@ -249,9 +255,11 @@ func resolvableKind(k model.StepKind) bool {
 }
 
 func (v ledgerView) pendingError(opID string) error {
-	if v.pending == nil || resolvableKind(v.pending.Kind) {
-		return nil
+	for _, p := range v.pending {
+		if !resolvableKind(p.Kind) {
+			return fmt.Errorf("%w: step %d (%s) of %s is %s and its desired value does not say which function it touched; run `draft-deploy resume` to resolve it first",
+				ErrRollbackPending, stepNumber(p), p.Kind, opID, p.Status)
+		}
 	}
-	return fmt.Errorf("%w: step %d (%s) of %s is %s and its desired value does not say which function it touched; run `draft-deploy resume` to resolve it first",
-		ErrRollbackPending, stepNumber(*v.pending), v.pending.Kind, opID, v.pending.Status)
+	return nil
 }
