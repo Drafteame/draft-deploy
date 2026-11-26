@@ -36,6 +36,9 @@ var (
 	ErrResumeNoPlan = errors.New("recover: the operation never completed its plan")
 	// ErrResumeNotDeploy: only a deploy can be resumed (an adopt or an onboarding is not).
 	ErrResumeNotDeploy = errors.New("recover: only a deploy can be resumed")
+	// ErrResumeWrongRelease: resume runs from another commit than the one that created the operation, or the operation
+	// recorded none (CONTRACTS, "Op release SHA").
+	ErrResumeWrongRelease = errors.New("recover: resume must run from the commit that created the operation")
 )
 
 // ResumeRefusalError carries why resume refused an operation, with what a person
@@ -93,6 +96,32 @@ func CheckResume(state model.State, op model.Op) error {
 		return refuse(ErrResumeNotDeploy)
 	case op.Direction == model.DirectionRollback || op.Status == model.OpRollingBack:
 		return refuse(ErrResumeNotForward)
+	}
+	return nil
+}
+
+// CheckRelease is the rule of CONTRACTS, "Op release SHA": resume applies the policy of the checkout it runs from (IAM,
+// HTTP API, healthchecks, rollout flags) over the package the operation pinned, so it runs only from the commit that
+// created the operation. The caller compares sha, the GITHUB_SHA of this process, with Op.ReleaseSHA, which the deploy
+// wrote once when it reserved the service and nothing ever changes.
+//
+// It must be called before ANY write, before the lease is taken and before any AWS call: a refusal changes nothing. The
+// message says FROM WHICH commit to run it (the operation's; a commit SHA is not a secret). An operation with no recorded
+// commit (created before the field existed) has no commit to run from and no fallback: it cannot be resumed, and the way
+// out is `rollback` or `adopt`. An interrupted onboarding has no OP row, so it is not checked (the caller never gets here).
+func CheckRelease(op model.Op, sha string) error {
+	switch {
+	case op.ReleaseSHA == "":
+		return fmt.Errorf("%w: the operation has no recorded commit (releaseSha is empty), so it cannot be resumed from any checkout. "+
+			"Use `draft-deploy rollback` to put the previous version back, or `draft-deploy adopt` after checking AWS", ErrResumeWrongRelease)
+	case sha != op.ReleaseSHA:
+		running := sha
+		if running == "" {
+			running = "(GITHUB_SHA is not set)"
+		}
+		return fmt.Errorf("%w: this operation was created from commit %s and resume is running from commit %s; run resume from commit %s "+
+			"(the workflow must check it out). Nothing was written. If that commit cannot be run, use `draft-deploy rollback` or `draft-deploy adopt`",
+			ErrResumeWrongRelease, op.ReleaseSHA, running, op.ReleaseSHA)
 	}
 	return nil
 }
@@ -218,7 +247,7 @@ func TakeoverOnboarding(ctx context.Context, st TakeoverStore, gh awsapi.GitHub,
 func init() {
 	telemetry.RegisterClassifier(func(err error) (string, bool) {
 		switch {
-		case errors.Is(err, ErrNothingToResume), errors.Is(err, ErrResumeOfFailedOp), errors.Is(err, ErrResumeNotForward), errors.Is(err, ErrResumeNotDeploy), errors.Is(err, ErrResumeNoPlan):
+		case errors.Is(err, ErrNothingToResume), errors.Is(err, ErrResumeOfFailedOp), errors.Is(err, ErrResumeNotForward), errors.Is(err, ErrResumeNotDeploy), errors.Is(err, ErrResumeNoPlan), errors.Is(err, ErrResumeWrongRelease):
 			return telemetry.ClassConflict, true
 		}
 		return "", false

@@ -56,12 +56,19 @@ func (r *runner) resumePlan(s *Session) error {
 	if err != nil {
 		return fmt.Errorf("resume: read the ledger: %w", err)
 	}
+	// The ledger attributes every step to a function through STEP.function (contract-14), never through Desired: a row of a
+	// function kind that does not name it cannot be attributed, so the operation cannot be continued.
+	if err := requireStepFunctions(steps); err != nil {
+		var nf *StepWithoutFunctionError
+		errors.As(err, &nf)
+		return r.blockAt(model.BlockManualIntervention, nf.Step, err)
+	}
 	for key, row := range byKey {
 		if row.BlueVersion != "" || row.Classification == model.ClassCreate {
 			continue
 		}
 		for _, st := range steps {
-			if st.Kind == model.StepUpdateAlias && desiredString(st.Desired, "function") == s.Manifest.Functions[key].Name {
+			if st.Kind == model.StepUpdateAlias && st.Function == s.Manifest.Functions[key].Name {
 				return r.blockAt(model.BlockManualIntervention, stepSeq(st), &BaselineLostError{Function: key})
 			}
 		}
@@ -159,7 +166,7 @@ func (r *runner) evaluateResume(ctx context.Context, s *Session, manifest model.
 // rebuildKit wires the steps of the operation over a fresh engine, which reads the ledger as it is.
 func (r *runner) rebuildKit(s *Session) error {
 	kit, err := newKit(r.ctx, kitInput{pk: r.pk, opID: r.opID, execID: r.in.Owner.Name, lease: r.lease, store: r.d.Store, clients: r.d.Clients,
-		clock: r.clk, observed: s.Observed, rollout: r.in.rolloutPolicy()})
+		clock: r.clk, observed: s.Observed, rollout: r.in.rolloutPolicy(), retryFailed: true})
 	if err != nil {
 		return err
 	}
@@ -239,7 +246,7 @@ func functionKeyOf(sk, opID string) string {
 func resumeDrift(base, pre model.Snapshot, rows map[string]model.FunctionRow, steps []model.Step, m model.Manifest) error {
 	touched := func(key string, kind model.StepKind) bool {
 		for _, st := range steps {
-			if st.Kind == kind && desiredString(st.Desired, "function") == m.Functions[key].Name {
+			if st.Kind == kind && st.Function == m.Functions[key].Name {
 				return true
 			}
 		}

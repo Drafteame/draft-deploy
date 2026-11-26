@@ -278,7 +278,7 @@ func TestValidationAndRepeatableStepsAreSupersededWithoutReadingAWS(t *testing.T
 	r := &runner{}
 	for _, k := range []model.StepKind{model.StepPreflight, model.StepValidateStage, model.StepValidateService,
 		model.StepEnsureIAM, model.StepReconcileHTTPAPI, model.StepSyncTriggers} {
-		verify, _, err := r.verifierFor(&Session{}, model.Step{Kind: k})
+		verify, _, err := r.verifierFor(&Session{}, model.Step{Kind: k, Function: "svc-dev-a"})
 		if err != nil {
 			t.Fatal(err)
 		}

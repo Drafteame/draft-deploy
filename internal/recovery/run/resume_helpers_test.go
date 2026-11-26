@@ -22,9 +22,32 @@ func resumeOwner(t *testing.T) store.Owner {
 	return o
 }
 
-// resumeInput is the input of a resume of the package hash. GitHub says the run 4821/1 (the process that
-// died) ended.
+// releaseSHAOfOpenOp is the commit the open operation was created from (the deploy records it: rSHA), which is the commit a
+// resume must run from. A service with no open operation has none: rSHA is the default.
+func (e *env) releaseSHAOfOpenOp(t *testing.T) string {
+	t.Helper()
+	st, err := e.store.GetState(t.Context(), rPK)
+	if err != nil || st.ActiveOperationID == "" {
+		return rSHA
+	}
+	op, err := e.store.GetOp(t.Context(), rPK, st.ActiveOperationID)
+	if err != nil || op.ReleaseSHA == "" {
+		return rSHA
+	}
+	return op.ReleaseSHA
+}
+
+// resumeInput is the input of a resume of the package hash, run from the commit that created the open operation.
+// GitHub says the run 4821/1 (the process that died) ended.
 func (e *env) resumeInput(t *testing.T, hash string) (ResumeInput, *fakes.GitHub) {
+	t.Helper()
+	in, gh := e.resumeInputWithoutCommit(t, hash)
+	in.CheckoutSHA = e.releaseSHAOfOpenOp(t)
+	return in, gh
+}
+
+// resumeInputWithoutCommit is resumeInput with no commit: the test sets it.
+func (e *env) resumeInputWithoutCommit(t *testing.T, hash string) (ResumeInput, *fakes.GitHub) {
 	t.Helper()
 	in := e.execInput(hash, "x1")
 	in.Owner = resumeOwner(t)

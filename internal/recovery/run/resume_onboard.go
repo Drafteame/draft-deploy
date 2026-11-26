@@ -33,9 +33,11 @@ func resumeOnboarding(ctx context.Context, d Deps, in ResumeInput, state model.S
 	if d.Clients.Lambda == nil {
 		return nil, nil, fmt.Errorf("%w: a Lambda client is required", ErrInvalidInput)
 	}
-	// The functions: the package names them (STATE has no baselineRef to read them from).
+	// The functions: the package names them (STATE has no baselineRef at generation 0, so there is no baseline to read them from).
+	// It is always required: nothing is written before it is verified.
 	if in.PackageHash == "" {
-		return nil, nil, fmt.Errorf("%w: the functions to register are unknown: pass the package hash of the deploy that died", ErrInvalidInput)
+		return nil, nil, fmt.Errorf("%w: finishing an interrupted onboarding needs the package hash of the deploy that died (--package-hash): "+
+			"the service has no baseline yet, so the functions to register come from the package", ErrInvalidInput)
 	}
 	pkg, perr := d.Packages.Verify(ctx, in.Service, in.Stage, in.Account, in.Region, in.PackageHash)
 	if perr != nil {

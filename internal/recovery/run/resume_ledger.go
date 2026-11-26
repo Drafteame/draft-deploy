@@ -15,20 +15,20 @@ import (
 // resolvePending closes the ledger step a cut process left INTENT or UNKNOWN, by reading AWS. It
 // reports whether there was one.
 //
-// The engine of the Kit cannot do it: after R2's takeover the last row of the ledger is the TAKEOVER
-// step, so engine.Resolve (which resolves the LAST row) would find nothing, and the pending row
-// would stay INTENT for ever. A temporary engine over a ledger that ends at the pending row closes
-// it (engine.Resolve: CONFIRMED when AWS has the change, FAILED with ErrNotApplied when it does not,
-// untouched when AWS cannot say); the real engine reads the ledger afterwards.
+// The engine of the Kit closes it (engine.Resolve: CONFIRMED when AWS has the change, FAILED with
+// ErrNotApplied when it does not, untouched when AWS cannot say): R2's TAKEOVER row, written after the
+// pending step, is not a step for the engine (X1), so the pending row is still the last one it knows.
+// The Kit is rebuilt afterwards (Resume), so its steps start from the ledger as it is now; a step closed
+// FAILED is retried by the first step that runs (retryRunner).
 //
 // What reads AWS depends on the kind (CONTRACTS, "Obligaciones de G1/R3/R4"):
 //
 //   - CREATE_FUNCTION: X5's strict verifier (VerifyCreate), never X2's lenient one.
 //   - UPDATE_CODE, UPDATE_PUBLISHED_CONFIG, PUBLISH_VERSION: the verifier of X3, found by the step's
-//     own canonical Desired (the ledger has no function column, so the plan is asked what each of
-//     its steps would write).
-//   - UPDATE_UNPUBLISHED_FIELD: the verifier of the matching X4 spec; with none, the plan no longer
-//     needs the field (AWS already has it) and the step is confirmed.
+//     kind, function (STEP.function, contract-14) and canonical Desired: the plan is asked what each of
+//     its steps would write.
+//   - UPDATE_UNPUBLISHED_FIELD: the verifier of the matching X4 spec (same function and Desired); with
+//     none, the plan no longer needs the field (AWS already has it) and the step is confirmed.
 //   - UPDATE_ALIAS: X2's alias verifier (lease Guard, double photo, settle wait), with the routing the
 //     step asked for. DELETE_FUNCTION: X5's.
 //   - PREFLIGHT, VALIDATE_STAGE, VALIDATE_SERVICE and the repeatable steps (ENSURE_IAM,
@@ -62,11 +62,11 @@ func (r *runner) resolvePending(s *Session) (bool, error) {
 	if err != nil {
 		return true, r.blockAt(model.BlockManualIntervention, seq, err)
 	}
-	eng, err := engine.New(r.ctx, engine.Config{PK: r.pk, OpID: r.opID, ExecutionID: r.in.Owner.Name, Lease: r.lease, Steps: ledgerUpTo{src: r.d.Store, max: seq}, Clock: r.clk})
-	if err != nil {
-		return true, err
+	// Resolve closes the last step the engine knows: it must be the pending one.
+	if last, ok := s.Kit.Engine.Last(); !ok || last.SK != p.SK {
+		return true, r.blockAt(model.BlockManualIntervention, seq, fmt.Errorf("resume: the pending step %d is not the last step of the ledger", seq))
 	}
-	_, err = eng.Resolve(r.ctx, engine.ResolveSpec{Function: fn, Verify: verify})
+	_, err = s.Kit.Engine.Resolve(r.ctx, engine.ResolveSpec{Function: fn, Verify: verify})
 	var failed *engine.StepFailedError
 	switch {
 	case err == nil:
@@ -82,73 +82,89 @@ func (r *runner) resolvePending(s *Session) (bool, error) {
 	return true, r.blockAt(reason, seq, err)
 }
 
-// ledgerUpTo is a view of the ledger that ends at step max.
-type ledgerUpTo struct {
-	src interface {
-		ListSteps(ctx context.Context, pk, opID string) ([]model.Step, error)
-	}
-	max int64
-}
-
-func (l ledgerUpTo) ListSteps(ctx context.Context, pk, opID string) ([]model.Step, error) {
-	all, err := l.src.ListSteps(ctx, pk, opID)
-	if err != nil {
-		return nil, err
-	}
-	var out []model.Step
-	for _, st := range all {
-		if stepSeq(st) <= l.max {
-			out = append(out, st)
-		}
-	}
-	return out, nil
-}
-
 // supersede closes a step FAILED without reading AWS (see resolvePending).
 func supersede(context.Context) (bool, string, error) { return false, "", nil }
 
-// verifierFor builds the VerifyFunc of a pending row and the function it is about.
+// verifierFor builds the VerifyFunc of a pending row and the function it is about. The function is the
+// one the row names (STEP.function, contract-14), never one read out of Desired; the rows of the
+// operation were checked by requireStepFunctions, so a function kind has it here.
 func (r *runner) verifierFor(s *Session, p model.Step) (engine.VerifyFunc, string, error) {
+	if stepNeedsFunction(p.Kind) && p.Function == "" {
+		return nil, "", fmt.Errorf("resume: the pending %s names no function (STEP.function is empty): it cannot be resolved", p.Kind)
+	}
 	switch p.Kind {
 	case model.StepPreflight, model.StepValidateStage, model.StepValidateService,
 		model.StepEnsureIAM, model.StepReconcileHTTPAPI, model.StepSyncTriggers:
-		return supersede, "", nil
+		return supersede, p.Function, nil
 	case model.StepCreateFunction:
-		name := desiredString(p.Desired, "function")
 		for _, ps := range s.Plan.Steps {
-			if ps.Kind == model.StepCreateFunction && ps.Spec.Create != nil && ps.Spec.Create.Name == name {
-				return s.Kit.Lifecycle.VerifyCreate(*ps.Spec.Create), name, nil
+			if ps.Kind == model.StepCreateFunction && ps.Spec.Create != nil && ps.Spec.Create.Name == p.Function {
+				return s.Kit.Lifecycle.VerifyCreate(*ps.Spec.Create), p.Function, nil
 			}
 		}
-		return nil, "", fmt.Errorf("resume: the pending CREATE_FUNCTION of %q is not in the plan, so it cannot be verified", name)
+		return nil, "", fmt.Errorf("resume: the pending CREATE_FUNCTION of %q is not in the plan, so it cannot be verified", p.Function)
 	case model.StepDeleteFunction:
-		name := desiredString(p.Desired, "function")
-		return s.Kit.Lifecycle.VerifyDelete(name), name, nil
+		return s.Kit.Lifecycle.VerifyDelete(p.Function), p.Function, nil
 	case model.StepUpdateAlias:
 		return r.aliasVerifier(s, p)
 	case model.StepUpdateUnpublishedField:
 		for _, ps := range s.Plan.Steps {
 			for _, sp := range ps.Spec.Runtime {
-				if sp.Desired == p.Desired {
-					return sp.Verify, sp.Function, nil
+				if sp.Function == p.Function && sp.Desired == p.Desired {
+					return sp.Verify, p.Function, nil
 				}
 			}
 		}
 		// The plan no longer asks for it: AWS already has the field the step wanted.
-		return func(context.Context) (bool, string, error) { return true, "", nil }, "", nil
+		return func(context.Context) (bool, string, error) { return true, "", nil }, p.Function, nil
 	case model.StepUpdateCode, model.StepUpdatePublishedConfig, model.StepPublishVersion:
 		specs, err := r.probeSpecs(s, stepSeq(p))
 		if err != nil {
 			return nil, "", err
 		}
 		for _, sp := range specs {
-			if sp.Kind == p.Kind && sp.Desired == p.Desired {
-				return sp.Verify, sp.Function, nil
+			if sp.Kind == p.Kind && sp.Function == p.Function && sp.Desired == p.Desired {
+				return sp.Verify, p.Function, nil
 			}
 		}
-		return nil, "", fmt.Errorf("resume: the pending %s is not any step of the plan, so it cannot be verified", p.Kind)
+		return nil, "", fmt.Errorf("resume: the pending %s of %q is not any step of the plan, so it cannot be verified", p.Kind, p.Function)
 	}
 	return nil, "", fmt.Errorf("resume: a pending %s step cannot be resumed", p.Kind)
+}
+
+// stepNeedsFunction says whether the rows of a kind name the function they touch (CONTRACTS, "Step function").
+// The others are global (ENSURE_IAM, RECONCILE_HTTP_API) or not steps of a deploy (TAKEOVER, ADOPT).
+func stepNeedsFunction(k model.StepKind) bool {
+	switch k {
+	case model.StepCreateFunction, model.StepUpdateCode, model.StepUpdatePublishedConfig, model.StepPublishVersion,
+		model.StepUpdateUnpublishedField, model.StepPreflight, model.StepUpdateAlias, model.StepValidateStage,
+		model.StepValidateService, model.StepSyncTriggers, model.StepDeleteFunction:
+		return true
+	}
+	return false
+}
+
+// requireStepFunctions refuses a ledger with a row of a function kind that does not name its function (a row
+// written before contract-14, or by a writer that left it out): R3 attributes steps to functions only through
+// STEP.function and never derives it from Desired, so it cannot go on. It returns the first such row.
+func requireStepFunctions(steps []model.Step) error {
+	for _, st := range steps {
+		if stepNeedsFunction(st.Kind) && st.Function == "" {
+			return &StepWithoutFunctionError{Step: stepSeq(st), Kind: st.Kind}
+		}
+	}
+	return nil
+}
+
+// StepWithoutFunctionError: a ledger row of a function kind has an empty STEP.function.
+type StepWithoutFunctionError struct {
+	Step int64
+	Kind model.StepKind
+}
+
+func (e *StepWithoutFunctionError) Error() string {
+	return fmt.Sprintf("run: step %d (%s) of the ledger does not name the function it touches (STEP.function is empty), "+
+		"so resume cannot tell which function it belongs to. Use `rollback`, or `adopt` after checking AWS", e.Step, e.Kind)
 }
 
 // aliasVerifier reads the alias with X2's verifier, for the routing the pending UPDATE_ALIAS asked.
@@ -159,8 +175,12 @@ func (r *runner) aliasVerifier(s *Session, p model.Step) (engine.VerifyFunc, str
 		GreenPercent int    `json:"greenPercent"`
 		Version      string `json:"version"`
 	}
-	if err := json.Unmarshal([]byte(p.Desired), &d); err != nil || d.Function == "" || d.Version == "" {
+	if err := json.Unmarshal([]byte(p.Desired), &d); err != nil || d.Version == "" {
 		return nil, "", fmt.Errorf("resume: the pending UPDATE_ALIAS has no readable desired state")
+	}
+	// The function is the row's; the Desired only has to agree with it.
+	if d.Function != p.Function {
+		return nil, "", fmt.Errorf("resume: the pending UPDATE_ALIAS is about %q but its desired state says %q", p.Function, d.Function)
 	}
 	routing := map[string]float64{d.Version: 1}
 	if d.GreenPercent < 100 {
@@ -169,25 +189,15 @@ func (r *runner) aliasVerifier(s *Session, p model.Step) (engine.VerifyFunc, str
 	}
 	key := ""
 	for _, f := range s.Plan.Functions {
-		if f.Name == d.Function {
+		if f.Name == p.Function {
 			key = f.Key
 		}
 	}
 	if key == "" {
-		return nil, "", fmt.Errorf("resume: the pending UPDATE_ALIAS is about %q, which is not a function of the plan", d.Function)
+		return nil, "", fmt.Errorf("resume: the pending UPDATE_ALIAS is about %q, which is not a function of the plan", p.Function)
 	}
 	v := engine.NewVerifier(r.d.Clients.reader(), r.in.Alias, engine.WithGuard(r.lease.Guard), engine.WithSettle(engine.DefaultSettle, r.clk.Sleep))
-	return v.UpdateAlias(observe.Target{Key: key, Name: d.Function}, routing), d.Function, nil
-}
-
-// desiredString reads a top-level string of STEP.desired.
-func desiredString(desired, field string) string {
-	var m map[string]any
-	if json.Unmarshal([]byte(desired), &m) != nil {
-		return ""
-	}
-	v, _ := m[field].(string)
-	return v
+	return v.UpdateAlias(observe.Target{Key: key, Name: p.Function}, routing), p.Function, nil
 }
 
 // specProbe is the Runner of an X3 step builder that records the spec it was asked to run and runs

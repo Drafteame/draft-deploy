@@ -76,6 +76,11 @@ shows it (R6); R1 only refuses with a clear message.
   validated" and refuses with `ErrValidationPending`). R3, R4 and G1 must never synthesize `passed` when they close the step by
   Verify. One per service.
 - **AfterFailed:** only on rollback steps OR on the explicit retry of a step that verify found not applied (X1 `engine.go`). State-machine exception: only FAILED is skipped, never INTENT/UNKNOWN.
+  Additionally, ONLY in `resume` (R3), through `engine.AllowAfterFailed(ctx)` with an engine built with `Config.Resume`: the FIRST step of the
+  resume, when it is of the SAME kind as the FAILED step immediately before it in the ledger, and only for the kinds with no effect on AWS
+  (PREFLIGHT, VALIDATE_STAGE, VALIDATE_SERVICE). Any other kind, a non-resume engine, a step that is not the first or is not of the kind of the
+  FAILED row is refused with `ErrInvalidSpec`. The permission is spent by the first `Run` that sees the context; a later `Run` with the same
+  context gets nothing from it and meets the ordinary gate. It exists because the alias controller (X6) has no retry flag.
 - **Lambda client:** X3 applies a single attempt per call (`singleAttempt`); X5 recommends building the production client with
   `RetryMaxAttempts=1`.
 - **Lease and context:** G1 must cancel the ctx before the lease expires: some reads have no Guard (CloudWatch, GetFunction/GetAlias).

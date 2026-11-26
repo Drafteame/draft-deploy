@@ -3,6 +3,7 @@ package recover
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
@@ -11,6 +12,40 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry/telemetrytest"
 )
+
+// CheckRelease is the commit rule of resume (CONTRACTS, "Op release SHA"): only the exact commit of the operation passes.
+func TestCheckReleaseTable(t *testing.T) {
+	t.Parallel()
+	const a, b = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	for name, tc := range map[string]struct {
+		op, sha string
+		wantErr bool
+	}{
+		"same":             {a, a, false},
+		"different":        {a, b, true},
+		"op empty":         {"", a, true},
+		"both empty":       {"", "", true},
+		"checkout empty":   {a, "", true},
+		"case differs":     {a, strings.ToUpper(a), true},
+		"prefix of the op": {a, a[:7], true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			err := CheckRelease(model.Op{ReleaseSHA: tc.op}, tc.sha)
+			if (err != nil) != tc.wantErr || (err != nil && !errors.Is(err, ErrResumeWrongRelease)) {
+				t.Fatalf("CheckRelease(%q, %q) = %v, want error=%v", tc.op, tc.sha, err, tc.wantErr)
+			}
+			if err != nil {
+				if got := telemetry.ClassifyError(err); got != telemetry.ClassConflict {
+					t.Fatalf("class = %q, want conflict", got)
+				}
+				if tc.op != "" && !strings.Contains(err.Error(), tc.op) {
+					t.Fatalf("the message does not name the commit to run from: %v", err)
+				}
+			}
+		})
+	}
+}
 
 func TestCheckResumeRefusals(t *testing.T) {
 	t.Parallel()

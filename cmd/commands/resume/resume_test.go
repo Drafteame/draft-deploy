@@ -32,11 +32,12 @@ func TestResumeWiresItsOwnHooks(t *testing.T) {
 	t.Cleanup(func() { recovery.Flags, execWith, getenv, resumeFn = old, oldExec, oldEnv, oldFn })
 	recovery.Flags = recovery.Config{StateTable: "t", PackageBucket: "b"}
 	getenv = func(k string) string {
-		return map[string]string{"GITHUB_REPOSITORY": "o/r", "GITHUB_TOKEN": "tok"}[k]
+		return map[string]string{"GITHUB_REPOSITORY": "o/r", "GITHUB_TOKEN": "tok", "GITHUB_SHA": "abc123"}[k]
 	}
 	resumed := false
 	resumeFn = func(_ context.Context, _ run.Deps, in run.ResumeInput) (run.Report, error) {
-		resumed = in.Repo == "o/r" && in.GitHub != nil
+		// The commit this process runs from is GITHUB_SHA: it is what resume compares with the commit of the operation.
+		resumed = in.Repo == "o/r" && in.GitHub != nil && in.CheckoutSHA == "abc123"
 		return run.Report{Result: "SUCCEEDED", OperationID: "op-1", ClosedGeneration: 2}, nil
 	}
 	execWith = func(ctx context.Context, _ deployaction.Options, d deployaction.Deps) error {

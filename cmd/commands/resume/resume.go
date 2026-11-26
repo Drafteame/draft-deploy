@@ -29,7 +29,7 @@ var opts deployaction.Options
 
 // Flags that only resume has.
 var (
-	packageHash string // an interrupted onboarding has no operation to read the package from
+	packageHash string // an interrupted onboarding has no operation to read the package from: always required there
 	repo        string // GitHub owner/name of the run that holds the reservation (default GITHUB_REPOSITORY)
 )
 
@@ -51,25 +51,30 @@ flight runs again; nothing is deployed that was not validated. When it ends the 
 A deploy that ended FAILED is final and is not resumed: run the deploy again with a NEW --request-id.
 A rollback is continued by 'rollback'. A first deploy that died right after reserving the service
 (status says the onboarding was interrupted) is finished by resume: it registers the service (baseline
-1, generation 1) and the deploy is then run again; when no baseline 1 exists yet, pass the package
-hash of the deploy that died with --package-hash.
+1, generation 1) and the deploy is then run again; pass the package hash of the deploy that died with --package-hash, which is ALWAYS required for it (STATE has no baseline yet to read
+the functions from: they come from the package, and baseline 1 is stored again, which is idempotent).
 
 Same flags and environment as deploy: the state table and the package bucket (both are required:
 without them this command does nothing), GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT (this process), and a
 GitHub token in GITHUB_TOKEN (actions: write). It never reads or prints the value of an environment
 variable of the service.
 
-Known limits. (1) The policy (IAM, HTTP API, healthchecks, rollout flags) comes from the checkout this command
-runs in, not from the package, and the operation does not record the release: run it from the same commit as the
-deploy ("Re-run failed jobs" does); from a newer main it reconciles IAM and the HTTP API with the new desired state
-and the functions with the old package. (2) A plan that deletes functions, cut in a step that resume closes FAILED
-(PREFLIGHT, VALIDATE_*, ENSURE_IAM, RECONCILE_HTTP_API, SYNC_TRIGGERS, or any step cut before its call), cannot be
-finished forward (X5 refuses a delete behind a FAILED step): resume blocks before running anything; use rollback or
-adopt. (3) An operation blocked before its plan was complete (for example by DRIFT) has nothing to continue: run the
-deploy again with a new request id, or adopt with a reason. (4) The pending step is matched to the plan by what it
-asked AWS (the ledger has no function column until contract-14); two functions with identical settings may share the
-attribution of the pending row, which does not change what is applied. (5) An interrupted onboarding adopts the
-baseline 1 it finds without comparing it with AWS.
+Release commit. The operation records the commit that created it (GITHUB_SHA at the reservation) and resume runs ONLY from
+that commit: the policy it applies (IAM, HTTP API, healthchecks, rollout flags) comes from the checkout, over the package
+the operation pinned, and a newer main would reconcile IAM and the HTTP API with the new desired state and the functions
+with the old package. If GITHUB_SHA is another commit, or the operation recorded none, resume refuses BEFORE writing
+anything or calling AWS and says which commit to run it from ("Re-run failed jobs" does). The way out when that commit
+cannot be run is rollback or adopt. An interrupted onboarding has no operation yet, so it is outside this rule.
+
+Known limits. (1) A plan that deletes functions, cut in a step that resume closes FAILED (PREFLIGHT, VALIDATE_*,
+ENSURE_IAM, RECONCILE_HTTP_API, SYNC_TRIGGERS, or any step cut before its call), cannot be finished forward (X5 refuses a
+delete behind a FAILED step): resume blocks before running anything; use rollback or adopt. (2) An operation blocked
+before its plan was complete (for example by DRIFT) has nothing to continue: run the deploy again with a new request id,
+or adopt with a reason. (3) An alias move (UPDATE_ALIAS) that would have to run first behind a FAILED step blocks with CHECK_FAILED;
+use rollback. (4) A step of the ledger is attributed to its function only through the function the ledger names
+(STEP.function): a row that does not name one cannot be resumed (it blocks; use rollback or adopt). (5) An interrupted
+onboarding stores baseline 1 again from what AWS shows now and the functions of the package: the same content is the
+same object, other content is another object and the earlier one stays unused.
 
 Exit codes: 0 the operation closed SUCCEEDED, 1 failed or refused, 2 blocked again, 3 the
 onboarding was finished but the package was not deployed, 4 still open, 5 busy (the previous run is
@@ -97,7 +102,7 @@ func init() {
 	f.Float64Var(&opts.MinInvocations, "rollout-min-invocations", 0, "Invocation count below which blue is low traffic")
 	f.IntVar(&opts.EvaluationSeconds, "rollout-evaluation-seconds", 0, "CloudWatch evaluation window in seconds")
 	f.IntVar(&opts.MetricsDelaySeconds, "rollout-metrics-delay-seconds", 0, "CloudWatch metrics delay in seconds")
-	f.StringVar(&packageHash, "package-hash", "", "Package hash of the deploy that died: only for an interrupted first deploy whose baseline 1 was never written")
+	f.StringVar(&packageHash, "package-hash", "", "Package hash of the deploy that died: required to finish an interrupted first deploy (onboarding), ignored otherwise")
 	f.StringVar(&repo, "repo", "", "GitHub repository owner/name of the run that holds the reservation (default GITHUB_REPOSITORY)")
 	resumeCmd.MarkFlagsOneRequired("service-dir", "service-name")
 	resumeCmd.MarkFlagsMutuallyExclusive("service-dir", "service-name")
@@ -174,7 +179,7 @@ func resumeInput(in run.Input) (run.ResumeInput, error) {
 		return run.ResumeInput{}, errors.New("resume needs a GitHub token in GITHUB_TOKEN (actions: write) to ask about the previous run")
 	}
 	return run.ResumeInput{
-		Input: in, Repo: r,
+		Input: in, Repo: r, CheckoutSHA: firstNonEmpty(getenv("GITHUB_SHA")),
 		GitHub: &recoverpkg.GitHubREST{Token: token, BaseURL: firstNonEmpty(getenv("GITHUB_API_URL"), recoverpkg.DefaultGitHubAPI)},
 	}, nil
 }

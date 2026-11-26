@@ -24,7 +24,8 @@
 // of the operation, so it cannot tell a rollback step from a forward one: the
 // callers (R2, R3, R4, G1) must set AfterFailed only on rollback steps or on the
 // explicit retry of a step verify found not applied. A closed step is never
-// modified: the retry of a FAILED step is a new step.
+// modified: the retry of a FAILED step is a new step. The one other exception is
+// AllowAfterFailed (see there): resume only, first step only, no-effect kinds only.
 //
 // TAKEOVER rows (written by R2 CONFIRMED after the step a dead process left open)
 // are not steps for the engine: Last, the gate and Resolve skip them, so an open
@@ -86,6 +87,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/fault"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
@@ -117,6 +119,8 @@ type Config struct {
 	Steps       StepReader
 	Clock       Clock  // default RealClock
 	Retry       Policy // zero value: the defaults
+	// Resume says this engine belongs to a resumed operation (R3). Only such an engine honors AllowAfterFailed.
+	Resume bool
 }
 
 // Engine records and runs the steps of ONE operation. Steps run one at a time
@@ -127,6 +131,7 @@ type Engine struct {
 	mu   sync.Mutex
 	last *model.Step // last step of the ledger, with the revision this process knows
 	next int64
+	ran  bool // a step was already run by this engine (AllowAfterFailed is for the first one only)
 }
 
 // New builds the engine of an operation and reads its ledger (consistently), so
@@ -323,9 +328,14 @@ func (e *Engine) Run(ctx context.Context, spec Spec) (res Result, err error) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if err := e.gate(spec.AfterFailed); err != nil {
+	afterFailed, err := e.retryPermit(ctx, spec)
+	if err != nil {
 		return Result{}, err
 	}
+	if err := e.gate(spec.AfterFailed || afterFailed); err != nil {
+		return Result{}, err
+	}
+	e.ran = true
 	seq := e.next
 	st := &stepState{e: e, seq: seq, res: Result{Seq: seq}}
 	sctx, end := telemetry.StartStep(ctx, telemetry.StepInfo{Seq: seq, Kind: spec.Kind, Function: spec.Function})
@@ -448,4 +458,45 @@ func (e *Engine) gate(afterFailed bool) error {
 	}
 	seq, _ := e.seqOf(*e.last)
 	return &PreviousNotConfirmedError{Seq: seq, Status: e.last.Status}
+}
+
+// retryAllowance is the one-shot permission AllowAfterFailed puts in a context.
+type retryAllowance struct{ used atomic.Bool }
+
+type retryAllowanceKey struct{}
+
+// AllowAfterFailed lets the FIRST step of a RESUMED operation start although the previous step is FAILED, without
+// Spec.AfterFailed, for the steps that have no effect on AWS (CONTRACTS, "AfterFailed"). It exists because the alias
+// controller (X6) takes the engine and offers no retry flag, and R3 must run a validation again behind its own
+// FAILED row. The permission is exact and is spent once:
+//
+//   - only an engine built with Config.Resume honors it; any other engine refuses the step (ErrInvalidSpec);
+//   - only PREFLIGHT, VALIDATE_STAGE and VALIDATE_SERVICE: any other kind is refused (ErrInvalidSpec), so a step
+//     with effect (UPDATE_ALIAS, UPDATE_CODE...) never gets it;
+//   - only the first step the engine runs, and only when it is of the SAME kind as the FAILED step right before it
+//     (otherwise ErrInvalidSpec);
+//   - it is consumed by the first Run that sees the context, whatever happens: a later Run with the same context
+//     gets nothing from it and meets the ordinary gate (FAILED blocks).
+func AllowAfterFailed(ctx context.Context) context.Context {
+	return context.WithValue(ctx, retryAllowanceKey{}, &retryAllowance{})
+}
+
+// retryPermit applies the permission of ctx to this Run. It reports whether the gate may skip a FAILED step.
+// The caller holds e.mu.
+func (e *Engine) retryPermit(ctx context.Context, spec Spec) (bool, error) {
+	a, _ := ctx.Value(retryAllowanceKey{}).(*retryAllowance)
+	if a == nil || a.used.Swap(true) {
+		return false, nil
+	}
+	switch {
+	case !e.cfg.Resume:
+		return false, fmt.Errorf("%w: AllowAfterFailed is only honored for a resumed operation", ErrInvalidSpec)
+	case spec.Kind != model.StepPreflight && spec.Kind != model.StepValidateStage && spec.Kind != model.StepValidateService:
+		return false, fmt.Errorf("%w: AllowAfterFailed is only for PREFLIGHT, VALIDATE_STAGE and VALIDATE_SERVICE, not %s", ErrInvalidSpec, spec.Kind)
+	case e.ran:
+		return false, fmt.Errorf("%w: AllowAfterFailed is only for the first step of a resume", ErrInvalidSpec)
+	case e.last != nil && e.last.Status == model.StepFailed && e.last.Kind != spec.Kind:
+		return false, fmt.Errorf("%w: AllowAfterFailed retries the same kind as the FAILED step (%s), not %s", ErrInvalidSpec, e.last.Kind, spec.Kind)
+	}
+	return true, nil
 }

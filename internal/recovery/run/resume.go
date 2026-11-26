@@ -26,8 +26,10 @@ import (
 //
 //  1. read STATE and the operation. FAILED is final and is refused with a clear message
 //     (the retry is a new request id); a rollback is R4's (recover.CheckResume);
-//  2. verify the package of the operation (P2), BEFORE taking anything: a package that no
-//     longer matches its hash is rejected and nothing was written;
+//  2. the commit this process runs from must be the one that created the operation
+//     (Op.ReleaseSHA, recover.CheckRelease), and the package of the operation is verified (P2),
+//     both BEFORE taking anything: another commit, an operation with no recorded commit or a
+//     package that no longer matches its hash is refused and nothing was written;
 //  3. take the turn (R2: GitHub must say the previous run ended) under recovery.run and
 //     recovery.takeover, and start the renewal;
 //  4. free the operation (BLOCKED -> RUNNING, STATE BLOCKED -> BUSY);
@@ -36,6 +38,12 @@ import (
 //     VALIDATE_* and the repeatable steps are not verified: they run again);
 //  6. run the rest of the plan with G1-B's executor (resume-aware: see executeResume),
 //     then prune, the new baseline and the close of S5, which releases the lease.
+//
+// A step that follows a FAILED row (the one resolvePending closed, or a failed preflight that blocked the operation) is
+// the explicit retry of it and carries Spec.AfterFailed (retryRunner). The alias controller (X6) takes the engine and has no
+// such flag: a PREFLIGHT, VALIDATE_STAGE or VALIDATE_SERVICE that runs first behind a FAILED row of the same kind is let through
+// by engine.AllowAfterFailed (spent once, resume only). An UPDATE_ALIAS that would have to run first behind a FAILED row is
+// still refused by the gate and the operation BLOCKS (CHECK_FAILED): it has effect, so it gets no exception.
 //
 // The Report is always filled; the error is nil only when the operation closed
 // SUCCEEDED. An interrupted onboarding (CH-04.10) takes the same turn and is finished by
@@ -49,6 +57,9 @@ type ResumeInput struct {
 	// Repo is the GitHub repository (owner/name) that holds the run of the lease.
 	Repo   string
 	GitHub awsapi.GitHub
+	// CheckoutSHA is the commit this process runs from (GITHUB_SHA). Resume refuses, before writing anything, an operation
+	// whose Op.ReleaseSHA is another commit or empty (recover.CheckRelease).
+	CheckoutSHA string
 	// PollEvery and WaitMax bound the wait for a canceled previous run to end (zero: the
 	// defaults of recover).
 	PollEvery, WaitMax time.Duration
@@ -123,6 +134,13 @@ func resume(ctx context.Context, d Deps, in ResumeInput) (*Session, *Result, err
 		return nil, nil, err
 	}
 	if onboarding {
+		// There is no OP to compare with, but the OP#op-0 this resume creates records the commit of THIS process: it must be a valid one
+		// (store.ValidateReleaseSHA) before anything is written or any AWS call is made, or the closing write would refuse it late, after
+		// the alias, the baseline and the move of STATE.
+		if err := store.ValidateReleaseSHA(in.CheckoutSHA); err != nil {
+			return nil, nil, fmt.Errorf("%w: resume of an interrupted onboarding needs GITHUB_SHA (the commit of this process): %w", ErrInvalidInput, err)
+		}
+		in.ReleaseSHA = in.CheckoutSHA
 		return resumeOnboarding(ctx, d, in, state, pk)
 	}
 	opID, err := resolveResumeOp(ctx, d, in, state, pk)
@@ -140,6 +158,13 @@ func resume(ctx context.Context, d Deps, in ResumeInput) (*Session, *Result, err
 		return nil, nil, fmt.Errorf("%w: the request belongs to %s but the service is held by %q", recover.ErrNothingToResume, opID, state.ActiveOperationID)
 	}
 	if err := recover.CheckResume(state, op); err != nil {
+		return nil, nil, err
+	}
+	// The release commit comes BEFORE anything else is read or written: no FUNCTION rows read, no package verified (S3), no lease
+	// taken, no row written. The policy resume applies (IAM, HTTP API, healthchecks, rollout flags) comes from this checkout over
+	// the package the operation pinned, so a checkout that is not the one that created the operation must not touch it
+	// (CONTRACTS, "Op release SHA"). The interrupted onboarding has no OP, so it returned above and is outside this rule.
+	if err := recover.CheckRelease(op, in.CheckoutSHA); err != nil {
 		return nil, nil, err
 	}
 
