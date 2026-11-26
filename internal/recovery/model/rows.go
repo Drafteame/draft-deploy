@@ -47,10 +47,15 @@ type Op struct {
 	// together with BlockReason. `status --blocked` (R6, C4) reports it as
 	// `since`. Zero (attribute absent) means "not recorded": rows written
 	// before the field existed.
-	BlockedAt        int64  `dynamodbav:"blockedAt,omitempty"`
-	ClosedGeneration int64  `dynamodbav:"closedGeneration,omitempty"`
-	AdoptActor       string `dynamodbav:"adoptActor,omitempty"`
-	AdoptReason      string `dynamodbav:"adoptReason,omitempty"`
+	BlockedAt int64 `dynamodbav:"blockedAt,omitempty"`
+	// FailReason and FailedStep are written together with status FAILED
+	// (contract-12): why it failed and the ledger step to blame (0 = none).
+	// Never set on another status.
+	FailReason       FailReason `dynamodbav:"failReason,omitempty"`
+	FailedStep       int64      `dynamodbav:"failedStep,omitempty"`
+	ClosedGeneration int64      `dynamodbav:"closedGeneration,omitempty"`
+	AdoptActor       string     `dynamodbav:"adoptActor,omitempty"`
+	AdoptReason      string     `dynamodbav:"adoptReason,omitempty"`
 	// Cancel audit (R6, `cancel`): only when the op ended CANCELLED. CancelActor
 	// is a hash or a role, never a name or an email; CancelReason is the short
 	// operational reason, without PII (telemetry bounds it to 128 bytes).
