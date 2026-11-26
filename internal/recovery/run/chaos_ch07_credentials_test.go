@@ -24,9 +24,11 @@ import (
 )
 
 // chaos07Creds stands for the credentials of the deploy role. While it is
-// expired or revoked, every call of every client wired to it (Lambda, DynamoDB, S3)
-// fails with an access error and does NOT reach the fake, as the real AWS does
-// with an expired STS session: the failure is the same for every service.
+// expired or revoked, every call of the clients wired to it (Lambda, DynamoDB, S3
+// and the observation) fails with an access error and does NOT reach the fake, as
+// the real AWS does with an expired STS session. The other clients of the run
+// (metrics, alias lister, triggers, permissions, EventBridge, IAM, API) stay the
+// stubs of the harness and do not fail.
 type chaos07Creds struct {
 	mu     sync.Mutex
 	code   string // error code AWS answers while the credentials do not work; "" = they work
@@ -97,8 +99,9 @@ var chaos07LambdaWrites = []string{
 	"PutFunctionEventInvokeConfig", "DeleteFunctionEventInvokeConfig", "TagResource", "UntagResource",
 }
 
-// chaos07Deps is execDeps() with every AWS client behind the credentials: the
-// ledger and the lease (DynamoDB), the packages and baselines (S3), Lambda, and the observation.
+// chaos07Deps is execDeps() with these clients behind the credentials: the ledger
+// and the lease (DynamoDB), the packages and baselines (S3), Lambda, and the
+// observation. The other stubbed clients of the harness are left as they are.
 // Call it before Run: the store holds the DynamoDB client from the start.
 func (e *env) chaos07Deps(creds *chaos07Creds) Deps {
 	e.flaky.DynamoDB = &chaos07DDB{creds: creds, in: e.ddb}
@@ -346,7 +349,8 @@ func (g *chaos07S3) HeadObject(ctx context.Context, in *s3.HeadObjectInput, opts
 
 // The role session expires in the middle of a deploy of two functions: the first
 // is already on the new version, the second is in its preflight. From then on
-// EVERY call fails with an expired token (Lambda, DynamoDB, S3, the observation).
+// every call of the wired clients fails with an expired token (Lambda, DynamoDB,
+// S3, the observation; the stubbed clients of the harness keep answering).
 // Expected (Annex A CH-07.1, "like losing AWS: it stops"): no call mutates AWS
 // after the expiry; the run cannot even write its block, so the operation stays
 // RUNNING and the service BUSY under the old lease (the report says IN_PROGRESS,
@@ -457,7 +461,10 @@ func TestChaos_CH07_1_RoleSessionExpiresMidDeploy(t *testing.T) {
 //     and the service is free; the code and the configuration of $LATEST are NOT
 //     reverted, as the Annex says;
 //   - before the alias moved (publish): the traffic never left the previous
-//     version and nothing else is changed.
+//     version and nothing else is changed. This DIVERGES from Annex A CH-07.2
+//     ("Sola"): the service is left BLOCKED (AWS_ERROR, exit 2) with the
+//     operation and the lease still set, not free; resume/recover is required.
+//     The test pins that current behavior.
 func TestChaos_CH07_2_RoleLacksAPermission(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -515,8 +522,15 @@ func TestChaos_CH07_2_RoleLacksAPermission(t *testing.T) {
 				if st := e.state(t); st.Availability != model.AvailabilityAvailable || st.ActiveOperationID != "" || st.LeaseOwner != "" {
 					t.Fatalf("the service must be free after the rollback: %+v", st)
 				}
-			} else if res.Status == model.OpSucceeded || rep.ExitCode == ExitOK {
-				t.Fatalf("result %+v report %+v", res, rep)
+			} else {
+				if res.Status != model.OpBlocked || res.BlockReason != model.BlockAWSError || res.BlockStep != stepSeq(failed[0]) ||
+					rep.Result != "BLOCKED" || rep.Reason != string(model.BlockAWSError) || rep.ExitCode != ExitBlocked {
+					t.Fatalf("result %+v report %+v", res, rep)
+				}
+				st := e.state(t)
+				if st.Availability != model.AvailabilityBlocked || st.ActiveOperationID != res.OpID || st.LeaseOwner == "" {
+					t.Fatalf("state = %+v, want BLOCKED with the operation and the lease still set", st)
+				}
 			}
 			// $LATEST keeps the new code: the rollback moves traffic, it does not revert it.
 			out, err := e.execDeps().Clients.Lambda.GetFunction(t.Context(), &lambda.GetFunctionInput{FunctionName: aws.String(e.names["a"])})
