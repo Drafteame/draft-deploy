@@ -414,8 +414,12 @@ func TestChaos_CH11_1_WholeRegionDown(t *testing.T) {
 		wantReason   model.BlockReason // what the run would have written as the block
 		wantLambda   bool              // the first call after the outage is a Lambda one
 	}{
-		// DynamoDB is the first thing that fails: the CONFIRMED write of b's preflight.
-		{name: "mid-deploy", wantA: "2", wantB: "1", wantStatus: model.OpRunning, wantReason: model.BlockAWSError},
+		// DynamoDB is the first thing that fails: the CONFIRMED write of b's preflight, which
+		// closes a step whose Lambda call (the invoke) already went out. A failed write that
+		// closes a step after its call leaves the outcome unknown (AWS may have applied it), so
+		// the reason the run would have written is AWS_RESULT_UNKNOWN; AWS_ERROR is only for
+		// failed writes with no Lambda call pending (INTENT, reservation, ...).
+		{name: "mid-deploy", wantA: "2", wantB: "1", wantStatus: model.OpRunning, wantReason: model.BlockAWSResultUnknown},
 		// The operation never got to write RUNNING: it is still PENDING (the outage
 		// hits before Execute writes it).
 		{name: "before-the-first-step", atStart: true, wantA: "1", wantB: "1", wantStatus: model.OpPending, wantReason: model.BlockAWSError},
