@@ -22,6 +22,7 @@ type fakeS3 struct {
 	versions map[string][][]byte
 	etags    map[string][]string
 	puts     int
+	gets     []string // keys read, in order
 	// conflict makes a conditional PutObject answer 409 ConditionalRequestConflict.
 	conflict bool
 	// loseResponse applies the write but returns an error, like a lost response.
@@ -67,6 +68,7 @@ func (f *fakeS3) GetObject(ctx context.Context, in *s3.GetObjectInput, _ ...func
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	key := aws.ToString(in.Bucket) + "/" + aws.ToString(in.Key)
+	f.gets = append(f.gets, aws.ToString(in.Key))
 	vs := f.versions[key]
 	if len(vs) == 0 {
 		return nil, &s3types.NoSuchKey{}
@@ -84,4 +86,24 @@ func (f *fakeS3) stored(bucket, key string) [][]byte {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.versions[bucket+"/"+key]
+}
+
+// objects returns the number of distinct keys that hold at least one version.
+func (f *fakeS3) objects() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, v := range f.versions {
+		if len(v) > 0 {
+			n++
+		}
+	}
+	return n
+}
+
+// readKeys returns the keys GetObject was called with.
+func (f *fakeS3) readKeys() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.gets...)
 }
