@@ -93,17 +93,29 @@ type Verifier struct {
 	alias   string
 	observe ObserveFunc
 	settle  time.Duration
-	sleep   func(time.Duration)
+	sleep   func(ctx context.Context, d time.Duration) error
 	guard   func() error
+}
+
+func ctxSleep(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 // DefaultSettle is the wait between the two photos of a "not applied" answer.
 const DefaultSettle = 2 * time.Second
 
 // WithSettle sets the wait between the first "not applied" photo and the second
-// one, and the function that waits (inject one that does not sleep in tests).
-// A nil sleep keeps time.Sleep.
-func WithSettle(d time.Duration, sleep func(time.Duration)) VerifierOption {
+// one, and the function that waits (inject one that does not sleep in tests; it
+// must return the context's error if ctx ends). A nil sleep keeps the default,
+// which waits on ctx.Done() and a timer.
+func WithSettle(d time.Duration, sleep func(ctx context.Context, d time.Duration) error) VerifierOption {
 	return func(v *Verifier) {
 		v.settle = d
 		if sleep != nil {
@@ -120,7 +132,7 @@ func WithGuard(g func() error) VerifierOption { return func(v *Verifier) { v.gua
 // NewVerifier returns a Verifier that reads AWS through r (read-only: it cannot
 // mutate anything). aliasName is the production alias (live).
 func NewVerifier(r awsapi.LambdaReader, aliasName string, opts ...VerifierOption) *Verifier {
-	v := &Verifier{alias: aliasName, settle: DefaultSettle, sleep: time.Sleep}
+	v := &Verifier{alias: aliasName, settle: DefaultSettle, sleep: ctxSleep}
 	v.observe = func(ctx context.Context, a string, ts []observe.Target) (model.Snapshot, error) {
 		return observe.Observe(ctx, r, a, ts)
 	}
@@ -172,7 +184,9 @@ func (v *Verifier) check(t observe.Target, decide func(model.FunctionSnapshot) d
 		}
 		// Not applied: wait, re-check the guard and take a second photo; only a
 		// stable one says "not applied".
-		v.sleep(v.settle)
+		if serr := v.sleep(ctx, v.settle); serr != nil {
+			return false, "", fmt.Errorf("%w: canceled while waiting for the second read: %w", ErrIndeterminate, serr)
+		}
 		if v.guard != nil {
 			if gerr := v.guard(); gerr != nil {
 				return false, "", fmt.Errorf("%w: lease guard before the second read: %w", ErrIndeterminate, gerr)

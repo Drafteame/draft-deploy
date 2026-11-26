@@ -26,7 +26,7 @@ var target = observe.Target{Key: "handler", Name: fnName}
 // asks for more.
 var _ = engine.NewVerifier(awsapi.LambdaReader(nil), alias)
 
-func noSleep(time.Duration) {}
+func noSleep(context.Context, time.Duration) error { return nil }
 
 func (e *env) verifier() *engine.Verifier {
 	return engine.NewVerifier(e.lam, alias, engine.WithSettle(0, noSleep))
@@ -210,14 +210,21 @@ func TestNotAppliedNeedsAStablePhoto(t *testing.T) {
 		applied bool
 		err     error
 	}{
-		"function deleted between the reads": {snaps: []model.FunctionSnapshot{stable, {Name: fnName}}, err: engine.ErrIndeterminate},
-		"alias revision moved between reads": {snaps: []model.FunctionSnapshot{stable, active(func(f *model.FunctionSnapshot) { f.AliasRevID = "a2" })}, err: engine.ErrIndeterminate},
-		"a version appeared between reads":   {snaps: []model.FunctionSnapshot{stable, active(func(f *model.FunctionSnapshot) { f.Versions = []string{"9"} })}, err: engine.ErrIndeterminate},
-		"tags changed between reads":         {snaps: []model.FunctionSnapshot{stable, active(func(f *model.FunctionSnapshot) { f.Tags = map[string]string{"x": "y"} })}, err: engine.ErrIndeterminate},
-		"stable and different":               {snaps: []model.FunctionSnapshot{stable, stable}},
-		"update started between the reads":   {snaps: []model.FunctionSnapshot{stable, moved}, err: engine.ErrIndeterminate},
-		"revision moved between the reads":   {snaps: []model.FunctionSnapshot{stable, movedDone}, err: engine.ErrIndeterminate},
-		"applied between the reads is fine":  {snaps: []model.FunctionSnapshot{stable, active(func(f *model.FunctionSnapshot) { f.CodeSHA256 = "sha-new"; f.RevisionID = "r2" })}, applied: true},
+		"function deleted between the reads":  {snaps: []model.FunctionSnapshot{stable, {Name: fnName}}, err: engine.ErrIndeterminate},
+		"alias revision moved between reads":  {snaps: []model.FunctionSnapshot{stable, active(func(f *model.FunctionSnapshot) { f.AliasRevID = "a2" })}, err: engine.ErrIndeterminate},
+		"a version appeared between reads":    {snaps: []model.FunctionSnapshot{stable, active(func(f *model.FunctionSnapshot) { f.Versions = []string{"9"} })}, err: engine.ErrIndeterminate},
+		"tags changed between reads":          {snaps: []model.FunctionSnapshot{stable, active(func(f *model.FunctionSnapshot) { f.Tags = map[string]string{"x": "y"} })}, err: engine.ErrIndeterminate},
+		"async changed between reads":         {snaps: []model.FunctionSnapshot{stable, active(func(f *model.FunctionSnapshot) { f.AsyncInvoke = map[string]string{"k": "v"} })}, err: engine.ErrIndeterminate},
+		"provisioned changed between reads":   {snaps: []model.FunctionSnapshot{stable, active(func(f *model.FunctionSnapshot) { n := int32(2); f.ProvisionedConcurrency = &n })}, err: engine.ErrIndeterminate},
+		"provisioned status changed":          {snaps: []model.FunctionSnapshot{stable, active(func(f *model.FunctionSnapshot) { f.ProvisionedStatus = "READY" })}, err: engine.ErrIndeterminate},
+		"reserved changed between reads":      {snaps: []model.FunctionSnapshot{stable, active(func(f *model.FunctionSnapshot) { n := int32(2); f.ReservedConcurrency = &n })}, err: engine.ErrIndeterminate},
+		"alias routing changed between reads": {snaps: []model.FunctionSnapshot{stable, active(func(f *model.FunctionSnapshot) { f.AliasRouting = map[string]float64{"5": 1} })}, err: engine.ErrIndeterminate},
+		"published config changed":            {snaps: []model.FunctionSnapshot{stable, active(func(f *model.FunctionSnapshot) { f.Published.MemoryMB = 512 })}, err: engine.ErrIndeterminate},
+		"published code changed":              {snaps: []model.FunctionSnapshot{stable, active(func(f *model.FunctionSnapshot) { f.PublishedCodeSHA256 = "p2" })}, err: engine.ErrIndeterminate},
+		"stable and different":                {snaps: []model.FunctionSnapshot{stable, stable}},
+		"update started between the reads":    {snaps: []model.FunctionSnapshot{stable, moved}, err: engine.ErrIndeterminate},
+		"revision moved between the reads":    {snaps: []model.FunctionSnapshot{stable, movedDone}, err: engine.ErrIndeterminate},
+		"applied between the reads is fine":   {snaps: []model.FunctionSnapshot{stable, active(func(f *model.FunctionSnapshot) { f.CodeSHA256 = "sha-new"; f.RevisionID = "r2" })}, applied: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -470,7 +477,7 @@ func TestSettleWaitsBetweenPhotosAndSeesALateLanding(t *testing.T) {
 	s := &scripted{snaps: []model.FunctionSnapshot{active(nil), active(func(f *model.FunctionSnapshot) { f.CodeSHA256 = "sha-new" })}}
 	var waits []time.Duration
 	v := engine.NewVerifier(nil, alias, engine.WithObserver(s.observe),
-		engine.WithSettle(3*time.Second, func(d time.Duration) { waits = append(waits, d) }))
+		engine.WithSettle(3*time.Second, func(_ context.Context, d time.Duration) error { waits = append(waits, d); return nil }))
 	applied, _, err := v.UpdateCode(target, "sha-new")(t.Context())
 	if err != nil || !applied {
 		t.Fatalf("applied = %v err = %v, want applied (it landed during the wait)", applied, err)
@@ -489,7 +496,7 @@ func TestSettleOrderAndOnlyAfterANotAppliedPhoto(t *testing.T) {
 		return s.observe(ctx, a, ts)
 	}
 	v := engine.NewVerifier(nil, alias, engine.WithObserver(obs),
-		engine.WithSettle(time.Second, func(time.Duration) { log = append(log, "wait") }),
+		engine.WithSettle(time.Second, func(context.Context, time.Duration) error { log = append(log, "wait"); return nil }),
 		engine.WithGuard(func() error { log = append(log, "guard"); return nil }))
 	if applied, _, err := v.UpdateCode(target, "sha-new")(t.Context()); err != nil || applied {
 		t.Fatalf("applied = %v err = %v", applied, err)
@@ -525,5 +532,41 @@ func TestGuardRefusalBeforeTheSecondPhotoIsIndeterminate(t *testing.T) {
 	}
 	if s.reads != 1 {
 		t.Fatalf("reads = %d, want 1 (no read after the guard refused)", s.reads)
+	}
+}
+
+// Cancellation during the settle: indeterminate wrapping the context error, no
+// second photo, and no blocking for the whole settle. Uses the default sleep and
+// the default settle (2 s): a 50 ms context must end it long before.
+func TestCancelDuringSettleIsIndeterminateAndTakesNoSecondPhoto(t *testing.T) {
+	t.Parallel()
+	if engine.DefaultSettle != 2*time.Second {
+		t.Fatalf("DefaultSettle = %v, want 2s", engine.DefaultSettle)
+	}
+	s := &scripted{snaps: []model.FunctionSnapshot{active(nil)}}
+	v := engine.NewVerifier(nil, alias, engine.WithObserver(s.observe)) // default settle and sleep
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	applied, _, err := v.UpdateCode(target, "sha-new")(ctx)
+	if applied || !errors.Is(err, engine.ErrIndeterminate) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("applied = %v err = %v", applied, err)
+	}
+	if s.reads != 1 || time.Since(start) > time.Second {
+		t.Fatalf("reads = %d after %v", s.reads, time.Since(start))
+	}
+}
+
+// A nil sleep in WithSettle keeps the real one: it really waits.
+func TestNilSleepKeepsTheRealWait(t *testing.T) {
+	t.Parallel()
+	s := &scripted{snaps: []model.FunctionSnapshot{active(nil)}}
+	v := engine.NewVerifier(nil, alias, engine.WithObserver(s.observe), engine.WithSettle(30*time.Millisecond, nil))
+	start := time.Now()
+	if _, _, err := v.UpdateCode(target, "sha-new")(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) < 30*time.Millisecond {
+		t.Fatalf("waited %v, want at least 30ms", time.Since(start))
 	}
 }
