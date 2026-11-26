@@ -627,3 +627,75 @@ func TestAWSErrorTextIsHiddenInEveryCall(t *testing.T) {
 		})
 	}
 }
+
+type revCall struct{ fn, rev string }
+
+// The callback gets the RevisionId of the output of OUR mutation, not what a
+// later read would say after somebody else changed the function.
+func TestOnRevisionReceivesTheRevisionOfOurMutation(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	var got []revCall
+	s := e.stepsWithRevisions(func(fn, rev string) { got = append(got, revCall{fn, rev}) })
+	var ours string
+	e.lam.afterApply = func() {
+		ours = aws.ToString(e.latest().RevisionId) // what our mutation produced
+		// Another actor changes the function before any later read.
+		if _, err := e.lam.Lambda.UpdateFunctionConfiguration(t.Context(), &awslambda.UpdateFunctionConfigurationInput{FunctionName: aws.String(fnName), Timeout: aws.Int32(77)}); err != nil {
+			t.Error(err)
+		}
+	}
+	for name, run := range map[string]func() error{
+		"code": func() error { _, err := s.UpdateCode(t.Context(), e.code("ver-1")); return err },
+		"settings": func() error {
+			_, err := s.UpdateSettings(t.Context(), lambda.SettingsChange{Function: fnName, Settings: lambda.Settings{MemoryMB: 256}})
+			return err
+		},
+	} {
+		got = nil
+		// The second step finds the first FAILED/changed state fine: only the callback matters here.
+		_ = run()
+		if len(got) != 1 || got[0].fn != fnName || got[0].rev != ours || ours == "" {
+			t.Fatalf("%s: callback = %+v, ours = %q", name, got, ours)
+		}
+		if later := aws.ToString(e.latest().RevisionId); got[0].rev == later {
+			t.Fatalf("%s: the callback got the revision of a later read (%s), not of our mutation", name, later)
+		}
+		e.lam.afterApply = nil // the next step runs undisturbed after its own check
+		e.lam.afterApply = func() {
+			ours = aws.ToString(e.latest().RevisionId)
+			if _, err := e.lam.Lambda.UpdateFunctionConfiguration(t.Context(), &awslambda.UpdateFunctionConfigurationInput{FunctionName: aws.String(fnName), Timeout: aws.Int32(78)}); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+}
+
+func TestOnRevisionIsNotCalledWhenTheMutationFails(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	calls := 0
+	s := e.stepsWithRevisions(func(string, string) { calls++ })
+	e.lam.RejectNext("UpdateFunctionCode", &lambdatypes.InvalidParameterValueException{Message: aws.String("bad")})
+	e.lam.RejectNext("UpdateFunctionConfiguration", &lambdatypes.InvalidParameterValueException{Message: aws.String("bad")})
+	_, _ = s.UpdateCode(t.Context(), e.code("ver-1"))
+	_, _ = s.UpdateSettings(t.Context(), lambda.SettingsChange{Function: fnName, Settings: lambda.Settings{MemoryMB: 256}, AfterFailed: true})
+	if calls != 0 {
+		t.Fatalf("callback calls = %d, want 0", calls)
+	}
+}
+
+func TestOnRevisionIsNotCalledForPublish(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	calls := 0
+	s := e.stepsWithRevisions(func(string, string) { calls++ })
+	e.prepare(s, 256)
+	before := calls
+	if _, err := e.publish(s, 256); err != nil {
+		t.Fatal(err)
+	}
+	if calls != before {
+		t.Fatal("the RevisionId in the output of PublishVersion is the new version's, not $LATEST's: it must not be passed")
+	}
+}
