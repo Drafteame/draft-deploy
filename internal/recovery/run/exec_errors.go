@@ -11,6 +11,7 @@ import (
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/recover"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/iam"
 	lambdasteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/lambda"
@@ -66,10 +67,8 @@ func blockReasonOf(err error) model.BlockReason {
 	case errors.Is(err, engine.ErrResultUnknown):
 		return model.BlockAWSResultUnknown
 	case errors.Is(err, engine.ErrWriteRetriesExhausted):
-		if we := (*engine.WriteError)(nil); errors.As(err, &we) && !we.Intent {
-			return model.BlockAWSResultUnknown // a Lambda call was made for this step and its close is not written
-		}
-		return model.BlockAWSError
+		r, _ := recover.BlockReasonOfWriteFailure(err) // the one rule, shared with rollback
+		return r
 	case errors.Is(err, alias.ErrAliasDrift), errors.Is(err, lambdasteps.ErrLatestMismatch):
 		return model.BlockDrift
 	case errors.Is(err, iam.ErrRemovalRejected), errors.Is(err, iam.ErrRoleNotManaged), errors.Is(err, ErrUnsupportedPlan):

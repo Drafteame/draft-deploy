@@ -3,7 +3,7 @@ package run
 import (
 	"context"
 	"errors"
-	"strings"
+	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"sync/atomic"
 	"testing"
 
@@ -145,7 +145,7 @@ type failTransacts struct {
 
 func (f *failTransacts) TransactWriteItems(ctx context.Context, in *dynamodb.TransactWriteItemsInput, o ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
 	if f.armed.Load() {
-		return nil, errors.New("provisioned throughput exceeded")
+		return nil, &cdbTimeoutError{op: "TransactWriteItems"}
 	}
 	return f.DynamoDB.TransactWriteItems(ctx, in, o...)
 }
@@ -162,10 +162,10 @@ func TestFailedCloseGivesUpAfterTheBoundedAttemptsAndDoesNotReportFailed(t *test
 	_ = e
 	ft.armed.Store(true)
 	_, err := x.closeFailed(serr)
-	if err == nil || errors.As(err, new(*OperationFailedError)) || !strings.Contains(err.Error(), "3 attempt") {
+	if err == nil || errors.As(err, new(*OperationFailedError)) || !errors.Is(err, engine.ErrWriteRetriesExhausted) {
 		t.Fatalf("err = %v", err)
 	}
-	if n := len(rec.Named(telemetry.SpanClose)); n != failCloseAttempts {
-		t.Fatalf("close spans = %d, want %d", n, failCloseAttempts)
+	if n := len(rec.Named(telemetry.SpanClose)); n != engine.DefaultMaxAttempts {
+		t.Fatalf("close spans = %d, want %d", n, engine.DefaultMaxAttempts)
 	}
 }

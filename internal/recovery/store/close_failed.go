@@ -31,10 +31,14 @@ type FailInput struct {
 	// The store cannot check it. FailedStep is the ledger step to blame (0 = none).
 	Reason     model.FailReason
 	FailedStep int64
+	// RequireAbsentStep, when > 0, adds a Check to the transaction: the STEP row with that number must NOT exist. It is for
+	// the close that rests on "the INTENT of that step never landed": an INTENT that lands late (the answer of its last
+	// attempt was lost) makes the close fail instead of leaving a FAILED op with an orphan INTENT row.
+	RequireAbsentStep int64
 }
 
 // FailWrites returns the writes of the failed close, for a caller that runs
-// them inside its own Transact. Order: STATE, OP. It returns ErrInvalidInput for
+// them inside its own Transact. Order: STATE, OP (and the Check of RequireAbsentStep, if set). It returns ErrInvalidInput for
 // bad input.
 //
 //  1. STATE, fenced by (Owner, Epoch): the lease is released exactly as S2's
@@ -68,7 +72,11 @@ func FailWrites(in FailInput) ([]Write, error) {
 	}
 	op := UpdateRow(opKey, in.OpRevision, opChanges,
 		Eq("direction", model.DirectionForward), Eq("status", in.fromStatus()), Eq("baseGeneration", in.BaseGeneration))
-	return []Write{state, op}, nil
+	ws := []Write{state, op}
+	if in.RequireAbsentStep > 0 {
+		ws = append(ws, Check(model.Key{PK: in.PK, SK: model.StepSK(in.OpID, in.RequireAbsentStep)}, NotExists("kind")))
+	}
+	return ws, nil
 }
 
 // CloseFailed ends the operation FAILED in one transaction (all or nothing): the

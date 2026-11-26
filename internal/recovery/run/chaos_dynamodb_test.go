@@ -27,6 +27,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	ddbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
@@ -354,6 +356,111 @@ func TestChaos_CH03_2_intent_write_fails(t *testing.T) {
 			t.Fatalf("re-run: %v (%+v)", err, rrep)
 		}
 		e.cdbFacts(t, rep.OperationID, "a").requireEqual(t, "re-run after the unreadable ledger", want)
+	})
+
+	// The close FAILED goes through the same wrapper as every other write: it retries a transient failure with a backoff,
+	// recognizes its own lost answer, and when it runs out of attempts the operation BLOCKS (AWS_ERROR). Two routes end in it: the
+	// INTENT that never landed and a definite rejection before the alias moved (a permission).
+	failClose := func(c cdbCall) bool {
+		return c.anyWrite(func(w cdbWrite) bool {
+			return w.kind == "update" && strings.HasPrefix(w.sk, "OP#") && !strings.Contains(w.sk[len("OP#"):], "#") && w.has(string(model.OpFailed))
+		})
+	}
+	routes := map[string]func(t *testing.T, e *env, d *cdbDDB){
+		"the INTENT never landed": func(t *testing.T, e *env, d *cdbDDB) {
+			d.add("intent", cdbStepIntent(model.StepUpdateCode), cdbTimeout, 0, 0)
+		},
+		"a permission rejected before the alias moved": func(t *testing.T, e *env, d *cdbDDB) {
+			e.lam.RejectNext("PublishVersion", deniedErr("PublishVersion"))
+		},
+	}
+	t.Run("the close FAILED retries, recognizes its own write and blocks when it runs out", func(t *testing.T) {
+		for route, arm := range routes {
+			t.Run(route+", transient", func(t *testing.T) {
+				e, h := cdbService(t, "a")
+				d := newCdbDDB(e)
+				arm(t, e, d)
+				rule := d.add("close", failClose, cdbThrottleTx, 0, engine.DefaultMaxAttempts-1)
+				rep, err := Deploy(t.Context(), e.execDeps(), e.execInput(h, "x1"))
+				var failed *OperationFailedError
+				if !errors.As(err, &failed) || rep.Result != string(model.OpFailed) || rep.ExitCode != ExitFailed || rule.hitCount(d) != engine.DefaultMaxAttempts-1 {
+					t.Fatalf("report = %+v, err = %v (failed closes: %d), want FAILED after the retries", rep, err, rule.hitCount(d))
+				}
+				if st := e.state(t); st.Availability != model.AvailabilityAvailable || st.ActiveOperationID != "" {
+					t.Fatalf("STATE = %+v, want the service free", st)
+				}
+			})
+			t.Run(route+", own write", func(t *testing.T) {
+				e, h := cdbService(t, "a")
+				d := newCdbDDB(e)
+				arm(t, e, d)
+				rule := d.add("close", failClose, cdbLostResponse, 0, 1)
+				rep, err := Deploy(t.Context(), e.execDeps(), e.execInput(h, "x1"))
+				var failed *OperationFailedError
+				if !errors.As(err, &failed) || rep.Result != string(model.OpFailed) || rule.hitCount(d) != 1 {
+					t.Fatalf("report = %+v, err = %v (lost answers: %d), want FAILED, recognized as our own write", rep, err, rule.hitCount(d))
+				}
+				if op := e.op(t, rep.OperationID); op.Status != model.OpFailed || op.BlockReason != "" {
+					t.Fatalf("OP = %+v, want FAILED and not blocked", op)
+				}
+				if st := e.state(t); st.Availability != model.AvailabilityAvailable {
+					t.Fatalf("STATE = %+v", st)
+				}
+			})
+			t.Run(route+", retries exhausted", func(t *testing.T) {
+				e, h := cdbService(t, "a")
+				d := newCdbDDB(e)
+				arm(t, e, d)
+				rule := d.add("close", failClose, cdbTimeout, 0, 0)
+				rep, err := Deploy(t.Context(), e.execDeps(), e.execInput(h, "x1"))
+				if hits := rule.hitCount(d); hits != engine.DefaultMaxAttempts {
+					t.Fatalf("close attempts = %d, want %d", hits, engine.DefaultMaxAttempts)
+				}
+				if err == nil || errors.As(err, new(*OperationFailedError)) || rep.Result != "BLOCKED" || rep.Reason != string(model.BlockAWSError) {
+					t.Fatalf("report = %+v, err = %v, want BLOCKED %s", rep, err, model.BlockAWSError)
+				}
+			})
+		}
+	})
+
+	// The last attempt of the INTENT timed out and its write lands LATE, after the ledger was read and before the close: the
+	// close checks that the STEP row is still absent, so it fails and the operation BLOCKS instead of ending FAILED with an
+	// orphan INTENT row.
+	t.Run("an INTENT that lands late: the close FAILED is refused and the operation blocks", func(t *testing.T) {
+		e, h := cdbService(t, "a")
+		d := newCdbDDB(e)
+		intent := d.add("intent", cdbStepIntent(model.StepUpdateCode), cdbTimeout, 0, 0)
+		done := false
+		// The read of the OP right before the close: the late INTENT lands now (judged under the lock of d).
+		d.add("late", func(c cdbCall) bool {
+			if c.op != "GetItem" || done || intent.hits < engine.DefaultMaxAttempts {
+				return false
+			}
+			done = true
+			st, err := e.ddb.GetItem(t.Context(), &dynamodb.GetItemInput{TableName: aws.String(rTable), ConsistentRead: aws.Bool(true),
+				Key: map[string]ddbtypes.AttributeValue{"PK": &ddbtypes.AttributeValueMemberS{Value: rPK}, "SK": &ddbtypes.AttributeValueMemberS{Value: model.SKState}}})
+			if err != nil {
+				t.Error(err)
+				return false
+			}
+			opID := cdbS(st.Item["activeOperationId"])
+			_, err = e.ddb.PutItem(t.Context(), &dynamodb.PutItemInput{TableName: aws.String(rTable), Item: map[string]ddbtypes.AttributeValue{
+				"PK": &ddbtypes.AttributeValueMemberS{Value: rPK}, "SK": &ddbtypes.AttributeValueMemberS{Value: model.StepSK(opID, 1)},
+				"kind": &ddbtypes.AttributeValueMemberS{Value: string(model.StepUpdateCode)}, "status": &ddbtypes.AttributeValueMemberS{Value: string(model.StepIntent)}}})
+			if err != nil {
+				t.Error(err)
+			}
+			return false
+		}, cdbTimeout, 0, 0)
+
+		rep, err := Deploy(t.Context(), e.execDeps(), e.execInput(h, "x1"))
+
+		if !done || err == nil || errors.As(err, new(*OperationFailedError)) || rep.Result != "BLOCKED" || rep.Reason != string(model.BlockAWSError) {
+			t.Fatalf("late = %v, report = %+v, err = %v, want BLOCKED %s (no FAILED op with an orphan INTENT)", done, rep, err, model.BlockAWSError)
+		}
+		if op := e.op(t, rep.OperationID); op.Status == model.OpFailed {
+			t.Fatalf("OP = %+v", op)
+		}
 	})
 
 	// The INTENT of a step AFTER the alias moved: not "before the alias". The route is the one of every failure
@@ -866,9 +973,6 @@ func TestChaos_CH03_5_dynamodb_throttles_the_writes(t *testing.T) {
 					}
 					d.cdbRequireLedgerBeforeAWS(t, base, d.lambdaCount())
 					if w.name == "FUNCTION rows" {
-						if name == "timeout" {
-							return // the same as the other form: below once
-						}
 						e.cdbRequireNeedsAdopt(t, h)
 						return
 					}

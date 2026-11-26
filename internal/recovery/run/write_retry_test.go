@@ -10,6 +10,7 @@ import (
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/recover"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 )
 
@@ -155,5 +156,21 @@ func TestIntentNotWrittenNeedsEveryProof(t *testing.T) {
 	}
 	if x.intentNotWritten(intent) {
 		t.Fatal("a ledger with a row for the step does not prove the INTENT absent")
+	}
+}
+
+// Deploy, resume (both blockReasonOf) and rollback (recover.rollbackBlockReason, tested in package recover) use the
+// same rule for a write that ran out of retries.
+func TestBlockReasonOfAgreesWithTheSharedRuleOfRollback(t *testing.T) {
+	exhausted := engine.Policy{MaxAttempts: 1}.RunWrite(t.Context(), &wrClock{}, func() error { return transient() }, nil)
+	for _, err := range []error{
+		&engine.WriteError{Seq: 2, Intent: false, Err: exhausted},
+		&engine.WriteError{Seq: 2, Intent: true, Err: exhausted},
+		exhausted,
+	} {
+		want, ok := recover.BlockReasonOfWriteFailure(err)
+		if !ok || blockReasonOf(err) != want {
+			t.Fatalf("blockReasonOf(%v) = %s, shared rule = %s", err, blockReasonOf(err), want)
+		}
 	}
 }

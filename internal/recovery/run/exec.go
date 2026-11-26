@@ -646,16 +646,17 @@ func (x *executor) verifiedNotAppliedMove(err error) bool {
 	return row != nil && row.Kind == model.StepUpdateAlias && row.Status == model.StepFailed && errors.Is(err, engine.ErrNotApplied)
 }
 
-// failCloseAttempts bounds the re-sends of the failed close.
-const failCloseAttempts = 3
-
 // closeFailed ends the operation FAILED with store.CloseFailed (VERIFIED_NOT_APPLIED).
-// The SAME FailInput is re-sent a bounded number of times, and only after
-// ErrResultUnknown or a transient error (the write is idempotent: a re-send of an
-// applied close is recognised as ours); never after ErrTransactionCanceled (the lease or
-// the OP is no longer ours) nor ErrInvalidInput. If it cannot be closed the operation
-// BLOCKS with the detail.
-func (x *executor) closeFailed(cause error) (*Result, error) {
+// The write goes through retryWrite (backoff, bounded): the SAME FailInput is re-sent after a transient
+// error (a re-send of an applied close is recognised as ours); never after ErrTransactionCanceled (the lease or
+// the OP is no longer ours), ErrLeaseLost nor ErrInvalidInput. If it cannot be closed the operation
+// BLOCKS with the detail (AWS_ERROR).
+func (x *executor) closeFailed(cause error) (*Result, error) { return x.closeFailedAbsent(cause, 0) }
+
+// closeFailedAbsent is closeFailed for a close that rests on "the INTENT of step absentStep never landed" (absentStep > 0):
+// the transaction also checks that the row is still absent, so a late INTENT makes the close fail (and the op BLOCK) instead
+// of leaving a FAILED op with an orphan INTENT row.
+func (x *executor) closeFailedAbsent(cause error, absentStep int64) (*Result, error) {
 	// An UPDATE_CODE or UPDATE_PUBLISHED_CONFIG that already applied to $LATEST reaches an
 	// event source mapping that is bound to it: the service must not be reported as "no
 	// traffic changed" and released. Same check as for ROLLED_BACK (F21): also when the
@@ -673,38 +674,19 @@ func (x *executor) closeFailed(cause error) (*Result, error) {
 	}
 	in := store.FailInput{
 		PK: x.s.PK, OpID: x.opID, OpRevision: op.Revision, Fence: x.s.Lease.Fence(), BaseGeneration: op.BaseGeneration,
-		FromStatus: op.Status, Reason: model.FailVerifiedNotApplied, FailedStep: step,
+		FromStatus: op.Status, Reason: model.FailVerifiedNotApplied, FailedStep: step, RequireAbsentStep: absentStep,
 	}
 	if x.s.renewer != nil {
 		x.s.renewer.Stop() // the close releases the lease
 	}
-	for attempt := 1; ; attempt++ {
-		err = x.r.d.Store.CloseFailed(x.ctx, in)
-		if err == nil || attempt >= failCloseAttempts || !retryableFailClose(err) {
-			break
-		}
-	}
+	_, err = retryWrite(x.ctx, x.r.clk, func() (store.WriteInfo, error) { return store.WriteInfo{}, x.r.d.Store.CloseFailed(x.ctx, in) })
 	if err != nil {
-		return x.fail(errors.Join(cause, fmt.Errorf("run: could not close the operation FAILED after %d attempt(s): %w", failCloseAttempts, err)))
+		return x.fail(errors.Join(cause, fmt.Errorf("run: could not close the operation FAILED: %w", err)))
 	}
 	telemetry.FinishRun(x.s.Ctx, telemetry.RunResult{Outcome: telemetry.OutcomeFailed})
 	res := x.result()
 	res.Status, res.FailReason, res.FailedStep = model.OpFailed, model.FailVerifiedNotApplied, step
 	return res, &OperationFailedError{OpID: x.opID, Reason: model.FailVerifiedNotApplied, Step: step, Cause: cause}
-}
-
-// retryableFailClose: a lost answer or a transient error. Never a canceled transaction
-// (not ours any more), invalid input, a lost lease, a failed condition or a canceled
-// context.
-func retryableFailClose(err error) bool {
-	switch {
-	case errors.Is(err, store.ErrResultUnknown):
-		return true
-	case errors.Is(err, store.ErrTransactionCanceled), errors.Is(err, store.ErrInvalidInput), errors.Is(err, store.ErrLeaseLost),
-		errors.Is(err, store.ErrConditionFailed), errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		return false
-	}
-	return true
 }
 
 // markAttempt records that the alias of a function was asked to move (and the order).
@@ -842,7 +824,9 @@ func (x *executor) failStep(err error) (*Result, error) {
 	}
 	if x.intentNotWritten(err) {
 		x.failedRow = nil // no step failed: the one whose INTENT is missing does not exist
-		return x.closeFailed(err)
+		var we *engine.WriteError
+		errors.As(err, &we)
+		return x.closeFailedAbsent(err, we.Seq)
 	}
 	if len(x.moveOrder) == 0 || x.ctx.Err() != nil {
 		return x.failBeforeAlias(err)
