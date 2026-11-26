@@ -4,8 +4,18 @@ package parity
 
 import (
 	"fmt"
+	"slices"
 	"sort"
+	"strings"
 )
+
+// stepOf is the part of a fact key before its last dot.
+func stepOf(key string) string {
+	if i := strings.LastIndex(key, "."); i >= 0 {
+		return key[:i]
+	}
+	return key
+}
 
 func get(o *Obs, key string) string {
 	if o == nil {
@@ -57,15 +67,14 @@ func compare(sc Scenario, fake, aws *Obs) (rs []Row, problems, notes []string) {
 	}
 	problem := func(format string, a ...any) { problems = append(problems, sc.Name+": "+fmt.Sprintf(format, a...)) }
 
-	modeledNothing := true
 	for _, k := range keys {
 		fv, av := get(fake, k), get(aws, k)
-		if fv == "NOT_MODELED" {
-			modeledNothing = false
-		}
 		e, hasExp := sc.Expect[k]
 		kn, isKnown := sc.KnownFake[k]
-		gap := sc.NotModeled && (fv == missing || fv == "NOT_MODELED")
+		gap := (fv == missing || fv == "NOT_MODELED") && slices.Contains(sc.NotModeled, stepOf(k))
+		if fv == "NOT_MODELED" && !slices.Contains(sc.NotModeled, stepOf(k)) {
+			problem("%s: the fake does not model this call and step %q is not declared in NotModeled", k, stepOf(k))
+		}
 		r := Row{Scenario: sc.Name, Assumption: sc.Assumption, Key: k, Fake: fv, AWS: av}
 		if hasExp {
 			r.Expected, r.Unsure = e.Val, e.Unsure
@@ -116,8 +125,10 @@ func compare(sc Scenario, fake, aws *Obs) (rs []Row, problems, notes []string) {
 		}
 		rs = append(rs, r)
 	}
-	if sc.NotModeled && modeledNothing {
-		problem("NotModeled is set but the fake no longer returns NOT_MODELED: remove NotModeled and compare it for real")
+	for _, step := range sc.NotModeled {
+		if v, ok := get(fake, step+".err"), fake != nil; ok && v != missing && v != "NOT_MODELED" {
+			problem("step %s is declared NotModeled but the fake now models it (%s.err=%q): remove it from NotModeled and compare it for real", step, step, v)
+		}
 	}
 	return rs, problems, notes
 }

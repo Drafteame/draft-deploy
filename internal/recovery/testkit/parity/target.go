@@ -117,7 +117,7 @@ type awsEnv struct {
 
 // loadAWSEnv validates the opt-in. It fails with a message that lists every
 // missing or invalid variable. getenv is injectable for tests.
-func loadAWSEnv(getenv func(string) string) (*awsEnv, error) {
+func loadAWSEnv(getenv func(string) string, definedNames []string) (*awsEnv, error) {
 	var problems []string
 	if v := getenv(envEnable); v != "1" {
 		problems = append(problems, fmt.Sprintf("%s must be exactly 1 (got %q)", envEnable, v))
@@ -140,6 +140,21 @@ func loadAWSEnv(getenv func(string) string) (*awsEnv, error) {
 	for _, v := range []string{"AWS_ACCESS_KEY_ID", "AWS_SESSION_TOKEN", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN"} {
 		if getenv(v) != "" {
 			problems = append(problems, v+" is set; it takes precedence over AWS_PROFILE in the SDK, so the account might not be the one you chose: unset it and use AWS_PROFILE")
+		}
+	}
+	// The account check (STS) only proves something about Lambda when both share
+	// credentials and endpoint. These variables can split them (a custom
+	// endpoint for one service, another config or credentials file, a container
+	// credentials provider, FIPS/dualstack endpoints, a CA bundle for a proxy),
+	// so they are refused rather than reasoned about.
+	for _, v := range []string{"AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_AUTHORIZATION_TOKEN", "AWS_CA_BUNDLE", "AWS_USE_FIPS_ENDPOINT", "AWS_USE_DUALSTACK_ENDPOINT"} {
+		if getenv(v) != "" {
+			problems = append(problems, v+" is set: it can make STS and Lambda use different credentials or endpoints, so the account check would prove nothing; unset it")
+		}
+	}
+	for _, n := range definedNames {
+		if strings.HasPrefix(n, "AWS_ENDPOINT_URL") && getenv(n) != "" {
+			problems = append(problems, n+" is set: a custom endpoint (even for one service, e.g. _STS or _LAMBDA) breaks the account check; unset it")
 		}
 	}
 	for _, a := range strings.Split(getenv(envDeny), ",") {
@@ -215,7 +230,7 @@ var allowedOps = map[string]bool{
 	"ListVersionsByFunction": true, "GetFunctionConcurrency": true,
 	"GetProvisionedConcurrencyConfig": true, "GetFunctionEventInvokeConfig": true,
 	"ListTags": true, "AddPermission": true, "RemovePermission": true, "GetPolicy": true,
-	"ListFunctions": true,
+	"ListFunctions": true, "ListProvisionedConcurrencyConfigs": true,
 }
 
 // guard refuses, before any request leaves the process, every call that is not
@@ -311,6 +326,8 @@ type awsTarget struct {
 // newAWSTarget builds the real client and verifies the account with STS before
 // returning. It is the only place that loads credentials.
 func newAWSTarget(ctx context.Context, env *awsEnv, sweep bool) (*awsTarget, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second) // config load and STS only
+	defer cancel()
 	cfg, err := config.LoadDefaultConfig(ctx,
 		config.WithSharedConfigProfile(env.Profile),
 		config.WithRegion(env.Region),
@@ -370,6 +387,19 @@ func (a *awsTarget) deleteOwned(t *testing.T, name string) {
 		tag := out.Tags[TagKey]
 		t.Errorf("parity cleanup: refusing to delete %s: tag %s=%q is not this run (%s)", name, TagKey, tag, a.runID)
 		return
+	}
+	// Provisioned concurrency is billed: delete it explicitly instead of relying
+	// on DeleteFunction to remove it (not verified against AWS).
+	if pc, err := a.cl.ListProvisionedConcurrencyConfigs(ctx, &lambda.ListProvisionedConcurrencyConfigsInput{FunctionName: aws.String(name)}); err != nil {
+		t.Errorf("BILLABLE?: cannot list provisioned concurrency of %s, check it by hand (see runbook section 8): %v", name, err)
+	} else {
+		for _, cfg := range pc.ProvisionedConcurrencyConfigs {
+			q := aws.ToString(cfg.FunctionArn)
+			q = q[strings.LastIndex(q, ":")+1:]
+			if _, err := a.cl.DeleteProvisionedConcurrencyConfig(ctx, &lambda.DeleteProvisionedConcurrencyConfigInput{FunctionName: aws.String(name), Qualifier: aws.String(q)}); err != nil {
+				t.Errorf("BILLABLE: cannot delete provisioned concurrency %s:%s (see runbook section 8): %v", name, q, err)
+			}
+		}
 	}
 	if _, err := a.cl.DeleteFunction(ctx, &lambda.DeleteFunctionInput{FunctionName: aws.String(name)}); err != nil {
 		if code, _ := errInfo(err); code != "ResourceNotFoundException" {

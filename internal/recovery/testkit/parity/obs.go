@@ -144,11 +144,3 @@ func weights(m map[string]float64) string {
 	}
 	return strings.Join(parts, ",")
 }
-
-// matchKey reports whether key matches pattern; a trailing "*" matches a prefix.
-func matchKey(pattern, key string) bool {
-	if strings.HasSuffix(pattern, "*") {
-		return strings.HasPrefix(key, strings.TrimSuffix(pattern, "*"))
-	}
-	return pattern == key
-}

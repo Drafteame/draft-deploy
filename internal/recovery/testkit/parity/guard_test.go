@@ -3,7 +3,10 @@
 package parity
 
 import (
+	"context"
 	"fmt"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -11,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/lambda/types"
 	"github.com/aws/smithy-go"
+	"github.com/aws/smithy-go/middleware"
 )
 
 func TestParityGuardRefusesForeignFunctions(t *testing.T) {
@@ -54,14 +58,14 @@ func TestParityGuardRefusesForeignFunctions(t *testing.T) {
 
 func TestParityAWSHalfIsOptIn(t *testing.T) {
 	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
-	if _, err := loadAWSEnv(env(nil)); err == nil || !strings.Contains(err.Error(), envEnable) {
+	if _, err := loadAWSEnv(env(nil), nil); err == nil || !strings.Contains(err.Error(), envEnable) {
 		t.Fatalf("nothing set must fail naming %s: %v", envEnable, err)
 	}
 	good := map[string]string{
 		envEnable: "1", "AWS_PROFILE": "dev-sandbox", "AWS_REGION": "us-east-2",
 		envRole: "arn:aws:iam::123456789012:role/parity", envAccount: "123456789012",
 	}
-	if _, err := loadAWSEnv(env(good)); err != nil {
+	if _, err := loadAWSEnv(env(good), nil); err != nil {
 		t.Fatalf("valid config rejected: %v", err)
 	}
 	for k, v := range map[string]string{"AWS_PROFILE": "", envRole: "", envAccount: "", "AWS_REGION": ""} {
@@ -70,7 +74,7 @@ func TestParityAWSHalfIsOptIn(t *testing.T) {
 			m[a] = b
 		}
 		m[k] = v
-		if _, err := loadAWSEnv(env(m)); err == nil {
+		if _, err := loadAWSEnv(env(m), keysOf(m)); err == nil {
 			t.Errorf("missing %s must fail", k)
 		}
 	}
@@ -87,7 +91,7 @@ func TestParityAWSHalfIsOptIn(t *testing.T) {
 		for a, b := range mod {
 			m[a] = b
 		}
-		if _, err := loadAWSEnv(env(m)); err == nil {
+		if _, err := loadAWSEnv(env(m), keysOf(m)); err == nil {
 			t.Errorf("%s must fail", name)
 		}
 	}
@@ -109,6 +113,14 @@ func TestParityErrInfo(t *testing.T) {
 	}
 }
 
+func keysOf(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
+}
+
 func TestParityRejectsUnsafeEnvironment(t *testing.T) {
 	good := map[string]string{
 		envEnable: "1", "AWS_PROFILE": "dev-sandbox", "AWS_REGION": "us-east-2",
@@ -122,7 +134,7 @@ func TestParityRejectsUnsafeEnvironment(t *testing.T) {
 		for k, v := range mod {
 			m[k] = v
 		}
-		_, err := loadAWSEnv(func(k string) string { return m[k] })
+		_, err := loadAWSEnv(func(k string) string { return m[k] }, keysOf(m))
 		return err
 	}
 	if err := with(nil); err != nil {
@@ -140,6 +152,16 @@ func TestParityRejectsUnsafeEnvironment(t *testing.T) {
 		"prod role":           {envRole: "arn:aws:iam::123456789012:role/prod-exec"},
 		"denied account":      {envDeny: "111111111111, 123456789012"},
 		"role in denied acct": {envDeny: "123456789012"},
+		"endpoint url":        {"AWS_ENDPOINT_URL": "http://localhost:4566"},
+		"endpoint url sts":    {"AWS_ENDPOINT_URL_STS": "http://localhost:4566"},
+		"endpoint url lambda": {"AWS_ENDPOINT_URL_LAMBDA": "http://localhost:4566"},
+		"config file":         {"AWS_CONFIG_FILE": "/tmp/c"},
+		"credentials file":    {"AWS_SHARED_CREDENTIALS_FILE": "/tmp/c"},
+		"container full":      {"AWS_CONTAINER_CREDENTIALS_FULL_URI": "http://x"},
+		"container relative":  {"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": "/x"},
+		"ca bundle":           {"AWS_CA_BUNDLE": "/tmp/ca"},
+		"fips":                {"AWS_USE_FIPS_ENDPOINT": "true"},
+		"dualstack":           {"AWS_USE_DUALSTACK_ENDPOINT": "true"},
 	} {
 		if err := with(mod); err == nil {
 			t.Errorf("%s must be rejected", name)
@@ -227,12 +249,83 @@ func TestParityKnownDivergenceMustPinTheFakeValue(t *testing.T) {
 	}
 }
 
-func TestParityNotModeledFailsOnceTheFakeModelsTheCall(t *testing.T) {
-	sc := Scenario{Name: "s", NotModeled: true, Expect: map[string]Expectation{"add.err": ex("ok"), "add.http": ex("409")}}
-	if _, problems, _ := compare(sc, obs("add.err", "NOT_MODELED"), nil); len(problems) != 0 {
+func TestParityNotModeledIsPerStep(t *testing.T) {
+	sc := Scenario{Name: "s", NotModeled: []string{"add", "remove"}, Expect: map[string]Expectation{"add.err": ex("ok"), "add.http": ex("409"), "remove.err": ex("ok")}}
+	if _, problems, _ := compare(sc, obs("add.err", "NOT_MODELED", "remove.err", "NOT_MODELED"), nil); len(problems) != 0 {
 		t.Fatalf("gap must pass: %v", problems)
 	}
-	if _, problems, _ := compare(sc, obs("add.err", "ok"), nil); len(problems) == 0 {
-		t.Error("the fake now models the call: the scenario must fail until NotModeled is removed")
+	// The fake models AddPermission but not RemovePermission: the scenario must fail.
+	if _, problems, _ := compare(sc, obs("add.err", "ok", "remove.err", "NOT_MODELED"), nil); len(problems) == 0 {
+		t.Error("the fake now models a declared step: it must fail until that step is removed from NotModeled")
+	}
+	// A missing key of a step that is not declared is not a known gap.
+	if _, problems, _ := compare(Scenario{Name: "s", NotModeled: []string{"add"}}, obs("x.err", "ok"), obs("x.err", "ok", "other.err", "ok")); len(problems) == 0 {
+		t.Error("a key missing in the fake outside the declared steps must be a new divergence")
+	}
+}
+
+// stubHTTP counts the requests that actually leave the SDK.
+type stubHTTP struct{ calls int }
+
+func (s *stubHTTP) Do(r *http.Request) (*http.Response, error) {
+	s.calls++
+	return &http.Response{StatusCode: 404, Header: http.Header{"X-Amzn-Errortype": {"ResourceNotFoundException"}}, Body: io.NopCloser(strings.NewReader(`{"Message":"stub"}`)), Request: r}, nil
+}
+
+// The real wiring: a real SDK client with the guard as API option and a stub
+// HTTP client. Nothing leaves the process; the stub proves what would have.
+func TestParityGuardIsWiredIntoTheSDKClient(t *testing.T) {
+	g := newGuard(false, "us-east-2", "123456789012")
+	own := Prefix + "abcd1234-x"
+	g.register(own)
+	stub := &stubHTTP{}
+	cl := lambda.New(lambda.Options{
+		Region: "us-east-2", Credentials: aws.AnonymousCredentials{}, HTTPClient: stub,
+		RetryMaxAttempts: 1, APIOptions: []func(*middleware.Stack) error{g.apiOption},
+	})
+	ctx := context.Background()
+	refused := map[string]func() error{
+		"foreign name": func() error {
+			_, e := cl.DeleteFunction(ctx, &lambda.DeleteFunctionInput{FunctionName: aws.String("api-prod-users")})
+			return e
+		},
+		"foreign get": func() error {
+			_, e := cl.GetFunction(ctx, &lambda.GetFunctionInput{FunctionName: aws.String("api-prod-users")})
+			return e
+		},
+		"name:qualifier": func() error {
+			_, e := cl.GetFunction(ctx, &lambda.GetFunctionInput{FunctionName: aws.String("api-prod-users:live")})
+			return e
+		},
+		"partial ARN": func() error {
+			_, e := cl.GetFunction(ctx, &lambda.GetFunctionInput{FunctionName: aws.String("123456789012:function:" + own)})
+			return e
+		},
+		"other account ARN": func() error {
+			_, e := cl.GetFunction(ctx, &lambda.GetFunctionInput{FunctionName: aws.String("arn:aws:lambda:us-east-2:999999999999:function:" + own)})
+			return e
+		},
+		"event source mapping": func() error {
+			_, e := cl.ListEventSourceMappings(ctx, &lambda.ListEventSourceMappingsInput{})
+			return e
+		},
+		"account settings": func() error { _, e := cl.GetAccountSettings(ctx, &lambda.GetAccountSettingsInput{}); return e },
+		"list functions":   func() error { _, e := cl.ListFunctions(ctx, &lambda.ListFunctionsInput{}); return e },
+		"unregistered prefix": func() error {
+			_, e := cl.DeleteFunction(ctx, &lambda.DeleteFunctionInput{FunctionName: aws.String(Prefix + "other-run")})
+			return e
+		},
+	}
+	for name, call := range refused {
+		if err := call(); err == nil || !strings.Contains(err.Error(), "parity guard") {
+			t.Errorf("%s: want a guard refusal, got %v", name, err)
+		}
+	}
+	if stub.calls != 0 {
+		t.Fatalf("%d request(s) left the SDK for refused calls", stub.calls)
+	}
+	// An owned function does reach the HTTP layer (so the guard is not just failing everything).
+	if _, err := cl.GetFunction(ctx, &lambda.GetFunctionInput{FunctionName: aws.String(own)}); err == nil || stub.calls != 1 {
+		t.Errorf("owned call: err=%v calls=%d, want a stubbed 404 and exactly one request", err, stub.calls)
 	}
 }

@@ -23,7 +23,7 @@ var revisionIDOps = Scenario{
 		"(aliasFn) GetFunction con Qualifier=alias, (alias) GetAlias. El drift de env se basa en las claves de env mas el RevisionId de la config publicada; " +
 		"incluye cambiar el valor de una variable sin cambiar las claves. El reporte arma la tabla operacion x recurso. " +
 		"Cada llamada se mide tras esperar a que la funcion quede Active e inactiva (si no, el RevisionId de Pending/InProgress confundiria la medicion).",
-	NotModeled: true,
+	NotModeled: []string{"add_permission", "remove_permission", "add_permission_qualified_alias", "remove_permission_qualified_alias"},
 	Run: func(c *Ctx) {
 		name := c.Setup("revops")
 		c.Update(name, func(in *lambda.UpdateFunctionConfigurationInput) {
@@ -34,6 +34,21 @@ var revisionIDOps = Scenario{
 		_, err := c.Cl.CreateAlias(c.Ctx, &lambda.CreateAliasInput{FunctionName: fnName(name), Name: aws.String("live"), FunctionVersion: aws.String(v1)})
 		c.must(err, "CreateAlias live")
 		live := aws.String("live")
+		c.SettleQ(name, v1)
+		c.SettleQ(name, "live")
+		var v2 string
+		// idle waits for every resource that is measured: $LATEST, the published
+		// versions and the alias. A version that was just published is Pending for
+		// a while and its revision moves when it turns Active; that must not be
+		// read as an effect of the operation.
+		idle := func() {
+			c.Settle(name)
+			c.SettleQ(name, v1)
+			c.SettleQ(name, "live")
+			if v2 != "" {
+				c.SettleQ(name, v2)
+			}
+		}
 		snap := func() [4]string {
 			var r [4]string
 			l, err := c.Cl.GetFunction(c.Ctx, &lambda.GetFunctionInput{FunctionName: fnName(name)})
@@ -52,7 +67,7 @@ var revisionIDOps = Scenario{
 		}
 		// op measures one call: revisions before, call, wait until idle, revisions after.
 		op := func(step string, call func() error) {
-			c.Settle(name)
+			idle()
 			before := snap()
 			err := call()
 			c.Err(step, err)
@@ -62,7 +77,15 @@ var revisionIDOps = Scenario{
 				}
 				return
 			}
-			c.Settle(name)
+			if err != nil {
+				// A failed call measured nothing: say so instead of "no cambia".
+				code, _ := errInfo(err)
+				for _, res := range revisionResources {
+					c.Rec(step+"."+res, "error:"+code)
+				}
+				return
+			}
+			idle()
 			after := snap()
 			for i, res := range revisionResources {
 				c.Rec(step+"."+res, changed(before[i], after[i]))
@@ -96,7 +119,6 @@ var revisionIDOps = Scenario{
 			_, err := c.Cl.UpdateFunctionCode(c.Ctx, &lambda.UpdateFunctionCodeInput{FunctionName: fnName(name), ZipFile: Code("n1")})
 			return err
 		})
-		var v2 string
 		op("publish_version_with_changes", func() error {
 			out, err := c.Cl.PublishVersion(c.Ctx, &lambda.PublishVersionInput{FunctionName: fnName(name), Description: aws.String("v2")})
 			if err == nil {
@@ -133,9 +155,12 @@ var revisionIDOps = Scenario{
 			return err
 		})
 		provOn := false
+		// Provisioned concurrency is billed while it exists: delete it on a fresh
+		// context (the scenario one may have expired, which is the case the
+		// timeouts exist for) and report a failure loudly.
 		defer func() {
 			if provOn {
-				_, _ = c.Cl.DeleteProvisionedConcurrencyConfig(c.Ctx, &lambda.DeleteProvisionedConcurrencyConfigInput{FunctionName: fnName(name), Qualifier: live})
+				c.cleanupPC(name, "live")
 			}
 		}()
 		op("put_provisioned_concurrency_alias", func() error {
@@ -155,11 +180,11 @@ var revisionIDOps = Scenario{
 		})
 		op("delete_provisioned_concurrency_alias", func() error {
 			_, err := c.Cl.DeleteProvisionedConcurrencyConfig(c.Ctx, &lambda.DeleteProvisionedConcurrencyConfigInput{FunctionName: fnName(name), Qualifier: live})
-			provOn = false
+			provOn = err != nil // keep it set so the deferred delete retries and a failure is visible
 			return err
 		})
 		op("add_permission", func() error {
-			_, err := c.Cl.AddPermission(c.Ctx, permInput(name, "p1", nil, nil))
+			_, err := c.Cl.AddPermission(c.Ctx, c.perm(name, "p1", nil, nil))
 			return err
 		})
 		op("remove_permission", func() error {
@@ -167,7 +192,7 @@ var revisionIDOps = Scenario{
 			return err
 		})
 		op("add_permission_qualified_alias", func() error {
-			_, err := c.Cl.AddPermission(c.Ctx, permInput(name, "p2", nil, live))
+			_, err := c.Cl.AddPermission(c.Ctx, c.perm(name, "p2", nil, live))
 			return err
 		})
 		op("remove_permission_qualified_alias", func() error {

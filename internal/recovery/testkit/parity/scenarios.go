@@ -560,9 +560,7 @@ var provisionedConcurrency = Scenario{
 		p, err := c.Cl.PutProvisionedConcurrencyConfig(c.Ctx, &lambda.PutProvisionedConcurrencyConfigInput{FunctionName: fnName(name), Qualifier: aws.String(v1), ProvisionedConcurrentExecutions: aws.Int32(1)})
 		c.Err("put", err)
 		if err == nil {
-			defer func() {
-				_, _ = c.Cl.DeleteProvisionedConcurrencyConfig(c.Ctx, &lambda.DeleteProvisionedConcurrencyConfigInput{FunctionName: fnName(name), Qualifier: aws.String(v1)})
-			}()
+			defer c.cleanupPC(name, v1)
 			c.Rec("put.requested", num(p.RequestedProvisionedConcurrentExecutions))
 			c.Rec("put.status", string(p.Status))
 			deadline := time.Now().Add(6 * time.Minute)
@@ -622,7 +620,7 @@ var permissionsRevision = Scenario{
 	Run: func(c *Ctx) {
 		name := c.Setup("perm")
 		r0 := c.Rev(name)
-		_, err := c.Cl.AddPermission(c.Ctx, permInput(name, "s1", nil, nil))
+		_, err := c.Cl.AddPermission(c.Ctx, c.perm(name, "s1", nil, nil))
 		c.Err("add", err)
 		r1 := ""
 		if err == nil {
@@ -635,11 +633,11 @@ var permissionsRevision = Scenario{
 				c.Rec("policy.hasStatement", yes(strings.Contains(aws.ToString(pol.Policy), `"s1"`)))
 			}
 		}
-		_, err = c.Cl.AddPermission(c.Ctx, permInput(name, "s1", nil, nil))
+		_, err = c.Cl.AddPermission(c.Ctx, c.perm(name, "s1", nil, nil))
 		c.Err("add_duplicate_sid", err)
-		_, err = c.Cl.AddPermission(c.Ctx, permInput(name, "s2", aws.String(r0), nil))
+		_, err = c.Cl.AddPermission(c.Ctx, c.perm(name, "s2", aws.String(r0), nil))
 		c.Err("add_stale_revision", err)
-		_, err = c.Cl.AddPermission(c.Ctx, permInput(name, "s2", aws.String(c.Rev(name)), nil))
+		_, err = c.Cl.AddPermission(c.Ctx, c.perm(name, "s2", aws.String(c.Rev(name)), nil))
 		c.Err("add_current_revision", err)
 		r2 := c.Rev(name)
 		_, err = c.Cl.RemovePermission(c.Ctx, &lambda.RemovePermissionInput{FunctionName: fnName(name), StatementId: aws.String("s2"), RevisionId: aws.String(r0)})
@@ -681,7 +679,7 @@ var permissionsRevision = Scenario{
 		"policy_empty.http":                       ex("404"),
 		"update_with_pre_permission_revision.err": unsure("PreconditionFailedException"),
 	},
-	NotModeled: true,
+	NotModeled: []string{"add", "policy", "add_duplicate_sid", "add_stale_revision", "add_current_revision", "remove_stale_revision", "remove", "remove_again", "remove_last", "policy_empty"},
 	KnownFake: map[string]Known{
 		"update_with_pre_permission_revision.err": {FakeVal: "ok", Reason: "El fake no mueve el RevisionId con un permiso (ni modela permisos), asi que acepta el RevisionId anterior."},
 	},
@@ -711,7 +709,7 @@ var permissionsQualifier = Scenario{
 		c.Rec("before.getFunctionQualifierEqualsLatest", yes(a0 == b0))
 		// First qualified permission, without RevisionId: creates the policy.
 		aliasBefore := getAlias()
-		_, err = c.Cl.AddPermission(c.Ctx, permInput(name, "q0", nil, live))
+		_, err = c.Cl.AddPermission(c.Ctx, c.perm(name, "q0", nil, live))
 		c.Err("add_first", err)
 		if errors.Is(err, errNotModeled) {
 			return
@@ -744,7 +742,7 @@ var permissionsQualifier = Scenario{
 		for i, k := range kinds {
 			rev := k.rev()
 			before := c.Rev(name)
-			_, err = c.Cl.AddPermission(c.Ctx, permInput(name, "q"+itoa(i+1), aws.String(rev), live))
+			_, err = c.Cl.AddPermission(c.Ctx, c.perm(name, "q"+itoa(i+1), aws.String(rev), live))
 			c.Err("add_with_"+k.name, err)
 			if err == nil {
 				c.Rec("add_with_"+k.name+".latestRevision", changed(before, c.Rev(name)))
@@ -768,7 +766,7 @@ var permissionsQualifier = Scenario{
 		"add_with_e_stale_before_first_add.err":  unsure("PreconditionFailedException"),
 		"add_with_e_stale_before_first_add.http": unsure("412"),
 	},
-	NotModeled: true,
+	NotModeled: []string{"add_first", "policy", "getFunctionQualifier", "add_with_a_latest", "add_with_b_getFunctionQualifier", "add_with_c_getPolicyQualifier", "add_with_d_alias", "add_with_e_stale_before_first_add", "remove_with_stale", "remove_with_latest", "remove_with_getFunctionQualifier"},
 }
 
 var permissionsDuplicate = Scenario{
@@ -778,23 +776,23 @@ var permissionsDuplicate = Scenario{
 	Run: func(c *Ctx) {
 		name := c.Setup("permdup")
 		r0 := c.Rev(name)
-		_, err := c.Cl.AddPermission(c.Ctx, permInput(name, "d1", aws.String(r0), nil))
+		_, err := c.Cl.AddPermission(c.Ctx, c.perm(name, "d1", aws.String(r0), nil))
 		c.Err("first", err)
 		if errors.Is(err, errNotModeled) {
 			return
 		}
 		c.must(err, "first AddPermission")
 		afterFirst := c.Rev(name)
-		_, err = c.Cl.AddPermission(c.Ctx, permInput(name, "d1", nil, nil))
+		_, err = c.Cl.AddPermission(c.Ctx, c.perm(name, "d1", nil, nil))
 		c.Err("dup_no_revision", err)
-		_, err = c.Cl.AddPermission(c.Ctx, permInput(name, "d1", aws.String(c.Rev(name)), nil))
+		_, err = c.Cl.AddPermission(c.Ctx, c.perm(name, "d1", aws.String(c.Rev(name)), nil))
 		c.Err("dup_current_revision", err)
-		_, err = c.Cl.AddPermission(c.Ctx, permInput(name, "d1", aws.String(r0), nil))
+		_, err = c.Cl.AddPermission(c.Ctx, c.perm(name, "d1", aws.String(r0), nil))
 		c.Err("dup_stale_revision", err)
-		_, err = c.Cl.AddPermission(c.Ctx, permInput(name, "d2", aws.String(r0), nil))
+		_, err = c.Cl.AddPermission(c.Ctx, c.perm(name, "d2", aws.String(r0), nil))
 		c.Err("new_sid_stale_revision", err)
 		// The first call again with its own (now old) RevisionId, as a retry after a lost response would do.
-		_, err = c.Cl.AddPermission(c.Ctx, permInput(name, "d1", aws.String(r0), nil))
+		_, err = c.Cl.AddPermission(c.Ctx, c.perm(name, "d1", aws.String(r0), nil))
 		c.Err("retry_same_call", err)
 		c.Rec("function.revisionAfterRejections", changed(afterFirst, c.Rev(name)))
 	},
@@ -809,7 +807,7 @@ var permissionsDuplicate = Scenario{
 		"retry_same_call.err":              unsure("PreconditionFailedException"),
 		"function.revisionAfterRejections": unsure("same"),
 	},
-	NotModeled: true,
+	NotModeled: []string{"first", "dup_no_revision", "dup_current_revision", "dup_stale_revision", "new_sid_stale_revision", "retry_same_call", "function"},
 }
 
 var tags = Scenario{
@@ -962,7 +960,7 @@ var notFoundErrors = Scenario{
 		c.Err("list_versions", err)
 		_, err = cl.GetFunctionConcurrency(c.Ctx, &lambda.GetFunctionConcurrencyInput{FunctionName: fnName(ghost)})
 		c.Err("get_concurrency", err)
-		_, err = cl.AddPermission(c.Ctx, permInput(ghost, "s", nil, nil))
+		_, err = cl.AddPermission(c.Ctx, c.perm(ghost, "s", nil, nil))
 		c.Err("add_permission", err)
 		name := c.Setup("nf")
 		_, err = cl.GetFunction(c.Ctx, &lambda.GetFunctionInput{FunctionName: fnName(name), Qualifier: aws.String("99")})
@@ -970,11 +968,8 @@ var notFoundErrors = Scenario{
 		_, err = cl.GetFunctionEventInvokeConfig(c.Ctx, &lambda.GetFunctionEventInvokeConfigInput{FunctionName: fnName(name)})
 		c.Err("get_event_invoke_config", err)
 	},
-	Expect: nf404(),
-	KnownFake: map[string]Known{
-		"add_permission.err":  {FakeVal: "NOT_MODELED", Reason: notModeled},
-		"add_permission.http": {FakeVal: missing, Reason: notModeled},
-	},
+	Expect:     nf404(),
+	NotModeled: []string{"add_permission"},
 }
 
 func nf404() map[string]Expectation {

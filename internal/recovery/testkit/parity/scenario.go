@@ -6,6 +6,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -53,10 +54,11 @@ type Scenario struct {
 	// differ from AWS: the value the FAKE gives and why. The suite fails if the
 	// fake gives another value, and also if the divergence disappears.
 	KnownFake map[string]Known
-	// NotModeled says the scenario uses calls the fake does not implement: a
-	// fact the fake did not record (or recorded as NOT_MODELED) is a known gap.
-	// The suite fails when the fake stops returning NOT_MODELED.
-	NotModeled bool
+	// NotModeled lists the steps (the part of a key before its last dot) that use
+	// calls the fake does not implement: a fact of such a step that the fake did
+	// not record, or recorded as NOT_MODELED, is a known gap. The suite fails,
+	// step by step, as soon as the fake stops returning NOT_MODELED for one.
+	NotModeled []string
 }
 
 // Ctx is what a scenario receives.
@@ -119,11 +121,21 @@ func (c *Ctx) Setup(suffix string) string {
 }
 
 // Settle polls $LATEST until State is Active and no update is in progress.
-func (c *Ctx) Settle(name string) *types.FunctionConfiguration {
+func (c *Ctx) Settle(name string) *types.FunctionConfiguration { return c.SettleQ(name, "") }
+
+// SettleQ is Settle for a qualifier (a published version or an alias): a
+// version that was just published stays Pending for a while and its revision
+// moves when it turns Active, which must not be taken for an effect of the
+// operation under measurement.
+func (c *Ctx) SettleQ(name, qualifier string) *types.FunctionConfiguration {
 	c.T.Helper()
 	deadline := time.Now().Add(5 * time.Minute)
 	for {
-		out, err := c.Cl.GetFunction(c.Ctx, &lambda.GetFunctionInput{FunctionName: aws.String(name)})
+		in := &lambda.GetFunctionInput{FunctionName: aws.String(name)}
+		if qualifier != "" {
+			in.Qualifier = aws.String(qualifier)
+		}
+		out, err := c.Cl.GetFunction(c.Ctx, in)
 		c.must(err, "settle GetFunction")
 		cfg := out.Configuration
 		if cfg.State == types.StateFailed || cfg.State == types.StateInactive {
@@ -173,5 +185,27 @@ func (c *Ctx) PublishNew(name, desc string) string {
 // RejectNext injects an error on the fake; it is a no-op on AWS (scenarios that
 // use it are FakeOnly).
 func (c *Ctx) fake() *fakes.Lambda { return c.Tgt.Fake() }
+
+// perm builds an AddPermission input. SourceAccount (the account of the role)
+// keeps the statement from being usable by another account's rules.
+func (c *Ctx) perm(name, sid string, rev, qualifier *string) *lambda.AddPermissionInput {
+	in := permInput(name, sid, rev, qualifier)
+	if parts := strings.Split(c.Tgt.RoleARN(), ":"); len(parts) > 4 {
+		in.SourceAccount = aws.String(parts[4])
+	}
+	return in
+}
+
+// cleanupPC deletes a provisioned concurrency config on a fresh context, so it
+// still runs when the scenario context expired. A failure is an error of the
+// test: the unit is billed until someone removes it.
+func (c *Ctx) cleanupPC(name, qualifier string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	_, err := c.Cl.DeleteProvisionedConcurrencyConfig(ctx, &lambda.DeleteProvisionedConcurrencyConfigInput{FunctionName: aws.String(name), Qualifier: aws.String(qualifier)})
+	if code, _ := errInfo(err); err != nil && code != "ProvisionedConcurrencyConfigNotFoundException" && code != "ResourceNotFoundException" {
+		c.T.Errorf("BILLABLE: could not delete provisioned concurrency on %s:%s: %v (see runbook section 8)", name, qualifier, err)
+	}
+}
 
 func fnName(n string) *string { return aws.String(n) }
