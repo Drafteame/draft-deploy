@@ -11,7 +11,6 @@ import (
 
 	"github.com/Drafteame/draft-deploy/internal/config"
 	"github.com/Drafteame/draft-deploy/internal/deployer"
-	"github.com/Drafteame/draft-deploy/internal/pkg/build"
 	"github.com/Drafteame/draft-deploy/internal/pkg/format"
 	"github.com/Drafteame/draft-deploy/internal/pkg/log"
 )
@@ -37,7 +36,7 @@ type functionResult struct {
 	skipReason  string
 }
 
-func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.ServiceConfig, serviceDir, funcKey string, opts Options, policy *deployer.RolloutConfig) *functionResult {
+func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.ServiceConfig, serviceDir, funcKey string, opts Options, policy *deployer.RolloutConfig, deps Deps) *functionResult {
 	start := time.Now()
 	result := &functionResult{funcKey: funcKey}
 
@@ -88,7 +87,7 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		logf("WARNING: no healthcheck declared; deployment is unsafe")
 	}
 
-	builder := build.New(sourceDir, resolved.BuildTags, goarch)
+	builder := deps.NewBuilder(sourceDir, resolved.BuildTags, goarch)
 
 	logf("Compiling (%s)...", resolved.Architecture)
 
