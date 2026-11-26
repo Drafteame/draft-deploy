@@ -44,6 +44,35 @@
 // deletes one version only). If the listings the protection needs are not wired
 // the step fails closed (ErrInvalidInput).
 //
+// # Conventions other tasks must keep
+//
+// VALIDATE_SERVICE CONFIRMED means the validation passed, and there is one per
+// service. The forward delete reads Step.Result: only {"healthcheck":"passed"}
+// counts. A CONFIRMED validation that was skipped ({"healthcheck":"skipped"}, X6
+// with Health.Enabled=false) or has no such field is "not validated" and the
+// delete is refused (ErrValidationPending). Contract request: X6 must keep
+// writing that result.
+//
+// VerifyCreate is the canonical verifier of CREATE_FUNCTION and is strict: the
+// function must exist, be Active and carry the asked code and configuration. A
+// function that exists with anything else (or in the Failed state) is "not
+// applied". R3, R4 and G1 must always wire VerifyCreate in Resolve for
+// CREATE_FUNCTION (not a laxer "exists" check from X2), because the rollback
+// DELETES what is recorded CONFIRMED: only a function that is exactly ours may
+// reach that state.
+//
+// A function that Lambda created in the Failed state leaves the step FAILED and
+// the rollback does not delete it (the step is not CONFIRMED): it stays orphaned
+// until a person intervenes. A successful retry of a FAILED step leaves the
+// ledger "dirty" (a FAILED row stays forever), which blocks the forward delete of
+// that operation. That is the safe side: such an operation is resolved by
+// rollback or adopt.
+//
+// If the lease guard refuses inside the delete, no AWS call is made, but the
+// engine cannot leave the step INTENT for an error it does not own: the step is
+// closed UNKNOWN or FAILED (verify finds the function still there). Contract
+// request: an exported engine type to mark "guard refused" so the step stays INTENT.
+//
 // The Lambda client that mutates should be built with RetryMaxAttempts=1 (see
 // the engine documentation): the engine retries throttling and conflicts itself
 // and, with Verify, reads AWS before closing.
@@ -123,7 +152,11 @@ type Steps struct {
 	PK     string
 	OpID   string
 
-	Lambda   LambdaAPI
+	Lambda LambdaAPI
+	// Guard is rule 5 for the delete: the caller (G1) passes lease.Guard. It runs
+	// IMMEDIATELY before DeleteFunction, after the reads of AWS and with no I/O in
+	// between. Required by DeleteFunction (nil is ErrInvalidInput).
+	Guard    func() error
 	Aliases  awsapi.LambdaAliasLister // required by delete
 	Triggers TriggerLister            // required by the forward delete
 

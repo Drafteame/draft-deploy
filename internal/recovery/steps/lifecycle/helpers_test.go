@@ -2,6 +2,8 @@ package lifecycle_test
 
 import (
 	"context"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -66,6 +68,49 @@ type recLambda struct {
 	aliases  []string
 	routing  map[string]float64
 	mappings map[string][]string // function name or name:alias -> mapping UUIDs
+
+	// pageSize > 0 makes the listings answer in pages with NextMarker;
+	// emptyFirst makes the first page of every listing empty (the offender is on
+	// the second); pageErr is returned for any page after the first.
+	pageSize   int
+	emptyFirst bool
+	pageErr    error
+	events     []string
+}
+
+func (l *recLambda) log(s string) { l.events = append(l.events, s) }
+
+func (l *recLambda) eventList() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.events...)
+}
+
+// paginate answers items in pages of l.pageSize with a NextMarker ("p<n>").
+func paginate[T any](l *recLambda, items []T, marker *string) (out []T, next *string, err error) {
+	if l.pageSize <= 0 {
+		return items, nil, nil
+	}
+	n := 0
+	if marker != nil {
+		if l.pageErr != nil {
+			return nil, nil, l.pageErr
+		}
+		n, _ = strconv.Atoi(strings.TrimPrefix(*marker, "p"))
+	}
+	first := n // index of the page among the pages that carry items
+	if l.emptyFirst {
+		if n == 0 {
+			return nil, aws.String("p1"), nil
+		}
+		first = n - 1
+	}
+	lo := min(first*l.pageSize, len(items))
+	hi := min(lo+l.pageSize, len(items))
+	if hi < len(items) {
+		next = aws.String("p" + strconv.Itoa(n+1))
+	}
+	return items[lo:hi], next, nil
 }
 
 func (l *recLambda) CreateFunction(ctx context.Context, in *lambda.CreateFunctionInput, o ...func(*lambda.Options)) (*lambda.CreateFunctionOutput, error) {
@@ -78,6 +123,7 @@ func (l *recLambda) CreateFunction(ctx context.Context, in *lambda.CreateFunctio
 func (l *recLambda) DeleteFunction(ctx context.Context, in *lambda.DeleteFunctionInput, o ...func(*lambda.Options)) (*lambda.DeleteFunctionOutput, error) {
 	l.mu.Lock()
 	l.deletes = append(l.deletes, *in)
+	l.log("delete")
 	l.mu.Unlock()
 	return l.Lambda.DeleteFunction(ctx, in, o...)
 }
@@ -86,6 +132,7 @@ func (l *recLambda) GetFunction(ctx context.Context, in *lambda.GetFunctionInput
 	out, err := l.Lambda.GetFunction(ctx, in, o...)
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.log("get")
 	if err == nil && l.state != "" {
 		out.Configuration.State = l.state
 	}
@@ -96,11 +143,16 @@ func (l *recLambda) GetFunction(ctx context.Context, in *lambda.GetFunctionInput
 	return out, err
 }
 
-func (l *recLambda) ListAliases(_ context.Context, _ *lambda.ListAliasesInput, _ ...func(*lambda.Options)) (*lambda.ListAliasesOutput, error) {
+func (l *recLambda) ListAliases(_ context.Context, in *lambda.ListAliasesInput, _ ...func(*lambda.Options)) (*lambda.ListAliasesOutput, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	out := &lambda.ListAliasesOutput{}
-	for _, a := range l.aliases {
+	l.log("aliases")
+	names, next, err := paginate(l, l.aliases, in.Marker)
+	if err != nil {
+		return nil, err
+	}
+	out := &lambda.ListAliasesOutput{NextMarker: next}
+	for _, a := range names {
 		al := lambdatypes.AliasConfiguration{Name: aws.String(a), FunctionVersion: aws.String("1")}
 		if w, ok := l.routing[a]; ok {
 			al.RoutingConfig = &lambdatypes.AliasRoutingConfiguration{AdditionalVersionWeights: map[string]float64{"2": w}}
@@ -113,8 +165,13 @@ func (l *recLambda) ListAliases(_ context.Context, _ *lambda.ListAliasesInput, _
 func (l *recLambda) ListEventSourceMappings(_ context.Context, in *lambda.ListEventSourceMappingsInput, _ ...func(*lambda.Options)) (*lambda.ListEventSourceMappingsOutput, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	out := &lambda.ListEventSourceMappingsOutput{}
-	for _, id := range l.mappings[aws.ToString(in.FunctionName)] {
+	l.log("mappings")
+	ids, next, err := paginate(l, l.mappings[aws.ToString(in.FunctionName)], in.Marker)
+	if err != nil {
+		return nil, err
+	}
+	out := &lambda.ListEventSourceMappingsOutput{NextMarker: next}
+	for _, id := range ids {
 		out.EventSourceMappings = append(out.EventSourceMappings, lambdatypes.EventSourceMappingConfiguration{UUID: aws.String(id)})
 	}
 	return out, nil
@@ -175,7 +232,7 @@ func newEnv(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	e.steps = &lifecycle.Steps{
-		Engine: e.eng, Ledger: s, PK: pk, OpID: opID, Lambda: e.lam, Aliases: e.lam, Triggers: e.lam,
+		Engine: e.eng, Ledger: s, PK: pk, OpID: opID, Lambda: e.lam, Aliases: e.lam, Triggers: e.lam, Guard: lease.Guard,
 		Clock: clock, PollInterval: time.Second, MaxWait: 30 * time.Second,
 	}
 	return e
@@ -203,7 +260,16 @@ func (e *env) exists(name string) bool {
 // the steps of the other families).
 func (e *env) run(kind model.StepKind) {
 	e.t.Helper()
-	if _, err := e.eng.Run(e.t.Context(), engine.Spec{Kind: kind, Call: func(context.Context) (string, error) { return "", nil }}); err != nil {
+	result := ""
+	if kind == model.StepValidateService {
+		result = `{"healthcheck":"passed"}`
+	}
+	e.runResult(kind, result)
+}
+
+func (e *env) runResult(kind model.StepKind, result string) {
+	e.t.Helper()
+	if _, err := e.eng.Run(e.t.Context(), engine.Spec{Kind: kind, Call: func(context.Context) (string, error) { return result, nil }}); err != nil {
 		e.t.Fatal(err)
 	}
 }

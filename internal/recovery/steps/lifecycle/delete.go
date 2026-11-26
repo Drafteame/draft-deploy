@@ -80,6 +80,9 @@ func (s *Steps) DeleteFunction(ctx context.Context, in DeleteInput) (engine.Resu
 	if err := in.validate(); err != nil {
 		return engine.Result{}, err
 	}
+	if s.Guard == nil {
+		return engine.Result{}, fmt.Errorf("%w: a lease guard is required to delete", ErrInvalidInput)
+	}
 	if s.Aliases == nil || (in.Mode == DeleteAfterValidation && s.Triggers == nil) {
 		return engine.Result{}, fmt.Errorf("%w: the listings that protect a delete are not wired", ErrInvalidInput)
 	}
@@ -114,6 +117,9 @@ func (s *Steps) gate(ctx context.Context, in DeleteInput) error {
 		}
 		switch {
 		case st.Kind == model.StepValidateService:
+			if !validationPassed(st.Result) {
+				return fmt.Errorf("%w: %s was confirmed without a passed healthcheck", ErrValidationPending, st.SK)
+			}
 			validated = true
 		case validated && st.Kind != model.StepDeleteFunction && st.Kind != model.StepTakeover:
 			return fmt.Errorf("%w: %s (%s) came after the validation", ErrValidationPending, st.SK, st.Kind)
@@ -159,15 +165,26 @@ func (s *Steps) deleteCall(ctx context.Context, in DeleteInput) (string, error) 
 	if err := s.protect(ctx, in); err != nil {
 		return "", err
 	}
+	// Rule 5: the guard goes immediately before the irreversible call, with no
+	// I/O in between.
+	if err := s.Guard(); err != nil {
+		return "", fmt.Errorf("lifecycle: lease guard refused the delete: %w", err)
+	}
 	// No Qualifier (it would delete one version) and no RevisionId (DeleteFunction
 	// does not accept it).
 	if _, err := s.Lambda.DeleteFunction(ctx, &lambda.DeleteFunctionInput{FunctionName: aws.String(in.Name)}); err != nil {
+		if telemetry.ClassifyError(err) == telemetry.ClassNotFound {
+			return canonical(map[string]any{"outcome": "already_absent"}), nil // the wanted state already holds
+		}
 		return "", err
 	}
 	return canonical(map[string]any{"outcome": "deleted"}), nil
 }
 
 // protect refuses the delete when AWS holds something the deploy does not own.
+// The SPEC's "verify it has no triggers" is about triggers that the deploy itself
+// creates (SYNC_TRIGGERS); any event source mapping found here blocks the delete,
+// whoever made it.
 // The errors carry counts, never what was read.
 func (s *Steps) protect(ctx context.Context, in DeleteInput) error {
 	aliasNames, err := s.listAliases(ctx, in)
@@ -244,4 +261,13 @@ func (s *Steps) VerifyDelete(name string) engine.VerifyFunc {
 		}
 		return false, "", err
 	}
+}
+
+// validationPassed: the VALIDATE_SERVICE result says the healthcheck passed. A
+// skipped healthcheck, or a result without the field, is not a validation.
+func validationPassed(result string) bool {
+	var r struct {
+		Healthcheck string `json:"healthcheck"`
+	}
+	return json.Unmarshal([]byte(result), &r) == nil && r.Healthcheck == "passed"
 }

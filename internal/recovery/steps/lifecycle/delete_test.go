@@ -1,15 +1,21 @@
 package lifecycle_test
 
 import (
+	"context"
 	"errors"
+	"reflect"
+	"strings"
 	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/lifecycle"
+	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry/telemetrytest"
-	"github.com/Drafteame/draft-deploy/internal/recovery/testkit/fakes"
 )
 
 func forward(name string) lifecycle.DeleteInput {
@@ -331,4 +337,215 @@ func TestDeleteRefusalTelemetryCarriesTheErrorClass(t *testing.T) {
 	telemetrytest.AssertNoValue(t, rec, secret)
 }
 
-var _ = fakes.ErrResponseLost
+// seedStep writes a step row of another operation, as a ledger left by a run
+// that was cut or failed.
+func (e *env) seedStep(op string, kind model.StepKind, status model.StepStatus, desired string) {
+	e.t.Helper()
+	row := model.Step{Key: model.Key{PK: pk, SK: model.StepSK(op, 1)}, Kind: kind, Status: status, Desired: desired}
+	if err := e.store.Do(e.t.Context(), store.Create(row)); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// The rollback deletes only what the operation CONFIRMED creating: a FAILED
+// create is somebody else's function, and INTENT/UNKNOWN are not settled.
+func TestRollbackRefusesDeleteWhenCreateWasNotConfirmed(t *testing.T) {
+	t.Parallel()
+	for _, status := range []model.StepStatus{model.StepFailed, model.StepIntent, model.StepUnknown} {
+		t.Run(string(status), func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			e.seed(fnName)
+			e.seedStep("op-0", model.StepCreateFunction, status, `{"function":"`+fnName+`"}`)
+			_, err := e.steps.DeleteFunction(t.Context(), lifecycle.DeleteInput{Name: fnName, Mode: lifecycle.DeleteCreated, CreatedInOp: "op-0"})
+			if !errors.Is(err, lifecycle.ErrNotCreatedByOperation) {
+				t.Fatalf("err = %v, want ErrNotCreatedByOperation", err)
+			}
+			if e.lam.deleteCalls() != 0 || !e.exists(fnName) {
+				t.Fatal("a function whose create is not CONFIRMED must not be deleted")
+			}
+		})
+	}
+}
+
+// Rule 5: the reads come first, then the guard, then DeleteFunction, with
+// nothing in between.
+func TestDeleteGuardRunsRightBeforeDeleteFunction(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.seed(fnName)
+	e.run(model.StepValidateService)
+	inner := e.steps.Guard
+	e.steps.Guard = func() error {
+		e.lam.mu.Lock()
+		e.lam.log("guard")
+		e.lam.mu.Unlock()
+		return inner()
+	}
+	if _, err := e.steps.DeleteFunction(t.Context(), forward(fnName)); err != nil {
+		t.Fatal(err)
+	}
+	got := e.lam.eventList()
+	// get (existing function), aliases, mappings for the name and for name:live, guard, delete.
+	want := []string{"get", "aliases", "mappings", "mappings", "guard", "delete"}
+	// the fixture ran no other AWS call before: drop the seeding read, if any.
+	if len(got) < len(want) || !reflect.DeepEqual(got[len(got)-len(want):], want) {
+		t.Fatalf("events = %v, want a tail of %v", got, want)
+	}
+}
+
+func TestDeleteWithRefusingGuardNeverCallsDeleteFunction(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.seed(fnName)
+	e.run(model.StepValidateService)
+	e.steps.Guard = func() error { return errors.New("lease has less than 30s left") }
+	res, err := e.steps.DeleteFunction(t.Context(), forward(fnName))
+	if err == nil || res.Status == model.StepConfirmed {
+		t.Fatalf("res = %+v err = %v", res, err)
+	}
+	if e.lam.deleteCalls() != 0 || !e.exists(fnName) {
+		t.Fatal("the guard refused: nothing may be deleted")
+	}
+}
+
+func TestDeleteRequiresAGuard(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.seed(fnName)
+	e.run(model.StepValidateService)
+	e.steps.Guard = nil
+	if _, err := e.steps.DeleteFunction(t.Context(), forward(fnName)); !errors.Is(err, lifecycle.ErrInvalidInput) {
+		t.Fatalf("err = %v", err)
+	}
+	if e.lam.deleteCalls() != 0 {
+		t.Fatal("no delete without a guard")
+	}
+}
+
+// The offender is on the second page: a function with a trigger there must not
+// be deleted, and a failing page fails closed.
+func TestDeleteReadsEveryPageOfAliasesAndMappings(t *testing.T) {
+	t.Parallel()
+	cases := map[string]func(e *env){
+		"alias on page 2": func(e *env) {
+			e.lam.aliases = []string{"live", "canary"}
+			e.lam.pageSize = 1
+		},
+		"mapping on page 2": func(e *env) {
+			e.lam.mappings[fnName] = []string{"uuid-1"}
+			e.lam.pageSize, e.lam.emptyFirst = 1, true
+		},
+	}
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			e.seed(fnName)
+			setup(e)
+			e.run(model.StepValidateService)
+			if _, err := e.steps.DeleteFunction(t.Context(), forward(fnName)); !errors.Is(err, lifecycle.ErrDeleteProtected) {
+				t.Fatalf("err = %v, want ErrDeleteProtected", err)
+			}
+			if e.lam.deleteCalls() != 0 || !e.exists(fnName) {
+				t.Fatal("the offender on page 2 was missed")
+			}
+		})
+	}
+	for name, setup := range map[string]func(e *env){
+		"aliases page 2 fails": func(e *env) { e.lam.aliases = []string{"live", "live"} },
+		"mappings page 2 fails": func(e *env) {
+			e.lam.mappings[fnName] = []string{"u1", "u2"}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			e.seed(fnName)
+			setup(e)
+			e.lam.pageSize, e.lam.pageErr = 1, errors.New("boom page 2")
+			if name == "mappings page 2 fails" {
+				e.lam.emptyFirst = true
+			}
+			e.run(model.StepValidateService)
+			res, err := e.steps.DeleteFunction(t.Context(), forward(fnName))
+			if err == nil || res.Status == model.StepConfirmed {
+				t.Fatalf("res = %+v err = %v", res, err)
+			}
+			if e.lam.deleteCalls() != 0 || !e.exists(fnName) {
+				t.Fatal("a failed page must fail closed")
+			}
+		})
+	}
+}
+
+// A confirmed validation that was skipped (health disabled) or that carries no
+// result is not a validation.
+func TestDeleteRefusesAValidationThatWasSkipped(t *testing.T) {
+	t.Parallel()
+	for name, result := range map[string]string{
+		"skipped":      `{"healthcheck":"skipped"}`,
+		"no result":    ``,
+		"other field":  `{"decision":"promote"}`,
+		"not json":     `passed`,
+		"empty object": `{}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			e.seed(fnName)
+			e.runResult(model.StepValidateService, result)
+			before := len(e.ledger())
+			if _, err := e.steps.DeleteFunction(t.Context(), forward(fnName)); !errors.Is(err, lifecycle.ErrValidationPending) {
+				t.Fatalf("err = %v, want ErrValidationPending", err)
+			}
+			if e.lam.deleteCalls() != 0 || !e.exists(fnName) || len(e.ledger()) != before {
+				t.Fatal("a skipped validation must leave AWS and the ledger untouched")
+			}
+		})
+	}
+}
+
+// DeleteFunction answering not found after the read found the function means the
+// wanted state already holds: the step is CONFIRMED, not FAILED.
+func TestDeleteNotFoundFromDeleteFunctionIsAlreadyAbsent(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.seed(fnName)
+	e.run(model.StepValidateService)
+	e.lam.RejectNext("DeleteFunction", &lambdatypes.ResourceNotFoundException{Message: aws.String("gone")})
+	res, err := e.steps.DeleteFunction(t.Context(), forward(fnName))
+	if err != nil || res.Status != model.StepConfirmed {
+		t.Fatalf("res = %+v err = %v", res, err)
+	}
+	if !strings.Contains(res.Result, "already_absent") {
+		t.Fatalf("result = %s", res.Result)
+	}
+}
+
+type specRunner struct{ specs []engine.Spec }
+
+func (r *specRunner) Run(_ context.Context, s engine.Spec) (engine.Result, error) {
+	r.specs = append(r.specs, s)
+	return engine.Result{}, nil
+}
+
+// AfterFailed is set for the rollback delete and only for it, whatever the gate does.
+func TestAfterFailedIsSetOnlyOnTheRollbackDelete(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.seed(fnName)
+	e.run(model.StepValidateService)
+	e.seedStep("op-0", model.StepCreateFunction, model.StepConfirmed, `{"function":"`+fnName+`"}`)
+	r := &specRunner{}
+	e.steps.Engine = r
+	if _, err := e.steps.DeleteFunction(t.Context(), forward(fnName)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.steps.DeleteFunction(t.Context(), lifecycle.DeleteInput{Name: fnName, Mode: lifecycle.DeleteCreated, CreatedInOp: "op-0"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.specs) != 2 || r.specs[0].AfterFailed || !r.specs[1].AfterFailed {
+		t.Fatalf("AfterFailed forward/rollback = %v", r.specs)
+	}
+}
