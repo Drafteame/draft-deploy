@@ -95,22 +95,35 @@ func (c *Controller) Rollout(ctx context.Context, p Params, b Baseline) (out Out
 	return out, nil
 }
 
-// rollback restores the blue version with the only step allowed after a FAILED
-// one, and validates the service.
+// rollback fills the Outcome of a failed Rollout from RollbackAfterFailure.
 func (c *Controller) rollback(ctx context.Context, p Params, b Baseline, out Outcome, attempted bool, cause error) (Outcome, error) {
 	out.FinalPercent = 0
+	rolledBack, err := c.RollbackAfterFailure(ctx, p, b, attempted, cause)
+	if rolledBack || (attempted && err != cause) {
+		out.RollbackReason = cause.Error()
+	}
+	out.RolledBack = rolledBack
+	return out, err
+}
+
+// RollbackAfterFailure is the rollback of Rollout, public so that a caller that
+// drives the steps one by one (G1-B) runs the very same logic: when a step FAILED
+// after the alias was asked to move (attempted), restore the previous version with
+// the only step allowed after a FAILED one (RollbackAlias) and validate the service.
+// A step left INTENT or UNKNOWN is not rolled back (resume decides), nor is the
+// case where nothing moved: it returns cause unchanged and rolledBack=false. If the
+// rollback or its validation fails, the error is cause joined with that error.
+// rolledBack is true once the alias was restored, even if the validation failed.
+func (c *Controller) RollbackAfterFailure(ctx context.Context, p Params, b Baseline, attempted bool, cause error) (rolledBack bool, err error) {
 	last, ok := c.cfg.Engine.Last()
 	if !attempted || !ok || last.Status != model.StepFailed {
-		return out, cause // nothing moved, or the step is not closed: resume decides
+		return false, cause
 	}
-	out.RollbackReason = cause.Error()
-	_, err := c.RollbackAlias(ctx, p, b)
-	if err != nil {
-		return out, errors.Join(cause, fmt.Errorf("rollback: %w", err))
+	if _, err := c.RollbackAlias(ctx, p, b); err != nil {
+		return false, errors.Join(cause, fmt.Errorf("rollback: %w", err))
 	}
-	out.RolledBack = true
 	if err := c.ValidateService(ctx, p, b); err != nil {
-		return out, errors.Join(cause, fmt.Errorf("rollback: %w", err))
+		return true, errors.Join(cause, fmt.Errorf("rollback: %w", err))
 	}
-	return out, cause
+	return true, cause
 }
