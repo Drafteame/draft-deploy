@@ -535,3 +535,12 @@ has none). It only reads `STATE`/`OP` rows; it does not query AWS. Use it to kno
 **`resume` after a FAILED step.** `resume` may start with a step that has no effect (a validation) even if the previous step is FAILED
 (`engine.AllowAfterFailed`, spent once, resume only); a plan that deletes functions cut at a step `resume` closes FAILED is blocked before running
 anything (use `rollback` or `adopt`). `resume --help` lists the known limits.
+
+**`resume` says "the ledger shows a restored alias".** The deploy failed after it moved an alias, and its own restore put the alias back on the
+previous version and validated it, so the ledger holds a `VALIDATE_SERVICE` that passed although the rollout never finished (typical causes: a
+permission denied in `RECONCILE_HTTP_API`, or the service validation failed after the HTTP API step). `resume` reads AWS before it skips to the
+validation: it goes on only when every function whose alias the plan moves serves a version other than its baseline and no step before the
+validation ended FAILED without being run again. Otherwise it blocks `MANUAL_INTERVENTION` (exit 2), writes nothing but the block and moves nothing in
+AWS. Do **not** deploy forward again from this ledger. The way out is `draft-deploy rollback` (it closes the operation `ROLLED_BACK`, the aliases and the
+stage back on the previous version), or `draft-deploy adopt` after checking that AWS is in the state you want to record. A resume of a process
+that was killed after a forward validation that passed (aliases on the new version) is not affected and finishes the deploy.
