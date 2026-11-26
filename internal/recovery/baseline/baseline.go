@@ -107,6 +107,8 @@ type Locator struct {
 
 var keyPattern = regexp.MustCompile(`^baselines/([^/]+)/([^/]+)/([1-9][0-9]*)-([0-9a-f]{64})\.json$`)
 
+var bucketPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
+
 var legacyKeyPattern = regexp.MustCompile(`^baselines/[^/]+/[^/]+/[0-9]+\.json$`)
 
 // ParseURI splits a baselineRef into bucket, key, service, stage, generation and
@@ -132,6 +134,12 @@ func ParseURI(uri string) (Locator, error) {
 	gen, err := strconv.ParseInt(m[3], 10, 64)
 	if err != nil {
 		return Locator{}, fmt.Errorf("%w: generation in %q: %w", ErrInvalidInput, uri, err)
+	}
+	if !bucketPattern.MatchString(bucket) {
+		return Locator{}, fmt.Errorf("%w: %q has an invalid bucket name", ErrInvalidInput, uri)
+	}
+	if err := validate(m[1], m[2], gen); err != nil {
+		return Locator{}, fmt.Errorf("baseline ref %q: %w", uri, err)
 	}
 	return Locator{Bucket: bucket, Key: key, Service: m[1], Stage: m[2], Generation: gen, SHA256: m[4]}, nil
 }

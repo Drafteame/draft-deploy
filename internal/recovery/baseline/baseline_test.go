@@ -590,3 +590,41 @@ func TestBaselineInvalidInput(t *testing.T) {
 		})
 	}
 }
+
+// ParseURI itself refuses what validate refuses (service/stage), an uppercase
+// hash and a bucket name S3 cannot have, so no caller depends on a later check.
+func TestParseURIRejectsWhatValidateRejects(t *testing.T) {
+	t.Parallel()
+	sum := strings.Repeat("ab", 32)
+	for name, uri := range map[string]string{
+		"dotdot in service":  "s3://" + testBucket + "/baselines/a..b/dev/1-" + sum + ".json",
+		"dotdot as service":  "s3://" + testBucket + "/baselines/../dev/1-" + sum + ".json",
+		"hash in stage":      "s3://" + testBucket + "/baselines/svc/de#v/1-" + sum + ".json",
+		"control in service": "s3://" + testBucket + "/baselines/sv\nc/dev/1-" + sum + ".json",
+		"uppercase hash":     "s3://" + testBucket + "/baselines/svc/dev/1-" + strings.ToUpper(sum) + ".json",
+		"uppercase bucket":   "s3://Draft-Bucket/baselines/svc/dev/1-" + sum + ".json",
+	} {
+		if _, err := ParseURI(uri); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("%s: error %v is not ErrInvalidInput", name, err)
+		}
+	}
+}
+
+// A ref of another service or stage is refused before S3 is read.
+func TestBaselineGetDoesNotTouchS3WhenIdentityDiffers(t *testing.T) {
+	t.Parallel()
+	fake := newFakeS3()
+	b := NewS3(fake, testBucket)
+	other, err := b.Put(t.Context(), "other", "dev", 1, fullSnapshot())
+	noErr(t, err)
+	otherStage, err := b.Put(t.Context(), "svc", "prod", 1, fullSnapshot())
+	noErr(t, err)
+	fake.gets = nil
+	for _, ref := range []Ref{other, otherStage} {
+		_, err := b.Get(t.Context(), "svc", "dev", ref)
+		isErr(t, err, ErrIntegrity)
+	}
+	if len(fake.readKeys()) != 0 {
+		t.Fatalf("S3 read before the identity check: %v", fake.readKeys())
+	}
+}
