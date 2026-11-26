@@ -24,6 +24,7 @@ import (
 	apiv2 "github.com/Drafteame/draft-deploy/internal/httpapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
 	"github.com/Drafteame/draft-deploy/internal/recovery/planner"
 	rec "github.com/Drafteame/draft-deploy/internal/recovery/recover"
 	httpapisteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/httpapi"
@@ -58,6 +59,8 @@ type chiSvc struct {
 	memory int
 	// killOnConfig kills the process right after UpdateFunctionConfiguration landed, once true.
 	killOnConfig *atomic.Bool
+	// killOnObserve kills the process at the next observation of AWS (the final one of a close), once, when set.
+	killOnObserve atomic.Bool
 }
 
 type chiOption func(*chiSvc)
@@ -122,6 +125,12 @@ func (s *chiSvc) deps() Deps {
 	d.Clients.Triggers, d.Clients.EventBridge, d.Clients.Permissions, d.Clients.Lifecycle = s.w, s.w, s.w, s.w
 	if s.killOnConfig != nil {
 		d.Clients.Lambda = &chiKillingLambda{Lambda: d.Clients.Lambda, armed: s.killOnConfig}
+	}
+	d.Observe = func(ctx context.Context, aliasName string, targets []observe.Target) (model.Snapshot, error) {
+		if s.killOnObserve.CompareAndSwap(true, false) {
+			panic(chiDied{op: "Observe"})
+		}
+		return observe.Observe(ctx, d.Clients.reader(), aliasName, targets)
 	}
 	return d
 }
@@ -522,27 +531,75 @@ func TestChaos_CH08_1_c_AMultiCallStepThatFailsBlocksWithTheAliasesBack(t *testi
 			// The permission is back and a person resumes.
 			want, _ := chiControl(t, chiNoEvents)
 			c.w.allow(tc.op)
+			if tc.moved {
+				// DIVERGES from Annex A CH-08.1 ("they run again on resume", level "one click"): the run restored the
+				// alias and validated it (UPDATE_ALIAS back to the previous version, VALIDATE_SERVICE CONFIRMED), so the
+				// ledger holds a VALIDATE_SERVICE although the rollout never finished. Resume must not read that as "the
+				// rollout is done" (it would skip the FAILED step and close SUCCEEDED with the alias on the OLD version):
+				// it BLOCKS (MANUAL_INTERVENTION, exit 2) and the way out is `rollback` or `adopt`.
+				requireResumeRefusedAfterRestore(t, c, res.OpID)
+				return
+			}
 			rrep, err := Resume(t.Context(), c.deps(), c.resumeInput(t))
 			if err != nil || rrep.Result != "SUCCEEDED" || rrep.ClosedGeneration != 2 {
 				t.Fatalf("Resume with the permission back: %v (%+v)", err, rrep)
-			}
-			if tc.moved {
-				// DIVERGES from Annex A CH-08.1 ("they run again on resume", level "one click"): the run restored the
-				// alias and validated it (UPDATE_ALIAS back to the previous version, VALIDATE_SERVICE CONFIRMED), and
-				// resume reads a VALIDATE_SERVICE in the ledger as "the rollout is done": it skips every step before it,
-				// including the FAILED RECONCILE_HTTP_API, and closes the operation SUCCEEDED (generation 2) with the
-				// alias still on the OLD version and the stage on the previous deployment. Nothing was deployed and the
-				// report says it was. Pinned as it behaves today; the owner decides (this looks like a bug).
-				if v := c.e.aliasVersion(t, "a"); v != "1" || c.w.snapshot().ServesNew {
-					t.Fatalf("alias on %q, stage on the new deployment = %v: the behavior this test pins has changed", v, c.w.snapshot().ServesNew)
-				}
-				return
 			}
 			chiLimited(t, c.w.snapshot(), want, "after the resume")
 			if v := c.e.aliasVersion(t, "a"); v != "2" {
 				t.Fatalf("alias on %q after the resume, want 2", v)
 			}
 		})
+	}
+}
+
+// requireResumeRefusedAfterRestore runs `resume` on a ledger whose forward run restored the aliases (a
+// VALIDATE_SERVICE CONFIRMED written by the restore, the alias on the previous version) and requires it to BLOCK
+// MANUAL_INTERVENTION, exit 2, with nothing written and nothing changed in AWS, and `rollback` to still be a way out.
+func requireResumeRefusedAfterRestore(t *testing.T, c *chiSvc, opID string) {
+	t.Helper()
+	// The one row a resume writes before it can refuse anything is the TAKEOVER of the dead process's lease.
+	nonTakeover := func() (n int) {
+		for _, r := range c.e.steps(t, opID) {
+			if r.Kind != model.StepTakeover {
+				n++
+			}
+		}
+		return n
+	}
+	rowsBefore, mutBefore, snap := nonTakeover(), c.w.mutations(), c.w.snapshot()
+	stBefore := c.e.state(t)
+	rrep, err := Resume(t.Context(), c.deps(), c.resumeInput(t))
+	var be *BlockedError
+	if !errors.As(err, &be) || be.Reason != model.BlockManualIntervention {
+		t.Fatalf("Resume: %v (%+v), want BLOCKED MANUAL_INTERVENTION", err, rrep)
+	}
+	if rrep.Result != "BLOCKED" || rrep.Reason != string(model.BlockManualIntervention) || rrep.ExitCode != ExitBlocked || rrep.ClosedGeneration != 0 {
+		t.Fatalf("report = %+v", rrep)
+	}
+	for _, want := range []string{"restored alias", "rollback", "adopt"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not say %q", err, want)
+		}
+	}
+	if v := c.e.aliasVersion(t, "a"); v != "1" {
+		t.Fatalf("alias on %q, want the previous version 1: nothing may have been deployed or moved", v)
+	}
+	if got := c.w.mutations() - mutBefore; got != 0 || !reflect.DeepEqual(c.w.snapshot(), snap) {
+		t.Fatalf("the refused resume changed the world (%d changes)", got)
+	}
+	if n := nonTakeover(); n != rowsBefore {
+		t.Fatalf("the refused resume wrote %d step row(s)", n-rowsBefore)
+	}
+	if st := c.e.state(t); st.Availability != model.AvailabilityBlocked || st.ActiveOperationID != opID || st.Generation != stBefore.Generation || st.BaselineRef != stBefore.BaselineRef {
+		t.Fatalf("state = %+v, want BLOCKED under the operation, generation %d and baseline unchanged", st, stBefore.Generation)
+	}
+	c.e.clk.Advance(store.LeaseDuration + time.Minute)
+	rb, err := c.rollbackRun(t, 4823) // the refused resume was run 4822
+	if err != nil || rb.Status != model.OpRolledBack {
+		t.Fatalf("rollback after the refused resume: %v (%+v)", err, rb)
+	}
+	if v := c.e.aliasVersion(t, "a"); v != "1" || c.w.servedDeployment() != chiPrevious {
+		t.Fatalf("after the rollback alias %s and stage %s, want the previous version and %s", v, c.w.servedDeployment(), chiPrevious)
 	}
 }
 
