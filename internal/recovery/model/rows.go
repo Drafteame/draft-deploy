@@ -12,10 +12,15 @@ type State struct {
 	Key
 	Availability Availability `dynamodbav:"availability"`
 	Generation   int64        `dynamodbav:"generation"` // closed deploys; +1 per close
-	BaselineRef  string       `dynamodbav:"baselineRef,omitempty"`
+	// BaselineRef is the EXACT S3 URI of the baseline of this generation
+	// (contract-13): .../baselines/<service>/<stage>/<generation>-<sha256>.json.
+	// It is the only way to locate the baseline: readers take it from here and
+	// never build a key from the generation.
+	BaselineRef string `dynamodbav:"baselineRef,omitempty"`
 	// BaselineSHA256 is the SHA-256 of the baseline document that BaselineRef
-	// points to. Whoever reads the baseline (drift, rollback, adopt) passes it to
-	// baseline.Get so a baseline that was altered or replaced is rejected.
+	// points to (the key carries it too). Whoever reads the baseline (drift,
+	// rollback, adopt) passes both to baseline.Get, which requires it, so a
+	// baseline that was altered or replaced is rejected.
 	BaselineSHA256    string `dynamodbav:"baselineSha256,omitempty"`
 	ActiveOperationID string `dynamodbav:"activeOperationId,omitempty"`
 	LeaseOwner        string `dynamodbav:"leaseOwner,omitempty"`

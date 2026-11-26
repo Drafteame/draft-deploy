@@ -45,8 +45,9 @@ The recoverable mode runs only when BOTH are configured:
 An onboarding that dies after reserving leaves STATE `BUSY` with `activeOperationId=op-0`, `generation=0` and NO `OP#op-0` row.
 `status` and R1 show it as "onboarding interrumpido"; detection: `GetOp(activeOperationId)` returns `ErrNotFound` and
 `generation=0`. R3 owns `TestResumeInterruptedOnboarding` (row CH-04.10 of Annex A of the PLAN): it takes the turn through R2,
-re-runs what is re-executable, ADOPTS the existing baseline 1 (Get + sha; `baseline.Put` is write-once) and closes with the
-new fence. Precisely: step 2 of the onboarding (the reservation) already exists; what is re-executable is 3-4 (version/alias and
+re-runs what is re-executable, takes the snapshot again and `baseline.Put`s it as baseline 1 (contract-13: STATE has no
+`baselineRef` yet, so there is nothing to "adopt"; the same content gives the same key and the Put is a no-op, other content gives
+another key and the earlier object stays as a harmless orphan) and closes with the new fence. Precisely: step 2 of the onboarding (the reservation) already exists; what is re-executable is 3-4 (version/alias and
 baseline); step 5 is the closing transaction that R3 does with the new fence. Who takes the turn is takeover (R2/R3); `status`
 shows it (R6); R1 only refuses with a clear message.
 
@@ -199,6 +200,89 @@ Rule: a re-run NEVER exits 0 when the deploy was not applied.
   Where it is fixed: `ResolveRequest` lives in rd/s3-request (PR #42); rd/g1a-run-plan and everything after it inherit it by merge, so the
   disposition is changed only there; G1 (g1a/g1b) switches on `RequestFailed`.
 
+## Content-addressed baseline key (rd/k0-contract-13, DEV-896)
+
+Decision of Nico: NO overwritable Put. The check "not referenced by STATE" (DynamoDB) and the Put (S3) are not atomic and the
+lease fence does not protect S3, so a zombie could overwrite a baseline STATE already references. The key is addressed by content.
+
+**The bug it removes.** If the baseline `Put` worked but the close failed, `baselines/<svc>/<stage>/<gen+1>.json` was left behind and
+every later close of that generation with different content (another adopt/R5, G1 `run/exec_close.go:53`, R4) failed with
+`ErrAlreadyExists`; only deleting the object by hand unblocked it. Now that situation cannot arise.
+
+- **Key**: `baselines/<service>/<stage>/<generation>-<sha256>.json`, where `<sha256>` is the lowercase hex SHA-256 of the canonical
+  document bytes (`baseline.Encode`; the same bytes S4 hashes today; env values are never in them, contract-10). `baseline.Key(service,
+  stage, generation, sha256)` builds it, `baseline.ParseURI` takes it apart (bucket, key, service, stage, generation, sha). Nobody else
+  builds or parses the key.
+- **Put** (S4, `baseline.Put(ctx, service, stage, generation, snap) (Ref, error)`): still `If-None-Match: *`, never overwrites. Same
+  content: same key, S3 answers 412, S4 reads the object back, checks that its bytes hash to the name and returns the `Ref`
+  (idempotent: one object, also after a lost response or a failed close). Different content for the same generation: another key,
+  it succeeds and never collides. A 412 whose bytes do not hash to the name (an altered object) is `ErrIntegrity`; it is never overwritten.
+  `ErrAlreadyExists` and `AlreadyExistsError` are REMOVED: nothing collides any more. `ErrConcurrentWrite` (409) stays retryable.
+  The returned `Ref` (`URI` = exact key, `SHA256`, `ETag`) is what the close needs.
+- **Source of truth is STATE.** `STATE.baselineRef` is the exact S3 URI (the locator) and `STATE.baselineSha256` the expected hash
+  (the integrity anchor). The close writes both in the same transaction as `generation` (S5: `Ref.URI` and `Ref.SHA256`, fence and
+  conditions unchanged). The anchor is the DynamoDB value, not the key text and not an S3 object: a zombie can create objects but
+  cannot change STATE (fence), and cannot replace an existing key (If-None-Match).
+- **Close checks the Ref** (S5, before touching DynamoDB, `ErrInvalidInput`): the key must be a content-addressed key of THIS service and
+  stage (suffix of `PK`), for generation `BaseGeneration+1`, and its hash must equal `Ref.SHA256`. A legacy `<gen>.json`, a key without
+  hash, another generation, or a hash that differs is refused.
+- **Get** (S4, `baseline.Get(ctx, service, stage, ref Ref) (Doc, error)`): the reader passes what it read from STATE. `ref.SHA256` is
+  mandatory (empty or malformed: `ErrInvalidInput`, S3 not touched; the API cannot be used without verifying). Checks, in this order:
+  key parses and is in the store's bucket, of this service and stage; the key hash equals `ref.SHA256` (`ErrIntegrity`, before S3);
+  the bytes hash equals `ref.SHA256` (`ErrIntegrity`, before parsing); the document's service, stage and generation equal the key's.
+  The caller compares `Doc.Generation` with the `STATE.generation` it expects.
+- **EVERY reader takes the key from STATE** and never builds it from a generation, and never lists the `baselines/` prefix to find
+  "the latest": L3 drift, rollback R4, G1 observe/run, `status`, X9 (to protect versions), R5 adopt, S6/onboard. An orphan is never read
+  by a reader that starts from STATE. A STATE with `generation >= 1` and an empty `baselineRef` or `baselineSha256` is inconsistent:
+  the reader fails (it is "service to adopt" only for the pre-field case described under contract-5), it never skips drift.
+- **Orphans are harmless garbage.** A Put whose close failed leaves an object nobody references. It blocks nothing, nothing needs to
+  clean it in the MVP (no code deletes baselines; X9 prunes Lambda versions, not S3 objects; I2 gives `baselines/` no expiration,
+  and no key is ever overwritten so the 30-day non-current rule never applies). Cost: a few KB per failed close. A GC (list `baselines/`,
+  keep what STATE references and the last N) is post-MVP.
+- **Compatibility: there is no reader of the old key `<gen>.json`, on purpose.** Evidence that no real baseline exists: (1) `feat/recoverable-deploys`
+  is still `origin/main` (4d77f5f): the `baseline` package lives only in draft PRs (S4 #25), no merged code and no released binary
+  can write to S3; (2) CI pins draft-deploy `bdbb705` in `backend-ci/flake.lock` (PLAN section 2), which predates the recoverable
+  mode; (3) the mode is opt-in (state table AND package bucket), and no `deploy.yml` that this plan knows of sets them (PILOT-1 is a draft; not verified against the real repos); (4) the table
+  `draft_deploy_state` and the buckets `draft-deploy-packages-<env>` are new (I1/I2) and, per Nico, empty in dev. Limit of this
+  evidence: S3/DynamoDB were NOT inspected (no AWS access), so it is inference from the code and the plan, not a listing. If a
+  hand-made test baseline exists in dev, it is test data: `ParseURI` rejects a legacy key with an explicit message
+  ("legacy baseline key ... not supported since contract-13") and the way out is to delete that service's STATE/OP rows and
+  `baselines/<svc>/<stage>/` objects in dev and onboard again.
+- **P1 / prepare / `baselineGeneration`**: unaffected. `Manifest.BaseGeneration` is `STATE.generation` (a number); the baseline key
+  never enters the manifest or `Manifest.Hash`. No change.
+- **Telemetry**: no new name. The existing catalog already has `baseline.sha256` (`AttrBaselineSHA256`); O1 puts the spans
+  `recovery.baseline.put` / `.get` with it. Optional request to O0 (not invented here): an attribute that says "Put found the same
+  content already stored" (idempotent hit). `recovery.close` is unchanged (`db.*`, `own_write` implies `condition_failed`).
+- **What this round implements**: S4 (`rd/s4-baseline`: Key, ParseURI, Put, Get) and S5 (`rd/s5-close`: the Ref check in Close/CloseWrites and
+  the tests, including "Put ok + close fails + new close to gen+1 with other content closes"). Nothing else; the rest is listed below.
+- **Impact by task** (listed, NOT implemented here; whoever merges S4/S5 into the branch fixes the compile errors, which are the signal):
+  - **G1 / G1-B (`run/exec_close.go`, `run/onboard.go`, `run/session.go`)**: `Baseline.Put(..., next, final)` keeps its signature and
+    returns the `Ref` of the exact key; pass it unchanged to `store.Close` (G1-B) and to the onboarding close (S6). The observe/drift
+    read (`run/session.go`) reads the baseline with `Get(ctx, svc, stage, baseline.Ref{URI: state.BaselineRef, SHA256: state.BaselineSHA256})`
+    and compares `Doc.Generation` with `state.Generation`. Remove any `ErrAlreadyExists` handling. Tests that use `baseline.Key(svc,
+    stage, gen)` (`exec_report_test.go:336`, `onboard_test.go:178,401`) take the key from the `Ref`. Mandatory G1-B test: a close that fails
+    after the Put, then a deploy of the same generation with other content, closes (no ErrAlreadyExists, no manual cleanup).
+  - **S6 onboard**: baseline 1 is Put (same content on retry: same key), then closed with `CloseWrites`/the Ref. An interrupted onboard
+    (STATE BUSY, generation 0) has no `baselineRef`: R3 takes a new snapshot and Puts it again (see "Onboarding interrumpido"); the
+    row CH-04.10 of Annex A ("adopta el baseline 1 existente") is now "re-puts baseline 1; an identical snapshot is the same object".
+  - **R3 (resume)**: as above for CH-04.10; for any other resume it reads no baseline. If it does, it goes through STATE.
+  - **R4 (rollback)**: `rollback_run.go:182` `Baseline.Get(ctx, svc, stage, r.op.BaseGeneration, r.state.BaselineSHA256)` becomes
+    `Get(ctx, svc, stage, Ref{URI: r.state.BaselineRef, SHA256: r.state.BaselineSHA256})`; the op is open, so `STATE.generation ==
+    op.BaseGeneration` must hold (otherwise it blocks, never reads another baseline). The rollback close Puts the new baseline and
+    closes with its `Ref` exactly like G1.
+  - **R5 (adopt)**: `adopt.go:249` Put returns the `Ref`; delete the `errors.Is(err, baseline.ErrAlreadyExists)` branch ("class conflict")
+    and its tests: an adopt with a new observation just gets a new key. The close is `store.Close` with that `Ref`.
+  - **R6 status**: shows `generation`, `baselineRef` and `baselineSha256` from STATE; it never lists `baselines/`.
+  - **L1 observe**: reads AWS, not the baseline: no change. **L3 drift**: its tests build a store (`planner/drift_console_test.go:111,188,232`)
+    and use the old `Put`/`Get` signature; the production code compares the `Doc` the caller got from STATE: no logic change.
+  - **X9 prune**: it must protect the versions of the baseline that STATE references: read it with `Get(Ref from STATE)`, never "the
+    highest generation found in S3". It does not delete any S3 baseline object (orphans stay).
+  - **S4 / S5**: done in this round (see above). **S3 / contract-12 (`CloseFailed`, `RequestFailed`)**: not touched: `CloseFailed` writes no baseline and
+    leaves `baselineRef` and `baselineSha256` as they were.
+  - **Guardrails**: any test that asserts "second Put of another content for the same generation fails" or "the key is
+    `<gen>.json`" must change; mutations that must fail a test: a `Key` without the hash, a reader that builds the key from the generation,
+    an overwritable Put (no `If-None-Match`), a STATE without the exact key, a `Get` that does not verify the hash.
+
 ## Package layout
 
 | Package | Owner | Content |
@@ -249,7 +333,7 @@ Secrets are never stored: only references (name and version in SSM or Secrets Ma
 |---|---|---|---|
 | availability | AVAILABLE (free), BUSY (a deploy is running), BLOCKED (a deploy stopped half way) | first thing a deploy checks; without it a new merge could start over a half-done deploy | BUSY |
 | generation | closed deploys; +1 per close | detects stale plans: if another deploy closed since the package was prepared, the plan is rejected | 12 to 13 |
-| baselineRef | S3 link to the last good state (version and config per function) | where a rollback goes back to | .../baseline-12.json |
+| baselineRef | S3 link to the last good state (version and config per function): the EXACT content-addressed key (contract-13) | where a rollback goes back to; the only way to locate the baseline | s3://.../baselines/svc/dev/12-<sha256>.json |
 | activeOperationId | deploy occupying the service; empty when free | the "busy" message names it; resume and rollback know which op without an id | op-X |
 | leaseOwner | process holding the lease (each execution has its own id) | renewals check it is still ours; shows who is working | exec-1 |
 | leaseEpoch | lease turn number; +1 each time someone takes it (3 to 4 on start, 4 to 5 on takeover) | fencing: a replaced process writes with an old turn and is rejected; expiry time alone is not enough. Protects DynamoDB only; Lambda is covered by RevisionId | 4 |
@@ -503,6 +587,8 @@ by `go get` as a consequence). No GitHub client library was added: the `GitHub` 
   rollback R4, adopt R5) passes the stored hash to `baseline.Get(..., wantSHA256)`. An empty hash means the service has no
   baseline yet (first deploy) or a state written before the field existed; a reader must treat "baselineRef set but
   baselineSha256 empty" as a service to adopt, never as a baseline it can trust without verifying.
+  Since contract-13 the hash is MANDATORY in `baseline.Get(ctx, service, stage, baseline.Ref{URI, SHA256})` (the old
+  `wantSHA256` argument is gone), see "Content-addressed baseline key".
 
 ## Contract adjustment after the L4 delivery (rd/k0-contract-6)
 
