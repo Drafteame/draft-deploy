@@ -64,9 +64,9 @@ func (e *env) baselinePublished(t *testing.T, key string) model.PublishedConfig 
 	return doc.Snapshot.Functions[key].Published
 }
 
-// $LATEST changed in the console (256) and the code is the same: the version the
-// alias serves has the manifest configuration (128), the baseline stores it and
-// the report names the field.
+// $LATEST changed in the console (256) while the deploy ships new code (code-a2 over
+// code-a): the version the alias serves has the manifest configuration (128), the
+// baseline stores it and the report names the field.
 func TestLatestConfigChangedInConsoleIsOverwrittenByTheManifest(t *testing.T) {
 	t.Parallel()
 	rep, v, before, e := latestDeploy(t, nil, &lambdaUpdate{MemorySize: ptr(int32(256))})

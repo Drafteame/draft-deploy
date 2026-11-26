@@ -29,9 +29,10 @@ import (
 type cdlCutPanic struct{ step, phase string }
 
 // cdlCutAndResume runs the two-deletes scenario until the hook kills it at n:ph, expires the
-// reservation and resumes from another process. It returns the environment, the operation and the
-// answer of the resume.
-func cdlCutAndResume(t *testing.T, n int, ph fault.Phase) (*env, string, Report, error) {
+// reservation and resumes from another process. It returns the environment, the operation, the
+// functions AWS had already lost when the process died (before the resume ran) and the answer of
+// the resume.
+func cdlCutAndResume(t *testing.T, n int, ph fault.Phase) (*env, string, []string, Report, error) {
 	t.Helper()
 	e, h := cdlScenario(t, "old1", "old2")
 	hook, err := faults.NewCutHook(fmt.Sprintf("%d:%s", n, ph), func(step string, p fault.Phase) error { panic(cdlCutPanic{step, string(p)}) })
@@ -62,9 +63,10 @@ func cdlCutAndResume(t *testing.T, n int, ph fault.Phase) (*env, string, Report,
 	}
 	opID := s.r.opID
 	e.die(s)
+	goneBeforeResume := e.cdlGone(t)
 	in, _ := e.resumeInput(t, h)
 	rep, err := Resume(t.Context(), e.cdlDeps(nil), in)
-	return e, opID, rep, err
+	return e, opID, goneBeforeResume, rep, err
 }
 
 // cdlSplits reports whether the live alias of a function splits traffic between two versions.
@@ -89,6 +91,12 @@ func (e *env) cdlGone(t *testing.T) []string {
 	return gone
 }
 
+// DIVERGES from Annex A CH-10.1: the Annex expects the block only "near the delete". The accepted H3
+// behavior is wider: ANY cut at a re-executable step before the validation, in a plan that deletes,
+// leaves a FAILED step behind the ledger when the close is FAILED, X5 refuses the delete behind it
+// and the service stays BLOCKED. The exit is `rollback --accept-irreversible` (when a function was
+// already deleted) or `adopt`. That is why this matrix expects SUCCEEDED or BLOCKED for every cut.
+//
 // Cut a plan that deletes two functions at every step: resume either finishes it as the uncut deploy or
 // blocks it (the accepted H3 decision). A function is never deleted by a resume that blocks, and every
 // blocked service can leave by rollback (irreversible only for functions AWS really lost, and only
@@ -111,7 +119,7 @@ func TestChaos_CH10_1_EveryCutOfADeletePlanEndsOrExitsByRollbackAndAdopt(t *test
 	for n := 1; n <= total; n++ {
 		for _, ph := range fault.Phases {
 			t.Run(fmt.Sprintf("step%02d_%s", n, ph), func(t *testing.T) {
-				e, opID, rep, err := cdlCutAndResume(t, n, ph)
+				e, opID, goneBeforeResume, rep, err := cdlCutAndResume(t, n, ph)
 				switch rep.Result {
 				case "SUCCEEDED":
 					succeeded++
@@ -132,8 +140,13 @@ func TestChaos_CH10_1_EveryCutOfADeletePlanEndsOrExitsByRollbackAndAdopt(t *test
 					t.Fatalf("Resume blocked with %v, want the ledger that is not clean", err)
 				}
 
-				// Resume that blocks sends nothing: whatever is gone was deleted by the dead process.
+				// Resume that blocks sends nothing: whatever is gone was deleted by the process that died.
+				// The set of deleted functions is compared before and after the resume, so the irreversible
+				// branch below cannot be reached by a resume that deleted something itself.
 				goneAfterResume := e.cdlGone(t)
+				if !slices.Equal(goneBeforeResume, goneAfterResume) {
+					t.Fatalf("the resume that blocked changed which functions exist: gone %v before it, %v after", goneBeforeResume, goneAfterResume)
+				}
 				if len(goneAfterResume) == 2 {
 					t.Fatal("both functions are gone yet the resume blocked")
 				}
@@ -181,7 +194,7 @@ func TestChaos_CH10_1_EveryCutOfADeletePlanEndsOrExitsByRollbackAndAdopt(t *test
 				}
 
 				// Exit 2: adopt, on an identical copy of the same cut.
-				e2, opID2, rep2, _ := cdlCutAndResume(t, n, ph)
+				e2, opID2, _, rep2, _ := cdlCutAndResume(t, n, ph)
 				if rep2.Result != "BLOCKED" || opID2 == "" {
 					t.Fatalf("the second copy of the cut ended %+v", rep2)
 				}
@@ -191,8 +204,10 @@ func TestChaos_CH10_1_EveryCutOfADeletePlanEndsOrExitsByRollbackAndAdopt(t *test
 				ad, err := e2.cdlAdopt(t)
 				e2.requireNoWrite(t, mut2, "adopt")
 				if split {
-					// An alias that splits traffic is not adopted (a rollback would restore the split): nothing
-					// changes and the exit is `rollback`, which the first half of this test proved.
+					// DIVERGES from Annex A CH-10.1: the Annex lets a person adopt what AWS holds after a cut.
+					// Here adopt refuses with ErrAdoptIncomplete when the cut left a split alias (a rollback
+					// would restore the split), so the ONLY exit of that service is `rollback`, which the first
+					// half of this test proved. Nothing changes.
 					adoptRefused++
 					if !errors.Is(err, rcv.ErrAdoptIncomplete) {
 						t.Fatalf("adopt over a split alias: %v, want ErrAdoptIncomplete", err)

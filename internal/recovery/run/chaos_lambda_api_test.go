@@ -818,23 +818,30 @@ func aliasVersionOf(t *testing.T, e *env, key string) string {
 // not a guess, not a rollback. The traffic does not change: the running functions do not depend
 // on this API (an invocation of the alias still reaches version 1). When the API is back, one
 // click (re-run, which resumes) finishes the deploy as the control.
+//
+// The outage starts at PublishVersion or, for the 5xx, already at UpdateFunctionCode (the first call of
+// the deploy). The Lambda busy state (LastUpdateStatus=InProgress) is NOT modeled here: the fake applies
+// every update instantly, so LastUpdateStatus is never InProgress, and the engine does not read that
+// field; a busy function reaches it as the ResourceConflictException that CH-05.1 retries (clmBusy).
 func TestChaos_CH05_4_LambdaApiDownBlocksTheServiceAndAReRunFinishesWhenItIsBack(t *testing.T) {
 	want, ctrl := clmControl(t, clmService)
 	for _, tc := range []struct {
 		name      string
 		err       func() error
 		throttled bool
+		armOn     string // the first Lambda call that finds the API down
+		open      model.StepKind
 	}{
-		{"throttling that does not stop", clmThrottle, true},
-		{"5xx that does not stop", clmServerError, false},
+		{"throttling that does not stop", clmThrottle, true, "PublishVersion", model.StepPublishVersion},
+		{"5xx that does not stop", clmServerError, false, "PublishVersion", model.StepPublishVersion},
+		{"5xx that does not stop from UpdateFunctionCode", clmServerError, false, "UpdateFunctionCode", model.StepUpdateCode},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec, ctx := telemetrytest.NewRecorder(t)
 			e, h := clmService(t)
 			d := e.execDeps()
-			gw := &clmGateway{shaLambda: d.Clients.Lambda.(shaLambda), armOn: "PublishVersion", afterArm: tc.err()}
+			gw := &clmGateway{shaLambda: d.Clients.Lambda.(shaLambda), armOn: tc.armOn, afterArm: tc.err()}
 			d.Clients.Lambda = gw
-			startAt := e.clk.Now()
 
 			rep, err := Deploy(ctx, d, withRequest(e.execInput(h, "x1"), "req-1"))
 
@@ -845,8 +852,8 @@ func TestChaos_CH05_4_LambdaApiDownBlocksTheServiceAndAReRunFinishesWhenItIsBack
 			if st := e.state(t); st.Availability != model.AvailabilityBlocked || st.ActiveOperationID == "" {
 				t.Fatalf("STATE = %+v, want BLOCKED with the operation open", st)
 			}
-			if n := gw.refused("PublishVersion"); n < 1 {
-				t.Fatalf("the API was never down for PublishVersion (%d refused calls)", n)
+			if n := gw.refused(tc.armOn); n < 1 {
+				t.Fatalf("the API was never down for %s (%d refused calls)", tc.armOn, n)
 			}
 			if tc.throttled {
 				// The policy retried with waits until its attempts ran out (6 attempts, 5 waits), and the
@@ -863,12 +870,11 @@ func TestChaos_CH05_4_LambdaApiDownBlocksTheServiceAndAReRunFinishesWhenItIsBack
 				if retries != engine.DefaultMaxAttempts-1 {
 					t.Fatalf("%d retries, want %d (the attempts of the policy minus the first)", retries, engine.DefaultMaxAttempts-1)
 				}
-				if e.clk.Now().Sub(startAt) <= 0 {
-					t.Fatal("the retries did not wait")
-				}
+				// The wait itself is the backoff_ms of every retry event, asserted above (a clock comparison
+				// would only prove that the virtual clock moved).
 			}
-			if last := e.clmShape(t, rep).steps; len(last) == 0 || last[len(last)-1] == "PUBLISH_VERSION:CONFIRMED" || last[len(last)-1] == "PUBLISH_VERSION:FAILED" {
-				t.Fatalf("ledger = %v: the publish must be left open (INTENT or UNKNOWN), not guessed", last)
+			if last := e.clmShape(t, rep).steps; len(last) == 0 || last[len(last)-1] == string(tc.open)+":CONFIRMED" || last[len(last)-1] == string(tc.open)+":FAILED" {
+				t.Fatalf("ledger = %v: the call that met the outage must be left open (INTENT or UNKNOWN), not guessed", last)
 			}
 			// Nothing moved and nothing was rolled back: the traffic is where it was.
 			if n := e.lam.CallCount("UpdateAlias"); n != 0 {
@@ -925,11 +931,25 @@ func TestChaos_CH05_5_ProvisionedConcurrencyThatIsNotReadyWaitsThenRollsBack(t *
 		const inProgressReads = 4
 		e.lam.SetProvisionedReadyAfter(inProgressReads)
 
-		rep, err := Deploy(t.Context(), e.execDeps(), withRequest(e.execInput(h, "x1"), "req-1"))
-
-		if err != nil || rep.ExitCode != ExitOK || rep.Result != string(model.OpSucceeded) {
-			t.Fatalf("deploy: %v, %+v", err, rep)
+		// The lease is renewed by the waits themselves (clmRenewOnSleep) and the real renewer is stopped,
+		// so the virtual clock of the wait cannot race a renewer goroutine (a theoretical flake otherwise).
+		// NOT covered here: the real renewer keeping the lease alive during the 15 minute wait of the
+		// timeout case below; that interplay stays untested because it needs a real clock.
+		d := e.execDeps()
+		var holder *atomic.Pointer[Session]
+		d.Sleep, holder = e.clmRenewOnSleep()
+		s, err := Run(t.Context(), d, withRequest(e.execInput(h, "x1"), "req-1"))
+		if err != nil {
+			t.Fatalf("Run: %v", err)
 		}
+		t.Cleanup(func() { s.Finish(nil) })
+		s.renewer.Stop()
+		holder.Store(s)
+		res, err := s.Execute()
+		if err != nil || res.Status != model.OpSucceeded {
+			t.Fatalf("deploy: %v, %+v", err, res)
+		}
+		rep := Report{Result: string(res.Status), ExitCode: ExitOK, OperationID: res.OpID, ClosedGeneration: res.ClosedGeneration}
 		if n := e.lam.CallCount("GetProvisionedConcurrencyConfig"); n < inProgressReads+1 {
 			t.Fatalf("the provisioned concurrency was read %d times, want at least %d: nobody waited for it", n, inProgressReads+1)
 		}

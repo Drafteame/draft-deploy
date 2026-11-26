@@ -254,6 +254,11 @@ func (w *chiWorld) GetStage(context.Context, string, string) (apiv2.Observed, er
 	return o, nil
 }
 
+// FIDELITY LIMIT of ListRoutes, GetIntegration and ReimportAPI: ListRoutes and GetIntegration answer with an
+// empty page and ReimportAPI only records the document it was given; the world has no routes, so "the route
+// of the new function is missing until the re-run" (CH-08.1) is NOT observed as a route. It is measured only
+// through ServesNew (the stage does not serve the new deployment yet) and the recorded definition. A bug that
+// reads the routes of the API wrong would not show here.
 func (w *chiWorld) ListRoutes(context.Context, string, string) (apiv2.RoutePage, error) {
 	_ = w.do("ListRoutes", func() {})
 	return apiv2.RoutePage{}, nil

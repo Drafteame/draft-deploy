@@ -16,11 +16,13 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	cfntypes "github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
@@ -185,7 +187,7 @@ func TestChaos_CH09_1_two_people_run_commands_at_once_only_one_gets_the_reservat
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			seen := map[chuKind]int{}
-			for i := range 8 { // the scheduler picks the winner: repeat to cover both
+			for i := range 8 { // the scheduler picks the winner: which one wins is NOT asserted, only that exactly one does
 				e := newEnv(t)
 				hash, opID := e.blockedOp(t)
 				rs := e.chuRace(t, hash, kinds...)
@@ -211,7 +213,7 @@ func TestChaos_CH09_1_two_people_run_commands_at_once_only_one_gets_the_reservat
 				want := chuControl(t, rs[win].kind, win)
 				e.chaosOutcome(t).require(t, "iteration "+string(rs[win].kind)+" won against the others", want)
 			}
-			t.Logf("winners over 8 collisions: %v", seen)
+			t.Logf("winners over 8 collisions (informative, not asserted: the scheduler decides): %v", seen)
 		})
 	}
 }
@@ -465,7 +467,11 @@ func (c *chuCFN) count() int {
 // onboards the service on the functions the stack left behind (they still carry
 // its tag) and deploys; after that the stack is nobody's business: no deploy,
 // resume or rollback asks CloudFormation anything, so deleting (or re-deleting)
-// it changes nothing. That the deletion RETAINS every resource is a property of
+// it changes nothing. What is exercised here is the deploy of a migrated service: the CloudFormation
+// client is read only by the onboarding of a service with no STATE and by the resume of an interrupted
+// onboarding (covered by TestResumeInterruptedOnboarding and TestChaos_CH04_10_onboarding_dies_after_reserving),
+// and RollbackDeps has no such client by type, so the claim for resume and rollback of a migrated
+// service is by construction, not by a counter. That the deletion RETAINS every resource is a property of
 // the stack of the service (PILOT-1), not of this code: it cannot be played on
 // the fakes.
 func TestChaos_CH09_3_the_stack_of_the_service_is_gone_and_nothing_depends_on_it(t *testing.T) {
@@ -523,6 +529,38 @@ func TestChaos_CH09_3_the_stack_of_the_service_is_gone_and_nothing_depends_on_it
 	if got := cfn.count(); got != asked {
 		t.Fatalf("a deploy of a migrated service asked CloudFormation %d time(s)", got-asked)
 	}
+}
+
+// chuIOCounter counts the writes (writeCounter) and the reads of the store.
+type chuIOCounter struct {
+	writeCounter
+	reads atomic.Int64
+}
+
+func (c *chuIOCounter) GetItem(ctx context.Context, in *dynamodb.GetItemInput, o ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	c.reads.Add(1)
+	return c.DynamoDB.GetItem(ctx, in, o...)
+}
+
+func (c *chuIOCounter) Query(ctx context.Context, in *dynamodb.QueryInput, o ...func(*dynamodb.Options)) (*dynamodb.QueryOutput, error) {
+	c.reads.Add(1)
+	return c.DynamoDB.Query(ctx, in, o...)
+}
+
+// chuGitHubCounter counts every question to GitHub.
+type chuGitHubCounter struct {
+	awsapi.GitHub
+	n atomic.Int64
+}
+
+func (c *chuGitHubCounter) RunAttemptStatus(ctx context.Context, repo string, runID int64, attempt int) (awsapi.RunStatus, error) {
+	c.n.Add(1)
+	return c.GitHub.RunAttemptStatus(ctx, repo, runID, attempt)
+}
+
+func (c *chuGitHubCounter) CancelRunAttempt(ctx context.Context, repo string, runID int64, attempt int) error {
+	c.n.Add(1)
+	return c.GitHub.CancelRunAttempt(ctx, repo, runID, attempt)
 }
 
 func (e *env) chuFunctionARN(t *testing.T, key string) string {
@@ -669,13 +707,15 @@ func TestChaos_CH09_5_adopting_a_bad_state_makes_it_the_starting_point_for_a_lat
 	bad := e.aliasVersion(t, "a")
 	e.failHealth("a", bad)
 
-	counter := &writeCounter{DynamoDB: e.flaky}
+	counter := &chuIOCounter{writeCounter: writeCounter{DynamoDB: e.flaky}}
 	st, err := store.New(counter, rTable, store.WithClock(e.clk.Now))
 	if err != nil {
 		t.Fatal(err)
 	}
-	gh := fakes.NewGitHub()
-	gh.SetRun(resumeRepo, 4821, 1, awsapi.RunCompleted)
+	fgh := fakes.NewGitHub()
+	fgh.SetRun(resumeRepo, 4821, 1, awsapi.RunCompleted)
+	ghCount := &chuGitHubCounter{GitHub: fgh}
+	var gh awsapi.GitHub = ghCount
 	req := recover.AdoptRequest{PK: rPK, Service: rService, Stage: rStage, Alias: "live", Actor: "octocat", Reason: "adopting what is live",
 		Repo: resumeRepo, Owner: resumeOwner(t), Sleep: e.clk.Sleep}
 	adopt := func(mutate func(*recover.AdoptRequest)) (recover.AdoptResult, error) {
@@ -684,7 +724,8 @@ func TestChaos_CH09_5_adopting_a_bad_state_makes_it_the_starting_point_for_a_lat
 		return recover.RunAdopt(t.Context(), e.chuAdoptDeps(st, gh), r)
 	}
 
-	// An invalid reason or no actor: rejected before anything is read, written or asked to AWS or GitHub.
+	// An invalid reason or no actor: rejected before anything is read, written or asked to AWS or GitHub:
+	// zero DynamoDB reads and writes, zero GitHub calls, zero Lambda calls.
 	calls := e.lambdaCalls()
 	for name, mutate := range map[string]func(*recover.AdoptRequest){
 		"empty reason":        func(r *recover.AdoptRequest) { r.Reason = "" },
@@ -695,13 +736,21 @@ func TestChaos_CH09_5_adopting_a_bad_state_makes_it_the_starting_point_for_a_lat
 		"too long":            func(r *recover.AdoptRequest) { r.Reason = strings.Repeat("a", recover.MaxAdoptReasonBytes+1) },
 		"no actor":            func(r *recover.AdoptRequest) { r.Actor = "" },
 		"reason of a command": func(r *recover.AdoptRequest) { r.Reason = "ok\r\n" },
+		// The cases of recover.ValidateAdoptReason that the ones above do not reach.
+		"invalid UTF-8":                  func(r *recover.AdoptRequest) { r.Reason = "ok\xff\xfe" },
+		"only a line separator (U+2028)": func(r *recover.AdoptRequest) { r.Reason = "\u2028" },
+		"only no-break spaces (NBSP)":    func(r *recover.AdoptRequest) { r.Reason = "\u00a0\u00a0" },
+		"only a zero-width space (ZWSP)": func(r *recover.AdoptRequest) { r.Reason = "\u200b" },
+		"zero-width space inside":        func(r *recover.AdoptRequest) { r.Reason = "fix\u200bit" },
+		"actor with an invalid charset":  func(r *recover.AdoptRequest) { r.Actor = "octo cat;rm" },
+		"actor that starts with a dash":  func(r *recover.AdoptRequest) { r.Actor = "-octocat" },
 	} {
 		if _, err := adopt(mutate); !errors.Is(err, recover.ErrAdoptInput) {
 			t.Fatalf("%s: err = %v, want ErrAdoptInput", name, err)
 		}
 	}
-	if n := counter.n.Load(); n != 0 || e.lambdaCalls() != calls || e.state(t).Generation != 1 {
-		t.Fatalf("a rejected adoption wrote %d time(s), made %d Lambda call(s) or moved the generation", n, e.lambdaCalls()-calls)
+	if n, r, g := counter.n.Load(), counter.reads.Load(), ghCount.n.Load(); n != 0 || r != 0 || g != 0 || e.lambdaCalls() != calls || e.state(t).Generation != 1 {
+		t.Fatalf("a rejected adoption wrote %d time(s), read DynamoDB %d time(s), called GitHub %d time(s), made %d Lambda call(s) or moved the generation", n, r, g, e.lambdaCalls()-calls)
 	}
 
 	// The adoption: the bad state is the baseline now, signed.
@@ -711,6 +760,19 @@ func TestChaos_CH09_5_adopting_a_bad_state_makes_it_the_starting_point_for_a_lat
 	}
 	if op := e.op(t, res.OperationID); op.Kind != model.OpKindAdopt || op.Status != model.OpAdopted || op.AdoptActor != "octocat" || op.AdoptReason != "adopting what is live" {
 		t.Fatalf("OP = %+v, want ADOPT/ADOPTED signed with who and why", op)
+	}
+	// The ADOPT step of the ledger carries the signature too (it is the audit record that outlives the OP fields).
+	adoptSteps := 0
+	for _, r := range e.steps(t, res.OperationID) {
+		if r.Kind == model.StepAdopt {
+			adoptSteps++
+			if r.Actor != "octocat" || r.Reason != "adopting what is live" || r.Status != model.StepConfirmed {
+				t.Fatalf("ADOPT step = %+v, want CONFIRMED and signed by octocat with the reason", r)
+			}
+		}
+	}
+	if adoptSteps != 1 {
+		t.Fatalf("%d ADOPT steps in the ledger, want 1", adoptSteps)
 	}
 	state := e.state(t)
 	if state.Availability != model.AvailabilityAvailable || state.Generation != 2 {

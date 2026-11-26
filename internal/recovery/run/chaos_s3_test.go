@@ -435,7 +435,8 @@ func TestChaos_CH02_2_LambdaCannotReadTheCodeOfTheFirstStepLeavesTheServiceFree(
 // DIVERGES from Annex A CH02.2: the annex says the traffic goes back by itself and nothing has to be done ("Sola").
 // With a clean refusal (the tests above) that is what happens. With a 5xx on the FIRST code update, nothing applied
 // and nothing to undo, the operation is BLOCKED (CHECK_FAILED, exit 2) and the service stays blocked until a person
-// runs `resume` or `rollback`; with a 5xx on a later function it rolls back by itself, as the annex says.
+// runs `resume` or `rollback`; with a 5xx on a later function it rolls back by itself, as the annex says (pinned by
+// TestChaos_CH02_2_LambdaServerErrorOnALaterCodeUpdateRollsBackBySelf).
 func TestChaos_CH02_2_LambdaServerErrorOnTheFirstCodeUpdateBlocksTheService(t *testing.T) {
 	e, _, h := cs3TwoFunctionService(t)
 	deps, _ := e.cs3Deps(map[string]error{e.names["a"]: &lambdatypes.ServiceException{Message: aws.String("Service unavailable")}})
@@ -494,14 +495,35 @@ func TestChaos_CH02_2_S3DownWhenTheDeployWritesItsBaselineBlocksUntilResume(t *t
 	e.cs3RequireAliases(t, map[string]string{"a": "2", "b": "2"})
 }
 
-// CH-02.3: the package disappears or changes after prepare (a lifecycle rule, somebody overwrites it) while a deploy
-// is stopped half way. Continuing is not possible: `resume` verifies the package first and refuses it
-// (ARTIFACT_UNAVAILABLE) before it takes the turn, writes a row or calls AWS; whatever way the package is broken
-// (a ZIP overwritten, a ZIP gone, the manifest gone) the stopped operation stays exactly as it was. Rolling back is
-// possible and does not need the package: it reads no key under packages/ and puts the traffic back.
-func TestChaos_CH02_3_PackageGoneOrChangedResumeRefusedRollbackDoesNotNeedIt(t *testing.T) {
-	e, w, h := cs3TwoFunctionService(t)
-	// The deploy stops half way: both functions are on the new version and the close could not write its baseline.
+// CH-02.2, a 5xx (not a clean refusal) on the code update of a LATER function. The comment above says it rolls
+// back by itself: this pins it. The first function already got the new version; the engine asks AWS what the
+// failed call did (nothing), closes the step FAILED and the traffic goes back to the previous version.
+func TestChaos_CH02_2_LambdaServerErrorOnALaterCodeUpdateRollsBackBySelf(t *testing.T) {
+	e, _, h := cs3TwoFunctionService(t)
+	before := e.cbvState(t)
+	deps, _ := e.cs3Deps(map[string]error{e.names["b"]: &lambdatypes.ServiceException{Message: aws.String("Service unavailable")}})
+
+	rep, err := Deploy(t.Context(), deps, withRequest(e.execInput(h, "x1"), "req-1"))
+
+	var rb *RolledBackError
+	if !errors.As(err, &rb) || rep.Result != string(model.OpRolledBack) || rep.ExitCode != ExitNotDeployed {
+		t.Fatalf("err = %v, report = %+v, want ROLLED_BACK with exit code %d", err, rep, ExitNotDeployed)
+	}
+	if e.lam.CallCount("UpdateAlias") < 3 {
+		t.Fatalf("UpdateAlias was called %d times: the first function never got traffic, so the test proves nothing", e.lam.CallCount("UpdateAlias"))
+	}
+	e.cs3RequireAliases(t, map[string]string{"a": "1", "b": "1"})
+	after := e.cbvState(t)
+	requireFree(t, after, before.generation+1)
+	e.requireBaselineServes(t, after, "1")
+}
+
+// cs3BlockedAtClose leaves the service the way the baseline-write tests need it: both functions are on the new
+// version, the close could not write its baseline (S3 refused it) and the operation is BLOCKED (AWS_ERROR) with its
+// lease expired. S3 answers again when it returns.
+func cs3BlockedAtClose(t *testing.T) (e *env, w *cs3S3, h, opID string) {
+	t.Helper()
+	e, w, h = cs3TwoFunctionService(t)
 	w.set(func() { w.failPrefix = "baselines/" })
 	rep, _ := Deploy(t.Context(), e.cs3DepsOK(), withRequest(e.execInput(h, "x1"), "req-1"))
 	w.set(func() { w.failPrefix = "" })
@@ -509,59 +531,185 @@ func TestChaos_CH02_3_PackageGoneOrChangedResumeRefusedRollbackDoesNotNeedIt(t *
 		t.Fatalf("setup: %+v", rep)
 	}
 	e.clk.Advance(store.LeaseDuration + time.Minute)
-	// The scenario has teeth: the traffic is on the new version and a rollback has something to put back.
 	e.cs3RequireAliases(t, map[string]string{"a": "2", "b": "2"})
-	zipA, zipB := pkgstore.ZipKey(rService, rStage, h, "a"), pkgstore.ZipKey(rService, rStage, h, "b")
-	opID := rep.OperationID
-	before, steps := e.cs3Snapshot(t), len(e.steps(t, opID))
+	return e, w, h, rep.OperationID
+}
 
-	for _, tc := range []struct {
-		name   string
-		break_ func()
-		want   error
-	}{
-		{"a ZIP is overwritten", func() {
-			if _, err := e.s3.PutObject(t.Context(), &s3.PutObjectInput{Bucket: aws.String(rBucket), Key: aws.String(zipB), Body: strings.NewReader("evil")}); err != nil {
-				t.Fatal(err)
-			}
-		}, pkgstore.ErrZipTampered},
-		{"a ZIP is gone", func() { w.set(func() { w.gone[zipA] = true }) }, pkgstore.ErrZipMissing},
-		{"the manifest is gone", func() { w.set(func() { w.gone[pkgstore.ManifestKey(rService, rStage, h)] = true }) }, pkgstore.ErrPackageIncomplete},
-	} {
-		tc.break_()
-		in, _ := e.resumeInput(t, h)
-		rr, err := Resume(t.Context(), e.cs3DepsOK(), in)
-		var pe *PackageError
-		if !errors.As(err, &pe) || pe.Reason != model.BlockArtifactUnavailable || !errors.Is(err, tc.want) {
-			t.Fatalf("%s: err = %v, want a PackageError (ARTIFACT_UNAVAILABLE) caused by %v", tc.name, err, tc.want)
-		}
-		if rr.Result != string(model.OpFailed) || rr.ExitCode != ExitFailed {
-			t.Fatalf("%s: report = %+v", tc.name, rr)
-		}
-		before.requireSame(t, e, "resume of a broken package ("+tc.name+")")
-		if n := len(e.steps(t, opID)); n != steps {
-			t.Fatalf("%s: the ledger has %d steps, want %d", tc.name, n, steps)
-		}
-	}
-	// Prevention, as the annex says: the bucket is versioned, so the ZIP that prepare uploaded is still there.
-	if vs := e.s3.Versions(rBucket, zipB); len(vs) != 2 || string(vs[0].Body) != "code-b2" {
-		t.Fatalf("versions of the overwritten ZIP = %d, want the original and the overwrite", len(vs))
-	}
+func (e *env) cs3Rollback() (recover.RollbackResult, error) { return e.cs3RollbackAs(4822, "r1", 4821) }
 
-	// Rolling back needs no package: the baseline is enough.
-	w.resetReads()
+// cs3RollbackAs runs `rollback` as the given run; endedRun is the run of the lease holder that is no longer running.
+func (e *env) cs3RollbackAs(runID int64, name string, endedRun int64) (recover.RollbackResult, error) {
 	gh := fakes.NewGitHub()
-	gh.SetRun(resumeRepo, 4821, 1, awsapi.RunCompleted)
-	rb, err := recover.Rollback(t.Context(), recover.RollbackDeps{
+	gh.SetRun(resumeRepo, endedRun, 1, awsapi.RunCompleted)
+	owner, err := store.NewOwner(runID, 1, name)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return recover.Rollback(e.t.Context(), recover.RollbackDeps{
 		Store: e.store, Baseline: e.bl, GitHub: gh,
 		Clients: recover.RollbackClients{Lambda: e.lam, Invoker: e.lam, Metrics: cs3Traffic(), Aliases: stubAliases{}, Lifecycle: stubLister{}},
 		Sleep:   e.clk.Sleep,
-	}, recover.RollbackInput{Service: rService, Stage: rStage, Account: rAccount, Region: rRegion, Repo: resumeRepo, Owner: resumeOwner(t)})
+	}, recover.RollbackInput{Service: rService, Stage: rStage, Account: rAccount, Region: rRegion, Repo: resumeRepo, Owner: owner})
+}
+
+// CH-02.2, S3 still down when a RESUME writes the closing baseline: the resume does not close without it. The
+// operation stays BLOCKED (AWS_ERROR) at the same generation and with the same baseline, nothing is released, and
+// a later resume that finds S3 back closes it. (A resume that ignored the failed write would close with no baseline.)
+func TestChaos_CH02_2_S3StillDownWhenResumeWritesItsBaselineKeepsTheServiceBlocked(t *testing.T) {
+	e, w, h, opID := cs3BlockedAtClose(t)
+	before := e.cbvState(t)
+	w.set(func() { w.failPrefix = "baselines/" })
+
+	in, _ := e.resumeInput(t, h)
+	rep, err := Resume(t.Context(), e.cs3DepsOK(), in)
+
+	var blocked *BlockedError
+	if !errors.As(err, &blocked) || rep.Result != string(model.OpBlocked) || rep.Reason != string(model.BlockAWSError) || rep.ExitCode != ExitBlocked {
+		t.Fatalf("resume with S3 down: %v, %+v, want BLOCKED (AWS_ERROR) with exit code %d", err, rep, ExitBlocked)
+	}
+	if !strings.Contains(err.Error(), "write the baseline of generation 2") {
+		t.Fatalf("err = %v, want the failure to write the baseline as the cause", err)
+	}
+	after := e.cbvState(t)
+	if after.availability != model.AvailabilityBlocked || after.activeOp != opID || after.generation != before.generation ||
+		after.baselineRef != before.baselineRef || after.baselineSHA != before.baselineSHA {
+		t.Fatalf("STATE = %+v, want BLOCKED on the operation with the generation and baseline of %+v", after, before)
+	}
+	if op := e.op(t, opID); op.Status == model.OpSucceeded {
+		t.Fatalf("op = %+v: closed without a baseline", op)
+	}
+	e.cs3RequireAliases(t, map[string]string{"a": "2", "b": "2"})
+
+	// S3 is back: the next resume finishes the close.
+	w.set(func() { w.failPrefix = "" })
+	e.clk.Advance(store.LeaseDuration + time.Minute)
+	in, gh := e.resumeInput(t, h)
+	// A second process (another run) takes the turn from the first resume, whose run has ended.
+	owner, oerr := store.NewOwner(4823, 1, "r2")
+	if oerr != nil {
+		t.Fatal(oerr)
+	}
+	in.Owner = owner
+	gh.SetRun(resumeRepo, 4822, 1, awsapi.RunCompleted)
+	rep, err = Resume(t.Context(), e.cs3DepsOK(), in)
+	if err != nil || rep.Result != string(model.OpSucceeded) || rep.ClosedGeneration != before.generation+1 {
+		t.Fatalf("resume once S3 is back: %v, %+v", err, rep)
+	}
+	requireFree(t, e.cbvState(t), before.generation+1)
+	e.requireBaselineServes(t, e.cbvState(t), "2")
+}
+
+// CH-02.2, S3 down when a ROLLBACK writes the closing baseline: the traffic is already back on the previous version,
+// but the rollback does not close without the baseline: BLOCKED, same generation and baseline in STATE. A rollback
+// run once S3 is back closes it ROLLED_BACK.
+func TestChaos_CH02_2_S3DownWhenRollbackWritesItsBaselineKeepsTheServiceBlocked(t *testing.T) {
+	e, w, _, opID := cs3BlockedAtClose(t)
+	before := e.cbvState(t)
+	w.set(func() { w.failPrefix = "baselines/" })
+
+	res, err := e.cs3Rollback()
+
+	if err == nil || res.Status == model.OpRolledBack {
+		t.Fatalf("rollback with S3 down: %v, %+v, want a failure to write the baseline", err, res)
+	}
+	if !strings.Contains(err.Error(), "write the baseline of generation 2") {
+		t.Fatalf("err = %v, want the failure to write the baseline as the cause", err)
+	}
+	after := e.cbvState(t)
+	if after.availability != model.AvailabilityBlocked || after.activeOp != opID || after.generation != before.generation ||
+		after.baselineRef != before.baselineRef || after.baselineSHA != before.baselineSHA {
+		t.Fatalf("STATE = %+v, want BLOCKED on the operation with the generation and baseline of %+v", after, before)
+	}
+	if op := e.op(t, opID); op.Status == model.OpRolledBack {
+		t.Fatalf("op = %+v: closed ROLLED_BACK without a baseline", op)
+	}
+
+	w.set(func() { w.failPrefix = "" })
+	e.clk.Advance(store.LeaseDuration + time.Minute)
+	res, err = e.cs3RollbackAs(4823, "r2", 4822)
+	if err != nil || res.Status != model.OpRolledBack {
+		t.Fatalf("rollback once S3 is back: %v, %+v", err, res)
+	}
+	e.cs3RequireAliases(t, map[string]string{"a": "1", "b": "1"})
+	requireFree(t, e.cbvState(t), before.generation+1)
+	e.requireBaselineServes(t, e.cbvState(t), "1")
+}
+
+// CH-02.3: the package disappears or changes after prepare (a lifecycle rule, somebody overwrites it) while a deploy
+// is stopped half way. Continuing is not possible: `resume` verifies the package first and refuses it
+// (ARTIFACT_UNAVAILABLE) before it takes the turn, writes a row or calls AWS; whatever way the package is broken
+// (a ZIP overwritten, a ZIP gone, the manifest gone) the stopped operation stays exactly as it was. Each breakage
+// is built on its own fixture, so a case cannot pass because of what another one broke before it.
+func TestChaos_CH02_3_PackageGoneOrChangedResumeIsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		break_ func(t *testing.T, e *env, w *cs3S3, h string)
+		want   error
+	}{
+		{"a ZIP is overwritten", func(t *testing.T, e *env, _ *cs3S3, h string) {
+			if _, err := e.s3.PutObject(t.Context(), &s3.PutObjectInput{Bucket: aws.String(rBucket), Key: aws.String(pkgstore.ZipKey(rService, rStage, h, "b")), Body: strings.NewReader("evil")}); err != nil {
+				t.Fatal(err)
+			}
+		}, pkgstore.ErrZipTampered},
+		{"a ZIP is gone", func(_ *testing.T, _ *env, w *cs3S3, h string) {
+			w.set(func() { w.gone[pkgstore.ZipKey(rService, rStage, h, "b")] = true })
+		}, pkgstore.ErrZipMissing},
+		{"the manifest is gone", func(_ *testing.T, _ *env, w *cs3S3, h string) {
+			w.set(func() { w.gone[pkgstore.ManifestKey(rService, rStage, h)] = true })
+		}, pkgstore.ErrPackageIncomplete},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, w, h, opID := cs3BlockedAtClose(t)
+			before, steps := e.cs3Snapshot(t), len(e.steps(t, opID))
+			tc.break_(t, e, w, h)
+
+			in, _ := e.resumeInput(t, h)
+			rr, err := Resume(t.Context(), e.cs3DepsOK(), in)
+
+			var pe *PackageError
+			if !errors.As(err, &pe) || pe.Reason != model.BlockArtifactUnavailable || !errors.Is(err, tc.want) {
+				t.Fatalf("err = %v, want a PackageError (ARTIFACT_UNAVAILABLE) caused by %v", err, tc.want)
+			}
+			if rr.Result != string(model.OpFailed) || rr.ExitCode != ExitFailed {
+				t.Fatalf("report = %+v", rr)
+			}
+			before.requireSame(t, e, "resume of a broken package")
+			if n := len(e.steps(t, opID)); n != steps {
+				t.Fatalf("the ledger has %d steps, want %d", n, steps)
+			}
+			if tc.name == "a ZIP is overwritten" {
+				// Prevention, as the annex says: the bucket is versioned, so the ZIP that prepare uploaded is still there.
+				zipB := pkgstore.ZipKey(rService, rStage, h, "b")
+				if vs := e.s3.Versions(rBucket, zipB); len(vs) != 2 || string(vs[0].Body) != "code-b2" {
+					t.Fatalf("versions of the overwritten ZIP = %d, want the original and the overwrite", len(vs))
+				}
+			}
+		})
+	}
+}
+
+// CH-02.3, rolling back is possible and does not need the package: with the ZIPs overwritten or gone and the manifest
+// gone, `rollback` puts the traffic back from the baseline.
+//
+// The guarantee that rollback reads nothing under packages/ is by TYPE, not by a runtime assertion: RollbackDeps has
+// no package store (only the Store, the Baseline, GitHub and the AWS clients), so it cannot read a package. What this
+// test pins is that it does read the baseline, which is what it needs.
+func TestChaos_CH02_3_RollbackDoesNotNeedThePackage(t *testing.T) {
+	e, w, h, _ := cs3BlockedAtClose(t)
+	before := e.cs3Snapshot(t)
+	if _, err := e.s3.PutObject(t.Context(), &s3.PutObjectInput{Bucket: aws.String(rBucket), Key: aws.String(pkgstore.ZipKey(rService, rStage, h, "b")), Body: strings.NewReader("evil")}); err != nil {
+		t.Fatal(err)
+	}
+	w.set(func() {
+		w.gone[pkgstore.ZipKey(rService, rStage, h, "a")] = true
+		w.gone[pkgstore.ManifestKey(rService, rStage, h)] = true
+	})
+	w.resetReads()
+
+	rb, err := e.cs3Rollback()
+
 	if err != nil || rb.Status != model.OpRolledBack {
 		t.Fatalf("rollback with a broken package: %v, %+v", err, rb)
-	}
-	if reads := w.readsUnder("packages/"); len(reads) != 0 {
-		t.Fatalf("rollback read the package: %v", reads)
 	}
 	if len(w.readsUnder("baselines/")) == 0 {
 		t.Fatal("rollback read no baseline: the test proves nothing about what it needs")

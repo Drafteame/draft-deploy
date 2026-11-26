@@ -16,11 +16,18 @@ package run
 // received), X5 refuses a delete behind a ledger with a FAILED step. Resume does not replay: it
 // says so before it runs any step and the service stays BLOCKED. The exits are `rollback`
 // (--accept-irreversible when a function was already deleted) or `adopt`.
+//
+// DIVERGES from Annex A CH-10.1: the Annex expects the block only "near the delete". The accepted H3
+// behavior is wider: any cut at a re-executable step before the validation, in a plan that deletes,
+// with a FAILED close, leaves the service BLOCKED (the delete is refused behind a FAILED step). The
+// exit is `rollback --accept-irreversible` or `adopt`; see also the split-alias refusal of adopt in
+// chaos_delete_faultinject_test.go, which leaves `rollback` as the only exit of that cut.
 
 import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -587,4 +594,99 @@ func servedVersionOf(t *testing.T, e *env, key string) string {
 		t.Fatalf("GetAlias %s: %v", key, err)
 	}
 	return *out.FunctionVersion
+}
+
+// CH-10.1 and the lease (Rule 5), the other delete path: the prune of old versions (X9) calls
+// DeleteFunction outside the step engine, through guardedDeleter. A process that lost its lease
+// right before the prune must not delete a single version. The reader the prune lists aliases
+// with is the point where the process "is paused": it loses its reservation there, and no
+// DeleteFunction reaches AWS afterwards (the wiring of the guard in prune(), not only the wrapper
+// that TestGuardedDeleterRefusesWithoutAGuard covers).
+func TestChaos_CH10_1_PruneOfAProcessThatLostItsLeaseNeverSendsDeleteFunction(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.seedService()
+	e.extraVersions(t, "a", 5)
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+	in := e.execInput(h, "x1")
+	in.KeepVersions = 2
+	var calls atomic.Int32
+	deps := e.cdlDeps(func(l awsapi.Lambda) awsapi.Lambda { return cdlLambda{Lambda: l, calls: &calls} })
+	var s *Session
+	deps.Clients.Aliases = &cdlStealOnPrune{e: e, t: t, session: &s, served: func() string { return e.aliasVersion(t, "a") }}
+	s, err := Run(t.Context(), deps, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Finish(nil) })
+	versions := e.versionsOf(t, "a")
+
+	_, err = s.Execute()
+
+	if st := deps.Clients.Aliases.(*cdlStealOnPrune); !st.stolen {
+		t.Fatal("the lease was never stolen at the prune: the scenario proves nothing")
+	}
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("the process without the lease sent DeleteFunction %d time(s) from the prune", n)
+	}
+	if got := e.versionsOf(t, "a"); !reflect.DeepEqual(got, append(slices.Clone(versions), "7")) {
+		t.Fatalf("versions = %v, want %v plus the published 7: nothing was pruned", got, versions)
+	}
+	t.Logf("Execute ended with: %v", err)
+}
+
+// cdlStealOnPrune is the alias lister of a process that loses its lease the first time it is
+// asked for the aliases AFTER the alias of "a" serves the new version (that is the prune: the steps
+// that read aliases before it run while the alias still serves the old one).
+type cdlStealOnPrune struct {
+	e       *env
+	t       *testing.T
+	session **Session
+	served  func() string
+	stolen  bool
+}
+
+func (g *cdlStealOnPrune) ListAliases(ctx context.Context, in *lambda.ListAliasesInput, o ...func(*lambda.Options)) (*lambda.ListAliasesOutput, error) {
+	if !g.stolen && g.served() == "7" {
+		g.stolen = true
+		stealLease(g.t, g.e, *g.session)
+	}
+	return stubAliases{}.ListAliases(ctx, in, o...)
+}
+
+// CH-10.1 + CH-05.2, a delete in UNKNOWN state is counted as irreversible. AWS applied the delete,
+// the answer was lost and the verification could not read either: the step stays UNKNOWN and the
+// service blocks AWS_RESULT_UNKNOWN. When the API is back, `rollback` resolves the step by
+// reading AWS (the function is gone), so it refuses without --accept-irreversible and names the
+// function and STATE does not change (resolving the step is the only write it makes).
+func TestChaos_CH10_1_RollbackOfADeleteLeftUnknownCountsItAsIrreversible(t *testing.T) {
+	e, h := cdlScenario(t, "old")
+	d := e.cdlDeps(func(l awsapi.Lambda) awsapi.Lambda {
+		return &clmGateway{shaLambda: l.(shaLambda), armOn: "DeleteFunction", afterArm: clmServerError(), readsOnly: true}
+	})
+	e.lam.LoseResponse("DeleteFunction", 1)
+
+	rep, err := Deploy(t.Context(), d, e.execInput(h, "x1"))
+
+	var be *BlockedError
+	if !errors.As(err, &be) || be.Reason != model.BlockAWSResultUnknown {
+		t.Fatalf("Deploy: %v (%+v), want BLOCKED AWS_RESULT_UNKNOWN", err, rep)
+	}
+	if row := e.cdlDeleteRow(t, rep.OperationID, "old"); row.Status != model.StepUnknown {
+		t.Fatalf("setup: DELETE_FUNCTION is %s, want UNKNOWN", row.Status)
+	}
+	if e.cdlExists(t, "old") {
+		t.Fatal("setup: AWS applied the delete, the function must be gone")
+	}
+	before := e.state(t)
+
+	_, err = rcv.Rollback(t.Context(), e.cdlRollbackDeps(e.cdlGitHub()), e.cdlRollbackInput(false))
+
+	var ie *rcv.IrreversibleError
+	if !errors.Is(err, rcv.ErrRollbackIrreversible) || !errors.As(err, &ie) || !reflect.DeepEqual(ie.Functions, []string{e.names["old"]}) {
+		t.Fatalf("rollback: %v, want the irreversible refusal naming the function whose delete was UNKNOWN", err)
+	}
+	if after := e.state(t); after != before {
+		t.Fatalf("STATE changed: %+v -> %+v", before, after)
+	}
 }
