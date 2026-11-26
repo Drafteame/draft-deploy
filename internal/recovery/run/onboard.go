@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
@@ -159,7 +160,7 @@ func Onboard(ctx context.Context, d OnboardDeps, in OnboardInput) (res OnboardRe
 
 	// 2. Version and alias where missing.
 	for _, t := range in.Functions {
-		if err := ensureLive(ctx, d.Lambda, t.Name, in.Alias); err != nil {
+		if err := ensureLive(ctx, d.Lambda, t.Name, in.Alias, d.reservationGuard(ctx, in.PK, reservation)); err != nil {
 			return OnboardResult{}, err
 		}
 	}
@@ -253,10 +254,38 @@ func writeRetry(ctx context.Context, acc *telemetry.DBInfo, do func() (store.Wri
 	return err
 }
 
+// reservationGuard is Lease.Guard for an onboarding, which holds only the reservation it wrote
+// (there is no *store.Lease and nobody renews it). It is the same rule 5 applied to the STATE as
+// it is NOW: still held by this owner at this epoch, with at least store.StopWritingUnder left.
+// It reads DynamoDB, so it is called immediately before each mutating call and nothing runs between
+// them. A STATE that cannot be read is not a lease that can be trusted: it refuses.
+func (d OnboardDeps) reservationGuard(ctx context.Context, pk string, res store.OnboardReservation) func() error {
+	return func() error {
+		st, err := d.Store.GetState(ctx, pk)
+		switch {
+		case err != nil:
+			return fmt.Errorf("%w: the reservation could not be read: %v", store.ErrLeaseExpired, err)
+		case st.LeaseOwner != res.Owner || st.LeaseEpoch != res.Epoch:
+			return fmt.Errorf("%w (epoch %d): the reservation is held by %q at epoch %d", store.ErrLeaseLost, res.Epoch, st.LeaseOwner, st.LeaseEpoch)
+		}
+		left := time.Duration(st.LeaseExpiresAt-d.Store.NowMillis()) * time.Millisecond
+		switch {
+		case left <= 0:
+			return fmt.Errorf("%w: the reservation expired %s ago", store.ErrLeaseExpired, -left)
+		case left < store.StopWritingUnder:
+			return fmt.Errorf("%w: %s left, the minimum to write is %s", store.ErrLeaseTooShort, left, store.StopWritingUnder)
+		}
+		return nil
+	}
+}
+
 // ensureLive makes sure the function has the alias, pointing to a published
 // version of the code that runs now ($LATEST). A function that does not exist
 // is skipped: a new service has nothing in AWS and its photo says so.
-func ensureLive(ctx context.Context, l awsapi.Lambda, name, aliasName string) error {
+//
+// guard is Lease.Guard (rule 5): it runs immediately before each mutating call (PublishVersion,
+// CreateAlias) with nothing in between, and a lost or expired lease sends neither.
+func ensureLive(ctx context.Context, l awsapi.Lambda, name, aliasName string, guard func() error) error {
 	_, err := l.GetAlias(ctx, &lambda.GetAliasInput{FunctionName: aws.String(name), Name: aws.String(aliasName)})
 	if err == nil {
 		return nil
@@ -282,6 +311,9 @@ func ensureLive(ctx context.Context, l awsapi.Lambda, name, aliasName string) er
 	if aws.ToString(fn.Configuration.RevisionId) == "" || aws.ToString(fn.Configuration.CodeSha256) == "" {
 		return fmt.Errorf("onboard %s: get function returned no RevisionId or CodeSha256; refusing to publish a version without a guard", name)
 	}
+	if gerr := guard(); gerr != nil {
+		return fmt.Errorf("onboard %s: publish version: %w", name, gerr)
+	}
 	pub, err := l.PublishVersion(ctx, &lambda.PublishVersionInput{
 		FunctionName: aws.String(name),
 		RevisionId:   fn.Configuration.RevisionId,
@@ -289,6 +321,9 @@ func ensureLive(ctx context.Context, l awsapi.Lambda, name, aliasName string) er
 	})
 	if err != nil {
 		return fmt.Errorf("onboard %s: publish version: %w", name, err)
+	}
+	if gerr := guard(); gerr != nil {
+		return fmt.Errorf("onboard %s: create alias %s: %w", name, aliasName, gerr)
 	}
 	_, err = l.CreateAlias(ctx, &lambda.CreateAliasInput{
 		FunctionName:    aws.String(name),
