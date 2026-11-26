@@ -21,6 +21,8 @@ var (
 	ErrPackage = errors.New("run: package unusable")
 	// ErrInvalidInput: bad Input or Deps. Nothing was read or written.
 	ErrInvalidInput = errors.New("run: invalid input")
+	// ErrInvalidPlanOrder: the order of the planned steps cannot work in AWS.
+	ErrInvalidPlanOrder = errors.New("run: invalid plan order")
 	// ErrIncompleteSnapshot: the observation lacks fields the complete
 	// baseline configuration of a function needs (L1 round pending).
 	ErrIncompleteSnapshot = errors.New("run: observed snapshot is incomplete")
@@ -125,7 +127,7 @@ func init() {
 		switch {
 		case errors.Is(err, ErrBusy), errors.Is(err, ErrServiceBlocked), errors.Is(err, ErrPackageMismatch):
 			return telemetry.ClassConflict, true
-		case errors.Is(err, ErrInvalidInput), errors.Is(err, ErrIncompleteSnapshot):
+		case errors.Is(err, ErrInvalidInput), errors.Is(err, ErrIncompleteSnapshot), errors.Is(err, ErrInvalidPlanOrder):
 			return telemetry.ClassValidation, true
 		case errors.Is(err, ErrRenewalFailed):
 			return telemetry.ClassTimeout, true

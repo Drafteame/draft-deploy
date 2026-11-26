@@ -133,3 +133,70 @@ func TestRunCancelsWorkWhenTheLeaseCannotBeRenewed(t *testing.T) {
 	}
 	_ = model.OpPending
 }
+
+// slowLease hangs in Renew until its context ends, like a DynamoDB call that
+// does not answer. It records how long the attempt was allowed to last.
+type slowLease struct {
+	fakeLease
+	allowed chan time.Duration
+}
+
+func (l *slowLease) Renew(ctx context.Context) error {
+	if d, ok := ctx.Deadline(); ok {
+		l.allowed <- time.Until(d)
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// TestSlowFailingRenewalIsBoundedByTheMargin: a renewal that hangs and fails must
+// not carry the work past CancelWhenLeft: its timeout is what is left above the
+// margin, and the work is canceled right after.
+func TestSlowFailingRenewalIsBoundedByTheMargin(t *testing.T) {
+	clk := newVClock()
+	// Only 150 ms (real) above the margin are left when the first renewal starts.
+	l := &slowLease{fakeLease: fakeLease{clk: clk, expires: clk.Now().Add(CancelWhenLeft + 150*time.Millisecond).UnixMilli()}, allowed: make(chan time.Duration, 8)}
+	work, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	r := startRenewerEvery(work, l, clk, cancel, time.Millisecond, RetryRenewEvery)
+	defer r.Stop()
+	select {
+	case <-work.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the work was never canceled")
+	}
+	if !errors.Is(context.Cause(work), ErrRenewalFailed) {
+		t.Fatalf("cause = %v", context.Cause(work))
+	}
+	d := <-l.allowed
+	if d > 150*time.Millisecond {
+		t.Fatalf("the attempt was allowed %s: more than what is left above the margin", d)
+	}
+	if left := time.Duration(l.ExpiresAt()-clk.Now().UnixMilli()) * time.Millisecond; left > CancelWhenLeft || left <= store.StopWritingUnder {
+		t.Fatalf("canceled with %s left, want (%s, %s]", left, store.StopWritingUnder, CancelWhenLeft)
+	}
+}
+
+func TestFinishStopsTheRenewer(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.seedService()
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+	s, err := Run(t.Context(), e.deps(), e.input(h, "x1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := s.renewer.done
+	select {
+	case <-done:
+		t.Fatal("the renewer ended before Finish")
+	default:
+	}
+	s.Finish(nil)
+	select {
+	case <-done:
+	default:
+		t.Fatal("Finish returned but the renewal goroutine is still running")
+	}
+	s.Finish(nil) // idempotent
+}

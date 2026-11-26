@@ -64,6 +64,8 @@ type kitInput struct {
 	clients          Clients
 	clock            engine.Clock
 	observed         model.Snapshot
+	// guard overrides lease.Guard (tests only).
+	guard func() error
 }
 
 // newKit wires the steps. Guard (lease.Guard) goes to X3 (Config.Guard), X5
@@ -79,6 +81,9 @@ func newKit(ctx context.Context, k kitInput) (*Kit, error) {
 		return nil, err
 	}
 	guard := k.lease.Guard
+	if k.guard != nil {
+		guard = k.guard
+	}
 	kit := &Kit{Engine: eng, Revisions: lambdasteps.NewRevisions()}
 	kit.Lambda, err = lambdasteps.New(lambdasteps.Config{Engine: eng, Lambda: k.clients.Lambda, OpID: k.opID, Guard: guard, OnRevision: kit.Revisions.OnRevision, Clock: k.clock})
 	if err != nil {

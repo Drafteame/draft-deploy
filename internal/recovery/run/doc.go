@@ -31,6 +31,35 @@
 // reads carry no lease Guard (CloudWatch, GetFunction, GetAlias), so only the
 // cancellation protects them.
 //
+// # When Run fails after acquiring
+//
+// A failure that Run can describe (drift, a failed check, a refused plan) writes
+// the block (OP and STATE BLOCKED) and returns *BlockedError. A failure that
+// cannot be written under the lease (the context was canceled, the lease was
+// lost, a read of the OP failed) does NOT release the reservation: the service
+// stays BUSY and the OP PENDING until the lease expires (up to 5 minutes) and R2
+// takes the turn.
+//
+// # Decision pending for G1-B: how X6 and the plan fit
+//
+// L2's order and X6's Controller.Rollout do not match one to one:
+//
+//   - Rollout runs PREFLIGHT, the UPDATE_ALIAS moves, VALIDATE_STAGE and a
+//     VALIDATE_SERVICE of ONE function as a unit; L2 plans per function PREFLIGHT,
+//     UPDATE_ALIAS, provisioned concurrency, VALIDATE_STAGE, and ONE global
+//     VALIDATE_SERVICE after RECONCILE_HTTP_API and SYNC_TRIGGERS.
+//   - Provisioned concurrency (a field of the alias) sits between UPDATE_ALIAS
+//     and VALIDATE_STAGE in the plan, but Rollout does not stop there.
+//
+// Options for G1-B (not decided here, X6 is not touched): (a) run Rollout per
+// function and treat L2's global VALIDATE_SERVICE as the aggregate of the
+// per-function ones (X5 needs a CONFIRMED passed VALIDATE_SERVICE), with the
+// provisioned concurrency applied with the direct strategy before Rollout; (b)
+// ask X6 for finer steps (Preflight, MoveAlias, ValidateStage, ValidateService as
+// public calls, they exist) and drive the plan step by step, which follows L2
+// exactly but must reproduce Rollout's rollback logic; (c) change L2 to the shape
+// of Rollout.
+//
 // # Secrets
 //
 // The Plan holds resolved environment values in memory (they are sent to Lambda
