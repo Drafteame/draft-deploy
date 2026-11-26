@@ -70,6 +70,16 @@ shows it (R6); R1 only refuses with a clear message.
   - Existing rows and baselines keep their shape (omitempty); an old row decodes as "new alias, not recorded".
 - **Rollout (X6) is not resumable:** R3 resolves INTENT/UNKNOWN and continues with the rollback. R3 does NOT close
   PREFLIGHT/VALIDATE_STAGE/VALIDATE_SERVICE with a Verify (they are closed FAILED).
+- **R4 pending steps (exception to "a pending step is closed only from X2's verify", decision of Nico):** a rollback closes a
+  pending (INTENT/UNKNOWN) step FAILED WITHOUT reading AWS in these cases: PREFLIGHT / VALIDATE_* (they only read or invoke), and
+  UPDATE_PUBLISHED_CONFIG and ENSURE_IAM (they change no traffic and the rollback does not revert them: the first only touches
+  `$LATEST`, which serves nothing; the second is additive and what it added stays; the baseline written at the close comes from a NEW
+  observation, so whatever stayed is recorded). For the last two the row is marked (`result` = `superseded by rollback; effect not
+  verified`) and the rollback result carries a warning. Every other kind is closed only from a verify (X2's `Verifier`, by
+  `Step.Function`): applied CONFIRMED, not applied FAILED, undecidable leaves the step and blocks AWS_RESULT_UNKNOWN. A pending
+  SYNC_TRIGGERS is NOT closed: it may have added an event source the previous code would receive, so rollback blocks
+  MANUAL_INTERVENTION (`resume` completes the deploy forward, it does not revert it). R4 also compares `Doc.Generation` of the baseline
+  read with `STATE.generation` (`ErrIntegrity`, CHECK_FAILED).
 - **Engine.Resolve for CREATE_FUNCTION:** ALWAYS wire X5's strict verifier (`VerifyCreate`), not X2's `Verifier.CreateFunction`.
 - **VALIDATE_SERVICE:** only the result `{"healthcheck":"passed"}` counts as validation. X6 closes the step CONFIRMED with
   `{"healthcheck":"skipped"}` when `Health.Enabled=false`; that stays CONFIRMED but BLOCKS the forward delete (X5 treats it as "not

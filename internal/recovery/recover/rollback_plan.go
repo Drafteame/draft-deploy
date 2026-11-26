@@ -226,11 +226,9 @@ func actsPerFunction(k model.StepKind) bool {
 	return false
 }
 
-// resolvableKind: the step kinds rollback can close when they are left INTENT or UNKNOWN, always
-// from a read of AWS (X2's Verifier, or a verify that closes FAILED without reading for the
-// kinds that only read or invoke). UPDATE_PUBLISHED_CONFIG, ENSURE_IAM and SYNC_TRIGGERS are
-// not: their Desired holds no value a verify could compare (environment values are not recorded),
-// so only `resume`, which rebuilds them from the manifest, can decide them.
+// resolvableKind: the step kinds rollback can close when they are left INTENT or UNKNOWN: from a
+// read of AWS (X2's Verifier), or FAILED without reading (supersededKind, and PREFLIGHT and
+// VALIDATE_*, which only read or invoke).
 func resolvableKind(k model.StepKind) bool {
 	switch k {
 	case model.StepUpdateAlias, model.StepUpdateUnpublishedField, model.StepDeleteFunction, model.StepReconcileHTTPAPI,
@@ -238,8 +236,20 @@ func resolvableKind(k model.StepKind) bool {
 		model.StepPreflight, model.StepValidateStage, model.StepValidateService:
 		return true
 	}
-	return false
+	return supersededKind(k)
 }
+
+// supersededKind: the kinds a rollback closes FAILED WITHOUT reading AWS when they are left pending
+// (an exception to "a pending step is closed only from a verify", CONTRACTS.md): they do not change
+// the traffic and rollback does not revert them. UPDATE_PUBLISHED_CONFIG only touches $LATEST, which
+// serves nothing (the baseline of the close is a NEW observation, so whatever stayed is recorded);
+// ENSURE_IAM is additive and what it added stays. The row says so (supersededResult) and the report warns.
+func supersededKind(k model.StepKind) bool {
+	return k == model.StepUpdatePublishedConfig || k == model.StepEnsureIAM
+}
+
+// supersededResult marks a step closed by supersededKind.
+const supersededResult = "superseded by rollback; effect not verified"
 
 // perFunctionPending: the resolvable kinds that are about one function, which must then be named
 // by Step.Function (PREFLIGHT and VALIDATE_* are closed FAILED without reading AWS and need none).
@@ -253,8 +263,9 @@ func perFunctionPending(k model.StepKind) bool {
 }
 
 // refusal says why rollback cannot read the ledger, before it takes the turn: a row it must act
-// on names no function, a pending step is of a kind nothing can decide, a per-function pending
+// on names no function, a pending step is of a kind rollback never closes, a per-function pending
 // step names no function, or more than one step is pending (the engine resolves only the last).
+// A pending SYNC_TRIGGERS is not refused here: it blocks MANUAL_INTERVENTION once the turn is taken.
 func (v ledgerView) refusal(opID string) error {
 	if len(v.unnamed) > 0 {
 		s := v.unnamed[0]
@@ -263,8 +274,8 @@ func (v ledgerView) refusal(opID string) error {
 	}
 	for _, p := range v.pending {
 		switch {
-		case !resolvableKind(p.Kind):
-			return fmt.Errorf("%w: step %d (%s) of %s is %s and rollback has nothing to verify it with; run `draft-deploy resume` to resolve it first",
+		case !resolvableKind(p.Kind) && p.Kind != model.StepSyncTriggers:
+			return fmt.Errorf("%w: step %d (%s) of %s is %s and rollback has nothing to close it with; a person has to decide (`draft-deploy resume` completes the deploy forward, it does not revert it)",
 				ErrRollbackPending, stepNumber(p), p.Kind, opID, p.Status)
 		case perFunctionPending(p.Kind) && p.Function == "":
 			return fmt.Errorf("%w: step %d (%s) of %s is %s and records no function (Step.Function is empty), so it cannot be resolved and is never guessed from the desired value",
@@ -275,4 +286,11 @@ func (v ledgerView) refusal(opID string) error {
 		return fmt.Errorf("%w: %d steps of %s are left pending; the engine resolves only the last one", ErrRollbackPending, len(v.pending), opID)
 	}
 	return nil
+}
+
+// syncPendingError is the block of a SYNC_TRIGGERS left pending: it may have added an event source
+// that the previous code would receive (F18), and the ledger does not say which.
+func syncPendingError(s model.Step, opID string) error {
+	return fmt.Errorf("%w: step %d (SYNC_TRIGGERS) of %s is %s: it may have added an event source, filter or batch size that the previous code would receive, and the ledger does not say what was added; a person has to decide manually which sources to remove (`draft-deploy resume` completes the deploy forward, it does not revert it)",
+		ErrRollbackPending, stepNumber(s), opID, s.Status)
 }

@@ -8,7 +8,9 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 
+	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 )
 
 // Step.Function (contract-14): a pending step is resolved by the function the ledger row names,
@@ -244,4 +246,140 @@ func TestRollbackResolvesAPendingCreateFunctionByStepFunction(t *testing.T) {
 			})
 		}
 	})
+}
+
+// UPDATE_PUBLISHED_CONFIG and ENSURE_IAM left pending are closed FAILED WITHOUT reading AWS: they change no traffic and
+// rollback does not revert them. The row and the report say so.
+func TestRollbackClosesAPendingConfigOrIAMStepSupersededWithoutReadingAWS(t *testing.T) {
+	for _, kind := range []model.StepKind{model.StepUpdatePublishedConfig, model.StepEnsureIAM} {
+		for _, status := range []model.StepStatus{model.StepIntent, model.StepUnknown} {
+			t.Run(string(kind)+"/"+string(status), func(t *testing.T) {
+				f := newRBFx(t, "a")
+				f.startDeploy(map[string]model.Classification{"a": model.ClassCodeOnly})
+				f.recordBaseline("a", "1", model.TrafficLow)
+				f.moveToGreen("a", model.StepConfirmed)
+				seq := f.stepFn(kind, status, map[string]any{"runtime": "provided.al2023"}, map[bool]string{true: rbName("a"), false: ""}[kind == model.StepUpdatePublishedConfig])
+				f.block()
+				res, err := f.rollback("exec-2")
+				if err != nil {
+					t.Fatalf("rollback: %v", err)
+				}
+				f.requireClosed(t, res)
+				if f.aliasVersion("a") != "1" {
+					t.Fatalf("alias serves %s, want the previous version", f.aliasVersion("a"))
+				}
+				row := f.stepRow(seq)
+				if row.Status != model.StepFailed || row.Result != supersededResult {
+					t.Fatalf("step = %s %q, want FAILED marked %q", row.Status, row.Result, supersededResult)
+				}
+				var warned bool
+				for _, w := range res.Warnings {
+					warned = warned || (strings.Contains(w, string(kind)) && strings.Contains(w, supersededResult))
+				}
+				if !warned {
+					t.Fatalf("warnings = %v, want one about the superseded %s", res.Warnings, kind)
+				}
+			})
+		}
+	}
+}
+
+// A SYNC_TRIGGERS left pending may have added an event source the previous code would receive: rollback
+// blocks MANUAL_INTERVENTION and changes nothing in AWS or in the step.
+func TestRollbackBlocksOnAPendingSyncTriggers(t *testing.T) {
+	for _, status := range []model.StepStatus{model.StepIntent, model.StepUnknown} {
+		t.Run(string(status), func(t *testing.T) {
+			f := newRBFx(t, "a")
+			f.startDeploy(map[string]model.Classification{"a": model.ClassCodeOnly})
+			f.recordBaseline("a", "1", model.TrafficLow)
+			f.moveToGreen("a", model.StepConfirmed)
+			seq := f.stepFn(model.StepSyncTriggers, status, map[string]any{"mode": "apply", "function": rbName("a")}, rbName("a"))
+			f.block()
+			moves := f.lam.CallCount("UpdateAlias")
+			_, err := f.rollback("exec-2")
+			var blocked *RollbackBlockedError
+			if !errors.As(err, &blocked) || blocked.Reason != model.BlockManualIntervention || blocked.Step != seq || !errors.Is(err, ErrRollbackBlocked) {
+				t.Fatalf("err = %v, want blocked MANUAL_INTERVENTION on step %d", err, seq)
+			}
+			for _, want := range []string{"event source", "manually", "forward"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("message %q lacks %q", err.Error(), want)
+				}
+			}
+			if got := f.stepRow(seq); got.Status != status || got.Result != "" {
+				t.Fatalf("step = %s %q, want it left %s", got.Status, got.Result, status)
+			}
+			if f.lam.CallCount("UpdateAlias") != moves || f.aliasVersion("a") == "1" {
+				t.Fatal("rollback changed AWS on a ledger it could not read")
+			}
+		})
+	}
+}
+
+// An ErrRollbackPending raised after the turn was taken blocks MANUAL_INTERVENTION, never AWS_ERROR.
+func TestRollbackBlocksManualWhenAPendingStepCannotBeBuiltAfterTheTurn(t *testing.T) {
+	f := newRBFx(t, "a")
+	f.startDeploy(map[string]model.Classification{"a": model.ClassCodeOnly})
+	f.recordBaseline("a", "1", model.TrafficLow)
+	seq := f.stepFn(model.StepUpdateCode, model.StepIntent, map[string]any{}, rbName("a")) // no code hash recorded
+	f.block()
+	_, err := f.rollback("exec-2")
+	var blocked *RollbackBlockedError
+	if !errors.As(err, &blocked) || blocked.Reason != model.BlockManualIntervention || blocked.Step != seq {
+		t.Fatalf("err = %v, want blocked MANUAL_INTERVENTION on step %d", err, seq)
+	}
+	if s := f.state(); s.Availability != model.AvailabilityBlocked {
+		t.Fatalf("STATE = %s, want BLOCKED", s.Availability)
+	}
+}
+
+func TestRollbackRefusesMoreThanOnePendingStepWithoutWriting(t *testing.T) {
+	f := newRBFx(t, "a", "b")
+	f.startDeploy(map[string]model.Classification{"a": model.ClassCodeOnly, "b": model.ClassCodeOnly})
+	f.recordBaseline("a", "1", model.TrafficLow)
+	f.recordBaseline("b", "1", model.TrafficLow)
+	f.stepFn(model.StepUpdateCode, model.StepIntent, map[string]any{"codeSha256": "x"}, rbName("a"))
+	f.stepFn(model.StepUpdateCode, model.StepUnknown, map[string]any{"codeSha256": "x"}, rbName("b"))
+	f.block()
+	writes := f.db.writes.Load()
+	_, err := f.rollback("exec-2")
+	if !errors.Is(err, ErrRollbackPending) || !strings.Contains(err.Error(), "2 steps") {
+		t.Fatalf("err = %v, want ErrRollbackPending naming the 2 pending steps", err)
+	}
+	f.requireUntouched(t, writes)
+}
+
+// STATE points at a valid baseline of the same service and stage but of ANOTHER generation: restoring to it
+// would go back to the wrong state without a sign. The rollback refuses and writes nothing.
+func TestRollbackRefusesABaselineOfAnotherGeneration(t *testing.T) {
+	for name, gen := range map[string]int64{"newer baseline": 7, "older baseline": 1} {
+		t.Run(name, func(t *testing.T) {
+			f := newRBFx(t, "a")
+			f.startDeploy(map[string]model.Classification{"a": model.ClassCodeOnly})
+			// newer: STATE is at generation 1 and points at a valid baseline of generation 7.
+			// older: the service is at generation 5 (the operation too) and points at the baseline of generation 1.
+			changes, ws := []store.Change{}, []store.Write{}
+			if gen > 1 {
+				ref, err := f.bl.Put(t.Context(), "svc", "dev", gen, f.baseSnap)
+				if err != nil {
+					t.Fatal(err)
+				}
+				changes = append(changes, store.Set("baselineRef", ref.URI), store.Set("baselineSha256", ref.SHA256))
+			} else {
+				op := f.op()
+				changes = append(changes, store.Set("generation", int64(5)))
+				ws = append(ws, store.UpdateRow(op.Key, op.Revision, []store.Change{store.Set("baseGeneration", int64(5))}))
+			}
+			if err := f.old.TransactState(t.Context(), changes, nil, ws...); err != nil {
+				t.Fatal(err)
+			}
+			f.block()
+			writes := f.db.writes.Load()
+			_, err := f.rollback("exec-2")
+			if !errors.Is(err, baseline.ErrIntegrity) {
+				t.Fatalf("err = %v, want ErrIntegrity", err)
+			}
+			f.requireUntouched(t, writes)
+		})
+	}
 }

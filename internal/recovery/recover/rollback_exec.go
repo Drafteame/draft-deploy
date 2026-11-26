@@ -94,7 +94,9 @@ func (r *rollbacker) resolvePending() error {
 	var verify engine.VerifyFunc
 	var err error
 	switch p.Kind {
-	case model.StepPreflight, model.StepValidateStage, model.StepValidateService:
+	case model.StepSyncTriggers:
+		return syncPendingError(p, r.state.ActiveOperationID)
+	case model.StepUpdatePublishedConfig, model.StepEnsureIAM, model.StepPreflight, model.StepValidateStage, model.StepValidateService:
 		verify = func(context.Context) (bool, string, error) { return false, "", nil }
 	case model.StepUpdateAlias:
 		verify, err = r.verifyAlias(p)
@@ -118,9 +120,44 @@ func (r *rollbacker) resolvePending() error {
 	}
 	_, err = r.kit.eng.Resolve(r.work, engine.ResolveSpec{Function: p.Function, Verify: verify})
 	if errors.Is(err, engine.ErrNotApplied) {
+		if supersededKind(p.Kind) {
+			return r.markSuperseded(p)
+		}
 		return nil // verified not applied: the step is closed FAILED
 	}
 	return err
+}
+
+// markSuperseded writes the mark on a step closed FAILED without reading AWS and warns: the
+// engine cannot set a result on a FAILED step, so the row is updated under the lease fence,
+// only while it is FAILED and still has no result.
+func (r *rollbacker) markSuperseded(p model.Step) error {
+	last, ok := r.kit.eng.Last()
+	if !ok || stepNumber(last) != stepNumber(p) || last.Status != model.StepFailed {
+		return fmt.Errorf("%w: step %d (%s) is not the FAILED step rollback just closed", ErrRollbackPending, stepNumber(p), p.Kind)
+	}
+	w := store.UpdateRow(last.Key, last.Revision, []store.Change{store.Set("result", supersededResult)}, store.Eq("status", model.StepFailed))
+	var err error
+	for range maxResultUnknownRetries {
+		var info store.WriteInfo
+		info, err = r.lease.TransactInfo(r.work, w)
+		annotateDB(r.work, info, err)
+		if !errors.Is(err, store.ErrResultUnknown) {
+			break
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("recover: mark step %d (%s) as superseded: %w", stepNumber(p), p.Kind, err)
+	}
+	r.warn("step %d (%s) was left pending by the deploy and closed FAILED without reading AWS (%s)%s", stepNumber(p), p.Kind, supersededResult, supersededNote(p.Kind))
+	return nil
+}
+
+func supersededNote(k model.StepKind) string {
+	if k == model.StepEnsureIAM {
+		return ": the IAM permissions it may have added stay"
+	}
+	return ": $LATEST may have the configuration it applied"
 }
 
 // verifier is X2's Verifier of this rollback: lease Guard before every read, settle wait.

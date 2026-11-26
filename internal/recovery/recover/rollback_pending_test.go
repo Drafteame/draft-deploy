@@ -123,32 +123,6 @@ func TestRollbackClosesAValidationLeftPendingFailedNeverPassed(t *testing.T) {
 	}
 }
 
-// The steps nothing can verify (their desired value holds no value to compare) cannot be read by rollback: it
-// refuses before taking the turn, and nothing changes.
-func TestRollbackRefusesAPendingStepNothingCanVerify(t *testing.T) {
-	for _, kind := range []model.StepKind{model.StepUpdatePublishedConfig, model.StepEnsureIAM, model.StepSyncTriggers} {
-		for _, status := range []model.StepStatus{model.StepIntent, model.StepUnknown} {
-			t.Run(string(kind)+"/"+string(status), func(t *testing.T) {
-				f := newRBFx(t, "a")
-				f.startDeploy(map[string]model.Classification{"a": model.ClassCodeOnly})
-				f.recordBaseline("a", "1", model.TrafficLow)
-				f.moveToGreen("a", model.StepConfirmed)
-				f.stepFn(kind, status, map[string]any{"codeSha256": "x"}, rbName("a"))
-				f.block()
-				writes, moves := f.db.writes.Load(), f.lam.CallCount("UpdateAlias")
-				_, err := f.rollback("exec-2")
-				if !errors.Is(err, ErrRollbackPending) || !strings.Contains(err.Error(), "resume") {
-					t.Fatalf("err = %v, want ErrRollbackPending pointing at resume", err)
-				}
-				f.requireUntouched(t, writes)
-				if f.lam.CallCount("UpdateAlias") != moves {
-					t.Fatal("AWS was changed by a refusal")
-				}
-			})
-		}
-	}
-}
-
 func TestRollbackResolvesAPendingFieldAndDeleteAndAPI(t *testing.T) {
 	t.Run("a field left UNKNOWN: verify reads it", func(t *testing.T) {
 		f := newRBFx(t, "a")

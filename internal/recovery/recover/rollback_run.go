@@ -52,10 +52,14 @@ import (
 // Refusals that change nothing: no open operation, an operation that is
 // final (FAILED says there was no traffic change to revert, contract-12), not a
 // deploy, a deploy that deleted functions (without --accept-irreversible), a
-// last step that rollback cannot resolve (CREATE_FUNCTION, UPDATE_CODE,
-// PUBLISH_VERSION, UPDATE_PUBLISHED_CONFIG, ENSURE_IAM, SYNC_TRIGGERS left
-// INTENT/UNKNOWN: their desired value does not name the function, resume reads
-// the package), and a service held by a live process.
+// pending step that rollback cannot close (a row of a per-function kind with no
+// Step.Function, more than one pending step), and a service held by a live process.
+// A step left INTENT/UNKNOWN is resolved by Step.Function: from X2's verify
+// (UPDATE_ALIAS, fields, DELETE, RECONCILE_HTTP_API, CREATE_FUNCTION, UPDATE_CODE,
+// PUBLISH_VERSION), closed FAILED without reading AWS (PREFLIGHT, VALIDATE_*,
+// UPDATE_PUBLISHED_CONFIG, ENSURE_IAM: the last two marked as superseded, with a
+// warning), or blocking MANUAL_INTERVENTION (SYNC_TRIGGERS: it may have added an
+// event source the previous code would receive).
 //
 // Telemetry: recovery.run with deploy.command=rollback and direction ROLLBACK
 // (there is no recovery.rollback span), the step spans of the engine, and the
@@ -197,6 +201,11 @@ func (r *rollbacker) load(ctx context.Context) error {
 	}
 	if r.doc, err = r.d.Baseline.Get(ctx, r.in.Service, r.in.Stage, baseline.Ref{URI: r.state.BaselineRef, SHA256: r.state.BaselineSHA256}); err != nil {
 		return fmt.Errorf("recover: read the baseline of generation %d (where the rollback goes back to): %w", r.op.BaseGeneration, err)
+	}
+	// The Ref of STATE is the last good state: a valid baseline of another generation would be
+	// restored without anybody noticing (S3 integrity only proves the bytes are the ones named).
+	if r.doc.Generation != r.state.Generation {
+		return fmt.Errorf("%w: STATE is at generation %d but its baseline %s holds generation %d", baseline.ErrIntegrity, r.state.Generation, r.state.BaselineRef, r.doc.Generation)
 	}
 	r.keys = map[string]string{}
 	for k, fs := range r.doc.Snapshot.Functions {

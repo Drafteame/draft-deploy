@@ -7,6 +7,7 @@ import (
 
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 
+	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
@@ -89,8 +90,10 @@ func rollbackBlockReason(err error) model.BlockReason {
 		return model.BlockDrift
 	case errors.As(err, &quota):
 		return model.BlockCodeStorageQuota
-	case errors.Is(err, errManual):
+	case errors.Is(err, errManual), errors.Is(err, ErrRollbackPending):
 		return model.BlockManualIntervention
+	case errors.Is(err, baseline.ErrIntegrity):
+		return model.BlockCheckFailed
 	case isRollbackCheck(err):
 		return model.BlockCheckFailed
 	}
