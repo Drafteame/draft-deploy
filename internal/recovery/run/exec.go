@@ -123,6 +123,7 @@ func (x *executor) execute() (*Result, error) {
 	if err := x.start(); err != nil {
 		return x.failBeforeAlias(err)
 	}
+	x.warnLatest()
 	for _, ps := range x.plan.Steps {
 		if err := x.ctx.Err(); err != nil {
 			return x.fail(err)
@@ -635,6 +636,23 @@ func (x *executor) syncTriggers(ps PlanStep) error {
 	}
 	_, err := x.kit.Triggers.RemoveStale(x.ctx, *ps.Spec.Triggers)
 	return err
+}
+
+// warnLatest reports the settings of $LATEST that differ from the manifest
+// (changed outside the deploy) and whether this deploy overwrites them. Field
+// names only: a value (an environment variable, for one) never reaches the report.
+func (x *executor) warnLatest() {
+	for _, f := range x.plan.Functions {
+		if len(f.LatestOnlyFields) == 0 {
+			continue
+		}
+		fields := strings.Join(f.LatestOnlyFields, ", ")
+		if slices.ContainsFunc(x.plan.Steps, func(s PlanStep) bool { return s.Kind == model.StepUpdatePublishedConfig && s.Function == f.Key }) {
+			x.warn(fmt.Sprintf("the $LATEST configuration of %s differs from the manifest in: %s; this deploy overwrites it with the manifest", f.Key, fields))
+		} else {
+			x.warn(fmt.Sprintf("the $LATEST configuration of %s differs from the manifest in: %s; this deploy publishes no version of it, so the next deploy that does will overwrite it", f.Key, fields))
+		}
+	}
 }
 
 func (x *executor) warn(msg string) { x.warnings = append(x.warnings, msg) }
