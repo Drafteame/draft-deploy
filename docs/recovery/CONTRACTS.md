@@ -283,6 +283,52 @@ every later close of that generation with different content (another adopt/R5, G
     `<gen>.json`" must change; mutations that must fail a test: a `Key` without the hash, a reader that builds the key from the generation,
     an overwritable Put (no `If-None-Match`), a STATE without the exact key, a `Get` that does not verify the hash.
 
+## Step function (rd/k0-contract-14, DEV-897)
+
+Decision of Nico: the STEP row names the function it touches. Before this, R3 (`run/resume_ledger.go:193` `specProbe`) and R4
+(`recover/rollback_plan.go:117-173`, `rollback_exec.go:164-202`) matched a pending step with a function through `Step.Desired`. That is
+ambiguous when two functions share the same Desired (same package, same config), and for `UPDATE_CODE` /
+`UPDATE_PUBLISHED_CONFIG` the Desired does not even name the function (R4 rejects them). Reverting the wrong function is worse than
+blocking, so the ledger says it.
+
+- **Field**: `model.Step.Function` (`json:"function,omitempty"`, `dynamodbav:"function,omitempty"`). The plain function name (not an ARN,
+  not qualified), the same string the step type already puts in `engine.Spec.Function`.
+- **Writer**: the engine, ONLY. `Engine.Run` copies `Spec.Function` into the INTENT row (the `Create`); it is never touched again (the
+  closing update only sets status and result). Nobody else writes it. `Engine.Resolve` does not need it (it reads the row).
+- **Kinds that carry it** (the step type sets `Spec.Function`; X3, X4, X5, X6 and the X8 triggers already do):
+  `CREATE_FUNCTION`, `UPDATE_CODE`, `UPDATE_PUBLISHED_CONFIG`, `PUBLISH_VERSION`, `UPDATE_UNPUBLISHED_FIELD` (reserved and provisioned
+  concurrency, async invoke, tags), `PREFLIGHT`, `UPDATE_ALIAS`, `VALIDATE_STAGE`, `VALIDATE_SERVICE` (X6 sets it per function),
+  `SYNC_TRIGGERS`, `DELETE_FUNCTION`.
+- **Empty means**: (a) a global step that belongs to no single function: `ENSURE_IAM`, `RECONCILE_HTTP_API`, `TAKEOVER`, `ADOPT`; or
+  (b) a row written before the field existed. The engine does not enforce which kinds must carry it (it cannot tell a global
+  `VALIDATE_SERVICE` from a per-function one); the table above is the contract. A reader that needs the function of one of the
+  function kinds and finds it empty MUST block (it cannot be resolved), never derive it from `Desired`.
+- **Compatibility**: additive and `omitempty`. An old row decodes with `Function == ""`; a row with no function does not store the
+  attribute (the row keeps its shape). **No fallback for old rows**: there are none in production, and a fallback would reintroduce the
+  guess. Tests: `TestStepFunctionRoundTripOmitAndOldRow` (model, dynamodbav round trip and old row).
+- **Telemetry**: no new name. `recovery.step` already carries `Function` (`StepInfo.Function`). Nothing requested from O0.
+- **Impact by task** (listed; not implemented here):
+  - **R3 (`run/resume_ledger.go:193-215`, `specProbe`)**: stop probing the builder spec to find the function; read `Step.Function` of the
+    pending step and pick that function's builder. Empty on a function kind: block with a clear message.
+  - **R4 (`recover/rollback_plan.go:117-173`, `rollback_exec.go:99-202`, `closePending`)**: pending `UPDATE_CODE`,
+    `UPDATE_PUBLISHED_CONFIG`, `PUBLISH_VERSION`, `CREATE_FUNCTION` (and the rest of the function kinds) are resolved and reverted by
+    `Step.Function`, no longer by unmarshalling `Desired`; `UPDATE_CODE` / `UPDATE_PUBLISHED_CONFIG` stop being rejected for lacking a
+    function in Desired.
+  - **G1-B**: the executor already knows the function of each step it builds; it only has to keep passing it in `Spec.Function`. No new
+    parameter. (Row-level `FunctionRow` is unchanged.)
+  - **X2**: nothing (Verify closures are built per function by the step type).
+  - **X3 / X4 / X5 / X6 / X8**: nothing to change if `Spec.Function` is set, and it is: X3 `steps/lambda/steps.go:177-178` (`fn`), X4
+    `steps/runtime/runtime.go:157-159` (`spec(function, ...)`, tags use `resourceName(arn)`), X5 `steps/lifecycle/create.go:167-170` and
+    `delete.go:92-94` (`in.Name`), X6 `steps/alias/steps.go:146,343,412,511` (`p.Function` / `m.Function`), X8 `steps/triggers/triggers.go:341,366`
+    (`in.Function`). `steps/iam/iam.go:207` and `steps/httpapi/httpapi.go:213,262` leave it empty on purpose (global). Anyone who adds a
+    function-scoped step must set `Spec.Function`.
+  - **Mandatory test, owed by the authors of R3 and R4** (not done here): two functions with the same Desired, a cut with an open INTENT in the
+    `UPDATE_CODE` of one: the resume / rollback acts ONLY on that function and the other is untouched. The engine half (the ledger
+    identifies the function without ambiguity) is tested in X1 (`engine` tests of contract-14).
+- **Engine and TAKEOVER rows (same round, X1)**: `Engine.Last()` and the gate ignore `TAKEOVER` rows (R2 writes a TAKEOVER CONFIRMED
+  after an INTENT/UNKNOWN step; the engine used to take it as the last step, answered "nothing to resolve" and ran a new step with the
+  INTENT still open). `New` reads the last non-TAKEOVER row. The workarounds of R3 (`ledgerUpTo`) and R4 (`closePending`) stay as they are.
+
 ## Package layout
 
 | Package | Owner | Content |
@@ -380,6 +426,7 @@ ONBOARD ops additionally carry `observedRef` (`s3://.../observed-op-0.json`, the
 | kind | what the step does (update code, update config, move alias, validate, take over, adopt...) | on resume it says what to ask AWS to know if it was applied; an UPDATE_ALIAS is verified by reading the alias | UPDATE_ALIAS |
 | desired | what AWS was asked | compared with what AWS has now: if equal, the step was applied even if nobody confirmed | live: v42 100% |
 | status | INTENT (recorded before calling AWS), UNKNOWN (not known if AWS applied it), CONFIRMED (applied and verified), FAILED (AWS rejected) | the ledger; INTENT is written before the call so any cut leaves a trace; never start a step without the previous CONFIRMED | INTENT |
+| function | (contract-14) the plain name of the Lambda function the step is about; empty for a global step | R3/R4 match a pending step with its function by this field, never by guessing from `desired` (two functions can share the same desired) | api |
 | executionId | which process did the step | after a takeover, separates what each process did | exec-1 |
 | result | what a validation measured | shows with numbers why it passed or rolled back | errores v42 0.0% |
 | previousOwner / confirmedBy | on a TAKEOVER: who lost the lease and proof it had ended | records the takeover happened with the previous process finished | exec-1, run 4821/1 completed |
