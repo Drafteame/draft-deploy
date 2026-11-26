@@ -1,0 +1,164 @@
+package recover
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
+
+	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
+	"github.com/Drafteame/draft-deploy/internal/recovery/store"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
+)
+
+// stable tries and the wait between them: the same bounded wait G1 gives a
+// function that is still Pending or updating before it refuses.
+const (
+	finalTries = 5
+	finalWait  = 2 * time.Second
+)
+
+// closeOp ends the operation ROLLED_BACK: a NEW observation of AWS, checked against
+// the baseline the rollback went back to; the baseline of generation+1 written
+// from that observation; and S5's Close, which also releases the lease in the same
+// transaction. A rollback does not end with the last good state of before: it ends
+// with what AWS has now, which is a new last good state (SPEC, "Revertir").
+func (r *rollbacker) closeOp() error {
+	final, err := r.observeFinal()
+	if err != nil {
+		return r.blockOrFail(0, fmt.Errorf("observing AWS after the rollback: %w", err))
+	}
+	if err := r.checkFinal(final); err != nil {
+		return r.blockOrFail(0, err)
+	}
+	op, err := r.d.Store.GetOp(r.work, r.pk, r.state.ActiveOperationID)
+	if err != nil {
+		return r.blockOrFail(0, fmt.Errorf("recover: read the operation before closing: %w", err))
+	}
+	next := op.BaseGeneration + 1
+	ref, err := r.d.Baseline.Put(r.work, r.in.Service, r.in.Stage, next, final)
+	if err != nil {
+		return r.blockOrFail(0, fmt.Errorf("recover: write the baseline of generation %d: %w", next, err))
+	}
+	// The renewal ends before the close: the close releases the lease, and a renewal
+	// that lands after it would be refused by the fence and report a lost lease.
+	r.renewal.Stop()
+	cin := store.CloseInput{
+		PK: r.pk, OpID: r.state.ActiveOperationID, OpRevision: op.Revision, Fence: r.lease.Fence(), BaseGeneration: op.BaseGeneration,
+		Baseline: ref, Direction: model.DirectionRollback,
+	}
+	for range maxResultUnknownRetries {
+		if err = r.d.Store.Close(r.work, cin); !errors.Is(err, store.ErrResultUnknown) {
+			break
+		}
+	}
+	if err != nil {
+		return r.blockOrFail(0, fmt.Errorf("recover: close the operation: %w", err))
+	}
+	telemetry.UpdateRun(r.work, telemetry.RunInfo{ClosedGeneration: next})
+	r.finish(telemetry.RunResult{Outcome: telemetry.OutcomeRolledBack})
+	r.res.Status, r.res.ClosedGeneration = model.OpRolledBack, next
+	return nil
+}
+
+// finalTargets are the functions to observe: the ones of the baseline that still
+// exist, plus the ones the deploy created (to prove they are gone).
+func (r *rollbacker) finalTargets() []observe.Target {
+	var out []observe.Target
+	for _, key := range sortedKeys(r.doc.Snapshot.Functions) {
+		fs := r.doc.Snapshot.Functions[key]
+		if fs.Name == "" || !fs.Exists || slices.Contains(r.view.deleted, fs.Name) {
+			continue
+		}
+		out = append(out, observe.Target{Key: key, Name: fs.Name})
+	}
+	for _, c := range r.view.created {
+		if _, inBaseline := r.keys[c.Name]; !inBaseline {
+			out = append(out, observe.Target{Key: createdKey(c.Name), Name: c.Name})
+		}
+	}
+	return out
+}
+
+// createdKey cannot collide with a function key of a baseline: a baseline key is a
+// manifest key, and this prefix is not a valid one.
+func createdKey(name string) string { return "created:" + name }
+
+// observeFinal reads AWS after the rollback. A function that is still Pending or
+// updating is waited for a bounded time; a Failed one refuses.
+func (r *rollbacker) observeFinal() (model.Snapshot, error) {
+	targets := r.finalTargets()
+	for try := 1; ; try++ {
+		snap, err := observe.Observe(r.work, r.d.Clients.reader(), r.in.aliasName(), targets)
+		if err != nil {
+			return snap, err
+		}
+		pending := false
+		for _, fs := range snap.Functions {
+			switch {
+			case !fs.Exists:
+			case fs.State == string(lambdatypes.StateFailed) || fs.LastUpdateStatus == string(lambdatypes.LastUpdateStatusFailed):
+				return snap, fmt.Errorf("%w: function %s is Failed", errManual, fs.Name)
+			case (fs.State != "" && fs.State != string(lambdatypes.StateActive)) || fs.LastUpdateStatus == string(lambdatypes.LastUpdateStatusInProgress):
+				pending = true
+			}
+		}
+		if !pending {
+			return snap, nil
+		}
+		if try >= finalTries {
+			return snap, fmt.Errorf("%w: a function is still updating after the rollback", errManual)
+		}
+		if err := r.d.clock().Sleep(r.work, finalWait); err != nil {
+			return snap, err
+		}
+	}
+}
+
+// checkFinal compares the observation with what the rollback did, before it
+// becomes the baseline: every function that remains exists, has an alias and the
+// RevisionId of its published configuration (a baseline without it would read as
+// "no drift" for ever), a function whose alias moved serves ONLY its previous
+// version, and no function the deploy created is left (an orphan outside the
+// baseline blocks: a person decides).
+func (r *rollbacker) checkFinal(final model.Snapshot) error {
+	for _, c := range r.view.created {
+		if _, inBaseline := r.keys[c.Name]; inBaseline {
+			continue
+		}
+		if fs, ok := final.Functions[createdKey(c.Name)]; ok && fs.Exists {
+			return fmt.Errorf("%w: the function %s created by the deploy still exists (its create was not confirmed, or it could not be deleted)", errManual, c.Name)
+		}
+		delete(final.Functions, createdKey(c.Name))
+	}
+	for _, key := range sortedKeys(final.Functions) {
+		fs := final.Functions[key]
+		switch {
+		case !fs.Exists:
+			return fmt.Errorf("%w: function %q does not exist after the rollback", errManual, key)
+		case fs.Published.RevisionID == "":
+			return fmt.Errorf("%w: function %q: no RevisionId of the published configuration (the baseline would not be comparable)", errManual, key)
+		case fs.AliasName == "":
+			return fmt.Errorf("%w: function %q: no alias after the rollback", errManual, key)
+		}
+		name := fs.Name
+		moves := r.view.moves[name]
+		if len(moves) == 0 {
+			continue
+		}
+		b, err := r.aliasBaseline(key)
+		if err != nil {
+			return err
+		}
+		if b.BlueVersion == "" {
+			continue
+		}
+		if w, only := fs.AliasRouting[b.BlueVersion]; len(fs.AliasRouting) != 1 || !only || w != 1 {
+			return fmt.Errorf("%w: the alias of %q does not serve only the version it had before the deploy (%s)", errManual, key, b.BlueVersion)
+		}
+	}
+	return nil
+}
