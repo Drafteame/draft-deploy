@@ -47,14 +47,24 @@ type FunctionSnapshot struct {
 // PublishedConfig holds the fields that travel inside a published version, so
 // moving the live alias restores them.
 type PublishedConfig struct {
-	Runtime    string            `json:"runtime,omitempty"`
-	Handler    string            `json:"handler,omitempty"`
-	MemoryMB   int32             `json:"memoryMb,omitempty"`
-	TimeoutSec int32             `json:"timeoutSec,omitempty"`
-	Layers     []string          `json:"layers,omitempty"`
-	Env        map[string]string `json:"env,omitempty"` // secrets as references only
-	SnapStart  string            `json:"snapStart,omitempty"`
-	Role       string            `json:"role,omitempty"`
+	Runtime    string   `json:"runtime,omitempty"`
+	Handler    string   `json:"handler,omitempty"`
+	MemoryMB   int32    `json:"memoryMb,omitempty"`
+	TimeoutSec int32    `json:"timeoutSec,omitempty"`
+	Layers     []string `json:"layers,omitempty"`
+	// Env holds the variable VALUES of the observed configuration, in memory
+	// only: it is NEVER serialized (json:"-", dynamodbav:"-"), so the type itself
+	// keeps values out of the baseline (S3), DynamoDB, spans and logs. X3 and the
+	// current deploy use it to compare $LATEST against what is expected. What is
+	// persisted is EnvKeys and RevisionID (see "Política de env en el baseline").
+	Env map[string]string `json:"-" dynamodbav:"-"`
+	// EnvKeys are the variable NAMES, sorted. Persisted instead of the values.
+	EnvKeys []string `json:"envKeys,omitempty"`
+	// RevisionID is the RevisionId of the published configuration, the version
+	// the alias points to. A change in it, or in EnvKeys, is env drift.
+	RevisionID string `json:"revisionId,omitempty"`
+	SnapStart  string `json:"snapStart,omitempty"`
+	Role       string `json:"role,omitempty"`
 	// Architectures, e.g. ["arm64"]. Draft-deploy writes it, so drift and
 	// rollback must see it.
 	Architectures []string `json:"architectures,omitempty"`

@@ -74,6 +74,33 @@ shows it (R6); R1 only refuses with a clear message.
 - **DBInfo:** `db.own_write` implies `db.condition_failed` (= error `conditional_failed` || OwnReplay) in everything that annotates
   `DBInfo` (S2, S5, S6, X1, G1).
 
+## Política de env en el baseline (rd/k0-contract-10)
+
+Decision of Nico, literal: the baseline stores ONLY the env keys (sorted) plus the RevisionId of the published configuration.
+Env drift = the keys change or the RevisionId changes (L1 decides which other fields explain the change). Env VALUES are never
+persisted: not in S3, not in DynamoDB, not in spans, not in logs. This is a rule for all the code.
+
+- `model.PublishedConfig.EnvKeys []string` (`envKeys`, sorted) and `RevisionID string` (`revisionId`: the RevisionId of the
+  published configuration, of the version the alias points to; not the function-level `FunctionSnapshot.RevisionID`).
+- `PublishedConfig.Env` (the values) is `json:"-" dynamodbav:"-"`: the type itself cannot persist them. The in-memory snapshot still
+  carries them, so X3 can compare `$LATEST` against what is expected and the current deploy can decide. After a decode `Env` is nil.
+- **L1** fills `Env` (memory), `EnvKeys` (sorted) and `RevisionID`, and decides which other observable fields explain a RevisionId
+  change. If the RevisionId changed and no observable field explains it, that is drift with the reason
+  `revision changed: unobservable change (env values?)`.
+- **S4** persists only `EnvKeys` and `RevisionID` (it gets that for free from the type; its tests must stop expecting values).
+- **L3** compares keys and RevisionId (not values). A baseline without `EnvKeys`/`RevisionID` is not comparable in them (see the L3
+  obligation above): no drift is reported from their absence.
+- **X3/G1** use the values only in memory. Nobody logs them, puts them in a span or writes them to a ledger (the ledger keeps keys only).
+- The literal, non-secret values that the manifest needs to DEPLOY (`ManifestField.Value`; secrets only as `Ref`) are another
+  thing: the manifest is the desired state, not the baseline. Open note: pending confirmation with Nico whether the manifest may
+  carry literal non-secret values.
+- The published configuration's RevisionId can change through operations that are not `UpdateFunctionConfiguration`. Suspicious
+  operations (each one may bump it and so look like env drift): `UpdateFunctionConfiguration` (any field), `UpdateFunctionCode`,
+  `PublishVersion`, `TagResource`/`UntagResource`, `PutFunctionConcurrency`/`DeleteFunctionConcurrency`,
+  `PutProvisionedConcurrencyConfig`/`DeleteProvisionedConcurrencyConfig`, `PutFunctionEventInvokeConfig`/`UpdateFunctionEventInvokeConfig`,
+  `AddPermission`/`RemovePermission`, `UpdateAlias`. T0 measures which of them really change it (the scenario is added by the T0 agent);
+  until then L1/L3 treat the list as suspects, not as facts.
+
 ## Package layout
 
 | Package | Owner | Content |
