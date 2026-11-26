@@ -3,6 +3,7 @@ package run
 import (
 	"context"
 	"errors"
+	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 	"strings"
 	"testing"
 	"time"
@@ -227,5 +228,76 @@ func (e *env) putAliasOn(t *testing.T, key, version string) {
 	t.Helper()
 	if _, err := e.lam.UpdateAlias(t.Context(), &lambdaAliasUpdate{FunctionName: ptr(e.names[key]), Name: ptr("live"), FunctionVersion: ptr(version)}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// requireResumeBlocked runs resume and requires BLOCKED MANUAL_INTERVENTION whose message contains every want.
+func requireResumeBlocked(t *testing.T, c *chiSvc, want ...string) {
+	t.Helper()
+	_, err := Resume(t.Context(), c.deps(), c.resumeInput(t))
+	var be *BlockedError
+	if !errors.As(err, &be) || be.Reason != model.BlockManualIntervention {
+		t.Fatalf("Resume: %v, want BLOCKED MANUAL_INTERVENTION", err)
+	}
+	for _, w := range want {
+		if !strings.Contains(err.Error(), w) {
+			t.Fatalf("error %q does not say %q", err, w)
+		}
+	}
+}
+
+// A third version: while the operation is BLOCKED somebody moves the alias to a version that is neither the baseline
+// nor the one the operation published (handEdit publishes version 3 and points the alias at it). Resume must not
+// finish the deploy over somebody else's code: the alias has to serve the PUBLISH_VERSION result of the ledger.
+func TestResumeBlocksWhenTheAliasServesAThirdVersion(t *testing.T) {
+	c, _ := killedAfterTheValidation(t, chiNoEvents)
+	c.e.handEdit(t, "a")
+	if v := c.e.aliasVersion(t, "a"); v != "3" {
+		t.Fatalf("setup: alias on %q, want a third version 3", v)
+	}
+	requireResumeBlocked(t, c, "not the version \"2\" this operation published")
+	if v := c.e.aliasVersion(t, "a"); v != "3" {
+		t.Fatalf("alias on %q: the refused resume must not move it", v)
+	}
+}
+
+// An alias that splits traffic (a canary left by somebody) behind a validated ledger is not a finished rollout.
+func TestResumeBlocksWhenAValidatedLedgerHasAWeightedAlias(t *testing.T) {
+	c, _ := killedAfterTheValidation(t, chiNoEvents)
+	if _, err := c.e.lam.UpdateAlias(t.Context(), &lambdaAliasUpdate{FunctionName: ptr(c.e.names["a"]), Name: ptr("live"),
+		RoutingConfig: &lambdatypes.AliasRoutingConfiguration{AdditionalVersionWeights: map[string]float64{"1": 0.1}}}); err != nil {
+		t.Fatal(err)
+	}
+	requireResumeBlocked(t, c, "weights")
+}
+
+// A forward VALIDATE_SERVICE that FAILED and was never followed by a passed one (the restore itself failed), with the
+// alias still on the new version: resume does not block (the validation has no effect and runs again behind its own
+// FAILED row) and must really run it, not read the ledger as validated.
+func TestResumeRunsAValidationThatFailedAgainWithTheAliasOnTheNewVersion(t *testing.T) {
+	c, opID := killedAfterTheValidation(t, chiNoEvents)
+	var target model.Step
+	for _, r := range c.e.steps(t, opID) {
+		if r.Kind == model.StepValidateService {
+			target = r
+		}
+	}
+	if err := c.e.store.Do(t.Context(), store.UpdateRow(target.Key, target.Revision, []store.Change{store.Set("status", string(model.StepFailed))})); err != nil {
+		t.Fatal(err)
+	}
+	var health int
+	c.e.lam.SetInvokeHandler(c.e.names["a"], "2", func(string, []byte) (fakes.InvokeResult, error) {
+		health++
+		return fakes.InvokeResult{}, nil
+	})
+	rep, err := Resume(t.Context(), c.deps(), c.resumeInput(t))
+	if err != nil || rep.Result != "SUCCEEDED" || rep.ClosedGeneration != 2 {
+		t.Fatalf("Resume: %v (%+v)", err, rep)
+	}
+	if health == 0 {
+		t.Fatal("the service validation did not run again: the FAILED row was read as validated")
+	}
+	if v := c.e.aliasVersion(t, "a"); v != "2" {
+		t.Fatalf("alias on %q, want 2", v)
 	}
 }
