@@ -17,6 +17,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/spf13/cobra"
 
+	"github.com/Drafteame/draft-deploy/internal/actions/deploy"
 	pkgaws "github.com/Drafteame/draft-deploy/internal/pkg/aws"
 	"github.com/Drafteame/draft-deploy/internal/recovery"
 	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
@@ -55,6 +56,7 @@ const (
 // options are the flags of the command.
 type options struct {
 	Service, Stage, Account, Region, Profile string
+	ServiceDir                               string
 	Repo                                     string
 	RunID                                    int64
 	Attempt                                  int
@@ -176,6 +178,12 @@ it fails nothing is moved again, the operation still closes ROLLED_BACK, the rep
 names the functions and the exit code is 6. A function with no configured
 healthcheck is restored and reported. --skip-healthcheck turns it off (emergencies).
 
+The healthcheck of each function is the one deploy computes: rollback reads the
+service like deploy does (--service-dir, or --service-name searched from the git
+root; service.pkl for --stage) and uses the same calculation. If the service
+cannot be read it goes on, says why, and reports every function as having no
+healthcheck.
+
 Needs --state-table and --package-bucket (or their environment variables) and
 GITHUB_TOKEN.
 
@@ -193,6 +201,7 @@ function failed its healthcheck, 1 any other error.`,
 	f := cmd.Flags()
 	f.StringVar(&o.Service, "service-name", "", "Service name")
 	f.StringVar(&o.Stage, "stage", "dev", "Deployment stage")
+	f.StringVar(&o.ServiceDir, "service-dir", "", "Path to the service directory with service.pkl, for its healthchecks (default: searched by --service-name from the git root, as deploy does)")
 	f.StringVar(&o.Account, "account", "", "AWS account id (default: the one of the credentials)")
 	f.StringVar(&o.Region, "region", "", "AWS region (default: the one of the credentials)")
 	f.StringVar(&o.Profile, "profile", "", "AWS profile (defaults to AWS_PROFILE / default credentials chain)")
@@ -226,9 +235,17 @@ func run(cmd *cobra.Command, o *options) error {
 		return err
 	}
 	d.PollEvery, d.WaitMax = wait.poll, wait.max
-	res, err := recoverpkg.Rollback(cmd.Context(), d.RollbackDeps, recoverpkg.RollbackInput{
+	var health map[string]alias.Health
+	if !o.SkipHealthcheck { // an emergency never waits for the service config
+		var problems []string
+		health, problems = loadHealth(cmd.Context(), *o, d.Account, d.Region)
+		for _, p := range problems {
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: healthcheck source: %s\n", p)
+		}
+	}
+	res, err := rollbackFn(cmd.Context(), d.RollbackDeps, recoverpkg.RollbackInput{
 		Service: o.Service, Stage: o.Stage, Account: d.Account, Region: d.Region, Repo: o.Repo, Owner: owner, Alias: o.Alias,
-		FunctionHealth: functionHealth(), SkipHealthcheck: o.SkipHealthcheck, AcceptIrreversible: o.AcceptIrreversible,
+		FunctionHealth: health, SkipHealthcheck: o.SkipHealthcheck, AcceptIrreversible: o.AcceptIrreversible,
 	})
 	report(cmd.OutOrStdout(), o, res)
 	if code := exitCodeFor(err); code != 0 && code != ExitFailed {
@@ -286,12 +303,25 @@ func report(out io.Writer, o *options, res recoverpkg.RollbackResult) {
 	}
 }
 
-// functionHealth is the configured healthcheck of each function, by name. The deploy computes it
-// from the service's source (internal/actions/deploy functionHealth, unexported); this command
-// has no service directory, so none is configured and every restored function is reported
-// "no healthcheck configured". Request: export that computation (or the per-function health
-// of the baseline) so the command can fill this map. Nothing is invented meanwhile.
-func functionHealth() map[string]alias.Health { return nil }
+// loadHealth reads the service the way deploy does (the service directory by --service-dir or
+// by name from the git root, service.pkl evaluated for the stage) and computes the healthcheck of
+// each function with the deploy's own calculation (deploy.ServiceHealth). A service that cannot be
+// read is not an error: the rollback goes on and every function is reported as having no
+// healthcheck configured; the problems are printed.
+var loadHealth = func(ctx context.Context, o options, account, region string) (map[string]alias.Health, []string) {
+	dir, err := deploy.ResolveService(o.ServiceDir, o.Service)
+	if err != nil {
+		return nil, []string{err.Error()}
+	}
+	cfg, err := deploy.LoadServiceConfig(ctx, dir, o.Stage, account, region)
+	if err != nil {
+		return nil, []string{err.Error()}
+	}
+	return deploy.ServiceHealth(dir, cfg)
+}
+
+// rollbackFn is recover.Rollback; tests replace it.
+var rollbackFn = recoverpkg.Rollback
 
 // exit ends the process; tests replace it.
 var exit = os.Exit

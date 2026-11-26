@@ -11,6 +11,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	recoverpkg "github.com/Drafteame/draft-deploy/internal/recovery/recover"
 	g1run "github.com/Drafteame/draft-deploy/internal/recovery/run"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 )
 
@@ -38,7 +39,7 @@ func execute(t *testing.T, env map[string]string, args ...string) (stdout string
 func TestRollbackCommandFlags(t *testing.T) {
 	cmd := newCmd()
 	for name, def := range map[string]string{
-		"service-name": "", "stage": "dev", "account": "", "region": "", "profile": "", "repo": "", "run-id": "0",
+		"service-name": "", "service-dir": "", "stage": "dev", "account": "", "region": "", "profile": "", "repo": "", "run-id": "0",
 		"run-attempt": "0", "alias": "live", "accept-irreversible": "false", "skip-healthcheck": "false",
 	} {
 		f := cmd.Flags().Lookup(name)
@@ -126,5 +127,53 @@ func TestRollbackReportSaysWhatHappenedAndWhatItLeaves(t *testing.T) {
 	report(&out, &options{}, recoverpkg.RollbackResult{})
 	if out.Len() != 0 {
 		t.Fatalf("a refusal before any operation prints nothing, got %q", out.String())
+	}
+}
+
+// The healthcheck comes from the service config, as deploy reads it; --skip-healthcheck never reads it.
+func TestRollbackLoadsTheHealthcheckFromTheService(t *testing.T) {
+	env := map[string]string{"GITHUB_REPOSITORY": "Drafteame/x", "GITHUB_RUN_ID": "12", "GITHUB_RUN_ATTEMPT": "1"}
+	oldLoad, oldRun := loadHealth, rollbackFn
+	t.Cleanup(func() { loadHealth, rollbackFn = oldLoad, oldRun })
+	var got recoverpkg.RollbackInput
+	rollbackFn = func(_ context.Context, _ recoverpkg.RollbackDeps, in recoverpkg.RollbackInput) (recoverpkg.RollbackResult, error) {
+		got = in
+		return recoverpkg.RollbackResult{}, nil
+	}
+	loads := 0
+	loadHealth = func(_ context.Context, o options, account, region string) (map[string]alias.Health, []string) {
+		loads++
+		if o.ServiceDir != "./svc" || o.Stage != "dev" || account != "123" || region != "us-east-1" {
+			t.Errorf("loadHealth got %+v %s %s", o, account, region)
+		}
+		return map[string]alias.Health{"svc-dev-a": {Enabled: true, RequireHTTPStatus: true}}, []string{"[ghost] source not found"}
+	}
+	run := func(args ...string) (string, error) {
+		for _, k := range []string{"GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"} {
+			t.Setenv(k, env[k])
+		}
+		oldDeps := newDeps
+		t.Cleanup(func() { newDeps = oldDeps })
+		newDeps = func(context.Context, options) (deps, error) { return deps{Account: "123", Region: "us-east-1"}, nil }
+		cmd := newCmd()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs(args)
+		err := cmd.ExecuteContext(t.Context())
+		return out.String(), err
+	}
+	out, err := run("--service-name", "svc", "--service-dir", "./svc")
+	if err != nil || loads != 1 {
+		t.Fatalf("err = %v, loads = %d", err, loads)
+	}
+	if h := got.FunctionHealth["svc-dev-a"]; !h.Enabled || !h.RequireHTTPStatus || got.SkipHealthcheck {
+		t.Fatalf("input = %+v: the configured healthcheck must reach the rollback", got)
+	}
+	if !strings.Contains(out, "Warning: healthcheck source: [ghost] source not found") {
+		t.Fatalf("output %q lacks the problem reading the service", out)
+	}
+	if _, err := run("--service-name", "svc", "--service-dir", "./svc", "--skip-healthcheck"); err != nil || loads != 1 || !got.SkipHealthcheck || got.FunctionHealth != nil {
+		t.Fatalf("--skip-healthcheck read the service config (loads = %d) or ignored the flag: %+v", loads, got)
 	}
 }
