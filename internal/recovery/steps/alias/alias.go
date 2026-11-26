@@ -12,8 +12,10 @@
 //	VALIDATE_STAGE    healthcheck + error rate    after each shift
 //	UPDATE_ALIAS      100%
 //	VALIDATE_STAGE    bake
+//	VALIDATE_SERVICE  the last step of every deploy (X5 deletes only after it)
 //
-// When a step FAILED after the alias moved, Rollout restores the previous version
+// A healthy gradual deploy therefore ends with VALIDATE_SERVICE CONFIRMED. When
+// a step FAILED after the alias moved, Rollout restores the previous version
 // with an UPDATE_ALIAS (the only kind of step allowed after a FAILED one,
 // Spec.AfterFailed) and a VALIDATE_SERVICE.
 //
@@ -26,21 +28,67 @@
 //     CloudWatch must answer: with real traffic nobody approves blind.
 //
 // CloudWatch failing while reading the baseline fails the deploy before
-// publishing (ErrBaselineUnavailable); failing in the middle of a deploy rolls it
-// back (ErrValidation).
+// publishing (ErrBaselineUnavailable, class validation); failing in the middle of
+// a deploy rolls it back (ErrValidation).
 //
 // # Moving an alias exposes traffic
 //
 // MoveAlias refuses (writing nothing, calling nothing) unless the target version
-// exists and is the desired one, the alias is where the caller expects it, and,
-// for a forward move, the ledger holds a CONFIRMED PREFLIGHT for that same
-// version (the healthcheck passed). Spec.Verify reads the alias, so a lost
-// response is resolved by looking at AWS, never by repeating blind. The alias
-// carries the RevisionId read when the move was decided.
+// exists and is the desired one, the alias is where the caller expects it, and
+//
+//   - a forward move finds a CONFIRMED PREFLIGHT with a passed healthcheck for
+//     that same version in the ledger. The only way around it is
+//     Move.NoHealthcheck, for a service that has no healthcheck configured
+//     (allowed only with traffic); the zero value is the safe one;
+//   - a Rollback move restores a version the ledger shows the alias moved away
+//     from (RollbackAlias, used by Rollout, restores the Baseline's blue version).
+//
+// Spec.Verify reads the alias, so a lost response is resolved by looking at AWS,
+// never by repeating blind. UpdateAlias carries the RevisionId read when the move
+// was decided (a stale one is a 412: verified, then FAILED or CONFIRMED).
 //
 // The Lambda client that mutates must be built with RetryMaxAttempts=1 (the
 // engine does the retrying and, with Verify, reads AWS before declaring "not
 // applied").
+//
+// # Parity with bluegreen.go, and where it differs (decisions)
+//
+// Same: escalones, threshold, minimum, windows (deployer.RolloutConfig); the
+// healthcheck protocol; one alias healthcheck right away and one per minute
+// during each wait (waitAndCheck); three alias pings in VALIDATE_SERVICE
+// (checkAliasHealth(..., 3)); the policy of rolloutFailed. bluegreen.go does not
+// export healthCheckInterval (1 minute), the literal 3, the health ClientContext
+// nor its CloudWatch read: they are repeated in this package (health.go) and
+// must be kept in step by hand.
+//
+// Different, on purpose:
+//
+//   - The bake is ONE ValidateStage of cfg.Bake; bluegreen iterates by Interval
+//     (identical with the defaults, both 3 minutes).
+//   - A throttled Invoke before the wait starts repeats the Call (the engine's
+//     retry); during the wait it is a failed healthcheck (a retry would repeat
+//     the whole wait).
+//   - With low traffic, CloudWatch failing in the middle of a deploy also rolls
+//     back (as bluegreen.go, more conservative than the SPEC).
+//   - A new alias whose VALIDATE_SERVICE fails stays on the new version with no
+//     rollback (as bluegreen.go: there is nothing to restore); R1 blocks the op.
+//   - With Health.Enabled=false VALIDATE_SERVICE is CONFIRMED with
+//     {"healthcheck":"skipped"}; X5 treats that as not validated and blocks a
+//     forward deletion.
+//
+// # Obligations for G1, R3 and R4
+//
+//   - Persist Baseline.BlueVersion and Baseline.Traffic and NEVER recompute the
+//     Baseline once the alias moved: it would return BlueVersion=green or
+//     ErrSplitTraffic.
+//   - Rollout is not resumable. R3 must resolve the INTENT/UNKNOWN steps and then
+//     go on with the rollback (RollbackAlias) from the persisted Baseline.
+//   - PREFLIGHT, VALIDATE_STAGE and VALIDATE_SERVICE have no Verify: R3 must NOT
+//     close them with one; they close FAILED.
+//   - A canceled context or a lost lease in the middle of a validation leaves
+//     the alias split and the step INTENT: R3/R4 must finish the rollback. G1
+//     must cancel the context before the lease expires: the CloudWatch reads and
+//     GetFunction/GetAlias carry no Guard.
 //
 // # Telemetry
 //

@@ -99,7 +99,7 @@ func init() {
 			}
 			return telemetry.ClassValidation, true
 		}
-		for _, target := range []error{ErrHealthcheck, ErrValidation, ErrHealthcheckRequired, ErrSplitTraffic, ErrNotCleared,
+		for _, target := range []error{ErrBaselineUnavailable, ErrHealthcheck, ErrValidation, ErrHealthcheckRequired, ErrSplitTraffic, ErrNotCleared,
 			ErrVersionMismatch, ErrAliasDrift, ErrInvalidMove} {
 			if errors.Is(err, target) {
 				return telemetry.ClassValidation, true

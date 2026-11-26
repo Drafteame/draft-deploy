@@ -30,7 +30,7 @@ func (c *Controller) Rollout(ctx context.Context, p Params, b Baseline) (out Out
 		}
 	}
 	forward := func(percent int, from string) Move {
-		m := Move{Function: p.Function, Alias: p.Alias, Version: p.Version, GreenPercent: percent, From: from, RequireHealthcheck: p.Health.Enabled}
+		m := Move{Function: p.Function, Alias: p.Alias, Version: p.Version, GreenPercent: percent, From: from, NoHealthcheck: !p.Health.Enabled}
 		if percent < 100 {
 			m.Blue = from
 		}
@@ -86,6 +86,11 @@ func (c *Controller) Rollout(ctx context.Context, p Params, b Baseline) (out Out
 	if err = c.ValidateStage(ctx, p, b, cfg.Bake); err != nil {
 		return fail(err)
 	}
+	// The last step of every deploy: X5 only deletes after a VALIDATE_SERVICE
+	// CONFIRMED.
+	if err = c.ValidateService(ctx, p, b); err != nil {
+		return fail(err)
+	}
 	out.FinalPercent = 100
 	return out, nil
 }
@@ -99,9 +104,7 @@ func (c *Controller) rollback(ctx context.Context, p Params, b Baseline, out Out
 		return out, cause // nothing moved, or the step is not closed: resume decides
 	}
 	out.RollbackReason = cause.Error()
-	_, err := c.MoveAlias(ctx, Move{
-		Function: p.Function, Alias: p.Alias, Version: b.BlueVersion, GreenPercent: 100, From: p.Version, Rollback: true,
-	})
+	_, err := c.RollbackAlias(ctx, p, b)
 	if err != nil {
 		return out, errors.Join(cause, fmt.Errorf("rollback: %w", err))
 	}

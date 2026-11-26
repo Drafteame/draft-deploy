@@ -23,6 +23,15 @@ var healthClientContext = base64.StdEncoding.EncodeToString([]byte(`{"custom":{"
 // emptyHealthPayload is bluegreen's default event.
 const emptyHealthPayload = `{}`
 
+// aliasHealthPings is the literal 3 of deployer.checkAliasHealth(..., 3) used by
+// the final checks of a new alias and of a direct flip; healthCheckInterval is
+// deployer's unexported healthCheckInterval. Both are repeated here because
+// bluegreen.go does not export them and must not be modified.
+const (
+	aliasHealthPings    = 3
+	healthCheckInterval = time.Minute
+)
+
 // Status values written when the function answered but the answer was not a
 // status: they are the HTTP meaning of "the function crashed" and "the response
 // was not an HTTP response".
@@ -36,9 +45,9 @@ const (
 // function's health, so it runs inside a step's Call, after Lease.Guard. The
 // body of the answer is never put in an error: it can hold secrets.
 //
-// Throttling and conflicts are returned as they came so the engine retries the
-// call; every other failure is a *HealthcheckError (a definite answer).
-func (c *Controller) healthcheck(ctx context.Context, p Params, qualifier string, info *telemetry.ValidationInfo) error {
+// With passThrottle, throttling and conflicts are returned as they came so the
+// engine retries the call; every other failure is a *HealthcheckError (a definite answer).
+func (c *Controller) healthcheck(ctx context.Context, p Params, qualifier string, info *telemetry.ValidationInfo, passThrottle bool) error {
 	payload := p.Health.Payload
 	if len(payload) == 0 {
 		payload = []byte(emptyHealthPayload)
@@ -53,8 +62,12 @@ func (c *Controller) healthcheck(ctx context.Context, p Params, qualifier string
 	})
 	if err != nil {
 		switch telemetry.ClassifyError(err) {
-		case telemetry.ClassThrottle, telemetry.ClassConflict, telemetry.ClassCanceled:
+		case telemetry.ClassCanceled:
 			return err
+		case telemetry.ClassThrottle, telemetry.ClassConflict:
+			if passThrottle {
+				return err
+			}
 		}
 		return &HealthcheckError{Function: p.Function, Qualifier: qualifier, Reason: "invocation failed", Cause: err}
 	}

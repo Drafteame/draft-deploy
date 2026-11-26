@@ -120,7 +120,7 @@ func TestValidateSpanMarksCloudWatchError(t *testing.T) {
 	}
 	s := validations(rec)[0]
 	s.RequireAttr(t, "validation.cloudwatch_error", true)
-	s.RequireError(t, telemetry.ClassUnknown)
+	s.RequireError(t, telemetry.ClassValidation) // the contract's class, not CloudWatch's
 	s.RequireNoAttr(t, "validation.decision")
 }
 

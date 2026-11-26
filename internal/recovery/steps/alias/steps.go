@@ -147,7 +147,7 @@ func (c *Controller) Preflight(ctx context.Context, p Params, b Baseline) (err e
 		Kind: kindPreflight, Function: p.Function, Desired: preflightDesiredOf(p.Function, p.Version),
 		Call: func(ctx context.Context) (string, error) {
 			telemetry.Annotate(ctx, telemetry.LambdaVersion(p.Version))
-			if err := c.healthcheck(ctx, p, p.Version, &info); err != nil {
+			if err := c.healthcheck(ctx, p, p.Version, &info, true); err != nil {
 				return "", err
 			}
 			return canonical(struct {
@@ -175,17 +175,23 @@ type Move struct {
 	// From is the version the alias must point to now (or already point to
 	// Version); empty when the alias does not exist and this move creates it.
 	From string
-	// RequireHealthcheck: the ledger must show a passed PREFLIGHT for Version.
-	// Set it on every forward move; never on a rollback.
-	RequireHealthcheck bool
+	// NoHealthcheck is the one legitimate way to skip the PREFLIGHT gate: the
+	// service has no healthcheck configured (allowed only with traffic: Baseline
+	// rejects low traffic without one). The zero value is the safe one: a forward
+	// move needs a passed PREFLIGHT for Version in the ledger.
+	NoHealthcheck bool
 	// Rollback marks the move that restores the previous version: it is the only
-	// kind allowed to start after a FAILED step (Spec.AfterFailed).
+	// kind allowed to start after a FAILED step (Spec.AfterFailed). MoveAlias
+	// accepts it only when the ledger holds a CONFIRMED UPDATE_ALIAS that moved
+	// away FROM Version (the version being restored); RollbackAlias, used by
+	// Rollout, restores the Baseline's blue version.
 	Rollback bool
 }
 
 type moveDesired struct {
 	Alias        string `json:"alias"`
 	Blue         string `json:"blue"`
+	From         string `json:"from"`
 	Function     string `json:"function"`
 	GreenPercent int    `json:"greenPercent"`
 	Version      string `json:"version"`
@@ -203,7 +209,7 @@ func (m Move) check() error {
 		return fmt.Errorf("%w: a split needs a blue version different from the target", ErrInvalidMove)
 	case m.GreenPercent == 100 && m.Blue != "":
 		return fmt.Errorf("%w: blue only makes sense below 100%%", ErrInvalidMove)
-	case m.Rollback && m.RequireHealthcheck:
+	case m.Rollback && m.NoHealthcheck:
 		return fmt.Errorf("%w: a rollback restores a known version and has no healthcheck gate", ErrInvalidMove)
 	case m.From == "" && m.GreenPercent != 100:
 		return fmt.Errorf("%w: creating an alias is a 100%% move", ErrInvalidMove)
@@ -246,10 +252,50 @@ func (c *Controller) cleared(ctx context.Context, function, version string) erro
 // MoveAlias runs one UPDATE_ALIAS. Everything that can refuse the move runs before
 // the engine writes anything. See the package documentation.
 func (c *Controller) MoveAlias(ctx context.Context, m Move) (engine.Result, error) {
+	return c.move(ctx, m, false)
+}
+
+// RollbackAlias restores the blue version of the Baseline (100%) with the only
+// step allowed after a FAILED one. It refuses any other destination.
+func (c *Controller) RollbackAlias(ctx context.Context, p Params, b Baseline) (engine.Result, error) {
+	if b.BlueVersion == "" || p.Version == "" || b.BlueVersion == p.Version {
+		return engine.Result{}, fmt.Errorf("%w: there is no previous version to restore", ErrInvalidMove)
+	}
+	return c.move(ctx, Move{
+		Function: p.Function, Alias: p.Alias, Version: b.BlueVersion, GreenPercent: 100, From: p.Version, Rollback: true,
+	}, true)
+}
+
+// restorable reports whether the ledger holds a CONFIRMED UPDATE_ALIAS of this
+// function and alias that moved away FROM version: that version is what a
+// rollback may restore.
+func (c *Controller) restorable(ctx context.Context, function, aliasName, version string) error {
+	steps, err := c.cfg.Steps.ListSteps(ctx, c.cfg.PK, c.cfg.OpID)
+	if err != nil {
+		return fmt.Errorf("alias: read the ledger: %w", err)
+	}
+	for _, s := range steps {
+		if s.Kind != kindAlias || s.Status != model.StepConfirmed {
+			continue
+		}
+		var d moveDesired
+		if json.Unmarshal([]byte(s.Desired), &d) == nil && d.Function == function && d.Alias == aliasName && d.From == version && d.Version != version {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: the ledger has no confirmed move away from version %s, it cannot be restored", ErrInvalidMove, version)
+}
+
+func (c *Controller) move(ctx context.Context, m Move, rollbackAuthorized bool) (engine.Result, error) {
 	if err := m.check(); err != nil {
 		return engine.Result{}, err
 	}
-	if m.RequireHealthcheck {
+	switch {
+	case m.Rollback && !rollbackAuthorized:
+		if err := c.restorable(ctx, m.Function, m.Alias, m.Version); err != nil {
+			return engine.Result{}, err
+		}
+	case !m.Rollback && !m.NoHealthcheck:
 		if err := c.cleared(ctx, m.Function, m.Version); err != nil {
 			return engine.Result{}, err
 		}
@@ -281,7 +327,7 @@ func (c *Controller) MoveAlias(ctx context.Context, m Move) (engine.Result, erro
 	}
 	return c.cfg.Engine.Run(ctx, engine.Spec{
 		Kind: kindAlias, Function: m.Function, AfterFailed: m.Rollback,
-		Desired: canonical(moveDesired{Alias: m.Alias, Blue: m.Blue, Function: m.Function, GreenPercent: m.GreenPercent, Version: m.Version}),
+		Desired: canonical(moveDesired{Alias: m.Alias, Blue: m.Blue, From: m.From, Function: m.Function, GreenPercent: m.GreenPercent, Version: m.Version}),
 		Call: func(ctx context.Context) (string, error) {
 			telemetry.Annotate(ctx, telemetry.LambdaVersion(m.Version))
 			if !exists {
@@ -353,19 +399,19 @@ func (c *Controller) ValidateStage(ctx context.Context, p Params, b Baseline, wa
 		Desired: canonical(stageDesired{Alias: p.Alias, Function: p.Function, Kind: "stage", Version: p.Version}),
 		Call: func(ctx context.Context) (string, error) {
 			telemetry.Annotate(ctx, telemetry.LambdaVersion(p.Version))
-			if err := c.checkBoth(ctx, p, &info); err != nil {
-				return "", err
-			}
-			if wait > 0 {
-				wctx, endWait := engine.StartWait(ctx)
-				werr := c.cfg.Clock.Sleep(wctx, wait)
-				endWait(1, werr)
-				if werr != nil {
-					return "", werr
-				}
-				if err := c.checkBoth(ctx, p, &info); err != nil {
+			// bluegreen.checkStepHealth: the alias and the new version. A throttled
+			// Invoke here is returned as it is: the engine repeats the call, which
+			// has not waited yet.
+			if p.Health.Enabled {
+				if err := c.healthcheck(ctx, p, p.Alias, &info, true); err != nil {
 					return "", err
 				}
+				if err := c.healthcheck(ctx, p, p.Version, &info, true); err != nil {
+					return "", err
+				}
+			}
+			if err := c.waitAndCheck(ctx, p, wait, &info); err != nil {
+				return "", err
 			}
 			return c.judge(ctx, p, b, &info)
 		},
@@ -373,14 +419,37 @@ func (c *Controller) ValidateStage(ctx context.Context, p Params, b Baseline, wa
 	return err
 }
 
-func (c *Controller) checkBoth(ctx context.Context, p Params, info *telemetry.ValidationInfo) error {
-	if !p.Health.Enabled {
+// waitAndCheck is deployer.waitAndCheckDelay: one alias healthcheck right away
+// and then one per healthCheckInterval while real traffic supplies the signal,
+// until `wait` has passed. The sleeps use the injected clock and respect ctx.
+// From here on a throttled Invoke counts as a failed healthcheck: repeating the
+// call would repeat the whole wait.
+func (c *Controller) waitAndCheck(ctx context.Context, p Params, wait time.Duration, info *telemetry.ValidationInfo) (err error) {
+	if wait <= 0 {
 		return nil
 	}
-	if err := c.healthcheck(ctx, p, p.Alias, info); err != nil {
-		return err
+	wctx, endWait := engine.StartWait(ctx)
+	polls := int64(0)
+	defer func() { endWait(polls, err) }()
+	if p.Health.Enabled {
+		if err = c.healthcheck(wctx, p, p.Alias, info, false); err != nil {
+			return err
+		}
 	}
-	return c.healthcheck(ctx, p, p.Version, info)
+	for elapsed := time.Duration(0); elapsed < wait; {
+		slice := min(healthCheckInterval, wait-elapsed)
+		if err = c.cfg.Clock.Sleep(wctx, slice); err != nil {
+			return err
+		}
+		polls++
+		elapsed += slice
+		if p.Health.Enabled && elapsed < wait {
+			if err = c.healthcheck(wctx, p, p.Alias, info, false); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // judge applies the policy of deployer.rolloutFailed to the new version.
@@ -431,8 +500,10 @@ func (c *Controller) ValidateService(ctx context.Context, p Params, b Baseline) 
 			if !p.Health.Enabled {
 				return `{"healthcheck":"skipped"}`, nil
 			}
-			if err := c.healthcheck(ctx, p, p.Alias, &info); err != nil {
-				return "", err
+			for range aliasHealthPings {
+				if err := c.healthcheck(ctx, p, p.Alias, &info, true); err != nil {
+					return "", err
+				}
 			}
 			return `{"healthcheck":"passed"}`, nil
 		},

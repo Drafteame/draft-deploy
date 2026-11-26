@@ -122,7 +122,7 @@ func TestVersionWithHealthyTrafficIsPromotedToAllTraffic(t *testing.T) {
 	if v, w := e.aliasState(); v != e.green || len(w) != 0 {
 		t.Fatalf("alias = %s %v, want green 100%%", v, w)
 	}
-	want := "PREFLIGHT:CONFIRMED UPDATE_ALIAS:CONFIRMED VALIDATE_STAGE:CONFIRMED UPDATE_ALIAS:CONFIRMED VALIDATE_STAGE:CONFIRMED UPDATE_ALIAS:CONFIRMED VALIDATE_STAGE:CONFIRMED"
+	want := "PREFLIGHT:CONFIRMED UPDATE_ALIAS:CONFIRMED VALIDATE_STAGE:CONFIRMED UPDATE_ALIAS:CONFIRMED VALIDATE_STAGE:CONFIRMED UPDATE_ALIAS:CONFIRMED VALIDATE_STAGE:CONFIRMED VALIDATE_SERVICE:CONFIRMED"
 	if got := kinds(e.steps()); got != want {
 		t.Fatalf("steps = %s\nwant    %s", got, want)
 	}
@@ -239,7 +239,7 @@ func TestNewAliasIsCreatedAfterHealthcheckAndNeverRolledBack(t *testing.T) {
 func TestMoveAliasRequiresPassedHealthcheckForThatVersion(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t, false)
-	m := alias.Move{Function: fnName, Alias: live, Version: e.green, Blue: e.blue, From: e.blue, GreenPercent: 10, RequireHealthcheck: true}
+	m := alias.Move{Function: fnName, Alias: live, Version: e.green, Blue: e.blue, From: e.blue, GreenPercent: 10}
 	if _, err := e.ctl.MoveAlias(t.Context(), m); !errors.Is(err, alias.ErrNotCleared) {
 		t.Fatalf("err = %v, want ErrNotCleared", err)
 	}
@@ -276,7 +276,7 @@ func TestMoveAliasRefusesAVersionThatIsNotTheDesiredOne(t *testing.T) {
 		"same blue":   {Version: e.green, Blue: e.green, GreenPercent: 10, From: e.blue},
 		"bad percent": {Version: e.green, Blue: e.blue, GreenPercent: 0, From: e.blue},
 	} {
-		m.Function, m.Alias = fnName, live
+		m.Function, m.Alias, m.NoHealthcheck = fnName, live, true // the version checks come first
 		if _, err := e.ctl.MoveAlias(t.Context(), m); !errors.Is(err, alias.ErrInvalidMove) && !errors.Is(err, alias.ErrVersionMismatch) {
 			t.Fatalf("%s: err = %v", name, err)
 		}
@@ -293,7 +293,7 @@ func TestMoveAliasRefusesWhenTheAliasPointsElsewhere(t *testing.T) {
 	if _, err := e.lam.UpdateAlias(t.Context(), &lambda.UpdateAliasInput{FunctionName: aws.String(fnName), Name: aws.String(live), FunctionVersion: aws.String(third)}); err != nil {
 		t.Fatal(err)
 	}
-	_, err := e.ctl.MoveAlias(t.Context(), alias.Move{Function: fnName, Alias: live, Version: e.green, From: e.blue, GreenPercent: 100})
+	_, err := e.ctl.MoveAlias(t.Context(), alias.Move{Function: fnName, Alias: live, Version: e.green, From: e.blue, GreenPercent: 100, NoHealthcheck: true})
 	if !errors.Is(err, alias.ErrAliasDrift) {
 		t.Fatalf("err = %v, want ErrAliasDrift", err)
 	}
@@ -308,7 +308,7 @@ func TestMoveAliasLostResponseIsResolvedByReadingTheAlias(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t, false)
 	e.lam.LoseResponse("UpdateAlias", 1)
-	res, err := e.ctl.MoveAlias(t.Context(), alias.Move{Function: fnName, Alias: live, Version: e.green, From: e.blue, GreenPercent: 100})
+	res, err := e.ctl.MoveAlias(t.Context(), alias.Move{Function: fnName, Alias: live, Version: e.green, From: e.blue, GreenPercent: 100, NoHealthcheck: true})
 	if err != nil || res.Status != model.StepConfirmed || !res.AlreadyApplied {
 		t.Fatalf("res = %+v err = %v", res, err)
 	}
@@ -323,7 +323,7 @@ func TestMoveAliasRejectedStepIsFailed(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t, false)
 	e.lam.RejectNext("UpdateAlias", &lambdatypes.InvalidParameterValueException{Message: aws.String("nope")})
-	_, err := e.ctl.MoveAlias(t.Context(), alias.Move{Function: fnName, Alias: live, Version: e.green, From: e.blue, GreenPercent: 100})
+	_, err := e.ctl.MoveAlias(t.Context(), alias.Move{Function: fnName, Alias: live, Version: e.green, From: e.blue, GreenPercent: 100, NoHealthcheck: true})
 	var sf *engine.StepFailedError
 	if !errors.As(err, &sf) {
 		t.Fatalf("err = %v, want StepFailedError", err)
@@ -341,13 +341,63 @@ func TestOnlyRollbackMoveStartsAfterAFailedStep(t *testing.T) {
 	if err := e.ctl.Preflight(t.Context(), e.params(true), alias.Baseline{}); !errors.Is(err, alias.ErrHealthcheck) {
 		t.Fatalf("err = %v", err)
 	}
-	forward := alias.Move{Function: fnName, Alias: live, Version: e.green, Blue: e.blue, From: e.blue, GreenPercent: 10}
+	forward := alias.Move{Function: fnName, Alias: live, Version: e.green, Blue: e.blue, From: e.blue, GreenPercent: 10, NoHealthcheck: true}
 	if _, err := e.ctl.MoveAlias(t.Context(), forward); !errors.Is(err, engine.ErrPreviousNotConfirmed) {
 		t.Fatalf("a forward move after FAILED: err = %v", err)
 	}
-	rb := alias.Move{Function: fnName, Alias: live, Version: e.blue, From: e.green, GreenPercent: 100, Rollback: true}
-	if _, err := e.ctl.MoveAlias(t.Context(), rb); err != nil {
+	if _, err := e.ctl.RollbackAlias(t.Context(), e.params(true), alias.Baseline{BlueVersion: e.blue}); err != nil {
 		t.Fatalf("rollback move: %v", err)
+	}
+}
+
+// The caller does not decide what a rollback is: MoveAlias accepts Rollback only
+// for a version the ledger shows the alias moved away from; RollbackAlias only
+// for the Baseline's blue version. A forward move without the gate is refused
+// unless the service has no healthcheck (NoHealthcheck).
+func TestRollbackAndGateFlagsAreValidatedByTheController(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, false)
+	e.failing(e.green)
+	if err := e.ctl.Preflight(t.Context(), e.params(true), alias.Baseline{}); err == nil {
+		t.Fatal("want a failed preflight")
+	}
+	bad := alias.Move{Function: fnName, Alias: live, Version: e.green, From: e.blue, GreenPercent: 100, Rollback: true}
+	if _, err := e.ctl.MoveAlias(t.Context(), bad); !errors.Is(err, alias.ErrInvalidMove) {
+		t.Fatalf("rollback to an unproven version: err = %v", err)
+	}
+	if _, err := e.ctl.RollbackAlias(t.Context(), e.params(true), alias.Baseline{BlueVersion: e.green}); !errors.Is(err, alias.ErrInvalidMove) {
+		t.Fatalf("rollback to the new version: err = %v", err)
+	}
+	if _, err := e.ctl.RollbackAlias(t.Context(), e.params(true), alias.Baseline{}); !errors.Is(err, alias.ErrInvalidMove) {
+		t.Fatalf("rollback without a previous version: err = %v", err)
+	}
+	both := alias.Move{Function: fnName, Alias: live, Version: e.blue, From: e.green, GreenPercent: 100, Rollback: true, NoHealthcheck: true}
+	if _, err := e.ctl.MoveAlias(t.Context(), both); !errors.Is(err, alias.ErrInvalidMove) {
+		t.Fatalf("rollback with NoHealthcheck: err = %v", err)
+	}
+	gated := alias.Move{Function: fnName, Alias: live, Version: e.green, Blue: e.blue, From: e.blue, GreenPercent: 10}
+	if _, err := e.ctl.MoveAlias(t.Context(), gated); !errors.Is(err, alias.ErrNotCleared) {
+		t.Fatalf("forward without a passed healthcheck: err = %v", err)
+	}
+	if e.lam.CallCount("UpdateAlias") != 0 || len(e.steps()) != 1 { // only the failed PREFLIGHT
+		t.Fatalf("a refused move must write nothing: %s", kinds(e.steps()))
+	}
+}
+
+// After a confirmed move away from blue, the ledger authorizes a Move.Rollback to blue.
+func TestMoveAliasRollbackIsAcceptedWhenTheLedgerShowsTheOrigin(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, false)
+	fwd := alias.Move{Function: fnName, Alias: live, Version: e.green, Blue: e.blue, From: e.blue, GreenPercent: 10, NoHealthcheck: true}
+	if _, err := e.ctl.MoveAlias(t.Context(), fwd); err != nil {
+		t.Fatal(err)
+	}
+	back := alias.Move{Function: fnName, Alias: live, Version: e.blue, From: e.green, GreenPercent: 100, Rollback: true}
+	if _, err := e.ctl.MoveAlias(t.Context(), back); err != nil {
+		t.Fatal(err)
+	}
+	if v, w := e.aliasState(); v != e.blue || len(w) != 0 {
+		t.Fatalf("alias = %s %v", v, w)
 	}
 }
 

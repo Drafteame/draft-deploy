@@ -162,12 +162,16 @@ func newEnv(t *testing.T, noAlias bool) *env {
 }
 
 func (e *env) controller(inv awsapi.LambdaInvoker) *alias.Controller {
+	return e.controllerWith(e.lam, inv)
+}
+
+func (e *env) controllerWith(lam awsapi.Lambda, inv awsapi.LambdaInvoker) *alias.Controller {
 	e.t.Helper()
 	if inv == nil {
 		inv = e.lam
 	}
 	c, err := alias.New(alias.Config{
-		Engine: e.eng, Steps: e.store, PK: pk, OpID: opID, Lambda: e.lam, Invoker: inv, Metrics: e.cw, Clock: e.clock,
+		Engine: e.eng, Steps: e.store, PK: pk, OpID: opID, Lambda: lam, Invoker: inv, Metrics: e.cw, Clock: e.clock,
 	})
 	if err != nil {
 		e.t.Fatal(err)
@@ -245,3 +249,53 @@ func kinds(steps []model.Step) string {
 }
 
 func cfg() deployer.RolloutConfig { return deployer.DefaultRolloutConfig() }
+
+// hookLambda records the RevisionId of every UpdateAlias and lets a test change
+// the world between the read that decided a move and the call.
+type hookLambda struct {
+	*fakes.Lambda
+	mu        sync.Mutex
+	revisions []string
+	before    func()
+}
+
+func (h *hookLambda) UpdateAlias(ctx context.Context, in *lambda.UpdateAliasInput, opts ...func(*lambda.Options)) (*lambda.UpdateAliasOutput, error) {
+	h.mu.Lock()
+	h.revisions = append(h.revisions, aws.ToString(in.RevisionId))
+	hook := h.before
+	h.before = nil
+	h.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return h.Lambda.UpdateAlias(ctx, in, opts...)
+}
+
+// nthThrottle throttles the n-th Invoke (1-based) and passes the rest through.
+type nthThrottle struct {
+	inner awsapi.LambdaInvoker
+	n     int
+	mu    sync.Mutex
+	calls int
+}
+
+func (t *nthThrottle) Invoke(ctx context.Context, in *lambda.InvokeInput, opts ...func(*lambda.Options)) (*lambda.InvokeOutput, error) {
+	t.mu.Lock()
+	t.calls++
+	hit := t.calls == t.n
+	t.mu.Unlock()
+	if hit {
+		return nil, &lambdatypes.TooManyRequestsException{Message: aws.String("Rate exceeded")}
+	}
+	return t.inner.Invoke(ctx, in, opts...)
+}
+
+func (e *env) invokedWith(qualifier string) int {
+	n := 0
+	for _, inv := range e.lam.Invocations(fnName) {
+		if inv.Qualifier == qualifier {
+			n++
+		}
+	}
+	return n
+}
