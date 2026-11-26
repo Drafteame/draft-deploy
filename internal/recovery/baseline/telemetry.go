@@ -11,7 +11,7 @@ import (
 func init() {
 	telemetry.RegisterClassifier(func(err error) (string, bool) {
 		switch {
-		case errors.Is(err, ErrAlreadyExists), errors.Is(err, ErrConcurrentWrite):
+		case errors.Is(err, ErrConcurrentWrite):
 			return telemetry.ClassConflict, true
 		case errors.Is(err, ErrNotFound):
 			return telemetry.ClassNotFound, true

@@ -107,7 +107,8 @@ func TestConsoleChangeBlocksBeforeAWS(t *testing.T) {
 			s3 := fakes.NewS3(nil)
 			s3.CreateBucket("state", true)
 			store := baseline.NewS3(s3, "state")
-			if _, err := store.Put(ctx, "svc", "dev", 1, good); err != nil {
+			ref, err := store.Put(ctx, "svc", "dev", 1, good)
+			if err != nil {
 				t.Fatal(err)
 			}
 
@@ -121,7 +122,7 @@ func TestConsoleChangeBlocksBeforeAWS(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			doc, err := store.Get(ctx, "svc", "dev", 1, "")
+			doc, err := store.Get(ctx, "svc", "dev", ref)
 			if err != nil {
 				t.Fatal(err)
 			}

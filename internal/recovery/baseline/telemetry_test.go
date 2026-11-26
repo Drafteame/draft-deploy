@@ -2,6 +2,7 @@ package baseline
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
@@ -38,7 +39,7 @@ func TestPutSpanHangsFromContextWithHashAndBytes(t *testing.T) {
 	if got, want := rec.Tree(), "recovery.baseline.put\n"; got != want {
 		t.Fatalf("tree:\n%s\nwant:\n%s", got, want)
 	}
-	telemetrytest.AssertNoValue(t, rec, sentinelEnv, "baselines/svc/dev/3.json")
+	telemetrytest.AssertNoValue(t, rec, sentinelEnv, ref.URI, keyOf(t, ref))
 }
 
 func TestPutSpanOnIdempotentRetry(t *testing.T) {
@@ -54,25 +55,19 @@ func TestPutSpanOnIdempotentRetry(t *testing.T) {
 	}
 }
 
-func TestPutSpanAlreadyExistsIsConflict(t *testing.T) {
+// contract-13: other content for the same generation is another key and succeeds;
+// an object whose bytes do not hash to its own name is an integrity (validation) error.
+func TestPutSpanAlteredObjectAtItsKeyIsValidation(t *testing.T) {
 	t.Parallel()
 	rec, ctx := telemetrytest.NewRecorder(t)
-	b := NewS3(newFakeS3(), testBucket)
-	_, err := b.Put(ctx, "svc", "dev", 1, fullSnapshot())
+	fake := newFakeS3()
+	b := NewS3(fake, testBucket)
+	_, sum, err := Encode(Doc{Version: FormatVersion, Service: "svc", Stage: "dev", Generation: 1, Snapshot: fullSnapshot()})
 	noErr(t, err)
-	_, err = b.Put(ctx, "svc", "dev", 1, otherSnapshot())
-	isErr(t, err, ErrAlreadyExists)
-
-	var failed int
-	for _, sp := range rec.Named(telemetry.SpanBaselinePut) {
-		if sp.StatusCode != 0 {
-			sp.RequireError(t, telemetry.ClassConflict)
-			failed++
-		}
-	}
-	if failed != 1 {
-		t.Fatalf("got %d failed put spans, want 1", failed)
-	}
+	putRaw(t, fake, Key("svc", "dev", 1, sum), []byte(`{"altered":true}`))
+	_, err = b.Put(ctx, "svc", "dev", 1, fullSnapshot())
+	isErr(t, err, ErrIntegrity)
+	rec.One(t, telemetry.SpanBaselinePut).RequireError(t, telemetry.ClassValidation)
 }
 
 func TestPutSpanConcurrentWriteIsConflict(t *testing.T) {
@@ -112,10 +107,10 @@ func TestGetSpanHangsFromContextWithHashAndBytes(t *testing.T) {
 	b := NewS3(fake, testBucket)
 	ref, err := b.Put(ctx, "svc", "dev", 5, sentinelSnapshot())
 	noErr(t, err)
-	_, err = b.Get(ctx, "svc", "dev", 5, ref.SHA256)
+	_, err = b.Get(ctx, "svc", "dev", ref)
 	noErr(t, err)
 
-	stored := fake.stored(testBucket, Key("svc", "dev", 5))[0]
+	stored := fake.stored(testBucket, keyOf(t, ref))[0]
 	sp := rec.One(t, telemetry.SpanBaselineGet)
 	sp.RequireAttr(t, "baseline.sha256", ref.SHA256)
 	sp.RequireAttr(t, "baseline.bytes", int64(len(stored)))
@@ -128,7 +123,8 @@ func TestGetSpanHangsFromContextWithHashAndBytes(t *testing.T) {
 func TestGetSpanMissingIsNotFound(t *testing.T) {
 	t.Parallel()
 	rec, ctx := telemetrytest.NewRecorder(t)
-	_, err := NewS3(newFakeS3(), testBucket).Get(ctx, "svc", "dev", 9, "")
+	sum := strings.Repeat("a", 64)
+	_, err := NewS3(newFakeS3(), testBucket).Get(ctx, "svc", "dev", Ref{URI: "s3://" + testBucket + "/" + Key("svc", "dev", 9, sum), SHA256: sum})
 	isErr(t, err, ErrNotFound)
 	rec.One(t, telemetry.SpanBaselineGet).RequireError(t, telemetry.ClassNotFound)
 }
@@ -140,11 +136,14 @@ func TestGetSpanHashMismatchIsValidationAndKeepsStoredHash(t *testing.T) {
 	b := NewS3(fake, testBucket)
 	ref, err := b.Put(ctx, "svc", "dev", 1, fullSnapshot())
 	noErr(t, err)
-	_, err = b.Get(ctx, "svc", "dev", 1, "deadbeef")
+	// The object was altered in place: the span keeps the hash of the bytes that were read.
+	altered := []byte(`{"altered":true}`)
+	putRaw(t, fake, keyOf(t, ref), altered)
+	_, err = b.Get(ctx, "svc", "dev", ref)
 	isErr(t, err, ErrIntegrity)
 	sp := rec.One(t, telemetry.SpanBaselineGet)
 	sp.RequireError(t, telemetry.ClassValidation)
-	sp.RequireAttr(t, "baseline.sha256", ref.SHA256)
+	sp.RequireAttr(t, "baseline.sha256", sha256Hex(altered))
 }
 
 func TestBaselineWithoutProviderIsUnchanged(t *testing.T) {
@@ -152,7 +151,7 @@ func TestBaselineWithoutProviderIsUnchanged(t *testing.T) {
 	b := NewS3(newFakeS3(), testBucket)
 	ref, err := b.Put(t.Context(), "svc", "dev", 1, fullSnapshot())
 	noErr(t, err)
-	if _, err := b.Get(t.Context(), "svc", "dev", 1, ref.SHA256); err != nil {
+	if _, err := b.Get(t.Context(), "svc", "dev", ref); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -175,8 +174,8 @@ func TestGetSpanUnknownFormatIsValidation(t *testing.T) {
 	t.Parallel()
 	rec, ctx := telemetrytest.NewRecorder(t)
 	fake := newFakeS3()
-	putRaw(t, fake, Key("svc", "dev", 1), []byte(`{"version":99}`))
-	_, err := NewS3(fake, testBucket).Get(ctx, "svc", "dev", 1, "")
+	ref := putNamed(t, fake, "svc", "dev", 1, []byte(`{"version":99}`))
+	_, err := NewS3(fake, testBucket).Get(ctx, "svc", "dev", ref)
 	isErr(t, err, ErrIncompatible)
 	rec.One(t, telemetry.SpanBaselineGet).RequireError(t, telemetry.ClassValidation)
 }
