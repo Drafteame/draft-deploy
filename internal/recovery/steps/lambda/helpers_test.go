@@ -42,9 +42,10 @@ func init() {
 func fakeSha(key, version string) string { return fmt.Sprintf("s3:%s/%s@%s", bucket, key, version) }
 
 type fakeClock struct {
-	mu     sync.Mutex
-	now    time.Time
-	Sleeps []time.Duration
+	mu       sync.Mutex
+	now      time.Time
+	Sleeps   []time.Duration
+	sleepErr error
 }
 
 func (c *fakeClock) Now() time.Time {
@@ -59,6 +60,9 @@ func (c *fakeClock) Sleep(ctx context.Context, d time.Duration) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.sleepErr != nil {
+		return c.sleepErr
+	}
 	c.Sleeps = append(c.Sleeps, d)
 	c.now = c.now.Add(d)
 	return nil
@@ -92,16 +96,17 @@ func (l *guardLease) refuse(err error) {
 // the per-call options of the mutating calls.
 type probe struct {
 	*fakes.Lambda
-	mu       sync.Mutex
-	busy     int  // reads of $LATEST that still say InProgress
-	stuck    bool // after a mutation, $LATEST stays InProgress forever
-	failed   bool // after a mutation, $LATEST reports Failed
-	mutated  bool
-	tamper   func(*lambdatypes.FunctionConfiguration) // applied to reads of a published version
-	attempts map[string]int
-	log      func(string)
-	onSettle func() // runs on the first read that finds the function ready after being busy
-	armed    bool
+	mu          sync.Mutex
+	busy        int  // reads of $LATEST that still say InProgress
+	stuck       bool // after a mutation, $LATEST stays InProgress forever
+	failed      bool // after a mutation, $LATEST reports Failed
+	mutated     bool
+	tamper      func(*lambdatypes.FunctionConfiguration) // applied to reads of a published version
+	attempts    map[string]int
+	log         func(string)
+	onSettle    func() // runs on the first read that finds the function ready after being busy
+	armed       bool
+	afterMutate func() // runs when a mutating call arrives
 
 	lastPublish *awslambda.PublishVersionInput
 	pageSize    int   // ListVersionsByFunction pages of this size (0: one page)
@@ -136,6 +141,9 @@ func (p *probe) record(method string, opts []func(*awslambda.Options)) {
 	p.mutated = true
 	if p.log != nil {
 		p.log("mutate:" + method)
+	}
+	if p.afterMutate != nil {
+		defer p.afterMutate()
 	}
 	var o awslambda.Options
 	for _, f := range opts {

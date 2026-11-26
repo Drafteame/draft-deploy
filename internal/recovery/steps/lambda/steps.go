@@ -64,6 +64,20 @@
 //   - The total wait for a busy function is bounded per step (ReadyTimeout), not
 //     per engine attempt.
 //
+// # Known limits (read before wiring G1)
+//
+//   - A function whose Environment Lambda cannot decrypt (a KMS error) makes EVERY
+//     Publish fail with ErrEnvironmentUnreadable, even when the plan does not touch
+//     the environment: by design, the comparison is complete and the environment is
+//     part of it.
+//   - Logging is compared only in the fields that the expected state sets (the log
+//     group and the levels when not empty). If the Baseline does not carry them a
+//     change there is a false negative: G1 must build the Baseline from a complete
+//     observed configuration.
+//   - The normalization of defaults (ephemeral storage 512, tracing PassThrough,
+//     SnapStart None, no layers, no VPC, logging format Text) is an ASSUMPTION, not
+//     verified against real AWS.
+//
 // # Secrets
 //
 // Environment values are secrets (resolved SSM). They are sent to Lambda and
@@ -494,7 +508,9 @@ func (s *Steps) description(seq int64) string {
 // publishedDiff compares a published version with the expected state (full).
 func publishedDiff(cfg *lambdatypes.FunctionConfiguration, want Published) ([]string, error) {
 	var d []string
-	if cfg.State == lambdatypes.StateFailed || cfg.State == lambdatypes.StateInactive {
+	// Inactive is valid: Lambda frees the resources of an idle version and brings
+	// it back when it is invoked, so refusing it would block every redeploy.
+	if cfg.State == lambdatypes.StateFailed {
 		d = append(d, "state")
 	}
 	o := observe(cfg)
@@ -597,7 +613,7 @@ func (s *Steps) publishedAs(ctx context.Context, c *lambdatypes.FunctionConfigur
 
 // CheckPublishedVersion reads the PUBLISHED version (its own qualifier, not
 // $LATEST), waits while it is Pending (SnapStart), and returns ErrPublishedMismatch,
-// naming the fields, when it is Failed or Inactive or does not have the expected
+// naming the fields, when it is Failed (Inactive is valid) or does not have the expected
 // code and configuration. want is Publish.Expected(): the FULL state. Publish runs
 // it before confirming and before reusing a version; X6 runs it inside its
 // UPDATE_ALIAS Spec.Call, after the engine's Guard, right before it moves the

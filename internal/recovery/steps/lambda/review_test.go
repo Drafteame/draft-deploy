@@ -460,3 +460,170 @@ func TestPublishErrorTextIsNotShown(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestInactiveVersionIsValidAndFailedIsNot(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	s := e.steps()
+	e.prepare(s, 256)
+	e.lam.tamper = func(c *lambdatypes.FunctionConfiguration) { c.State = lambdatypes.StateInactive }
+	if r, err := e.publish(s, 256); err != nil || r.Version != "1" || r.Reused {
+		t.Fatalf("an Inactive version is a valid result: %+v %v", r, err)
+	}
+	if r, err := e.publish(s, 256); err != nil || !r.Reused || r.Version != "1" {
+		t.Fatalf("an Inactive version is reused, or every redeploy would be blocked: %+v %v", r, err)
+	}
+	e.lam.tamper = func(c *lambdatypes.FunctionConfiguration) { c.State = lambdatypes.StateFailed }
+	if _, err := e.publish(s, 256); !errors.Is(err, lambda.ErrPublishedMismatch) {
+		t.Fatalf("a Failed version is refused: %v", err)
+	}
+}
+
+func TestGuardRefusingWhilePollingAfterTheMutationLeavesTheStepUnknown(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	s := e.steps()
+	e.lam.stuck = true
+	e.lam.afterMutate = func() { e.setGuardErr(&lambdatypes.ResourceNotFoundException{Message: aws.String("lease")}) }
+	_, err := s.UpdateSettings(t.Context(), lambda.SettingsChange{Function: fnName, Settings: lambda.Settings{MemoryMB: 256}})
+	if !errors.Is(err, engine.ErrResultUnknown) || e.ledger()[0].Status != model.StepUnknown {
+		t.Fatalf("err = %v, step = %+v", err, e.ledger()[0])
+	}
+}
+
+func TestSleepFailingAfterTheMutationLeavesTheStepUnknown(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	s := e.steps()
+	e.lam.stuck = true
+	e.lam.afterMutate = func() { e.clock.sleepErr = &lambdatypes.ResourceNotFoundException{Message: aws.String("x")} }
+	_, err := s.UpdateSettings(t.Context(), lambda.SettingsChange{Function: fnName, Settings: lambda.Settings{MemoryMB: 256}})
+	if !errors.Is(err, engine.ErrResultUnknown) || e.ledger()[0].Status != model.StepUnknown {
+		t.Fatalf("err = %v, step = %+v", err, e.ledger()[0])
+	}
+}
+
+func TestPublishRequiresTheDesiredCodeInLatest(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	s := e.steps()
+	e.prepare(s, 256)
+	p := e.pub(256)
+	p.Want.CodeSHA256 = fakeSha(zipKey, "another-version")
+	_, err := s.Publish(t.Context(), p)
+	if !errors.Is(err, lambda.ErrLatestMismatch) || !strings.Contains(err.Error(), "code") || e.lam.CallCount("PublishVersion") != 0 {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func publishedTagged(t *testing.T, e *env, desc string, memory int32) {
+	t.Helper()
+	if _, err := e.lam.Lambda.UpdateFunctionConfiguration(t.Context(), &awslambda.UpdateFunctionConfigurationInput{FunctionName: aws.String(fnName), MemorySize: aws.Int32(memory)}); err != nil {
+		t.Fatal(err)
+	}
+	in := &awslambda.PublishVersionInput{FunctionName: aws.String(fnName)}
+	if desc != "" {
+		in.Description = aws.String(desc)
+	}
+	if _, err := e.lam.Lambda.PublishVersion(t.Context(), in); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestVerifyPublishMatchesTheStepNumberExactly(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	s := e.steps()
+	e.prepare(s, 256)
+	publishedTagged(t, e, "draft-deploy op="+opID+" step=10", 256) // v1 matches what is asked
+	publishedTagged(t, e, "draft-deploy op="+opID+" step=1", 512)  // v2 does not
+	p := e.pub(256)
+	if ok, _, err := s.VerifyPublish(p, 1)(t.Context()); err != nil || ok {
+		t.Fatalf("step 1 is v2, which does not match (step=10 is another step): ok=%v err=%v", ok, err)
+	}
+	ok, res, err := s.VerifyPublish(p, 10)(t.Context())
+	if err != nil || !ok || res != `{"version":"1"}` {
+		t.Fatalf("step 10 is v1: ok=%v res=%s err=%v", ok, res, err)
+	}
+}
+
+func TestVerifyPublishFallbackNeedsTheLastVersionToMatch(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	s := e.steps()
+	e.prepare(s, 256)
+	publishedTagged(t, e, "", 512) // the last version is not what is asked, and has no tag
+	if ok, _, err := s.VerifyPublish(e.pub(256), 99)(t.Context()); err != nil || ok {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+}
+
+func pollSleeps(e *env) int {
+	n := 0
+	for _, d := range e.clock.Sleeps {
+		if d == 2*time.Second {
+			n++
+		}
+	}
+	return n
+}
+
+func TestEveryStepBoundsItsWaitPerStep(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		run  func(e *env, s *lambda.Steps) error
+		want int // polls of the step (5) and of the verify the engine reads with (5 when it waits too)
+	}{
+		"code": {func(e *env, s *lambda.Steps) error { _, err := s.UpdateCode(t.Context(), e.code("ver-1")); return err }, 10},
+		"settings": {func(e *env, s *lambda.Steps) error {
+			_, err := s.UpdateSettings(t.Context(), lambda.SettingsChange{Function: fnName, Settings: lambda.Settings{MemoryMB: 256}})
+			return err
+		}, 10},
+		"publish": {func(e *env, s *lambda.Steps) error { _, err := s.Publish(t.Context(), e.pub(128)); return err }, 5},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			s := e.steps()
+			e.lam.busy = 1 << 20
+			if err := tc.run(e, s); err == nil {
+				t.Fatal("want an error")
+			}
+			if got := pollSleeps(e); got != tc.want {
+				t.Fatalf("poll sleeps = %d, want %d (the timeout is per step, not per engine attempt)", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAWSErrorTextIsHiddenInEveryCall(t *testing.T) {
+	t.Parallel()
+	const secret = "s3cr3t-in-aws-text-4242"
+	bad := func() error { return &lambdatypes.InvalidParameterValueException{Message: aws.String("bad " + secret)} }
+	for method, run := range map[string]func(e *env, s *lambda.Steps) error{
+		"UpdateFunctionCode": func(e *env, s *lambda.Steps) error { _, err := s.UpdateCode(t.Context(), e.code("ver-1")); return err },
+		"GetFunction": func(e *env, s *lambda.Steps) error {
+			_, err := s.UpdateSettings(t.Context(), lambda.SettingsChange{Function: fnName, Settings: lambda.Settings{MemoryMB: 256}})
+			return err
+		},
+		"ListVersionsByFunction": func(e *env, s *lambda.Steps) error {
+			e.prepare(s, 256)
+			e.lam.RejectNext("ListVersionsByFunction", bad())
+			_, err := e.publish(s, 256)
+			return err
+		},
+	} {
+		t.Run(method, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			s := e.steps()
+			if method != "ListVersionsByFunction" {
+				e.lam.RejectNext(method, bad())
+			}
+			err := run(e, s)
+			if err == nil || strings.Contains(err.Error(), secret) {
+				t.Fatalf("err = %v", err)
+			}
+		})
+	}
+}

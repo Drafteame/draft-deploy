@@ -87,7 +87,7 @@ func (s *Steps) settle(ctx context.Context, fn, qualifier string, afterCall bool
 			return nil, fmt.Errorf("%w: %w", ErrBusy, errWaitTimeout)
 		}
 		if err = s.clock.Sleep(wctx, s.pollInterval); err != nil {
-			return nil, err
+			return nil, fail("sleep", err)
 		}
 		if err = s.guard(); err != nil {
 			return nil, fail("guard", err)
