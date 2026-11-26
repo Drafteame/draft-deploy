@@ -539,6 +539,8 @@ with any change use `new + delete + changed_code + changed_config + runtime_only
 class in the step spans. `plan.iam.removals` counts removals that were authorized or rejected by `*IAMRemovalError`; it is 0
 for `*IAMRemovalOnlyError`, which does not carry them (request to L5: add `Removed` to that error to report them).
 
+A CODE_AND_CONFIG function counts in `plan.functions.changed_code` and in `plan.functions.changed_config` (the facets can sum to more than the total).
+
 Planner packages (L2-L5) do not open spans: they return counts and drift names (for example a `planner.TraceInfo(result)`
 returning `telemetry.PlanInfo`) and G1 passes them to the `recovery.plan` span. P1, S4, L5 and X9 are retrofitted by O1.
 
