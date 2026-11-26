@@ -525,6 +525,15 @@ traceparent. `deploy.outcome`, `deploy.block.reason`, `deploy.block.step` (`<op 
 `step.throttled.count` and `step.already_applied` (zero is queryable) and `step.wait_ms`/`step.wait.polls` only when the
 step waited.
 
+How to read `plan.functions.*` (computed by `planner.TraceInfo`, O1): the counts do NOT add up to the number of functions.
+`new`=CREATE, `unchanged`=NOOP, `delete`=DELETE. `changed_code`=CODE_ONLY + CODE_AND_CONFIG and `changed_config`=CONFIG_ONLY that
+publishes a version + CODE_AND_CONFIG, so a CODE_AND_CONFIG function counts in both. `runtime_only`=CONFIG_ONLY where only
+out-of-version fields changed (concurrency, tags, async invoke): such a function is counted in `runtime_only` and not in
+`changed_config`, and no new version is published. The total of functions is `deploy.functions.count`; to count functions
+with any change use `new + delete + changed_code + changed_config + runtime_only - (functions with both)`, or filter by
+class in the step spans. `plan.iam.removals` counts removals that were authorized or rejected by `*IAMRemovalError`; it is 0
+for `*IAMRemovalOnlyError`, which does not carry them (request to L5: add `Removed` to that error to report them).
+
 Planner packages (L2-L5) do not open spans: they return counts and drift names (for example a `planner.TraceInfo(result)`
 returning `telemetry.PlanInfo`) and G1 passes them to the `recovery.plan` span. P1, S4, L5 and X9 are retrofitted by O1.
 
@@ -544,8 +553,8 @@ attributes (`step.retry.count`) for queries; every occurrence is also an event s
 | `blocked` | `deploy.block.reason`, `deploy.block.step` | G1, on `recovery.run`, where it writes the block |
 | `own_write_recognized` | `db.own_write` | S1 (rule 4 is implemented once there), on the span in the ctx of the write |
 | `verify.already_applied` | `step.already_applied` | X1/X2, on `recovery.step.verify` |
-| `package.verified` | `package.hash` | P2, on `recovery.package.fetch` |
 | `onboard.stack_gone` | none | S6/M1, on `recovery.onboard`: the stack is gone, onboarding allowed |
+| `package.verified` | `package.hash`, `package.bytes`, `package.files` (`PackageInfo`, a superset of the PLAN) | P2, on `recovery.package.fetch` |
 
 ### Catalog additions (relative to the PLAN)
 
