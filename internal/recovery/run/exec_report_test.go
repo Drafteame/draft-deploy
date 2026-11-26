@@ -18,6 +18,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/pkgstore"
 	"github.com/Drafteame/draft-deploy/internal/recovery/planner"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/iam"
@@ -367,5 +368,44 @@ func TestDeployStalePackageNeedsReauthorize(t *testing.T) {
 	rep, err = Deploy(t.Context(), e.execDeps(), in)
 	if err != nil || rep.Result == "FAILED" {
 		t.Fatalf("with the flag: rep %+v err %v", rep, err)
+	}
+}
+
+// A re-run of a request whose operation ended ROLLED_BACK, ADOPTED or CANCELLED is never a
+// success: Deploy itself (not only ExitCodeOf) exits 3 with an error that says to use a NEW
+// request id, creates no operation and takes no lease; the run span is not "closed".
+func TestDeployOfARequestThatWasNotDeployedExitsThreeAndCreatesNothing(t *testing.T) {
+	for status, outcome := range map[model.OpStatus]string{
+		model.OpRolledBack: "rolled_back", model.OpAdopted: "canceled", model.OpCancelled: "canceled",
+	} {
+		t.Run(string(status), func(t *testing.T) {
+			rec, ctx := telemetrytest.NewRecorder(t)
+			e := newEnv(t)
+			e.serverlessFn("a", "code-a")
+			e.seedService()
+			h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+			pk := rPK
+			hash := store.RequestHash("req-x")
+			op := model.Op{Key: model.Key{PK: pk, SK: model.OpSK("op-old")}, Kind: model.OpKindDeploy, Status: status, Phase: model.PhaseDone,
+				Direction: model.DirectionForward, Revision: 1, PackageRef: e.pkgs.URI(pkgstore.ManifestKey(rService, rStage, h))}
+			if err := e.store.Transact(t.Context(), store.Create(op), store.CreateRequestWrite(pk, hash, "op-old")); err != nil {
+				t.Fatal(err)
+			}
+			rows, mut := e.ddb.Len(), e.mutations()
+			in := e.execInput(h, "x1")
+			in.RequestID = "req-x"
+			rep, err := Deploy(ctx, e.execDeps(), in)
+			var nd *NotDeployedError
+			if !errors.As(err, &nd) || rep.ExitCode != ExitNotDeployed || rep.OperationID != "op-old" {
+				t.Fatalf("report %+v err %v", rep, err)
+			}
+			if !strings.Contains(err.Error(), "NEW --request-id") {
+				t.Fatalf("the message does not say how to retry: %v", err)
+			}
+			if e.ddb.Len() != rows || e.mutations() != mut {
+				t.Fatalf("the re-run created or changed something: rows %d -> %d", rows, e.ddb.Len())
+			}
+			rec.One(t, telemetry.SpanRun).RequireAttr(t, string(telemetry.AttrDeployOutcome), outcome)
+		})
 	}
 }

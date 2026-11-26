@@ -660,6 +660,11 @@ func doneOutcome(op model.Op) telemetry.RunResult {
 		return telemetry.RunResult{Outcome: telemetry.OutcomeCanceled}
 	case model.OpFailed:
 		return telemetry.RunResult{Outcome: telemetry.OutcomeFailed}
+	case model.OpAdopted:
+		// The re-run of a deploy that was never applied (an operator adopted what AWS had)
+		// is not a successful close. The catalog has no "adopted": canceled is the most
+		// honest existing outcome until O0 adds one (request to O0).
+		return telemetry.RunResult{Outcome: telemetry.OutcomeCanceled}
 	}
 	return telemetry.RunResult{Outcome: telemetry.OutcomeClosed}
 }

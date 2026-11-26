@@ -122,7 +122,7 @@ type NotDeployedError struct {
 }
 
 func (e *NotDeployedError) Error() string {
-	return fmt.Sprintf("run: operation %q ended %s: this package is not the one in AWS", e.OpID, e.Status)
+	return fmt.Sprintf("run: operation %q ended %s: this package was not deployed (it is not the one in AWS); use a NEW --request-id to try again", e.OpID, e.Status)
 }
 
 func init() {
