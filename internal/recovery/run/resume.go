@@ -40,10 +40,10 @@ import (
 //     then prune, the new baseline and the close of S5, which releases the lease.
 //
 // A step that follows a FAILED row (the one resolvePending closed, or a failed preflight that blocked the operation) is
-// the explicit retry of it and carries Spec.AfterFailed (retryRunner). KNOWN LIMIT: the alias controller (X6) takes the
-// concrete engine and has no way to set it, so a PREFLIGHT, UPDATE_ALIAS, VALIDATE_STAGE or VALIDATE_SERVICE that must run
-// FIRST behind a FAILED row (a cut in a service validation) is refused by the engine gate and the operation BLOCKS
-// (CHECK_FAILED); rollback or adopt finish it. It needs an additive change in X6 or X1, which is not R3's to make.
+// the explicit retry of it and carries Spec.AfterFailed (retryRunner). The alias controller (X6) takes the engine and has no
+// such flag: a PREFLIGHT, VALIDATE_STAGE or VALIDATE_SERVICE that runs first behind a FAILED row of the same kind is let through
+// by engine.AllowAfterFailed (spent once, resume only). An UPDATE_ALIAS that would have to run first behind a FAILED row is
+// still refused by the gate and the operation BLOCKS (CHECK_FAILED): it has effect, so it gets no exception.
 //
 // The Report is always filled; the error is nil only when the operation closed
 // SUCCEEDED. An interrupted onboarding (CH-04.10) takes the same turn and is finished by
@@ -134,6 +134,13 @@ func resume(ctx context.Context, d Deps, in ResumeInput) (*Session, *Result, err
 		return nil, nil, err
 	}
 	if onboarding {
+		// There is no OP to compare with, but the OP#op-0 this resume creates records the commit of THIS process: it must be a valid one
+		// (store.ValidateReleaseSHA) before anything is written or any AWS call is made, or the closing write would refuse it late, after
+		// the alias, the baseline and the move of STATE.
+		if err := store.ValidateReleaseSHA(in.CheckoutSHA); err != nil {
+			return nil, nil, fmt.Errorf("%w: resume of an interrupted onboarding needs GITHUB_SHA (the commit of this process): %w", ErrInvalidInput, err)
+		}
+		in.ReleaseSHA = in.CheckoutSHA
 		return resumeOnboarding(ctx, d, in, state, pk)
 	}
 	opID, err := resolveResumeOp(ctx, d, in, state, pk)

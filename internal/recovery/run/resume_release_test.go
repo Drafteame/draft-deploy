@@ -213,16 +213,61 @@ func TestResumeFromTheCommitOfTheOperationProceeds(t *testing.T) {
 	}
 }
 
-// An interrupted onboarding has no OP row, so there is no commit to compare: it is outside the rule (CONTRACTS, "Op release SHA").
-func TestResumeOfAnInterruptedOnboardingDoesNotCheckTheCommit(t *testing.T) {
+// An interrupted onboarding has no OP row, so there is no commit to compare with; the OP#op-0 it creates records the commit of the process that
+// finishes it (any valid commit, not necessarily the one that died).
+func TestResumeOfAnInterruptedOnboardingRecordsTheCommitOfTheProcessThatFinishesIt(t *testing.T) {
 	e := newEnv(t)
 	e.serverlessFn("a", "code-a")
 	h := e.uploadPkg(nil, pkgFn{key: "a", code: "code-a"})
 	e.onboardingDiedAfter(t, 0)
 	in, _ := e.resumeInput(t, h)
-	in.CheckoutSHA = ""
+	in.CheckoutSHA = "fedcba9876543210fedcba9876543210fedcba98"
 	rep, err := Resume(t.Context(), e.execDeps(), in)
 	if err != nil || rep.Result != "ADOPTED" {
 		t.Fatalf("Resume: %v (%+v)", err, rep)
+	}
+	if got := e.op(t, store.OnboardOpID).ReleaseSHA; got != in.CheckoutSHA {
+		t.Fatalf("OP#op-0 records %q, want the commit of the process that finished it", got)
+	}
+}
+
+// With no valid commit of its own the interrupted onboarding cannot create OP#op-0: refused at once, before any write, Lambda call,
+// baseline or change of STATE (not late, in the closing write, after all that was done).
+func TestResumeOfAnInterruptedOnboardingWithoutAValidCommitIsRefusedWritingNothing(t *testing.T) {
+	for name, sha := range map[string]string{"empty": "", "short": "abc123", "uppercase": "0123456789ABCDEF0123456789ABCDEF01234567", "not hex": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.serverlessFn("a", "code-a")
+			h := e.uploadPkg(nil, pkgFn{key: "a", code: "code-a"})
+			e.onboardingDiedAfter(t, 0)
+			counter := &writeCounter{DynamoDB: e.flaky}
+			st, err := store.New(counter, rTable, store.WithClock(e.clk.Now))
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := e.execDeps()
+			d.Store = st
+			before, calls := e.state(t), e.lambdaCalls()
+			e.markObjects()
+			in, gh := e.resumeInputWithoutCommit(t, h)
+			in.CheckoutSHA = sha
+			_, err = Resume(t.Context(), d, in)
+			if !errors.Is(err, ErrInvalidInput) || !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "GITHUB_SHA") {
+				t.Fatalf("err = %v", err)
+			}
+			if n := counter.n.Load(); n != 0 {
+				t.Fatalf("%d DynamoDB write(s)", n)
+			}
+			if after := e.state(t); after != before {
+				t.Fatalf("STATE changed: %+v -> %+v", before, after)
+			}
+			if got := e.lambdaCalls(); got != calls {
+				t.Fatalf("%d Lambda call(s)", got-calls)
+			}
+			e.requireNoNewObjects(t, "a refused onboarding resume")
+			if len(gh.Cancels()) != 0 {
+				t.Fatal("GitHub was asked to cancel a run")
+			}
+		})
 	}
 }
