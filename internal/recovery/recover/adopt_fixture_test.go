@@ -274,9 +274,12 @@ func (f *adoptFixture) steps(id string) []model.Step {
 	return s
 }
 
-// nextBaselineStored reports whether any baseline of generation 4 is in S3.
+// nextBaselineStored reports whether a baseline other than the one of the base
+// generation is in S3. The key is content-addressed, so it cannot be computed in
+// advance: the fixture holds exactly one object (the base baseline) and anything
+// more is a write of the next generation.
 func (f *adoptFixture) nextBaselineStored() bool {
-	return len(f.s3.Versions(adoptBucket, baseline.Key(adoptSvc, adoptStage, adoptBaseGen+1))) > 0
+	return f.s3.ObjectCount(adoptBucket) > 1
 }
 
 // untouched fails when a write reached DynamoDB, a baseline of the next

@@ -60,7 +60,7 @@ func TestAdoptSignsAndMakesAWSTheBaseline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantURI := "s3://" + adoptBucket + "/" + baseline.Key(adoptSvc, adoptStage, adoptBaseGen+1)
+	wantURI := "s3://" + adoptBucket + "/" + baseline.Key(adoptSvc, adoptStage, adoptBaseGen+1, res.Baseline.SHA256)
 	if res.Generation != adoptBaseGen+1 || res.OperationID != testOpID || res.Baseline.URI != wantURI || res.Free {
 		t.Fatalf("result %+v", res)
 	}
@@ -81,7 +81,7 @@ func TestAdoptSignsAndMakesAWSTheBaseline(t *testing.T) {
 		t.Fatalf("ADOPT step %+v", last)
 	}
 	// The baseline is what AWS held: the alias serves v8, not the v7 of generation 3.
-	doc, err := f.bl.Get(t.Context(), adoptSvc, adoptStage, adoptBaseGen+1, st.BaselineSHA256)
+	doc, err := f.bl.Get(t.Context(), adoptSvc, adoptStage, baseline.Ref{URI: st.BaselineRef, SHA256: st.BaselineSHA256})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +89,7 @@ func TestAdoptSignsAndMakesAWSTheBaseline(t *testing.T) {
 		t.Fatalf("baseline function %+v", got)
 	}
 	// The old baseline is untouched (write-once, history).
-	if old, err := f.bl.Get(t.Context(), adoptSvc, adoptStage, adoptBaseGen, f.baseRef.SHA256); err != nil || old.Snapshot.Functions["api"].AliasRouting["7"] != 1 {
+	if old, err := f.bl.Get(t.Context(), adoptSvc, adoptStage, f.baseRef); err != nil || old.Snapshot.Functions["api"].AliasRouting["7"] != 1 {
 		t.Fatalf("old baseline: %v", err)
 	}
 }
@@ -107,7 +107,7 @@ func TestAdoptNeverPersistsEnvValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, v := range f.s3.Versions(adoptBucket, baseline.Key(adoptSvc, adoptStage, res.Generation)) {
+	for _, v := range f.s3.Versions(adoptBucket, baseline.Key(adoptSvc, adoptStage, res.Generation, res.Baseline.SHA256)) {
 		if strings.Contains(string(v.Body), adoptSecret) {
 			t.Fatal("the env value reached the baseline in S3")
 		}
@@ -137,11 +137,10 @@ func TestAdoptClosesTheDriftThatBlockedTheDeploy(t *testing.T) {
 	if blocked := f.op(testOpID); blocked.Status != model.OpBlocked || blocked.BlockReason != model.BlockDrift {
 		t.Fatalf("precondition: %+v", blocked)
 	}
-	res, err := Adopt(t.Context(), f.deps, f.input(f.takeLease("exec-2")))
-	if err != nil {
+	if _, err := Adopt(t.Context(), f.deps, f.input(f.takeLease("exec-2"))); err != nil {
 		t.Fatal(err)
 	}
-	doc, err := f.bl.Get(t.Context(), adoptSvc, adoptStage, res.Generation, f.state().BaselineSHA256)
+	doc, err := f.bl.Get(t.Context(), adoptSvc, adoptStage, baseline.Ref{URI: f.state().BaselineRef, SHA256: f.state().BaselineSHA256})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -460,37 +459,46 @@ func TestAdoptWithAnUnreadableBaseline(t *testing.T) {
 	})
 }
 
-// Rule: baseline.Put is write-once. The generation+1 slot holding another content
-// stops the adoption without closing anything; the same content (a retry after a
-// crash before the close) is accepted and stored once.
-func TestAdoptBaselineIsWriteOnce(t *testing.T) {
+// Rule: the baseline key is content-addressed. An orphan of the generation+1
+// slot (written, close failed) blocks nothing: another content gets another key
+// and closes, and the same content is the same key (stored once, a retry).
+func TestAdoptBaselineIsContentAddressed(t *testing.T) {
 	t.Parallel()
-	t.Run("another content", func(t *testing.T) {
+	t.Run("an orphan with another content does not block", func(t *testing.T) {
 		f := newAdoptFixture(t, true)
-		if _, err := f.bl.Put(t.Context(), adoptSvc, adoptStage, adoptBaseGen+1, adoptSnap("9", "z")); err != nil {
+		orphan, err := f.bl.Put(t.Context(), adoptSvc, adoptStage, adoptBaseGen+1, adoptSnap("9", "z"))
+		if err != nil {
 			t.Fatal(err)
 		}
-		l := f.takeLease("exec-2")
-		f.db.writes.Store(0)
-		if _, err := Adopt(t.Context(), f.deps, f.input(l)); !errors.Is(err, ErrAdoptBaselineExists) || !errors.Is(err, baseline.ErrAlreadyExists) {
-			t.Fatalf("err=%v", err)
+		res, err := Adopt(t.Context(), f.deps, f.input(f.takeLease("exec-2")))
+		if err != nil {
+			t.Fatal(err)
 		}
-		if f.db.writes.Load() != 0 || f.state().Generation != adoptBaseGen {
-			t.Fatal("the service moved")
+		if res.Baseline.URI == orphan.URI || res.Baseline.SHA256 == orphan.SHA256 {
+			t.Fatalf("the adopt reused the orphan: %+v vs %+v", res.Baseline, orphan)
 		}
-		if n := len(f.s3.Versions(adoptBucket, baseline.Key(adoptSvc, adoptStage, adoptBaseGen+1))); n != 1 {
-			t.Fatalf("%d versions", n)
+		if st := f.state(); st.Generation != adoptBaseGen+1 || st.BaselineRef != res.Baseline.URI || st.BaselineSHA256 != res.Baseline.SHA256 {
+			t.Fatalf("STATE %+v does not hold the new baseline", st)
+		}
+		// The orphan is untouched garbage: never overwritten, never deleted.
+		if n := len(f.s3.Versions(adoptBucket, baseline.Key(adoptSvc, adoptStage, adoptBaseGen+1, orphan.SHA256))); n != 1 {
+			t.Fatalf("%d versions of the orphan", n)
 		}
 	})
 	t.Run("same content: a retry", func(t *testing.T) {
 		f := newAdoptFixture(t, true)
-		if _, err := f.bl.Put(t.Context(), adoptSvc, adoptStage, adoptBaseGen+1, adoptSnap("8", "1")); err != nil {
+		pre, err := f.bl.Put(t.Context(), adoptSvc, adoptStage, adoptBaseGen+1, adoptSnap("8", "1"))
+		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := Adopt(t.Context(), f.deps, f.input(f.takeLease("exec-2"))); err != nil {
+		res, err := Adopt(t.Context(), f.deps, f.input(f.takeLease("exec-2")))
+		if err != nil {
 			t.Fatal(err)
 		}
-		if n := len(f.s3.Versions(adoptBucket, baseline.Key(adoptSvc, adoptStage, adoptBaseGen+1))); n != 1 {
+		if res.Baseline.URI != pre.URI {
+			t.Fatalf("same content must be the same key: %s vs %s", res.Baseline.URI, pre.URI)
+		}
+		if n := len(f.s3.Versions(adoptBucket, baseline.Key(adoptSvc, adoptStage, adoptBaseGen+1, res.Baseline.SHA256))); n != 1 {
 			t.Fatalf("%d versions", n)
 		}
 	})
