@@ -29,6 +29,9 @@ type scenario struct {
 	name  string
 	seed  func(t *testing.T, l *fakes.Lambda, e *awsEndpoint)
 	setup func(p *deployer.DeployParams, e *awsEndpoint)
+	// preflight runs before Deploy, the way Exec checks the execution role. It
+	// returns what to record and whether to go on to Deploy.
+	preflight func(ctx context.Context, d *deployer.Deployer) (string, bool)
 }
 
 // seedFunction creates fn with `versions` published versions and, when alias is
@@ -207,9 +210,19 @@ func runScenario(t *testing.T, sc scenario) Golden {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	res, err := deployer.New(e.config()).Deploy(ctx, p)
+	d := deployer.New(e.config())
+	g := Golden{Scenario: sc.name}
+	if sc.preflight != nil {
+		note, proceed := sc.preflight(ctx, d)
+		g.Preflight = note
+		if !proceed {
+			g.Calls = e.recorded()
+			return g
+		}
+	}
+	res, err := d.Deploy(ctx, p)
 
-	g := Golden{Scenario: sc.name, Calls: e.recorded()}
+	g.Calls = e.recorded()
 	if res != nil {
 		g.Result = toMap(res)
 	}

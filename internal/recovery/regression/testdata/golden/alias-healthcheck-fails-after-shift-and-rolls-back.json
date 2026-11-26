@@ -88,11 +88,39 @@
     },
     {
       "service": "cloudwatch",
-      "operation": "GetMetricStatistics"
+      "operation": "GetMetricStatistics",
+      "params": {
+        "Dimensions": [
+          "FunctionName=svc-dev-handler",
+          "ExecutedVersion=1",
+          "Resource=svc-dev-handler:live"
+        ],
+        "MetricName": "Errors",
+        "Namespace": "AWS/Lambda",
+        "Period": 60,
+        "Statistics": [
+          "Sum"
+        ],
+        "WindowSeconds": 1
+      }
     },
     {
       "service": "cloudwatch",
-      "operation": "GetMetricStatistics"
+      "operation": "GetMetricStatistics",
+      "params": {
+        "Dimensions": [
+          "FunctionName=svc-dev-handler",
+          "ExecutedVersion=1",
+          "Resource=svc-dev-handler:live"
+        ],
+        "MetricName": "Invocations",
+        "Namespace": "AWS/Lambda",
+        "Period": 60,
+        "Statistics": [
+          "Sum"
+        ],
+        "WindowSeconds": 1
+      }
     },
     {
       "service": "lambda",

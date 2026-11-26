@@ -2,6 +2,7 @@ package regression
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -18,8 +19,11 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
+	cwtypes "github.com/aws/aws-sdk-go-v2/service/cloudwatch/types"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/lambda/types"
+	"github.com/aws/smithy-go/middleware"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/testkit/fakes"
 )
@@ -41,18 +45,77 @@ type awsEndpoint struct {
 	lambda  *fakes.Lambda
 	aliases map[string]map[string]bool // function -> alias names (the fake has no ListAliases)
 
-	// unhealthy lists qualifiers whose Invoke answers with a function error.
+	// unhealthy lists qualifiers whose Invoke answers with a function error;
+	// badStatus those whose healthcheck answers with HTTP status 500.
 	unhealthy map[string]bool
+	badStatus map[string]bool
+
+	// metrics are the CloudWatch sums served, keyed "<MetricName>:<ExecutedVersion>".
+	// A missing key means "no datapoints".
+	metrics map[string]float64
+
+	// throttleBefore / throttleApplied: operation -> 1-based call numbers that
+	// answer 429 without applying / after applying the change.
+	throttleBefore  map[string]map[int]bool
+	throttleApplied map[string]map[int]bool
+	rejectErr       map[string]map[int]error // operation -> nth call -> error returned without applying
+	opCount         map[string]int
+
+	esms     []map[string]any    // Lambda event source mappings
+	policy   map[string][]string // "fn:qualifier" -> statement JSON
+	policyAR map[string]string   // statement id -> source ARN
+	targets  map[string][]string // EventBridge rule -> target ids
+	esmSeq   int
 }
 
 func newEndpoint(l *fakes.Lambda) *awsEndpoint {
-	return &awsEndpoint{lambda: l, aliases: map[string]map[string]bool{}, unhealthy: map[string]bool{}}
+	return &awsEndpoint{
+		lambda: l, aliases: map[string]map[string]bool{},
+		unhealthy: map[string]bool{}, badStatus: map[string]bool{}, metrics: map[string]float64{},
+		throttleBefore: map[string]map[int]bool{}, throttleApplied: map[string]map[int]bool{}, opCount: map[string]int{}, rejectErr: map[string]map[int]error{},
+		policy: map[string][]string{}, policyAR: map[string]string{}, targets: map[string][]string{},
+	}
 }
 
 func (e *awsEndpoint) record(service, op string, params map[string]any) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.calls = append(e.calls, Call{Service: service, Operation: op, Params: params})
+	if service != "lambda" {
+		return
+	}
+	e.opCount[op]++
+	n := e.opCount[op]
+	if e.throttleBefore[op][n] {
+		e.lambda.RejectNext(op, &types.TooManyRequestsException{Message: aws.String("Rate exceeded")})
+	}
+	if err := e.rejectErr[op][n]; err != nil {
+		e.lambda.RejectNext(op, err)
+	}
+	if e.throttleApplied[op][n] {
+		e.lambda.LoseResponse(op, 1)
+	}
+}
+
+// reject makes the nth call of op fail with err without applying anything.
+func (e *awsEndpoint) reject(op string, n int, err error) {
+	if e.rejectErr[op] == nil {
+		e.rejectErr[op] = map[int]error{}
+	}
+	e.rejectErr[op][n] = err
+}
+
+// throttle schedules a 429 for the nth call of op; applied=true applies the
+// change first (the response is what gets lost).
+func (e *awsEndpoint) throttle(op string, n int, applied bool) {
+	m := e.throttleBefore
+	if applied {
+		m = e.throttleApplied
+	}
+	if m[op] == nil {
+		m[op] = map[int]bool{}
+	}
+	m[op][n] = true
 }
 
 func (e *awsEndpoint) recorded() []Call {
@@ -73,16 +136,17 @@ func (e *awsEndpoint) trackAlias(fn, name string) {
 // config returns the aws.Config deployer.New is built from.
 func (e *awsEndpoint) config() aws.Config {
 	return aws.Config{
-		Region:       "us-east-1",
-		Credentials:  credentials.NewStaticCredentialsProvider("AKIAFAKE", "fake", ""),
-		HTTPClient:   &http.Client{Transport: e},
-		Retryer:      func() aws.Retryer { return aws.NopRetryer{} },
-		BaseEndpoint: nil,
+		Region:      "us-east-1",
+		Credentials: credentials.NewStaticCredentialsProvider("AKIAFAKE", "fake", ""),
+		HTTPClient:  &http.Client{Transport: e},
+		Retryer:     func() aws.Retryer { return aws.NopRetryer{} },
+		APIOptions:  []func(*middleware.Stack) error{e.cloudwatchOption},
 	}
 }
 
 var (
 	reFunctions = regexp.MustCompile(`^/(2015-03-31|2017-10-31|2019-09-30|2019-09-25)/functions(?:/([^/]+)(?:/(.*))?)?$`)
+	reESM       = regexp.MustCompile(`^/2015-03-31/event-source-mappings(?:/([^/]+))?$`)
 	reTags      = regexp.MustCompile(`^/2017-03-31/tags/(.+)$`)
 )
 
@@ -96,8 +160,6 @@ func (e *awsEndpoint) RoundTrip(req *http.Request) (*http.Response, error) {
 	switch {
 	case strings.HasPrefix(host, "lambda."):
 		return e.lambdaRT(req, body)
-	case strings.HasPrefix(host, "monitoring."):
-		return e.cloudwatchRT(req, body)
 	case strings.HasPrefix(host, "logs."):
 		return e.jsonRPCRT("logs", req, body)
 	case strings.HasPrefix(host, "events."):
@@ -128,6 +190,9 @@ func jsonResp(status int, v any) *http.Response {
 }
 
 func lambdaErr(err error) *http.Response {
+	if errors.Is(err, fakes.ErrResponseLost) { // applied, then throttled
+		err = &types.TooManyRequestsException{Message: aws.String("Rate exceeded")}
+	}
 	status, typ := http.StatusInternalServerError, "ServiceException"
 	var (
 		nf    *types.ResourceNotFoundException
@@ -230,6 +295,10 @@ func (e *awsEndpoint) lambdaRT(req *http.Request, body []byte) (*http.Response, 
 			out, err := e.lambda.UntagResource(ctx, in)
 			return reply(out, err)
 		}
+	}
+
+	if em := reESM.FindStringSubmatch(path); em != nil {
+		return e.esmRT(req, body, em[1])
 	}
 
 	fm := reFunctions.FindStringSubmatch(path)
@@ -382,6 +451,46 @@ func (e *awsEndpoint) lambdaRT(req *http.Request, body []byte) (*http.Response, 
 			return jsonResp(200, map[string]any{"FunctionArn": aws.ToString(out.FunctionArn), "LastModified": fixedNow.Unix()}), nil
 		}
 		return reply(out, err)
+	case rest == "policy" && m == http.MethodPost: // AddPermission
+		in := map[string]any{}
+		_ = json.Unmarshal(body, &in)
+		sid := fmt.Sprint(in["StatementId"])
+		e.record("lambda", "AddPermission", wire(body, "FunctionName", fn, "Qualifier", qual))
+		key := fn + ":" + qual
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if _, dup := e.policyAR[key+"/"+sid]; dup {
+			return lambdaErr(&types.ResourceConflictException{Message: aws.String("statement already exists")}), nil
+		}
+		e.policyAR[key+"/"+sid] = fmt.Sprint(in["SourceArn"])
+		stmt, _ := json.Marshal(map[string]any{"Sid": sid, "Effect": "Allow", "Action": in["Action"],
+			"Condition": map[string]any{"ArnLike": map[string]string{"AWS:SourceArn": fmt.Sprint(in["SourceArn"])}}})
+		e.policy[key] = append(e.policy[key], string(stmt))
+		return jsonResp(201, map[string]any{"Statement": string(stmt)}), nil
+	case rest == "policy" && m == http.MethodGet: // GetPolicy
+		e.record("lambda", "GetPolicy", wire(nil, "FunctionName", fn, "Qualifier", qual))
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		stmts := e.policy[fn+":"+qual]
+		if len(stmts) == 0 {
+			return lambdaErr(&types.ResourceNotFoundException{Message: aws.String("no policy")}), nil
+		}
+		pol := `{"Version":"2012-10-17","Statement":[` + strings.Join(stmts, ",") + `]}`
+		return jsonResp(200, map[string]any{"Policy": pol, "RevisionId": "r"}), nil
+	case strings.HasPrefix(rest, "policy/") && m == http.MethodDelete: // RemovePermission
+		sid, _ := url.PathUnescape(strings.TrimPrefix(rest, "policy/"))
+		e.record("lambda", "RemovePermission", wire(nil, "FunctionName", fn, "Qualifier", qual, "StatementId", sid))
+		key := fn + ":" + qual
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		kept := e.policy[key][:0:0]
+		for _, st := range e.policy[key] {
+			if !strings.Contains(st, `"Sid":"`+sid+`"`) {
+				kept = append(kept, st)
+			}
+		}
+		e.policy[key] = kept
+		return respond(204, nil, nil), nil
 	case rest == "invocations" && m == http.MethodPost:
 		e.record("lambda", "Invoke", map[string]any{
 			"FunctionName":   fn,
@@ -395,6 +504,9 @@ func (e *awsEndpoint) lambdaRT(req *http.Request, body []byte) (*http.Response, 
 		if e.unhealthy[qual] {
 			h.Set("X-Amz-Function-Error", "Unhandled")
 			return respond(200, h, []byte(`{"errorType":"Boom","errorMessage":"unhealthy"}`)), nil
+		}
+		if e.badStatus[qual] {
+			return respond(200, h, []byte(`{"statusCode":500}`)), nil
 		}
 		return respond(200, h, []byte(`{"statusCode":200}`)), nil
 	}
@@ -447,16 +559,47 @@ func reply204(_ any, err error) (*http.Response, error) {
 	return respond(204, nil, nil), nil
 }
 
-// cloudwatchRT answers GetMetricStatistics with an empty rpc-v2-cbor map: no
-// datapoints. The SDK client for CloudWatch speaks CBOR, so only the operation
-// name (from the URL) is recorded, not its parameters.
-func (e *awsEndpoint) cloudwatchRT(req *http.Request, _ []byte) (*http.Response, error) {
-	op := req.URL.Path[strings.LastIndex(req.URL.Path, "/")+1:]
-	e.record("cloudwatch", op, nil)
-	h := http.Header{}
-	h.Set("Smithy-Protocol", "rpc-v2-cbor")
-	h.Set("Content-Type", "application/cbor")
-	return respond(200, h, []byte{0xA0}), nil
+// cloudwatchOption answers CloudWatch GetMetricStatistics at the SDK middleware
+// level: the CloudWatch client speaks rpc-v2-cbor, and intercepting the typed
+// input records exactly what the deployer asked for and lets a scenario script
+// the datapoints without a CBOR encoder.
+func (e *awsEndpoint) cloudwatchOption(stack *middleware.Stack) error {
+	return stack.Initialize.Add(middleware.InitializeMiddlewareFunc("reg1.cloudwatch",
+		func(ctx context.Context, in middleware.InitializeInput, next middleware.InitializeHandler) (middleware.InitializeOutput, middleware.Metadata, error) {
+			input, ok := in.Parameters.(*cloudwatch.GetMetricStatisticsInput)
+			if !ok {
+				return next.HandleInitialize(ctx, in)
+			}
+			dims := make([]string, 0, len(input.Dimensions))
+			version := ""
+			for _, d := range input.Dimensions {
+				dims = append(dims, aws.ToString(d.Name)+"="+aws.ToString(d.Value))
+				if aws.ToString(d.Name) == "ExecutedVersion" {
+					version = aws.ToString(d.Value)
+				}
+			}
+			stats := make([]string, 0, len(input.Statistics))
+			for _, st := range input.Statistics {
+				stats = append(stats, string(st))
+			}
+			metric := aws.ToString(input.MetricName)
+			e.record("cloudwatch", "GetMetricStatistics", map[string]any{
+				"Namespace":     aws.ToString(input.Namespace),
+				"MetricName":    metric,
+				"Period":        aws.ToInt32(input.Period),
+				"Statistics":    stats,
+				"Dimensions":    dims,
+				"WindowSeconds": int64(input.EndTime.Sub(aws.ToTime(input.StartTime)).Seconds()),
+			})
+			out := &cloudwatch.GetMetricStatisticsOutput{}
+			e.mu.Lock()
+			sum, has := e.metrics[metric+":"+version]
+			e.mu.Unlock()
+			if has {
+				out.Datapoints = []cwtypes.Datapoint{{Sum: aws.Float64(sum)}}
+			}
+			return middleware.InitializeOutput{Result: out}, middleware.Metadata{}, nil
+		}), middleware.Before)
 }
 
 func (e *awsEndpoint) jsonRPCRT(service string, req *http.Request, body []byte) (*http.Response, error) {
@@ -465,17 +608,50 @@ func (e *awsEndpoint) jsonRPCRT(service string, req *http.Request, body []byte) 
 	var p map[string]any
 	_ = json.Unmarshal(body, &p)
 	e.record(service, op, normalize(p).(map[string]any))
-	h := http.Header{}
-	h.Set("Content-Type", "application/x-amz-json-1.1")
-	return respond(200, h, []byte(`{}`)), nil
+	var out any = map[string]any{}
+	if service == "events" {
+		name, _ := p["Name"].(string)
+		rule, _ := p["Rule"].(string)
+		switch op {
+		case "PutRule":
+			arn := "arn:aws:events:us-east-1:123456789012:rule/" + name
+			if bus, _ := p["EventBusName"].(string); bus != "" {
+				arn = "arn:aws:events:us-east-1:123456789012:rule/" + bus + "/" + name
+			}
+			out = map[string]any{"RuleArn": arn}
+		case "PutTargets":
+			e.mu.Lock()
+			if ts, ok := p["Targets"].([]any); ok {
+				for _, t := range ts {
+					if m, ok := t.(map[string]any); ok {
+						e.targets[rule] = append(e.targets[rule], fmt.Sprint(m["Id"]))
+					}
+				}
+			}
+			e.mu.Unlock()
+			out = map[string]any{"FailedEntryCount": 0, "FailedEntries": []any{}}
+		case "ListTargetsByRule":
+			e.mu.Lock()
+			ts := []any{}
+			for _, id := range e.targets[rule] {
+				ts = append(ts, map[string]any{"Id": id, "Arn": "arn:aws:lambda:us-east-1:123456789012:function:x:live"})
+			}
+			e.mu.Unlock()
+			out = map[string]any{"Targets": ts}
+		case "RemoveTargets":
+			out = map[string]any{"FailedEntryCount": 0, "FailedEntries": []any{}}
+		}
+	}
+	return jsonResp(200, out), nil
 }
 
 // Golden is what a scenario produces and what is stored in testdata/golden.
 type Golden struct {
-	Scenario string         `json:"scenario"`
-	Calls    []Call         `json:"calls"`
-	Result   map[string]any `json:"result"`
-	Error    string         `json:"error,omitempty"`
+	Scenario  string         `json:"scenario"`
+	Preflight string         `json:"preflight,omitempty"`
+	Calls     []Call         `json:"calls"`
+	Result    map[string]any `json:"result"`
+	Error     string         `json:"error,omitempty"`
 }
 
 func decodeB64(s string) ([]byte, error) { return base64.StdEncoding.DecodeString(s) }
@@ -484,4 +660,78 @@ func sortedStrings(in []string) []string {
 	out := append([]string{}, in...)
 	sort.Strings(out)
 	return out
+}
+
+// esmRT serves Lambda event source mappings from harness state.
+func (e *awsEndpoint) esmRT(req *http.Request, body []byte, uuid string) (*http.Response, error) {
+	in := map[string]any{}
+	_ = json.Unmarshal(body, &in)
+	view := func(m map[string]any) map[string]any {
+		out := map[string]any{}
+		for k, v := range m {
+			if !strings.HasPrefix(k, "_") {
+				out[k] = v
+			}
+		}
+		return out
+	}
+	switch req.Method {
+	case http.MethodGet:
+		q := req.URL.Query()
+		e.record("lambda", "ListEventSourceMappings", wire(nil, "FunctionName", q.Get("FunctionName"), "EventSourceArn", q.Get("EventSourceArn")))
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		list := []any{}
+		for _, m := range e.esms {
+			if m["_fn"] == q.Get("FunctionName") && (q.Get("EventSourceArn") == "" || m["EventSourceArn"] == q.Get("EventSourceArn")) {
+				list = append(list, view(m))
+			}
+		}
+		return jsonResp(200, map[string]any{"EventSourceMappings": list}), nil
+	case http.MethodPost:
+		e.record("lambda", "CreateEventSourceMapping", wire(body))
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		e.esmSeq++
+		m := map[string]any{"UUID": fmt.Sprintf("esm-%d", e.esmSeq), "EventSourceArn": in["EventSourceArn"], "State": "Creating", "_fn": in["FunctionName"]}
+		e.esms = append(e.esms, m)
+		return jsonResp(202, view(m)), nil
+	case http.MethodPut:
+		e.record("lambda", "UpdateEventSourceMapping", wire(body, "UUID", uuid))
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		for _, m := range e.esms {
+			if m["UUID"] == uuid {
+				return jsonResp(202, view(m)), nil
+			}
+		}
+		return lambdaErr(&types.ResourceNotFoundException{Message: aws.String("no such mapping")}), nil
+	case http.MethodDelete:
+		e.record("lambda", "DeleteEventSourceMapping", wire(nil, "UUID", uuid))
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		for i, m := range e.esms {
+			if m["UUID"] == uuid {
+				e.esms = append(e.esms[:i], e.esms[i+1:]...)
+				return jsonResp(202, view(m)), nil
+			}
+		}
+		return lambdaErr(&types.ResourceNotFoundException{Message: aws.String("no such mapping")}), nil
+	}
+	return nil, fmt.Errorf("regression harness: unhandled ESM request %s", req.Method)
+}
+
+// seedESM / seedRule put pre-existing state in the endpoint (not recorded).
+func (e *awsEndpoint) seedESM(qualifiedFn, sourceARN string) {
+	e.esmSeq++
+	e.esms = append(e.esms, map[string]any{"UUID": fmt.Sprintf("esm-%d", e.esmSeq), "EventSourceArn": sourceARN, "State": "Enabled", "_fn": qualifiedFn})
+}
+
+func (e *awsEndpoint) seedRule(fn, qual, rule, ruleARN string) {
+	key := fn + ":" + qual
+	sid := "eb-" + rule
+	stmt, _ := json.Marshal(map[string]any{"Sid": sid, "Effect": "Allow", "Condition": map[string]any{"ArnLike": map[string]string{"AWS:SourceArn": ruleARN}}})
+	e.policy[key] = append(e.policy[key], string(stmt))
+	e.policyAR[key+"/"+sid] = ruleARN
+	e.targets[rule] = append(e.targets[rule], rule+"-target")
 }
