@@ -127,12 +127,16 @@ proves NOT applied (G1: `verified_not_applied`). It extends to any failed close 
 - **Status**: `model.OpFailed = "FAILED"`, final (`IsFinal`): nobody resumes, takes over, cancels or adopts it; a new deploy is a new op.
 - **Transition** (`model.CanFail(from, dir)`): only FORWARD, only from PENDING or RUNNING. A ROLLBACK that fails still BLOCKS
   (half restored), BLOCKED and ROLLING_BACK ops are a person's, final ops never change. The direction stays FORWARD.
-- **Reason**: `OP.failReason` (`FailVerifiedNotApplied` = `VERIFIED_NOT_APPLIED`, `FailStepRejected` = `STEP_REJECTED`: AWS rejected
-  a step and no alias had moved in the run) and `OP.failedStep` (ledger step to blame, 0 = none). Both `omitempty`, written only
+- **Reason**: `OP.failReason` (`FailVerifiedNotApplied` = `VERIFIED_NOT_APPLIED`, the ONLY reason) and `OP.failedStep` (ledger step to blame, 0 = none). Both `omitempty`, written only
   with FAILED; old rows decode unchanged.
 - **Who writes it**: S5, with ONE function, `store.CloseFailed` (rd/s5-close), in one fenced transaction. G1 (`run`) calls it
-  and R4 reuses it; nobody writes status FAILED any other way. The caller must have ESTABLISHED "no traffic change" (the
-  statuses cannot know it): a step FAILED after any alias moved never ends FAILED, it rolls back (G1) or blocks.
+  and R4 reuses it; nobody writes status FAILED any other way. The writer owes the proof of "no traffic change" (neither
+  `CanFail` nor `FailInput` can check it): the ONLY allowed condition is that ALL alias are verified unmoved (no function with
+  an alias moved and not restored) AND the failed `UPDATE_ALIAS` step was verified NOT applied (X2 Verify with the lease
+  Guard, closed FAILED). Anything else (a step FAILED after an alias moved, an undecidable verify, a rollback) rolls back (G1)
+  or blocks. G1-B mandatory tests: a failure with any moved alias never calls `CloseFailed`; an undecidable verify blocks.
+  The `failReason` set is closed to this one reason on purpose (a "step rejected" reason was dropped because the model cannot
+  check it; adding one is a K0 change with its own proof).
 - **What does NOT change**: `STATE.generation` (no +1), `baselineRef` / `baselineSha256` (no new baseline is written, none is
   put in S3), traffic (aliases). `leaseEpoch` is kept as in any release. STATE ends AVAILABLE with leaseOwner, leaseExpiresAt,
   leaseRunId and activeOperationId removed, the same release as S2's `Lease.ReleaseWrite`.
@@ -152,11 +156,10 @@ proves NOT applied (G1: `verified_not_applied`). It extends to any failed close 
 - **Impact by task** (listed, NOT implemented here):
   - **G1 (run)**: `ExitCodeOf`/`Report`/`doneOutcome`/`outcomeOf` get FAILED; the "verified not applied" case stops blocking
     and calls `CloseFailed` after the bounded retry (a TODO in `doc.go` and the test
-    `TestPendingAliasMoveThatDidNotApply...` carry it); the doc "there is no FAILED" is replaced. `store.ResolveRequest` returns
-    `RequestDone` for any final op: a re-run of the same request of a FAILED op must NOT be reported as success (S3/G1: report
-    `FAILED`, exit 1, and say a new request id or a new prepare is needed).
-  - **R1 (block)**: unchanged behaviour (it blocks); fix the comment "SPEC: there is no FAILED" in `recover/block.go`
-    (a failure with traffic changed, or a ROLLBACK, still blocks).
+`TestPendingAliasMoveThatDidNotApply...` carry it); the doc "there is no FAILED" is replaced. See "Re-run of a FAILED op".
+  - **R1 (block)**: unchanged behaviour (it blocks). `recover/block.go` does not exist in this branch; its comment "SPEC: there
+    is no FAILED" (rd/r1-block, and the copy in rd/g1b-run-exec) must say "a failure with traffic changed, or a ROLLBACK,
+    still blocks; only a verified no-traffic-change failure ends FAILED". Whoever merges contract-12 into those branches fixes it.
   - **R2 (takeover)** and **R6 cancel**: already refuse any `IsFinal()` op, so FAILED is refused; the message must not say
     "closed deploy" only. **R3 (resume)**: refuses FAILED (final); a failed op is not resumable, the next deploy is a new op.
   - **R4 (rollback)**: nothing to roll back (no traffic change); it must refuse an op FAILED with a clear message and may use
@@ -167,6 +170,24 @@ proves NOT applied (G1: `verified_not_applied`). It extends to any failed close 
   - **Guardrails**: any test or check that enumerates `OpStatus` or lists the final statuses (`TestOpStatusFinal` list,
     exhaustive switches over `model.OpStatus`, the "final statuses" in Slack/status text, the "there is no FAILED" docs) must add
     FAILED; `CanFail` is pinned by `TestCanFailOnlyForwardFromPendingOrRunning`.
+
+## Re-run of a FAILED op (rd/k0-contract-12)
+
+Rule: a re-run NEVER exits 0 when the deploy was not applied.
+
+- **S3 (disposition, implemented in rd/s3-request)**: `store.ResolveRequest` returns `RequestFailed` (never `RequestDone`) when
+  the REQUEST row points at an op with status FAILED, with `OperationID`, `Op`, `FailReason` and `FailedStep`. `RequestDone`
+  stays for SUCCEEDED, ROLLED_BACK, CANCELLED and ADOPTED only. `PackageMismatch` still wins over both. Nothing is written.
+- **G1 (what it does with it)**: minimum, mandatory: on `RequestFailed` the run exits `ExitFailed` (1), `Report.Result = FAILED`,
+  `Reason = failReason`, `OperationID`, and it names `failedStep`; it does not deploy again and never exits 0. G1-B mandatory test:
+  FAILED op + same request => exit code 1 (not 0), with the original reason and step.
+- **Target, NOT implemented (obligation of S3 + G1)**: since FAILED leaves the service AVAILABLE and the generation unchanged, the
+  re-run could start a NEW attempt reusing the package (as F10). That needs the REQUEST row to move from the FAILED op to the
+  new op in the same transaction as the reservation and `Create(OP)`, under the fence: a conditional update of
+  `operationId` (condition `operationId == <failed op>`). `model.Request` has no revision and the store has no conditional
+  update for it, so it is a contract change (for example `Request.attempt`/revision) for K0, and it must keep `RequestOrphan`
+  and the "same request id resumes the same op" idempotency (two simultaneous re-runs: only the one that wins the update runs).
+  Until then the way to retry a FAILED deploy is a new `--request-id`.
 
 ## Package layout
 
@@ -244,7 +265,7 @@ Secrets are never stored: only references (name and version in SSM or Secrets Ma
 | packageRef | S3 link to the package | every retry uses exactly the same package, no rebuild | s3://.../manifest.json |
 | blockReason | why it blocked, as a code | Slack and status translate it to words and a suggested command | AWS_RESULT_UNKNOWN |
 | blockedStep | step where it blocked | leads straight to the doubtful step | 2 |
-| failReason / failedStep | only if it ended FAILED: why (`VERIFIED_NOT_APPLIED`, `STEP_REJECTED`) and the ledger step to blame | tells `status` and CI why the deploy failed without changing anything; a FAILED op has no `closedGeneration` | VERIFIED_NOT_APPLIED / 9 |
+| failReason / failedStep | only if it ended FAILED: why (`VERIFIED_NOT_APPLIED`) and the ledger step to blame | tells `status` and CI why the deploy failed without changing anything; a FAILED op has no `closedGeneration` | VERIFIED_NOT_APPLIED / 9 |
 | closedGeneration | generation left at close | ties each deploy to the baseline it produced, for audit | 13 |
 | blockedAt | when it blocked, epoch milliseconds (UTC), written with blockReason; absent in rows from before the field (`status --blocked` shows it as `since`) | tells how long a service has been blocked (C4 alert age) | 1700000000123 |
 | cancelActor / cancelReason | who canceled and why; only if it ended CANCELLED. The actor is a hash or a role, never a name or email; the reason is short and without PII | cancel signs the closure for audit (R6) | sha256:0123456789abcdef / stuck deploy |
@@ -287,7 +308,7 @@ None of them is a Lambda version.
 - Op status: `PENDING RUNNING BLOCKED ROLLING_BACK SUCCEEDED ROLLED_BACK CANCELLED ADOPTED FAILED`. Final: the last five.
   FAILED (contract-12) is the only failure that does not block: it is reserved for a forward deploy that ended with NO
   traffic change (see "OP FAILED"). Every other failure leaves the op BLOCKED until someone decides.
-- Fail reason (`model.FailReason`): `VERIFIED_NOT_APPLIED STEP_REJECTED`.
+- Fail reason (`model.FailReason`): `VERIFIED_NOT_APPLIED` (the only one).
 - Block reason: `DRIFT UNSUPPORTED_CHANGE AWS_RESULT_UNKNOWN AWS_ERROR CHECK_FAILED LEASE_LOST ARTIFACT_UNAVAILABLE INCOMPATIBLE_EXECUTOR CODE_STORAGE_QUOTA MANUAL_INTERVENTION`.
 - Function class: `NOOP CODE_ONLY CONFIG_ONLY CODE_AND_CONFIG CREATE DELETE DRIFT UNSUPPORTED_CHANGE`.
 - Manifest field action: `SET REMOVE (only when explicit) PRESERVE`.
