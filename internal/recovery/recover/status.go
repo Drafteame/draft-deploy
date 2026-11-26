@@ -71,6 +71,9 @@ type StatusOperation struct {
 	Direction      model.Direction `json:"direction"`
 	BaseGeneration int64           `json:"baseGeneration"`
 	PackageRef     string          `json:"packageRef,omitempty"`
+	// ReleaseSHA is the commit of the release that created the operation
+	// (Op.ReleaseSHA). Optional: absent on operations created before it existed.
+	ReleaseSHA string `json:"releaseSha,omitempty"`
 	// TraceID is the trace id of the FIRST run of the operation (from
 	// Op.TraceParent), to open it in Datadog. Optional: absent when the
 	// operation was recorded without tracing.
@@ -200,7 +203,7 @@ func (r *StatusReader) Service(ctx context.Context, req StatusRequest) (ServiceS
 	}
 	out.Operation = &StatusOperation{
 		ID: state.ActiveOperationID, Kind: op.Kind, Status: op.Status, Phase: op.Phase,
-		Direction: op.Direction, BaseGeneration: op.BaseGeneration, PackageRef: op.PackageRef,
+		Direction: op.Direction, BaseGeneration: op.BaseGeneration, PackageRef: op.PackageRef, ReleaseSHA: op.ReleaseSHA,
 		TraceID: statusTraceID(op.TraceParent),
 	}
 	out.Block = statusBlockOf(state, &op, out.Steps, req)
@@ -279,6 +282,9 @@ func (s ServiceStatus) WriteText(w io.Writer, now time.Time) error {
 	}
 	if o := s.Operation; o != nil {
 		b.f("Operation:    %s %s, %s, direction %s, phase %s\n", o.ID, o.Kind, o.Status, o.Direction, statusOr(string(o.Phase), "-"))
+		if o.ReleaseSHA != "" {
+			b.f("Release SHA:  %s\n", o.ReleaseSHA)
+		}
 		if o.TraceID != "" {
 			b.f("Trace:        %s\n", o.TraceID)
 		}
