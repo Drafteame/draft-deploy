@@ -120,6 +120,8 @@ type StatusBlock struct {
 //	lease         object|null   owner, runId, epoch, expiresAtMs, expired
 //	operation     object|null   id, kind, status, phase, direction, baseGeneration, packageRef, traceId (optional)
 //	block         object|null   reason, message, blockedStep, step, suggestedCommand
+//	interruptedOnboarding bool  optional, true only for an interrupted first deploy (then suggestedCommand is set)
+//	suggestedCommand string     optional, only with interruptedOnboarding
 //	steps         array   number, kind, status, desired, result, in order
 //	warnings      array   only present when something looked inconsistent
 type ServiceStatus struct {
@@ -134,8 +136,14 @@ type ServiceStatus struct {
 	Lease         *StatusLease       `json:"lease"`
 	Operation     *StatusOperation   `json:"operation"`
 	Block         *StatusBlock       `json:"block"`
-	Steps         []StatusStep       `json:"steps"`
-	Warnings      []string           `json:"warnings,omitempty"`
+	// InterruptedOnboarding is true when the first deploy of the service died
+	// after reserving STATE: BUSY or BLOCKED, generation 0 and no OP row for
+	// the active operation. Optional (omitted when false); SuggestedCommand is
+	// then `draft-deploy resume ...`.
+	InterruptedOnboarding bool         `json:"interruptedOnboarding,omitempty"`
+	SuggestedCommand      string       `json:"suggestedCommand,omitempty"`
+	Steps                 []StatusStep `json:"steps"`
+	Warnings              []string     `json:"warnings,omitempty"`
 }
 
 // Service reads the state of one service with consistent reads only.
@@ -170,6 +178,11 @@ func (r *StatusReader) Service(ctx context.Context, req StatusRequest) (ServiceS
 		return out, nil
 	}
 	op, err := r.store.GetOp(ctx, pk, state.ActiveOperationID)
+	if errors.Is(err, store.ErrNotFound) && statusInterruptedOnboarding(state) {
+		out.InterruptedOnboarding = true
+		out.SuggestedCommand = statusResumeCommand(req.Service, req.Stage)
+		return out, nil
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		out.Warnings = append(out.Warnings, fmt.Sprintf("active operation %s has no OP row", state.ActiveOperationID))
 		out.Block = statusBlockOf(state, nil, nil, req)
@@ -192,6 +205,18 @@ func (r *StatusReader) Service(ctx context.Context, req StatusRequest) (ServiceS
 	}
 	out.Block = statusBlockOf(state, &op, out.Steps, req)
 	return out, nil
+}
+
+// statusInterruptedOnboarding recognises an onboarding that died after
+// reserving: BUSY or BLOCKED with generation 0, whose active OP row is missing
+// (the caller has checked the missing row). A missing OP at generation > 0 is
+// not an onboarding and stays a read problem.
+func statusInterruptedOnboarding(st model.State) bool {
+	return st.Generation == 0 && (st.Availability == model.AvailabilityBusy || st.Availability == model.AvailabilityBlocked)
+}
+
+func statusResumeCommand(service, stage string) string {
+	return fmt.Sprintf("draft-deploy resume --service-name %s --stage %s", service, stage)
 }
 
 func statusStepOf(s model.Step) StatusStep {
@@ -259,6 +284,10 @@ func (s ServiceStatus) WriteText(w io.Writer, now time.Time) error {
 		}
 	} else {
 		b.WriteString("Operation:    none\n")
+	}
+	if s.InterruptedOnboarding {
+		b.WriteString("Onboarding:   interrupted (the first deploy of this service died after reserving it; nothing was recorded)\n")
+		fmt.Fprintf(&b, "Next:         %s\n", s.SuggestedCommand)
 	}
 	if k := s.Block; k != nil {
 		fmt.Fprintf(&b, "Blocked:      %s\n", k.Message)

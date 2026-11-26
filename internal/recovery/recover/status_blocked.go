@@ -40,6 +40,10 @@ type BlockedService struct {
 	Message string            `json:"message"`
 	// Step is OP.blockedStep (0 when unknown).
 	Step int64 `json:"step"`
+	// InterruptedOnboarding is true (optional, omitted otherwise) when the
+	// first deploy of the service died after reserving: generation 0 and no OP
+	// row. Reason is then "" and SuggestedCommand is `resume`.
+	InterruptedOnboarding bool `json:"interruptedOnboarding,omitempty"`
 	// Since is reserved: the model records no block time yet, so it is always
 	// null in schemaVersion 1. When the model gains one it is filled in
 	// (epoch milliseconds, UTC) without a version bump.
@@ -66,6 +70,7 @@ type BlockedService struct {
 //	      "reason": "AWS_RESULT_UNKNOWN",  // model.BlockReason code, "" when unknown
 //	      "message": "an AWS call ...",    // the reason in words
 //	      "step": 2,                       // blocked step number, 0 when unknown
+//	      "interruptedOnboarding": true,   // optional: only for an interrupted first deploy (generation 0, no OP row)
 //	      "since": null,                   // reserved, always null for now
 //	      "suggestedCommand": "draft-deploy resume --service-name igaming --stage prod"
 //	    }
@@ -180,6 +185,11 @@ func (r *StatusReader) blockedService(ctx context.Context, st model.State) (Bloc
 			svc.TraceID = statusTraceID(op.TraceParent)
 		case !errors.Is(err, store.ErrNotFound):
 			return BlockedService{}, fmt.Errorf("reading operation %s of %s: %w", st.ActiveOperationID, st.PK, err)
+		case statusInterruptedOnboarding(st):
+			svc.InterruptedOnboarding = true
+			svc.Message = "interrupted onboarding: the first deploy of this service died after reserving it"
+			svc.SuggestedCommand = statusResumeCommand(service, stage)
+			return svc, nil
 		}
 	}
 	svc.Message = statusReasonText(svc.Reason)

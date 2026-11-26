@@ -592,6 +592,12 @@ and S1 emits the `own_write_recognized` event itself. S1 also registers its sent
 
 ## R6: `status` and `cancel` output and telemetry (rd/r6-status-cancel)
 
+- Interrupted onboarding (see "Onboarding interrumpido"): `status` detects STATE BUSY or BLOCKED with `generation=0` whose active OP row is
+  missing, prints "Onboarding: interrupted" and suggests `draft-deploy resume`. JSON schemaVersion 1, additive and `omitempty`:
+  `interruptedOnboarding: true` and `suggestedCommand` at the top level of `status --json` (`operation` is null), and
+  `interruptedOnboarding: true` on the entry of `status --blocked --json` (`reason` is "" and `suggestedCommand` is `resume`). A missing
+  OP row at `generation > 0` is NOT marked: it stays a warning in `status` and an entry without a reason in `--blocked`.
+
 - `status --json` and `status --blocked --json` stay at `schemaVersion` 1. Added, optional and additive: `operation.traceId` (status) and
   `blocked[].traceId` (`--blocked`), the trace id of the FIRST run of the operation, taken from `Op.TraceParent`; omitted when the
   operation was recorded without tracing. `status --blocked --json` also gained `unreadable` (always an array of `{pk, error}`);
