@@ -48,6 +48,8 @@ func ExitCodeOf(status model.OpStatus) int {
 		return ExitBlocked
 	case model.OpRolledBack, model.OpAdopted, model.OpCancelled:
 		return ExitNotDeployed
+	case model.OpFailed:
+		return ExitFailed
 	}
 	return ExitInProgress
 }
@@ -61,7 +63,11 @@ type Report struct {
 	// BUSY or FAILED.
 	Result string `json:"result"`
 	// Reason is the block reason code (model.BlockReason) when there is one.
-	Reason      string `json:"reason,omitempty"`
+	Reason string `json:"reason,omitempty"`
+	// FailReason and FailedStep describe an operation that ended FAILED (no traffic
+	// change): model.FailReason and the ledger step to blame.
+	FailReason  string `json:"failReason,omitempty"`
+	FailedStep  int64  `json:"failedStep,omitempty"`
 	OperationID string `json:"operationId,omitempty"`
 	// TraceID opens the operation in Datadog; empty when tracing is off.
 	TraceID          string   `json:"traceId,omitempty"`
@@ -129,6 +135,26 @@ func init() {
 	})
 }
 
+// OperationFailedError: the operation ended FAILED: a forward deploy that changed no
+// traffic. The service was released (AVAILABLE, same generation, no baseline written).
+// Cause, when there is one, is why the deploy stopped.
+type OperationFailedError struct {
+	OpID   string
+	Reason model.FailReason
+	Step   int64
+	Cause  error
+}
+
+func (e *OperationFailedError) Error() string {
+	if e.Cause != nil {
+		return fmt.Sprintf("run: operation %q FAILED (%s, step %d): %v", e.OpID, e.Reason, e.Step, e.Cause)
+	}
+	return fmt.Sprintf("run: operation %q ended FAILED (%s, step %d): no traffic changed; use a new request id to try again", e.OpID, e.Reason, e.Step)
+}
+
+// Unwrap exposes why the deploy stopped.
+func (e *OperationFailedError) Unwrap() error { return e.Cause }
+
 // Deploy is the whole recoverable deploy: Run (reserve, observe, plan), Execute
 // (steps, validation, prune, close, release) and Finish, in that order, for every
 // disposition: a session that is Done or Resume also ends its recovery.run span.
@@ -150,6 +176,11 @@ func Deploy(ctx context.Context, d Deps, in Input) (rep Report, err error) {
 		if s.Op.Status != model.OpSucceeded {
 			err = &NotDeployedError{OpID: opIDOf(s.Op.SK), Status: s.Op.Status}
 		}
+		return rep, err
+	case DispositionFailed:
+		rep = Report{SchemaVersion: 1, Result: string(model.OpFailed), FailReason: string(s.Op.FailReason), FailedStep: s.Op.FailedStep,
+			OperationID: opIDOf(s.Op.SK), TraceID: traceID, ExitCode: ExitFailed}
+		err = &OperationFailedError{OpID: opIDOf(s.Op.SK), Reason: s.Op.FailReason, Step: s.Op.FailedStep}
 		return rep, err
 	case DispositionResume:
 		rep = reportOfStatus(s.Op.Status, s.Op.BlockReason, s.Op.SK, traceID)
@@ -180,11 +211,17 @@ func reportOfError(err error, res *Result, traceID string) Report {
 	}
 	var blocked *BlockedError
 	var rolled *RolledBackError
+	var failed *OperationFailedError
 	var busy *BusyError
 	var pkg *PackageError
 	switch {
 	case err == nil:
 		rep.Result, rep.ExitCode = string(model.OpSucceeded), ExitOK
+	case errors.As(err, &failed):
+		rep.Result, rep.FailReason, rep.FailedStep, rep.OperationID, rep.ExitCode = string(model.OpFailed), string(failed.Reason), failed.Step, failed.OpID, ExitFailed
+		if res != nil {
+			rep.Warnings = res.Warnings
+		}
 	case errors.As(err, &rolled):
 		rep.Result, rep.OperationID, rep.ExitCode = string(model.OpRolledBack), rolled.OpID, ExitNotDeployed
 	case errors.As(err, &blocked):

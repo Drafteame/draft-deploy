@@ -142,6 +142,11 @@ const (
 	// DispositionResume: an open operation exists and nobody holds it. Resuming
 	// belongs to takeover/resume (R2/R3); Run took nothing.
 	DispositionResume
+	// DispositionFailed: the request belongs to an operation that ended FAILED (no
+	// traffic changed, the service was released without a new generation). Nothing is
+	// deployed, no lease is taken and no operation is created: the request id must be
+	// new to try again. Session.Op carries FailReason and FailedStep.
+	DispositionFailed
 )
 
 // Session is the result of Run and the interface to G1-B.
@@ -254,6 +259,15 @@ func Run(ctx context.Context, d Deps, in Input) (sess *Session, err error) {
 	case store.RequestResume:
 		s.Disposition, s.Op, s.State = DispositionResume, res.Op, res.State
 		return s, nil
+	case store.RequestFailed:
+		telemetry.FinishRun(rctx, telemetry.RunResult{Outcome: telemetry.OutcomeFailed})
+		s.Disposition, s.Op = DispositionFailed, res.Op
+		return s, nil
+	case store.RequestNew, store.RequestOrphan:
+		// proceed below: the only classes that start (or finish creating) an operation
+	default:
+		// A class this code does not know must never fall through to a deploy.
+		return nil, fmt.Errorf("%w: the request resolved to an unknown class %d", ErrInvalidInput, res.Class)
 	}
 	if err := r.proceed(s); err != nil {
 		return nil, err
@@ -619,6 +633,8 @@ func resolutionOf(c store.RequestClass) telemetry.Resolution {
 		return telemetry.ResolutionOrphan
 	case store.RequestPackageMismatch:
 		return telemetry.ResolutionPackageMismatch
+	case store.RequestFailed:
+		return telemetry.ResolutionFailed
 	}
 	return telemetry.ResolutionUnknown
 }
@@ -629,6 +645,8 @@ func doneOutcome(op model.Op) telemetry.RunResult {
 		return telemetry.RunResult{Outcome: telemetry.OutcomeRolledBack}
 	case model.OpCancelled:
 		return telemetry.RunResult{Outcome: telemetry.OutcomeCanceled}
+	case model.OpFailed:
+		return telemetry.RunResult{Outcome: telemetry.OutcomeFailed}
 	}
 	return telemetry.RunResult{Outcome: telemetry.OutcomeClosed}
 }

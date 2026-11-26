@@ -104,18 +104,19 @@
 // An UPDATE_ALIAS left INTENT or UNKNOWN is resolved BEFORE deciding, with X2's alias
 // Verify (lease Guard, double photo, settle): applied -> the step is CONFIRMED, the
 // previous version is restored (Controller.RestoreAfterResolvedMove, the same restore
-// RollbackAfterFailure runs) and the OP closes ROLLED_BACK; not applied -> the step is
-// closed FAILED (ErrNotApplied) and the service BLOCKS for R4 (CHECK_FAILED), nothing
-// else is touched; undecidable -> the step stays and the service blocks
-// AWS_RESULT_UNKNOWN for resume. RollbackAfterFailure itself never reverts INTENT/UNKNOWN.
-//
-// One point waits for a decision of Nico (contract-12, DEV-895):
-//
-//  1. A failed close with no block (service AVAILABLE, generation unchanged, OP FAILED)
-//     does not exist: S5's Close always raises the generation and needs a new baseline,
-//     and the model has no OP FAILED status ("there is no FAILED"). Until it does, the
-//     "verified not applied" case above blocks. (TestPendingAliasMoveThatDidNotApply...
-//     carries the TODO.)
+// RollbackAfterFailure runs) and the OP closes ROLLED_BACK; undecidable -> the step stays
+// and the service blocks AWS_RESULT_UNKNOWN for resume; not applied -> the step is closed
+// FAILED (ErrNotApplied). If then EVERY alias of the run was seen unmoved (nothing to
+// restore, nothing unreadable) no traffic changed at all and the operation ends FAILED
+// through S5's CloseFailed (VERIFIED_NOT_APPLIED): OP FAILED, STATE AVAILABLE, no lease,
+// the generation unchanged and no baseline. The same FailInput is re-sent up to
+// failCloseAttempts times, only after ErrResultUnknown or a transient error (never after
+// ErrTransactionCanceled, ErrInvalidInput or a lost lease); if it cannot be written the
+// service BLOCKS with the detail. With any alias moved CloseFailed is never called.
+// Report FAILED, exit code 1, failReason and failedStep. A re-run of the same request id
+// is answered from the OP (store.RequestFailed): exit 1, no lease, no new operation; a
+// new request id is needed to try again. RollbackAfterFailure itself never reverts
+// INTENT/UNKNOWN.
 //
 // A failure of persistBaselines after its retries ran out on ErrResultUnknown blocks
 // without harm instead of resolving its own write (R3 resolves it).

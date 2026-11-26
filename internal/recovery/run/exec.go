@@ -36,6 +36,9 @@ type Result struct {
 	// BlockStep is the ledger step number that blocked the operation (0: none).
 	BlockStep        int64
 	ClosedGeneration int64
+	// FailReason and FailedStep are set when the operation ended FAILED (no traffic changed).
+	FailReason model.FailReason
+	FailedStep int64
 	// Warnings are things the operator should know that did not stop the deploy
 	// (a trigger cleanup that was skipped, a function rolled out without a
 	// healthcheck). Names only, no values.
@@ -640,6 +643,67 @@ func (x *executor) result() *Result {
 	return &Result{OpID: x.opID, Status: x.status, Warnings: slices.Clone(x.warnings)}
 }
 
+// verifiedNotAppliedMove: the step that failed is an UPDATE_ALIAS the engine closed FAILED
+// because a verify read AWS and the move was not there.
+func (x *executor) verifiedNotAppliedMove(err error) bool {
+	row := x.failedRow
+	return row != nil && row.Kind == model.StepUpdateAlias && row.Status == model.StepFailed && errors.Is(err, engine.ErrNotApplied)
+}
+
+// failCloseAttempts bounds the re-sends of the failed close.
+const failCloseAttempts = 3
+
+// closeFailed ends the operation FAILED with store.CloseFailed (VERIFIED_NOT_APPLIED).
+// The SAME FailInput is re-sent a bounded number of times, and only after
+// ErrResultUnknown or a transient error (the write is idempotent: a re-send of an
+// applied close is recognised as ours); never after ErrTransactionCanceled (the lease or
+// the OP is no longer ours) nor ErrInvalidInput. If it cannot be closed the operation
+// BLOCKS with the detail.
+func (x *executor) closeFailed(cause error) (*Result, error) {
+	op, err := x.r.d.Store.GetOp(x.ctx, x.s.PK, x.opID)
+	if err != nil {
+		return x.fail(errors.Join(cause, fmt.Errorf("run: read OP before the failed close: %w", err)))
+	}
+	var step int64
+	if x.failedRow != nil {
+		step = stepSeq(*x.failedRow)
+	}
+	in := store.FailInput{
+		PK: x.s.PK, OpID: x.opID, OpRevision: op.Revision, Fence: x.s.Lease.Fence(), BaseGeneration: op.BaseGeneration,
+		FromStatus: op.Status, Reason: model.FailVerifiedNotApplied, FailedStep: step,
+	}
+	if x.s.renewer != nil {
+		x.s.renewer.Stop() // the close releases the lease
+	}
+	for attempt := 1; ; attempt++ {
+		err = x.r.d.Store.CloseFailed(x.ctx, in)
+		if err == nil || attempt >= failCloseAttempts || !retryableFailClose(err) {
+			break
+		}
+	}
+	if err != nil {
+		return x.fail(errors.Join(cause, fmt.Errorf("run: could not close the operation FAILED after %d attempt(s): %w", failCloseAttempts, err)))
+	}
+	telemetry.FinishRun(x.s.Ctx, telemetry.RunResult{Outcome: telemetry.OutcomeFailed})
+	res := x.result()
+	res.Status, res.FailReason, res.FailedStep = model.OpFailed, model.FailVerifiedNotApplied, step
+	return res, &OperationFailedError{OpID: x.opID, Reason: model.FailVerifiedNotApplied, Step: step, Cause: cause}
+}
+
+// retryableFailClose: a lost answer or a transient error. Never a canceled transaction
+// (not ours any more), invalid input, a lost lease, a failed condition or a canceled
+// context.
+func retryableFailClose(err error) bool {
+	switch {
+	case errors.Is(err, store.ErrResultUnknown):
+		return true
+	case errors.Is(err, store.ErrTransactionCanceled), errors.Is(err, store.ErrInvalidInput), errors.Is(err, store.ErrLeaseLost),
+		errors.Is(err, store.ErrConditionFailed), errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return false
+	}
+	return true
+}
+
 // markAttempt records that the alias of a function was asked to move (and the order).
 func (x *executor) markAttempt(key string) {
 	if !x.attempted[key] {
@@ -696,9 +760,14 @@ func (x *executor) failStep(err error) (*Result, error) {
 		}
 	}
 	if rerr == nil && !did {
-		// No alias had actually moved (the pending move verified not applied): nothing was
-		// restored and there is no rollback to close. It blocks until S5 has a failed
-		// close (pending decision of Nico, contract-12).
+		// No alias had actually moved. When the failing step is an UPDATE_ALIAS that X2's
+		// verify READ AWS for and found not applied, and every alias of the run was seen
+		// unmoved (restoreAll found nothing to restore and nothing unreadable), no traffic
+		// changed at all: the operation ends FAILED (S5 CloseFailed: released, AVAILABLE,
+		// same generation, no baseline). Anything else blocks.
+		if x.verifiedNotAppliedMove(err) {
+			return x.closeFailed(err)
+		}
 		return x.fail(err)
 	}
 	if irr := x.confirmedIrreversible(); rerr == nil && len(irr) > 0 {
