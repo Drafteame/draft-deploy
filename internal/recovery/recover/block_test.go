@@ -3,6 +3,7 @@ package recover_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -49,8 +50,9 @@ func (c *clock) Advance(d time.Duration) {
 // condition of a write that had already been applied.
 type resendDB struct {
 	awsapi.DynamoDB
-	mu    sync.Mutex
-	armed bool
+	mu     sync.Mutex
+	armed  bool
+	before func() // runs once, before the next TransactWriteItems (a concurrent writer)
 }
 
 func (r *resendDB) arm() {
@@ -60,6 +62,13 @@ func (r *resendDB) arm() {
 }
 
 func (r *resendDB) TransactWriteItems(ctx context.Context, in *dynamodb.TransactWriteItemsInput, o ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+	r.mu.Lock()
+	hook := r.before
+	r.before = nil
+	r.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	out, err := r.DynamoDB.TransactWriteItems(ctx, in, o...)
 	r.mu.Lock()
 	again := r.armed && err == nil
@@ -83,6 +92,19 @@ type env struct {
 // newEnv: a service with a held lease and op-1 RUNNING (revision 1).
 func newEnv(t *testing.T, opStatus model.OpStatus) *env {
 	t.Helper()
+	e := newBareEnv(t, opID)
+	if err := e.store.Do(t.Context(), store.Create(model.Op{
+		Key: model.Key{PK: pk, SK: model.OpSK(opID)}, Kind: model.OpKindDeploy, Status: opStatus,
+		Direction: model.DirectionForward, Revision: 1, BaseGeneration: 12,
+	})); err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+// newBareEnv: a service BUSY with a held lease for activeOp and no OP row.
+func newBareEnv(t *testing.T, activeOp string) *env {
+	t.Helper()
 	e := &env{t: t, clock: &clock{now: time.Date(2026, 1, 1, 10, 0, 0, 123_000_000, time.UTC)}, ddb: fakeddb.NewDynamoDB(table)}
 	e.ddb.Now = e.clock.Now
 	e.db = &resendDB{DynamoDB: e.ddb}
@@ -95,23 +117,17 @@ func newEnv(t *testing.T, opStatus model.OpStatus) *env {
 	if err := s.Do(ctx, store.Create(model.State{Key: model.Key{PK: pk, SK: model.SKState}, Availability: model.AvailabilityAvailable, Generation: 12, LeaseEpoch: 3})); err != nil {
 		t.Fatal(err)
 	}
-	e.lease = e.acquire(1)
-	if err := s.Do(ctx, store.Create(model.Op{
-		Key: model.Key{PK: pk, SK: model.OpSK(opID)}, Kind: model.OpKindDeploy, Status: opStatus,
-		Direction: model.DirectionForward, Revision: 1, BaseGeneration: 12,
-	})); err != nil {
-		t.Fatal(err)
-	}
+	e.lease = e.acquire(1, activeOp)
 	return e
 }
 
-func (e *env) acquire(n int) *store.Lease {
+func (e *env) acquire(n int, op string) *store.Lease {
 	e.t.Helper()
 	o, err := store.NewOwner(int64(4800+n), 1, "exec-"+string(rune('a'+n)))
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	l, err := e.store.Acquire(e.t.Context(), pk, o, 12, opID)
+	l, err := e.store.Acquire(e.t.Context(), pk, o, 12, op)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -426,24 +442,16 @@ func TestBlockErrorPathsCarryAClass(t *testing.T) {
 }
 
 // status shows the reason in words and the suggested command, for each reason.
-func TestDescribeEveryBlockReasonHasWordsAndACommand(t *testing.T) {
+func TestDescribeEveryBlockReasonHasWords(t *testing.T) {
 	t.Parallel()
-	reasons := []model.BlockReason{
-		model.BlockDrift, model.BlockUnsupportedChange, model.BlockAWSResultUnknown, model.BlockAWSError,
-		model.BlockCheckFailed, model.BlockLeaseLost, model.BlockArtifactUnavailable, model.BlockIncompatibleExecutor,
-		model.BlockCodeStorageQuota, model.BlockManualIntervention,
-	}
 	seen := map[string]model.BlockReason{}
-	for _, r := range reasons {
+	for _, r := range allReasons {
 		d, ok := recover.Describe(r)
 		if !ok {
 			t.Fatalf("%s: no description", r)
 		}
 		if d.Reason != r || len(strings.Fields(d.Words)) < 4 || strings.Contains(d.Words, string(r)) {
 			t.Fatalf("%s: words must be a sentence, not the code: %q", r, d.Words)
-		}
-		if !strings.HasPrefix(d.Command, "draft-deploy ") {
-			t.Fatalf("%s: command = %q", r, d.Command)
 		}
 		if other, dup := seen[d.Words]; dup {
 			t.Fatalf("%s and %s share words", r, other)
@@ -458,10 +466,121 @@ func TestDescribeEveryBlockReasonHasWordsAndACommand(t *testing.T) {
 	}
 }
 
-// Every reason that model declares must be described; fails when a new one is added without words.
+// allReasons enumerates the blockReason constants of model/enums.go (model has no
+// list). Add a new constant here when the model gets one: the tests below then
+// force Describe to cover it.
+var allReasons = []model.BlockReason{
+	model.BlockDrift, model.BlockUnsupportedChange, model.BlockAWSResultUnknown, model.BlockAWSError,
+	model.BlockCheckFailed, model.BlockLeaseLost, model.BlockArtifactUnavailable, model.BlockIncompatibleExecutor,
+	model.BlockCodeStorageQuota, model.BlockManualIntervention,
+}
+
+// The command per reason is the deliverable of R1. The SPEC fixes only
+// ARTIFACT_UNAVAILABLE -> rollback, DRIFT -> adopt, AWS_ERROR and
+// AWS_RESULT_UNKNOWN -> resume or rollback, UNSUPPORTED_CHANGE -> cancel; the
+// rest is the author's decision, not fixed by the SPEC.
+func TestDescribeCommandsTable(t *testing.T) {
+	t.Parallel()
+	const dd = "draft-deploy "
+	for _, tc := range []struct {
+		reason  model.BlockReason
+		command string
+		alts    []string
+	}{
+		{model.BlockDrift, dd + "adopt", []string{dd + "cancel"}},
+		{model.BlockUnsupportedChange, dd + "cancel", nil},
+		{model.BlockAWSResultUnknown, dd + "resume", []string{dd + "rollback"}},
+		{model.BlockAWSError, dd + "resume", []string{dd + "rollback"}},
+		{model.BlockCheckFailed, dd + "rollback", []string{dd + "resume"}},
+		{model.BlockLeaseLost, dd + "resume", []string{dd + "rollback"}},
+		{model.BlockArtifactUnavailable, dd + "rollback", []string{dd + "adopt"}},
+		{model.BlockIncompatibleExecutor, dd + "resume", []string{dd + "rollback"}},
+		{model.BlockCodeStorageQuota, dd + "resume", []string{dd + "rollback"}},
+		{model.BlockManualIntervention, dd + "resume", []string{dd + "rollback", dd + "adopt"}},
+	} {
+		d, ok := recover.Describe(tc.reason)
+		if !ok {
+			t.Fatalf("%s: no description", tc.reason)
+		}
+		if d.Command != tc.command || !slices.Equal(d.Alternatives, tc.alts) {
+			t.Errorf("%s: command %q alternatives %q, want %q %q", tc.reason, d.Command, d.Alternatives, tc.command, tc.alts)
+		}
+	}
+}
+
+// Describe covers exactly the reasons of the model: no missing and no extra.
 func TestDescribeCoversTheWholeEnum(t *testing.T) {
 	t.Parallel()
-	if got, want := len(recover.DescribedReasons()), 10; got != want {
-		t.Fatalf("described reasons = %d, want %d (the model has %d reasons)", got, want, want)
+	got := recover.DescribedReasons()
+	if len(got) != len(allReasons) {
+		t.Fatalf("described %d reasons, model has %d", len(got), len(allReasons))
 	}
+	for _, r := range allReasons {
+		if !slices.Contains(got, r) {
+			t.Errorf("%s is not described", r)
+		}
+	}
+}
+
+// Block refuses unless STATE is BUSY for this op: nothing is written.
+func TestBlockRefusesWhenStateIsNotBusy(t *testing.T) {
+	t.Parallel()
+	for _, av := range []model.Availability{model.AvailabilityAvailable, model.AvailabilityBlocked} {
+		t.Run(string(av), func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t, model.OpRunning)
+			if err := e.lease.TransactState(t.Context(), []store.Change{store.Set("availability", av)}, nil); err != nil {
+				t.Fatal(err)
+			}
+			err := e.block(t.Context(), e.lease, model.BlockAWSError, 1)
+			if !errors.Is(err, store.ErrTransactionCanceled) {
+				t.Fatalf("err = %v, want ErrTransactionCanceled", err)
+			}
+			if st, op := e.state(), e.op(); st.Availability != av || op.Status != model.OpRunning || op.Revision != 1 || op.BlockReason != "" {
+				t.Fatalf("nothing may change: %+v %+v", st, op)
+			}
+		})
+	}
+}
+
+// The OP changes between the read and the write: the revision is stale, the
+// condition fails and neither row is written.
+func TestBlockWithAStaleOpRevisionWritesNothing(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, model.OpRunning)
+	e.db.before = func() {
+		err := e.store.Do(context.Background(), store.UpdateRow(model.Key{PK: pk, SK: model.OpSK(opID)}, 1,
+			[]store.Change{store.Set("phase", model.PhaseReconciling)}))
+		if err != nil {
+			t.Error(err)
+		}
+	}
+	err := e.block(t.Context(), e.lease, model.BlockAWSError, 1)
+	if !errors.Is(err, store.ErrTransactionCanceled) {
+		t.Fatalf("err = %v, want ErrTransactionCanceled", err)
+	}
+	if st, op := e.state(), e.op(); st.Availability != model.AvailabilityBusy || op.Status != model.OpRunning || op.Revision != 2 || op.BlockReason != "" || op.BlockedAt != 0 {
+		t.Fatalf("nothing of the block may be written: %+v %+v", st, op)
+	}
+}
+
+// STATE reserved by an onboarding that died (op-0) has no OP row: a clear error,
+// nothing written, class not_found.
+func TestBlockOnAnInterruptedOnboardingExplainsItself(t *testing.T) {
+	t.Parallel()
+	rec, ctx := telemetrytest.NewRecorder(t)
+	e := newBareEnv(t, "op-0")
+	ctx, end := telemetry.Start(ctx, telemetry.SpanRun)
+	var err error
+	func() {
+		defer telemetry.EndWith(end, &err)()
+		err = recover.Block(ctx, e.store, e.lease, recover.BlockInput{OpID: "op-0", Reason: model.BlockManualIntervention})
+	}()
+	if !errors.Is(err, store.ErrNotFound) || !strings.Contains(err.Error(), "op-0 has no OP row (onboarding interrupted?); nothing to block") {
+		t.Fatalf("err = %v", err)
+	}
+	if st := e.state(); st.Availability != model.AvailabilityBusy || st.ActiveOperationID != "op-0" {
+		t.Fatalf("STATE changed: %+v", st)
+	}
+	rec.One(t, telemetry.SpanRun).RequireError(t, telemetry.ClassNotFound)
 }

@@ -84,6 +84,13 @@ func isBlockable(s model.OpStatus) bool {
 // changes). It uses GuardWrite, not Guard: blocking with less than 30 s of lease
 // left is still allowed because it is a DynamoDB write, not an AWS change.
 //
+// Order of the errors: ErrInvalidBlock (input, nothing read), then the read of the
+// OP (store.ErrNotFound with a clear message when it has no row), then
+// ErrNotBlockable (final or already BLOCKED), then the transaction: ErrLeaseLost
+// (the fence), or store.ErrTransactionCanceled when STATE is not BUSY for this op
+// or the OP changed after it was read (stale revision). Nothing is written in any
+// of them.
+//
 // An answer lost on the wire is recognised as our own write (S1, rule 4) and
 // returns nil. The db.* attributes are written on the span in ctx (the caller's,
 // recovery.run); Block opens no span of its own, and the `blocked` event with
@@ -93,6 +100,11 @@ func Block(ctx context.Context, s *store.Store, l *store.Lease, in BlockInput) (
 		return err
 	}
 	op, err := s.GetOp(ctx, l.PK, in.OpID)
+	if errors.Is(err, store.ErrNotFound) {
+		// STATE can point at an op that has no row: an onboarding interrupted
+		// after reserving the service (op-0). There is nothing to block.
+		return fmt.Errorf("recover: op %s has no OP row (onboarding interrupted?); nothing to block: %w", in.OpID, err)
+	}
 	if err != nil {
 		return fmt.Errorf("recover: read op %s: %w", in.OpID, err)
 	}

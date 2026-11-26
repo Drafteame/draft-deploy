@@ -15,6 +15,12 @@ type Description struct {
 	Alternatives []string
 }
 
+// The SPEC fixes only: ARTIFACT_UNAVAILABLE -> rollback, DRIFT -> adopt,
+// AWS_ERROR and AWS_RESULT_UNKNOWN -> resume or rollback, UNSUPPORTED_CHANGE ->
+// cancel. Every other command, and every alternative list, is the author's
+// decision, not fixed by the SPEC (CHECK_FAILED -> rollback, CODE_STORAGE_QUOTA ->
+// resume, LEASE_LOST, INCOMPATIBLE_EXECUTOR, MANUAL_INTERVENTION, and the
+// alternatives of all of them). TestDescribeCommandsTable pins them.
 var descriptions = []Description{
 	{model.BlockDrift, "Someone changed the Lambda outside this flow, and nothing explains the difference. Nothing of this deploy was applied.",
 		"draft-deploy adopt", []string{"draft-deploy cancel"}},
