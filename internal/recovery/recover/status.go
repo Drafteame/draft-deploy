@@ -1,0 +1,330 @@
+package recover
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/store"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
+)
+
+// StatusSchemaVersion is the version of the JSON written by `status --json` and
+// `status --blocked --json`. Fields are only ever added within a version; a
+// rename, removal or change of meaning bumps it.
+const StatusSchemaVersion = 1
+
+// StatusStore is what `status` reads. *store.Store satisfies it. Every method
+// is a consistent read; status never writes.
+type StatusStore interface {
+	GetState(ctx context.Context, pk string) (model.State, error)
+	GetOp(ctx context.Context, pk, opID string) (model.Op, error)
+	ListSteps(ctx context.Context, pk, opID string) ([]model.Step, error)
+}
+
+// StatusReader answers `status` and `status --blocked`.
+type StatusReader struct {
+	store   StatusStore
+	scanner statusScanner
+	table   string
+	now     func() time.Time
+}
+
+// NewStatusReader returns a reader. scanner may be nil when only per-service
+// status is needed; now defaults to time.Now.
+func NewStatusReader(st StatusStore, scanner statusScanner, table string, now func() time.Time) *StatusReader {
+	if now == nil {
+		now = time.Now
+	}
+	return &StatusReader{store: st, scanner: scanner, table: table, now: now}
+}
+
+// StatusRequest identifies one service/stage.
+type StatusRequest struct {
+	Account, Region, Service, Stage string
+}
+
+// StatusLease is who holds the reservation of a service.
+//
+// JSON: owner, runId ("<github run>/<attempt>"), epoch, expiresAtMs (epoch
+// milliseconds, UTC) and expired (computed against the clock of the reader).
+type StatusLease struct {
+	Owner       string `json:"owner"`
+	RunID       string `json:"runId,omitempty"`
+	Epoch       int64  `json:"epoch"`
+	ExpiresAtMs int64  `json:"expiresAtMs,omitempty"`
+	Expired     bool   `json:"expired"`
+}
+
+// StatusOperation is the active operation of a service.
+type StatusOperation struct {
+	ID             string          `json:"id"`
+	Kind           model.OpKind    `json:"kind"`
+	Status         model.OpStatus  `json:"status"`
+	Phase          model.Phase     `json:"phase,omitempty"`
+	Direction      model.Direction `json:"direction"`
+	BaseGeneration int64           `json:"baseGeneration"`
+	PackageRef     string          `json:"packageRef,omitempty"`
+	// TraceID is the trace id of the FIRST run of the operation (from
+	// Op.TraceParent), to open it in Datadog. Optional: absent when the
+	// operation was recorded without tracing.
+	TraceID string `json:"traceId,omitempty"`
+}
+
+// statusTraceID returns the trace id inside a stored W3C traceparent, or "".
+func statusTraceID(traceParent string) string {
+	link, ok := telemetry.LinkFromTraceParent(traceParent)
+	if !ok {
+		return ""
+	}
+	return link.SpanContext.TraceID().String()
+}
+
+// StatusStep is one recorded step of the active operation.
+type StatusStep struct {
+	Number  int64            `json:"number"`
+	Kind    model.StepKind   `json:"kind"`
+	Status  model.StepStatus `json:"status"`
+	Desired string           `json:"desired,omitempty"`
+	Result  string           `json:"result,omitempty"`
+}
+
+// StatusBlock says why a service is blocked, in words, and what to run.
+//
+// JSON: reason (the model.BlockReason code, empty when unknown), message,
+// blockedStep (0 when unknown), step (the blocked step, null when it is not
+// recorded) and suggestedCommand.
+type StatusBlock struct {
+	Reason           model.BlockReason `json:"reason"`
+	Message          string            `json:"message"`
+	BlockedStep      int64             `json:"blockedStep"`
+	Step             *StatusStep       `json:"step"`
+	SuggestedCommand string            `json:"suggestedCommand"`
+}
+
+// ServiceStatus is the document written by `status --json`.
+//
+// Schema (schemaVersion 1):
+//
+//	schemaVersion int     always StatusSchemaVersion
+//	service, stage, account, region string
+//	registered    bool    false when the service has no STATE row (never deployed in recoverable mode)
+//	availability  string  AVAILABLE | BUSY | BLOCKED ("" when not registered)
+//	generation    int     closed deploys of the service
+//	lease         object|null   owner, runId, epoch, expiresAtMs, expired
+//	operation     object|null   id, kind, status, phase, direction, baseGeneration, packageRef, traceId (optional)
+//	block         object|null   reason, message, blockedStep, step, suggestedCommand
+//	interruptedOnboarding bool  optional, true only for an interrupted first deploy (then suggestedCommand is set)
+//	suggestedCommand string     optional, only with interruptedOnboarding
+//	steps         array   number, kind, status, desired, result, in order
+//	warnings      array   only present when something looked inconsistent
+type ServiceStatus struct {
+	SchemaVersion int                `json:"schemaVersion"`
+	Service       string             `json:"service"`
+	Stage         string             `json:"stage"`
+	Account       string             `json:"account"`
+	Region        string             `json:"region"`
+	Registered    bool               `json:"registered"`
+	Availability  model.Availability `json:"availability"`
+	Generation    int64              `json:"generation"`
+	Lease         *StatusLease       `json:"lease"`
+	Operation     *StatusOperation   `json:"operation"`
+	Block         *StatusBlock       `json:"block"`
+	// InterruptedOnboarding is true when the first deploy of the service died
+	// after reserving STATE: BUSY or BLOCKED, generation 0 and no OP row for
+	// the active operation. Optional (omitted when false); SuggestedCommand is
+	// then `draft-deploy resume ...`.
+	InterruptedOnboarding bool         `json:"interruptedOnboarding,omitempty"`
+	SuggestedCommand      string       `json:"suggestedCommand,omitempty"`
+	Steps                 []StatusStep `json:"steps"`
+	Warnings              []string     `json:"warnings,omitempty"`
+}
+
+// Service reads the state of one service with consistent reads only.
+func (r *StatusReader) Service(ctx context.Context, req StatusRequest) (ServiceStatus, error) {
+	out := ServiceStatus{
+		SchemaVersion: StatusSchemaVersion,
+		Service:       req.Service, Stage: req.Stage, Account: req.Account, Region: req.Region,
+		Steps: []StatusStep{},
+	}
+	pk := model.PartitionKey(req.Account, req.Region, req.Service, req.Stage)
+	state, err := r.store.GetState(ctx, pk)
+	if errors.Is(err, store.ErrNotFound) {
+		return out, nil
+	}
+	if err != nil {
+		return ServiceStatus{}, fmt.Errorf("reading state of %s/%s: %w", req.Service, req.Stage, err)
+	}
+	out.Registered = true
+	out.Availability = state.Availability
+	out.Generation = state.Generation
+	if state.LeaseOwner != "" {
+		out.Lease = &StatusLease{
+			Owner: state.LeaseOwner, RunID: state.LeaseRunID, Epoch: state.LeaseEpoch,
+			ExpiresAtMs: state.LeaseExpiresAt,
+			Expired:     state.LeaseExpiresAt <= r.now().UnixMilli(),
+		}
+	}
+	if state.ActiveOperationID == "" {
+		if state.Availability != model.AvailabilityAvailable {
+			out.Warnings = append(out.Warnings, fmt.Sprintf("service is %s but has no active operation", state.Availability))
+		}
+		return out, nil
+	}
+	op, err := r.store.GetOp(ctx, pk, state.ActiveOperationID)
+	if errors.Is(err, store.ErrNotFound) && statusInterruptedOnboarding(state) {
+		out.InterruptedOnboarding = true
+		out.SuggestedCommand = statusResumeCommand(req.Service, req.Stage)
+		return out, nil
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		out.Warnings = append(out.Warnings, fmt.Sprintf("active operation %s has no OP row", state.ActiveOperationID))
+		out.Block = statusBlockOf(state, nil, nil, req)
+		return out, nil
+	}
+	if err != nil {
+		return ServiceStatus{}, fmt.Errorf("reading operation %s: %w", state.ActiveOperationID, err)
+	}
+	steps, err := r.store.ListSteps(ctx, pk, state.ActiveOperationID)
+	if err != nil {
+		return ServiceStatus{}, fmt.Errorf("reading steps of %s: %w", state.ActiveOperationID, err)
+	}
+	for _, s := range steps {
+		out.Steps = append(out.Steps, statusStepOf(s))
+	}
+	out.Operation = &StatusOperation{
+		ID: state.ActiveOperationID, Kind: op.Kind, Status: op.Status, Phase: op.Phase,
+		Direction: op.Direction, BaseGeneration: op.BaseGeneration, PackageRef: op.PackageRef,
+		TraceID: statusTraceID(op.TraceParent),
+	}
+	out.Block = statusBlockOf(state, &op, out.Steps, req)
+	return out, nil
+}
+
+// statusInterruptedOnboarding recognises an onboarding that died after
+// reserving: BUSY or BLOCKED with generation 0, whose active OP row is missing
+// (the caller has checked the missing row). A missing OP at generation > 0 is
+// not an onboarding and stays a read problem.
+func statusInterruptedOnboarding(st model.State) bool {
+	return st.Generation == 0 && (st.Availability == model.AvailabilityBusy || st.Availability == model.AvailabilityBlocked)
+}
+
+func statusResumeCommand(service, stage string) string {
+	return fmt.Sprintf("draft-deploy resume --service-name %s --stage %s", service, stage)
+}
+
+func statusStepOf(s model.Step) StatusStep {
+	n := int64(0)
+	if _, tail, ok := strings.Cut(s.SK, "#STEP#"); ok {
+		n, _ = strconv.ParseInt(tail, 10, 64)
+	}
+	return StatusStep{Number: n, Kind: s.Kind, Status: s.Status, Desired: s.Desired, Result: s.Result}
+}
+
+// statusBlockOf builds the block section, or nil when nothing is blocked.
+func statusBlockOf(state model.State, op *model.Op, steps []StatusStep, req StatusRequest) *StatusBlock {
+	blocked := state.Availability == model.AvailabilityBlocked || (op != nil && op.Status == model.OpBlocked)
+	if !blocked {
+		return nil
+	}
+	b := &StatusBlock{}
+	if op != nil {
+		b.Reason = op.BlockReason
+		b.BlockedStep = op.BlockedStep
+	}
+	b.Message = statusReasonText(b.Reason)
+	b.SuggestedCommand = statusSuggestedCommand(b.Reason, req.Service, req.Stage)
+	for i := range steps {
+		if steps[i].Number == b.BlockedStep && b.BlockedStep != 0 {
+			b.Step = &steps[i]
+		}
+	}
+	return b
+}
+
+// WriteJSON writes the status as indented JSON.
+func (s ServiceStatus) WriteJSON(w io.Writer) error {
+	return statusWriteJSON(w, s)
+}
+
+func statusWriteJSON(w io.Writer, v any) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		return fmt.Errorf("writing JSON: %w", err)
+	}
+	return nil
+}
+
+// WriteText writes the human readable status.
+func (s ServiceStatus) WriteText(w io.Writer, now time.Time) error {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Service:      %s (stage %s, account %s, %s)\n", s.Service, s.Stage, s.Account, s.Region)
+	if !s.Registered {
+		b.WriteString("State:        not registered (no deploy has been recorded for this service)\n")
+		return statusWrite(w, b.String())
+	}
+	fmt.Fprintf(&b, "Availability: %s\n", s.Availability)
+	fmt.Fprintf(&b, "Generation:   %d\n", s.Generation)
+	if l := s.Lease; l != nil {
+		fmt.Fprintf(&b, "Reservation:  owner %s, run %s, epoch %d, %s\n", l.Owner, statusOr(l.RunID, "unknown"), l.Epoch, statusExpiry(l, now))
+	} else {
+		b.WriteString("Reservation:  none\n")
+	}
+	if o := s.Operation; o != nil {
+		fmt.Fprintf(&b, "Operation:    %s %s, %s, direction %s, phase %s\n", o.ID, o.Kind, o.Status, o.Direction, statusOr(string(o.Phase), "-"))
+		if o.TraceID != "" {
+			fmt.Fprintf(&b, "Trace:        %s\n", o.TraceID)
+		}
+	} else {
+		b.WriteString("Operation:    none\n")
+	}
+	if s.InterruptedOnboarding {
+		b.WriteString("Onboarding:   interrupted (the first deploy of this service died after reserving it; nothing was recorded)\n")
+		fmt.Fprintf(&b, "Next:         %s\n", s.SuggestedCommand)
+	}
+	if k := s.Block; k != nil {
+		fmt.Fprintf(&b, "Blocked:      %s\n", k.Message)
+		if k.Step != nil {
+			fmt.Fprintf(&b, "At step:      %d %s (%s)\n", k.Step.Number, k.Step.Kind, k.Step.Status)
+		} else if k.BlockedStep != 0 {
+			fmt.Fprintf(&b, "At step:      %d (not recorded)\n", k.BlockedStep)
+		}
+		fmt.Fprintf(&b, "Next:         %s\n", k.SuggestedCommand)
+	}
+	for _, st := range s.Steps {
+		fmt.Fprintf(&b, "  step %d  %s  %s\n", st.Number, st.Kind, st.Status)
+	}
+	for _, w := range s.Warnings {
+		fmt.Fprintf(&b, "Warning:      %s\n", w)
+	}
+	return statusWrite(w, b.String())
+}
+
+func statusExpiry(l *StatusLease, now time.Time) string {
+	exp := time.UnixMilli(l.ExpiresAtMs).UTC().Format(time.RFC3339)
+	if l.Expired {
+		return "expired at " + exp
+	}
+	return fmt.Sprintf("expires at %s (in %s)", exp, time.UnixMilli(l.ExpiresAtMs).Sub(now).Round(time.Second))
+}
+
+func statusOr(v, def string) string {
+	if v == "" {
+		return def
+	}
+	return v
+}
+
+func statusWrite(w io.Writer, s string) error {
+	if _, err := io.WriteString(w, s); err != nil {
+		return fmt.Errorf("writing output: %w", err)
+	}
+	return nil
+}
