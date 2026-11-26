@@ -11,6 +11,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
+	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
 	"github.com/Drafteame/draft-deploy/internal/recovery/planner"
@@ -65,7 +66,10 @@ func (r *runner) resumePlan(s *Session) error {
 			}
 		}
 	}
-	doc, err := d.Baseline.Get(r.ctx, in.Service, in.Stage, s.State.Generation, s.State.BaselineSHA256)
+	doc, err := d.Baseline.Get(r.ctx, in.Service, in.Stage, baseline.Ref{URI: s.State.BaselineRef, SHA256: s.State.BaselineSHA256})
+	if err == nil && doc.Generation != s.State.Generation {
+		err = fmt.Errorf("%w: the baseline STATE points at is generation %d, STATE is at %d", baseline.ErrIntegrity, doc.Generation, s.State.Generation)
+	}
 	if err != nil {
 		return r.blockAt(model.BlockCheckFailed, 0, fmt.Errorf("baseline of generation %d: %w", s.State.Generation, err))
 	}

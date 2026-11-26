@@ -116,7 +116,7 @@ func TestExecuteFailedDeleteVerifiedNotAppliedRestoresAndClosesRolledBack(t *tes
 	}
 	// The delete failed, so the function still exists and must stay in the baseline.
 	st, _ := e.store.GetState(t.Context(), rPK)
-	if doc, err := e.bl.Get(t.Context(), rService, rStage, st.Generation, st.BaselineSHA256); err != nil || doc.Snapshot.Functions["old"].Name == "" {
+	if doc, err := e.bl.Get(t.Context(), rService, rStage, refOf(st)); err != nil || doc.Snapshot.Functions["old"].Name == "" {
 		t.Fatalf("the function whose delete failed is not in the baseline: %v %v", doc.Snapshot.Functions, err)
 	}
 }

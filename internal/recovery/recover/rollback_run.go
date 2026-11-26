@@ -195,7 +195,7 @@ func (r *rollbacker) load(ctx context.Context) error {
 	if len(r.view.deleted) > 0 && !r.in.AcceptIrreversible {
 		return &IrreversibleError{OpID: opID, Functions: slices.Clone(r.view.deleted)}
 	}
-	if r.doc, err = r.d.Baseline.Get(ctx, r.in.Service, r.in.Stage, r.op.BaseGeneration, r.state.BaselineSHA256); err != nil {
+	if r.doc, err = r.d.Baseline.Get(ctx, r.in.Service, r.in.Stage, baseline.Ref{URI: r.state.BaselineRef, SHA256: r.state.BaselineSHA256}); err != nil {
 		return fmt.Errorf("recover: read the baseline of generation %d (where the rollback goes back to): %w", r.op.BaseGeneration, err)
 	}
 	r.keys = map[string]string{}

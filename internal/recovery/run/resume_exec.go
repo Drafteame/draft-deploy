@@ -11,10 +11,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 
 	"github.com/Drafteame/draft-deploy/internal/deployer"
-	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
-	"github.com/Drafteame/draft-deploy/internal/recovery/planner"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/lifecycle"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
@@ -400,9 +398,11 @@ func (x *executor) closeResume() (*Result, error) {
 		return x.fail(fmt.Errorf("run: read OP before closing: %w", err))
 	}
 	next := op.BaseGeneration + 1
-	ref, err := x.putOrAdoptBaseline(next, final)
+	// contract-13: the key is content-addressed, so a baseline an earlier attempt stored before dying is
+	// the same key when the content is the same and harmless garbage otherwise: a plain Put.
+	ref, err := x.r.d.Baseline.Put(x.ctx, x.r.in.Service, x.r.in.Stage, next, final)
 	if err != nil {
-		return x.fail(err)
+		return x.fail(fmt.Errorf("run: write the baseline of generation %d: %w", next, err))
 	}
 	if x.s.renewer != nil {
 		x.s.renewer.Stop() // the close releases the lease
@@ -425,27 +425,4 @@ func (x *executor) closeResume() (*Result, error) {
 	telemetry.FinishRun(x.s.Ctx, telemetry.RunResult{Outcome: telemetry.OutcomeClosed})
 	res.Status = model.OpSucceeded
 	return res, nil
-}
-
-// putOrAdoptBaseline writes the baseline of generation next. If an earlier attempt already stored one
-// (it died between the write and the close), that document is the one the STATE will point at, but
-// only if AWS still matches it: otherwise somebody changed AWS since, and a person decides.
-func (x *executor) putOrAdoptBaseline(next int64, final model.Snapshot) (baseline.Ref, error) {
-	d := x.r.d
-	ref, err := d.Baseline.Put(x.ctx, x.r.in.Service, x.r.in.Stage, next, final)
-	var exists *baseline.AlreadyExistsError
-	if err == nil || !errors.As(err, &exists) {
-		if err != nil {
-			err = fmt.Errorf("run: write the baseline of generation %d: %w", next, err)
-		}
-		return ref, err
-	}
-	doc, gerr := d.Baseline.Get(x.ctx, x.r.in.Service, x.r.in.Stage, next, exists.FoundSHA256)
-	if gerr != nil {
-		return baseline.Ref{}, fmt.Errorf("run: the baseline of generation %d exists and cannot be read: %w", next, errors.Join(err, gerr))
-	}
-	if drift := planner.DetectDrift(&doc.Snapshot, final); drift.Drifted() || drift.Status != planner.DriftStatusClean {
-		return baseline.Ref{}, fmt.Errorf("%w: the baseline of generation %d was stored by an earlier attempt and AWS no longer matches it", alias.ErrAliasDrift, next)
-	}
-	return baseline.Ref{URI: exists.URI, SHA256: exists.FoundSHA256}, nil
 }

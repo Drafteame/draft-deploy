@@ -187,7 +187,7 @@ func TestAdoptCommandAdoptsAndSigns(t *testing.T) {
 		t.Fatalf("STATE %+v err %v", st, err)
 	}
 	var adopted int
-	for _, v := range h.s3.Versions(bucket, baseline.Key("svc", "dev", 4)) {
+	for _, v := range h.s3.Versions(bucket, baseline.Key("svc", "dev", 4, st.BaselineSHA256)) {
 		adopted++
 		if strings.Contains(string(v.Body), secret) {
 			t.Fatal("an env value reached S3")

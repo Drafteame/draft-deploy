@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
@@ -154,29 +153,6 @@ func TestAdoptRequireDriftWithAnUnreadableBaselineFails(t *testing.T) {
 	}
 	if f.db.writes.Load() != 0 || f.nextBaselineStored() {
 		t.Fatal("something was written")
-	}
-}
-
-// Rule: an orphan baseline (written, close failed) is reported with its URI and the
-// manual way out; no env value is in the message.
-func TestAdoptOrphanBaselineMessageNamesTheObjectAndTheFix(t *testing.T) {
-	t.Parallel()
-	f := newAdoptFixture(t, true)
-	if _, err := f.bl.Put(t.Context(), adoptSvc, adoptStage, adoptBaseGen+1, adoptSnap("9", "z")); err != nil {
-		t.Fatal(err)
-	}
-	_, err := Adopt(t.Context(), f.deps, f.input(f.takeLease("exec-2")))
-	if !errors.Is(err, ErrAdoptBaselineExists) {
-		t.Fatalf("err=%v", err)
-	}
-	uri := "s3://" + adoptBucket + "/" + baseline.Key(adoptSvc, adoptStage, adoptBaseGen+1)
-	for _, want := range []string{uri, "delete", "NOT referenced by STATE", "generation 3"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("message lacks %q: %v", want, err)
-		}
-	}
-	if strings.Contains(err.Error(), adoptSecret) {
-		t.Fatal("env value in the message")
 	}
 }
 

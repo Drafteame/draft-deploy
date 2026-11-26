@@ -48,10 +48,6 @@ var (
 	// ErrAdoptConflict: the service changed while adopt was closing it (another
 	// closer, a takeover). Nothing was applied. Class conditional_failed.
 	ErrAdoptConflict = errors.New("recover: the service changed while adopting")
-	// ErrAdoptBaselineExists: the baseline of the next generation already holds
-	// another content (an earlier adopt or deploy that wrote it and did not
-	// close). baseline.Put is write-once, so nothing was closed. Class conflict.
-	ErrAdoptBaselineExists = errors.New("recover: the baseline of the next generation already exists with other content")
 	// errNoDrift: AdoptInput.RequireDrift found AWS equal to the baseline, so there
 	// was nothing to adopt. Internal; the public result is AdoptDriftResult.Adopted=false.
 	errNoDrift = errors.New("recover: no drift against the baseline")
@@ -86,7 +82,7 @@ func init() {
 		case errors.Is(err, ErrAdoptConflict):
 			return telemetry.ClassConditionalFailed, true
 		case errors.Is(err, ErrNotAdoptable), errors.Is(err, ErrAdoptBusy), errors.Is(err, ErrAdoptLease),
-			errors.Is(err, ErrAdoptUnstable), errors.Is(err, ErrAdoptBaselineExists):
+			errors.Is(err, ErrAdoptUnstable):
 			return telemetry.ClassConflict, true
 		}
 		return "", false
@@ -207,13 +203,10 @@ type AdoptResult struct {
 //     against the alphabet of GitHub logins. From a laptop with credentials it can be
 //     forged: acceptable in CI, which is where the SPEC runs adopt. The SPEC shows a
 //     role (role/platform-oncall); this implementation stores the login.
-//   - The baseline is written BEFORE the close. If the close fails after the Put, the
-//     object baselines/<service>/<stage>/<generation+1>.json stays and is not
-//     referenced by STATE; any later close to that generation with another content
-//     (another adopt, a deploy, a rollback) fails with baseline.ErrAlreadyExists. The
-//     same content is accepted (idempotent retry). ErrAdoptBaselineExists names the
-//     object and the manual deletion. CONTRACT REQUEST (Nico decides): a way to
-//     supersede or collect an unreferenced baseline (S4/S5).
+//   - The baseline is written BEFORE the close. Its key is content-addressed
+//     (baselines/<service>/<stage>/<generation+1>-<sha256>.json), so if the close fails
+//     after the Put the object is harmless garbage: nobody references it, it blocks no
+//     later close, and the same content is the same key (idempotent retry).
 //   - A service whose baseline cannot be read or has no baselineSha256 is adopted only
 //     when the package of the blocked operation names its functions; a free service
 //     (no package) in that state cannot be adopted (ErrAdoptIncomplete).
@@ -305,16 +298,6 @@ func adopt(ctx context.Context, d AdoptDeps, in AdoptInput) (AdoptResult, error)
 	next := state.Generation + 1
 	ref, err := d.Baseline.Put(ctx, in.Service, in.Stage, next, snap)
 	if err != nil {
-		if errors.Is(err, baseline.ErrAlreadyExists) {
-			var ae *baseline.AlreadyExistsError
-			where := "baselines/" + in.Service + "/" + in.Stage + "/" + fmt.Sprint(next) + ".json"
-			if errors.As(err, &ae) {
-				where = ae.URI
-			}
-			return AdoptResult{}, fmt.Errorf("%w (generation %d): %s holds other content and is NOT referenced by STATE (it was left by an adopt or a close that wrote it and did not finish). "+
-				"To unblock: check that STATE is still at generation %d with no operation running, delete that object by hand (every version of it, if the bucket is versioned: "+
-				"`aws s3api delete-object --bucket <bucket> --key <key> [--version-id <id>]`) and run adopt again: %w", ErrAdoptBaselineExists, next, where, state.Generation, err)
-		}
 		return AdoptResult{}, fmt.Errorf("adopt: write the baseline of generation %d: %w", next, err)
 	}
 	if err := adoptClose(ctx, d.Store, in, state, op, ref); err != nil {
@@ -398,10 +381,10 @@ func adoptTargets(ctx context.Context, d AdoptDeps, in AdoptInput, state model.S
 	seen := map[string]observe.Target{}
 	var base *model.Snapshot
 	switch {
-	case state.BaselineSHA256 == "":
+	case state.BaselineSHA256 == "" || state.BaselineRef == "":
 		res.Warnings = append(res.Warnings, "the service has no verified baseline hash: its functions are not read from it")
 	default:
-		doc, err := d.Baseline.Get(ctx, in.Service, in.Stage, state.Generation, state.BaselineSHA256)
+		doc, err := d.Baseline.Get(ctx, in.Service, in.Stage, baseline.Ref{URI: state.BaselineRef, SHA256: state.BaselineSHA256})
 		if err != nil {
 			res.Warnings = append(res.Warnings, fmt.Sprintf("the baseline of generation %d cannot be read (%s)", state.Generation, telemetry.ClassifyError(err)))
 			break

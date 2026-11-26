@@ -422,7 +422,7 @@ func (f *rbFx) requireClosed(t *testing.T, res RollbackResult) {
 	if res.Status != model.OpRolledBack || res.ClosedGeneration != 2 {
 		t.Fatalf("result = %+v", res)
 	}
-	if _, err := f.bl.Get(t.Context(), "svc", "dev", 2, st.BaselineSHA256); err != nil {
+	if _, err := f.bl.Get(t.Context(), "svc", "dev", baseline.Ref{URI: st.BaselineRef, SHA256: st.BaselineSHA256}); err != nil {
 		t.Fatalf("baseline of generation 2: %v", err)
 	}
 }

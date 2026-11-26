@@ -49,7 +49,7 @@ func (e *env) baselineWrites(key string) int { return len(e.s3.Versions(rBucket,
 // TestResumeInterruptedOnboarding is row CH-04.10 of the plan: STATE BUSY with activeOperationId=op-0, generation=0
 // and no OP#op-0 (the first deploy died after reserving). Nobody else enters; status says the onboarding was interrupted;
 // resume takes the turn (the lease expired and GitHub says the run ended), re-runs what the onboarding re-runs
-// idempotently, ADOPTS the baseline 1 that already exists (read with its hash, never written again) and closes with the
+// idempotently, Puts the baseline 1 again (same content, same key: idempotent) and closes with the
 // new fence: OP#op-0 ONBOARD/ADOPTED and STATE released at generation 1.
 func TestResumeInterruptedOnboarding(t *testing.T) {
 	for name, progress := range map[string]int{"died after reserving": 0, "died after the alias": 1, "died after the baseline": 2} {
@@ -79,8 +79,6 @@ func TestResumeInterruptedOnboarding(t *testing.T) {
 			if got := status(); !strings.Contains(got, "Onboarding:   interrupted") || !strings.Contains(got, "draft-deploy resume") {
 				t.Fatalf("status before resume:\n%s", got)
 			}
-			baselineKey := baseline.Key(rService, rStage, model.OnboardGeneration)
-			writesBefore := e.baselineWrites(baselineKey)
 			versionsBefore := map[string]int{}
 			for k, n := range e.names {
 				out, err := e.lam.ListVersionsByFunction(t.Context(), &lambda.ListVersionsByFunctionInput{FunctionName: ptr(n)})
@@ -110,7 +108,7 @@ func TestResumeInterruptedOnboarding(t *testing.T) {
 			if op.Kind != model.OpKindOnboard || op.Status != model.OpAdopted || op.ClosedGeneration != 1 || op.BaseGeneration != 1 || op.ObservedRef != st.BaselineRef {
 				t.Fatalf("OP#op-0 = %+v", op)
 			}
-			doc, err := e.bl.Get(t.Context(), rService, rStage, 1, st.BaselineSHA256)
+			doc, err := e.bl.Get(t.Context(), rService, rStage, refOf(st))
 			if err != nil {
 				t.Fatalf("the baseline STATE points at: %v", err)
 			}
@@ -120,13 +118,11 @@ func TestResumeInterruptedOnboarding(t *testing.T) {
 					t.Fatalf("baseline 1 of %s = %+v", k, fs)
 				}
 			}
-			// Baseline.Put is write-once: an existing baseline 1 was adopted, and a missing one was written exactly once.
-			wantWrites := writesBefore
-			if progress < 2 {
-				wantWrites = 1
-			}
-			if got := e.baselineWrites(baselineKey); got != wantWrites {
-				t.Fatalf("baseline 1 was written %d time(s), want %d", got, wantWrites)
+			// The key is content-addressed: a baseline 1 that was already stored has the same content, so the Put of
+			// the resume is the same key and the object exists exactly once, however far the dead process got.
+			baselineKey := baseline.Key(rService, rStage, model.OnboardGeneration, st.BaselineSHA256)
+			if got := e.baselineWrites(baselineKey); got != 1 {
+				t.Fatalf("baseline 1 was written %d time(s), want 1", got)
 			}
 			// Version and alias are made where they are missing and never twice.
 			for k, n := range e.names {
@@ -157,8 +153,8 @@ func TestResumeInterruptedOnboarding(t *testing.T) {
 	}
 }
 
-// Without a baseline 1 the functions to register are unknown: it asks for the package instead of guessing, and
-// writes nothing.
+// Without the package the functions to register are unknown (STATE has no baselineRef to read them from): it asks
+// for the package instead of guessing, and writes nothing.
 func TestResumeInterruptedOnboardingWithoutBaselineNorPackageWritesNothing(t *testing.T) {
 	e := newEnv(t)
 	e.serverlessFn("a", "code-a")
