@@ -407,7 +407,10 @@ func (e *onbEnv) requireUntouched(t *testing.T) {
 	if n := e.lambdaWrites() - e.created(); n != 0 {
 		t.Fatalf("%d Lambda write(s) after the setup", n)
 	}
-	// No baseline was written: the baseline Put comes after the STATE reservation, and no row exists.
+	// The baseline key is content-addressed, so it cannot be computed here: no object at all in the bucket.
+	if n := e.s3.ObjectCount(onbBucket); n != 0 {
+		t.Fatalf("the bucket holds %d object(s), want none (a baseline was written)", n)
+	}
 }
 
 // created is how many CreateFunction calls the test setup itself made.
@@ -645,4 +648,33 @@ func (o *onbLoseFirstPut) PutItem(ctx context.Context, in *dynamodb.PutItemInput
 		return nil, context.DeadlineExceeded
 	}
 	return out, err
+}
+
+// badRefBaseline returns a Ref that is not baseline 1 of this service (a legacy key).
+type badRefBaseline struct{ baseline.Baseline }
+
+func (b badRefBaseline) Put(ctx context.Context, service, stage string, generation int64, snap model.Snapshot) (baseline.Ref, error) {
+	ref, err := b.Baseline.Put(ctx, service, stage, generation, snap)
+	ref.URI = "s3://" + onbBucket + "/baselines/" + service + "/" + stage + "/1.json"
+	return ref, err
+}
+
+// contract-13: the onboarding does not close with a Ref that fails ValidateBaselineRef:
+// the error surfaces, OP#op-0 is not written and STATE keeps the reservation (generation 0).
+func TestOnboardRefusesAnInvalidBaselineRef(t *testing.T) {
+	t.Parallel()
+	e := newOnbEnv(t, "api")
+	d := e.deps()
+	d.Baseline = badRefBaseline{e.bl}
+	_, err := Onboard(t.Context(), d, e.input("exec-1"))
+	if !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("Onboard = %v, want store.ErrInvalidInput", err)
+	}
+	st, gerr := e.store.GetState(t.Context(), onbPK)
+	if gerr != nil || st.Generation != 0 || st.Availability != model.AvailabilityBusy || st.BaselineRef != "" {
+		t.Fatalf("STATE = %+v, %v: the onboarding must not close", st, gerr)
+	}
+	if _, oerr := e.store.GetOp(t.Context(), onbPK, store.OnboardOpID); !errors.Is(oerr, store.ErrNotFound) {
+		t.Fatalf("OP#op-0 must not exist: %v", oerr)
+	}
 }
