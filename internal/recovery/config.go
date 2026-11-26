@@ -18,6 +18,9 @@ import (
 const (
 	EnvStateTable    = "DRAFT_DEPLOY_STATE_TABLE"
 	EnvPackageBucket = "DRAFT_DEPLOY_PACKAGE_BUCKET"
+	// EnvRequestID carries the stable id of a deploy request: the same value on
+	// a CI re-run makes the re-run resume the same operation (S3).
+	EnvRequestID = "DRAFT_DEPLOY_REQUEST_ID"
 )
 
 // ErrNotImplemented is returned by the recovery command stubs until their
@@ -32,6 +35,7 @@ var ErrIncompleteConfig = errors.New("recoverable mode needs both a state table 
 type Config struct {
 	StateTable    string
 	PackageBucket string
+	RequestID     string
 }
 
 // Flags is bound to the root persistent flags --state-table and --package-bucket.
@@ -60,11 +64,47 @@ func Resolve(flags Config, getenv func(string) string) (Config, error) {
 	return cfg, nil
 }
 
+// ResolveBucket returns the package bucket from the flag or the environment
+// (the flag wins), without requiring a state table. It is for commands that
+// only need the bucket, such as `prepare`; unlike Resolve it never fails on a
+// half-configured pair and does not decide whether the recoverable mode is on.
+func ResolveBucket(flags Config, getenv func(string) string) string {
+	if b := strings.TrimSpace(flags.PackageBucket); b != "" {
+		return b
+	}
+	return strings.TrimSpace(getenv(EnvPackageBucket))
+}
+
+// ResolveRequestID returns the request id from the flag or the environment (the
+// flag wins). Empty means "no id": the caller derives one or refuses, as S3
+// defines. Like ResolveBucket it never fails.
+func ResolveRequestID(flags Config, getenv func(string) string) string {
+	if id := strings.TrimSpace(flags.RequestID); id != "" {
+		return id
+	}
+	return strings.TrimSpace(getenv(EnvRequestID))
+}
+
 // ClientFactory builds the AWS clients of the recoverable mode. It is only
 // ever called when the mode is enabled.
 type ClientFactory interface {
 	NewDynamoDB(ctx context.Context) (awsapi.DynamoDB, error)
 	NewS3(ctx context.Context) (awsapi.S3, error)
+}
+
+// IdentityResolver returns the account and region of the credentials, which
+// form the partition key of a service (model.PartitionKey). It is separate from
+// ClientFactory so existing factories and fakes keep satisfying ClientFactory.
+type IdentityResolver interface {
+	Identity(ctx context.Context) (account, region string, err error)
+}
+
+// IdentityClientFactory is a ClientFactory that also resolves the identity. The
+// commands that act on one service (status, cancel) ask for it; a factory that
+// cannot resolve the identity (one that never calls STS) is only a ClientFactory.
+type IdentityClientFactory interface {
+	ClientFactory
+	IdentityResolver
 }
 
 // Clients are the AWS clients that exist only in recoverable mode.

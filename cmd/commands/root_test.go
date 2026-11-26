@@ -127,24 +127,60 @@ func TestActivateBuildsClientsOnlyWhenEnabled(t *testing.T) {
 	}
 }
 
+// TestRecoveryCommandsAreRegistered only checks registration. It deliberately
+// does not run the commands: once a task fills its command in, running it would
+// execute real work, and each owner tests its own command (a command that is
+// still a stub must return recovery.ErrNotImplemented, see the stub files).
 // Subtests are sequential: cobra's Find mutates shared flag sets.
-func TestRecoveryStubsAreRegisteredAndNotImplemented(t *testing.T) {
+func TestRecoveryCommandsAreRegistered(t *testing.T) {
 	for _, name := range []string{"prepare", "status", "cancel", "takeover", "resume", "rollback", "adopt", "reauthorize"} {
 		t.Run(name, func(t *testing.T) {
 			c, _, err := GetCmd().Find([]string{name})
 			if err != nil || c.Name() != name {
 				t.Fatalf("command %q not registered: %v", name, err)
 			}
-			if err := c.RunE(c, nil); !errors.Is(err, recovery.ErrNotImplemented) {
-				t.Fatalf("RunE error = %v, want ErrNotImplemented", err)
+			if c.RunE == nil {
+				t.Fatalf("command %q has no RunE", name)
 			}
 		})
 	}
 }
 
+func TestResolveBucketNeedsNoStateTable(t *testing.T) {
+	t.Parallel()
+	env := map[string]string{recovery.EnvPackageBucket: "from-env"}
+	getenv := func(k string) string { return env[k] }
+
+	if got := recovery.ResolveBucket(recovery.Config{}, getenv); got != "from-env" {
+		t.Fatalf("env bucket = %q, want from-env", got)
+	}
+	if got := recovery.ResolveBucket(recovery.Config{PackageBucket: " from-flag "}, getenv); got != "from-flag" {
+		t.Fatalf("flag must win and be trimmed, got %q", got)
+	}
+	if got := recovery.ResolveBucket(recovery.Config{}, func(string) string { return "" }); got != "" {
+		t.Fatalf("no bucket configured = %q, want empty", got)
+	}
+}
+
+func TestResolveRequestID(t *testing.T) {
+	t.Parallel()
+	env := map[string]string{recovery.EnvRequestID: "from-env"}
+	getenv := func(k string) string { return env[k] }
+
+	if got := recovery.ResolveRequestID(recovery.Config{}, getenv); got != "from-env" {
+		t.Fatalf("env request id = %q, want from-env", got)
+	}
+	if got := recovery.ResolveRequestID(recovery.Config{RequestID: " from-flag "}, getenv); got != "from-flag" {
+		t.Fatalf("flag must win and be trimmed, got %q", got)
+	}
+	if got := recovery.ResolveRequestID(recovery.Config{}, func(string) string { return "" }); got != "" {
+		t.Fatalf("no request id = %q, want empty", got)
+	}
+}
+
 func TestRootDeclaresOptInFlags(t *testing.T) {
 	t.Parallel()
-	for _, name := range []string{"state-table", "package-bucket"} {
+	for _, name := range []string{"state-table", "package-bucket", "request-id"} {
 		if GetCmd().PersistentFlags().Lookup(name) == nil {
 			t.Fatalf("root is missing persistent flag --%s", name)
 		}

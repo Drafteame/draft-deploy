@@ -8,6 +8,7 @@ import (
 	"context"
 
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
+	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -21,6 +22,30 @@ type DynamoDB interface {
 	DeleteItem(ctx context.Context, in *dynamodb.DeleteItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.DeleteItemOutput, error)
 	Query(ctx context.Context, in *dynamodb.QueryInput, opts ...func(*dynamodb.Options)) (*dynamodb.QueryOutput, error)
 	TransactWriteItems(ctx context.Context, in *dynamodb.TransactWriteItemsInput, opts ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error)
+}
+
+// DynamoDBScanner is the Scan call that `status --blocked` (R6, C4) needs to list
+// the blocked services. It is deliberately NOT part of DynamoDB, so existing
+// fakes keep satisfying DynamoDB; code that needs it asks for it explicitly (a
+// type assertion on the client, or a separate parameter). The production client
+// (*dynamodb.Client) satisfies both.
+type DynamoDBScanner interface {
+	Scan(ctx context.Context, in *dynamodb.ScanInput, opts ...func(*dynamodb.Options)) (*dynamodb.ScanOutput, error)
+}
+
+// CloudWatch is what the alias validation (X6) reads: the invocation and error
+// counts of the new version. Separate from the other interfaces so fakes do not
+// have to implement it; *cloudwatch.Client satisfies it.
+type CloudWatch interface {
+	GetMetricStatistics(ctx context.Context, in *cloudwatch.GetMetricStatisticsInput, opts ...func(*cloudwatch.Options)) (*cloudwatch.GetMetricStatisticsOutput, error)
+}
+
+// LambdaTriggerLister lists the event source mappings of a function (X5, the
+// forward delete refuses to delete a function that still has triggers). It is
+// separate from Lambda so existing fakes keep compiling; *lambda.Client
+// satisfies it.
+type LambdaTriggerLister interface {
+	ListEventSourceMappings(ctx context.Context, in *lambda.ListEventSourceMappingsInput, opts ...func(*lambda.Options)) (*lambda.ListEventSourceMappingsOutput, error)
 }
 
 // S3 is the subset of the S3 client used by the package store and the baseline.
@@ -59,6 +84,28 @@ type LambdaWriter interface {
 	DeleteFunctionEventInvokeConfig(ctx context.Context, in *lambda.DeleteFunctionEventInvokeConfigInput, opts ...func(*lambda.Options)) (*lambda.DeleteFunctionEventInvokeConfigOutput, error)
 	TagResource(ctx context.Context, in *lambda.TagResourceInput, opts ...func(*lambda.Options)) (*lambda.TagResourceOutput, error)
 	UntagResource(ctx context.Context, in *lambda.UntagResourceInput, opts ...func(*lambda.Options)) (*lambda.UntagResourceOutput, error)
+}
+
+// LambdaInvoker is the invocation surface used by the VALIDATE_STAGE and
+// VALIDATE_SERVICE healthchecks, which invoke the new version before it gets
+// traffic. It is deliberately NOT part of Lambda, so existing fakes keep
+// satisfying Lambda; code that needs it asks for it explicitly.
+type LambdaInvoker interface {
+	Invoke(ctx context.Context, in *lambda.InvokeInput, opts ...func(*lambda.Options)) (*lambda.InvokeOutput, error)
+}
+
+// LambdaAliasLister lists the aliases of a function. It is separate from
+// LambdaReader so existing fakes keep compiling; version pruning (X9) and the
+// observation of non-production aliases ask for it explicitly.
+type LambdaAliasLister interface {
+	ListAliases(ctx context.Context, in *lambda.ListAliasesInput, opts ...func(*lambda.Options)) (*lambda.ListAliasesOutput, error)
+}
+
+// LambdaPermissions is the resource-policy surface guarded by RevisionId (X7).
+// Separate from LambdaWriter for the same reason as LambdaAliasLister.
+type LambdaPermissions interface {
+	AddPermission(ctx context.Context, in *lambda.AddPermissionInput, opts ...func(*lambda.Options)) (*lambda.AddPermissionOutput, error)
+	RemovePermission(ctx context.Context, in *lambda.RemovePermissionInput, opts ...func(*lambda.Options)) (*lambda.RemovePermissionOutput, error)
 }
 
 // Lambda is the full Lambda surface of the recoverable mode.
