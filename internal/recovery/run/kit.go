@@ -1,0 +1,124 @@
+package run
+
+import (
+	"context"
+	"fmt"
+
+	apiv2 "github.com/Drafteame/draft-deploy/internal/httpapi"
+	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
+	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
+	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
+	httpapisteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/httpapi"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/iam"
+	lambdasteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/lambda"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/lifecycle"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/runtime"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/triggers"
+	"github.com/Drafteame/draft-deploy/internal/recovery/store"
+	"github.com/Drafteame/draft-deploy/internal/resources"
+)
+
+// Clients are the AWS clients of the deploy. Lambda is required; the others are
+// needed only for the steps that use them (a nil client leaves the matching Kit
+// field nil, and a plan that needs it fails in buildPlan or in G1-B).
+//
+// Production wiring (obligations of CONTRACTS): the mutating Lambda client is
+// built with RetryMaxAttempts=1 (X3, X5, X6 and the engine own the retries), and
+// every client comes from the one aws.Config of the run
+// (recovery.NewClientFactory) so the calls show up as spans of the trace.
+type Clients struct {
+	Lambda    awsapi.Lambda
+	Invoker   awsapi.LambdaInvoker
+	Metrics   alias.Metrics
+	Aliases   awsapi.LambdaAliasLister
+	Triggers  triggers.LambdaAPI
+	Lifecycle lifecycle.TriggerLister
+	// Permissions is the client of the Lambda resource policy (X7/X8).
+	Permissions triggers.PermissionAPI
+	EventBridge triggers.EventBridgeAPI
+	IAM         resources.IAM
+	API         apiv2.APIGatewayV2
+	APIPerms    apiv2.LambdaPermissions
+}
+
+// Kit holds the steps of ONE operation, wired with the lease Guard. G1-B runs
+// the plan through it. Build it with newKit (Run does).
+type Kit struct {
+	Engine    *engine.Engine
+	Revisions *lambdasteps.Revisions
+	Lambda    *lambdasteps.Steps
+	Lifecycle *lifecycle.Steps
+	Runtime   *runtime.Steps
+	// Alias, IAM, HTTPAPI and Triggers are nil when their clients were not given.
+	Alias    *alias.Controller
+	IAM      *iam.Steps
+	HTTPAPI  *httpapisteps.Steps
+	Triggers *triggers.Steps
+}
+
+type kitInput struct {
+	pk, opID, execID string
+	lease            *store.Lease
+	store            *store.Store
+	clients          Clients
+	clock            engine.Clock
+	observed         model.Snapshot
+}
+
+// newKit wires the steps. Guard (lease.Guard) goes to X3 (Config.Guard), X5
+// (Steps.Guard), X8 and the permissions writer; X7 is wired with
+// r := NewRevisions(); s := New(Config{OnRevision: r.OnRevision}); r.Bind(s) and
+// seeded with the RevisionId of the observation.
+func newKit(ctx context.Context, k kitInput) (*Kit, error) {
+	if k.clients.Lambda == nil {
+		return nil, fmt.Errorf("%w: a Lambda client is required", ErrInvalidInput)
+	}
+	eng, err := engine.New(ctx, engine.Config{PK: k.pk, OpID: k.opID, ExecutionID: k.execID, Lease: k.lease, Steps: k.store, Clock: k.clock})
+	if err != nil {
+		return nil, err
+	}
+	guard := k.lease.Guard
+	kit := &Kit{Engine: eng, Revisions: lambdasteps.NewRevisions()}
+	kit.Lambda, err = lambdasteps.New(lambdasteps.Config{Engine: eng, Lambda: k.clients.Lambda, OpID: k.opID, Guard: guard, OnRevision: kit.Revisions.OnRevision, Clock: k.clock})
+	if err != nil {
+		return nil, err
+	}
+	kit.Revisions.Bind(kit.Lambda)
+	for _, fs := range k.observed.Functions {
+		if fs.Exists {
+			kit.Revisions.Seed(fs.Name, fs.RevisionID)
+		}
+	}
+	kit.Lifecycle = &lifecycle.Steps{
+		Engine: eng, Ledger: k.store, PK: k.pk, OpID: k.opID, Lambda: k.clients.Lambda, Guard: guard,
+		Aliases: k.clients.Aliases, Triggers: k.clients.Lifecycle, Clock: k.clock,
+	}
+	kit.Runtime = &runtime.Steps{Lambda: k.clients.Lambda, Clock: k.clock}
+	if k.clients.Invoker != nil && k.clients.Metrics != nil {
+		kit.Alias, err = alias.New(alias.Config{Engine: eng, Steps: k.store, PK: k.pk, OpID: k.opID, Lambda: k.clients.Lambda, Invoker: k.clients.Invoker, Metrics: k.clients.Metrics, Clock: k.clock})
+		if err != nil {
+			return nil, err
+		}
+	}
+	if k.clients.IAM != nil {
+		if kit.IAM, err = iam.New(iam.Config{Engine: eng, IAM: k.clients.IAM, Guard: guard}); err != nil {
+			return nil, err
+		}
+	}
+	if k.clients.API != nil {
+		if kit.HTTPAPI, err = httpapisteps.New(httpapisteps.Config{Engine: eng, API: k.clients.API, Permissions: k.clients.APIPerms, Ledger: k.store, PK: k.pk, OpID: k.opID, Guard: guard}); err != nil {
+			return nil, err
+		}
+	}
+	if k.clients.Triggers != nil && k.clients.EventBridge != nil && k.clients.Permissions != nil {
+		perms := triggers.NewRevisionPermissions(kit.Revisions, k.clients.Permissions, guard)
+		if kit.Triggers, err = triggers.New(triggers.Config{Engine: eng, Lambda: k.clients.Triggers, EventBridge: k.clients.EventBridge, Permissions: perms, Ledger: k.store, PK: k.pk, OpID: k.opID, Guard: guard}); err != nil {
+			return nil, err
+		}
+	}
+	return kit, nil
+}
+
+// onboardCFN is the CloudFormation client Onboard needs.
+type onboardCFN = awsapi.CloudFormation
