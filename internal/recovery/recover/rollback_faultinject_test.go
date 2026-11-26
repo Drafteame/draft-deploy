@@ -131,4 +131,11 @@ func requireEverythingBack(t *testing.T, f *rbFx) {
 			t.Fatalf("step %s (%s) was left %s after the rollback finished", s.SK, s.Kind, s.Status)
 		}
 	}
+	// Every alias that was put back was validated AFTER its restore, whatever was cut.
+	v := readLedger(f.steps())
+	for _, name := range []string{rbName("a"), rbName("b")} {
+		if lr := lastRestore(v.moves[name], "1"); lr == 0 || v.validations[name] <= lr {
+			t.Fatalf("%s: restore at step %d, validation at step %d: it must be validated after it came back", name, lr, v.validations[name])
+		}
+	}
 }

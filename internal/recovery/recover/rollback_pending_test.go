@@ -2,6 +2,7 @@ package recover
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -10,6 +11,7 @@ import (
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 )
 
 func (f *rbFx) stepStatus(seq int64) model.StepStatus {
@@ -275,4 +277,45 @@ func TestRollbackAnswerLostIsResolvedWithoutBlocking(t *testing.T) {
 		}
 	}
 	_ = lambda.UpdateAliasInput{}
+}
+
+// The restore of an alias was written and CONFIRMED but its validation never was (a cut between the
+// two): rollback finds the alias already back and still validates it before it closes.
+func TestRollbackValidatesAnAliasThatIsAlreadyBack(t *testing.T) {
+	f := newRBFx(t, "a")
+	f.startDeploy(map[string]model.Classification{"a": model.ClassCodeOnly})
+	f.recordBaseline("a", "1", model.TrafficLow)
+	f.moveToGreen("a", model.StepConfirmed)
+	// The restore, by a process that died before validating.
+	if _, err := f.lam.UpdateAlias(t.Context(), &lambda.UpdateAliasInput{FunctionName: aws.String(rbName("a")), Name: aws.String("live"), FunctionVersion: aws.String("1")}); err != nil {
+		t.Fatal(err)
+	}
+	f.step(model.StepUpdateAlias, model.StepConfirmed, map[string]any{"alias": "live", "blue": "", "from": "2", "function": rbName("a"), "greenPercent": 100, "version": "1"})
+	f.block()
+	moves := f.lam.CallCount("UpdateAlias")
+	res, err := f.rollback("exec-2")
+	if err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	f.requireClosed(t, res)
+	if f.lam.CallCount("UpdateAlias") != moves {
+		t.Fatal("the alias was already back: it must not be moved again")
+	}
+	var validated bool
+	for _, s := range f.steps() {
+		if s.Kind == model.StepValidateService && s.Status == model.StepConfirmed {
+			validated = true
+		}
+	}
+	if !validated {
+		t.Fatal("rollback closed on an alias it never validated")
+	}
+}
+
+func TestRollbackLostLeaseBlocksLeaseLost(t *testing.T) {
+	for _, err := range []error{ErrRollbackLease, store.ErrLeaseLost, store.ErrLeaseExpired} {
+		if got := rollbackBlockReason(fmt.Errorf("x: %w", err)); got != model.BlockLeaseLost {
+			t.Fatalf("block reason of %v = %s, want LEASE_LOST", err, got)
+		}
+	}
 }
