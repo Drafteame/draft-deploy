@@ -46,12 +46,22 @@ type Op struct {
 	// FailReason and FailedStep are written together with status FAILED
 	// (contract-12): why it failed and the ledger step to blame (0 = none).
 	// Never set on another status.
-	FailReason       FailReason `dynamodbav:"failReason,omitempty"`
-	FailedStep       int64      `dynamodbav:"failedStep,omitempty"`
-	ClosedGeneration int64      `dynamodbav:"closedGeneration,omitempty"`
-	AdoptActor       string     `dynamodbav:"adoptActor,omitempty"`
-	AdoptReason      string     `dynamodbav:"adoptReason,omitempty"`
-	ObservedRef      string     `dynamodbav:"observedRef,omitempty"` // ONBOARD: s3://.../observed-<op>.json
+	FailReason FailReason `dynamodbav:"failReason,omitempty"`
+	FailedStep int64      `dynamodbav:"failedStep,omitempty"`
+	// BlockedAt is when the op was blocked, epoch milliseconds (UTC), written
+	// together with BlockReason. `status --blocked` (R6, C4) reports it as
+	// `since`. Zero (attribute absent) means "not recorded": rows written
+	// before the field existed.
+	BlockedAt        int64  `dynamodbav:"blockedAt,omitempty"`
+	ClosedGeneration int64  `dynamodbav:"closedGeneration,omitempty"`
+	AdoptActor       string `dynamodbav:"adoptActor,omitempty"`
+	AdoptReason      string `dynamodbav:"adoptReason,omitempty"`
+	// Cancel audit (R6, `cancel`): only when the op ended CANCELLED. CancelActor
+	// is a hash or a role, never a name or an email; CancelReason is the short
+	// operational reason, without PII (telemetry bounds it to 128 bytes).
+	CancelActor  string `dynamodbav:"cancelActor,omitempty"`
+	CancelReason string `dynamodbav:"cancelReason,omitempty"`
+	ObservedRef  string `dynamodbav:"observedRef,omitempty"` // ONBOARD: s3://.../observed-<op>.json
 	// Reauthorization of a package prepared against an old generation (L4,
 	// `reauthorize`). Separate from AdoptActor and AdoptReason on purpose: an op
 	// can carry an adopted drift AND a reauthorization, and each one is its own
@@ -97,3 +107,9 @@ type Step struct {
 	// write needs the revision the first one left.
 	Revision int64 `dynamodbav:"revision,omitempty"`
 }
+
+// OnboardGeneration is the STATE.generation that a successful onboarding leaves
+// (the baseline it writes is generation 1). `prepare` stores it as the base
+// generation when STATE does not exist yet, so the first deploy after the
+// onboarding is not stale. S6 imports it; nothing here writes STATE.
+const OnboardGeneration int64 = 1
