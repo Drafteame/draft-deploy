@@ -24,8 +24,8 @@ type stepRunner interface {
 // behind the CONFIRMED row of this one, and nothing else may skip a FAILED row. INTENT and UNKNOWN are never
 // skipped (the engine ignores the flag for them), so a pending step still blocks.
 //
-// The alias controller (X6) takes the concrete engine and has no retry flag, so its steps are not covered: see
-// the known limit in the doc of Resume.
+// The alias controller (X6) takes the concrete engine and has no retry flag: its validations use engine.AllowAfterFailed
+// (resumeStep), see the doc of Resume.
 type retryRunner struct {
 	eng   *engine.Engine
 	spent atomic.Bool

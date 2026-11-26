@@ -87,7 +87,7 @@ func newKit(ctx context.Context, k kitInput) (*Kit, error) {
 	if k.clients.Lambda == nil {
 		return nil, fmt.Errorf("%w: a Lambda client is required", ErrInvalidInput)
 	}
-	eng, err := engine.New(ctx, engine.Config{PK: k.pk, OpID: k.opID, ExecutionID: k.execID, Lease: k.lease, Steps: k.store, Clock: k.clock})
+	eng, err := engine.New(ctx, engine.Config{PK: k.pk, OpID: k.opID, ExecutionID: k.execID, Lease: k.lease, Steps: k.store, Clock: k.clock, Resume: k.retryFailed})
 	if err != nil {
 		return nil, err
 	}

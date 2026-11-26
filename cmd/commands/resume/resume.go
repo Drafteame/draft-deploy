@@ -70,8 +70,8 @@ Known limits. (1) A plan that deletes functions, cut in a step that resume close
 ENSURE_IAM, RECONCILE_HTTP_API, SYNC_TRIGGERS, or any step cut before its call), cannot be finished forward (X5 refuses a
 delete behind a FAILED step): resume blocks before running anything; use rollback or adopt. (2) An operation blocked
 before its plan was complete (for example by DRIFT) has nothing to continue: run the deploy again with a new request id,
-or adopt with a reason. (3) A service validation cut half way (a VALIDATE_SERVICE left open, then closed FAILED by resume) blocks again with
-CHECK_FAILED instead of running again, until the alias steps can be retried behind a FAILED step; use rollback. (4) A step of the ledger is attributed to its function only through the function the ledger names
+or adopt with a reason. (3) An alias move (UPDATE_ALIAS) that would have to run first behind a FAILED step blocks with CHECK_FAILED;
+use rollback. (4) A step of the ledger is attributed to its function only through the function the ledger names
 (STEP.function): a row that does not name one cannot be resumed (it blocks; use rollback or adopt). (5) An interrupted
 onboarding stores baseline 1 again from what AWS shows now and the functions of the package: the same content is the
 same object, other content is another object and the earlier one stays unused.

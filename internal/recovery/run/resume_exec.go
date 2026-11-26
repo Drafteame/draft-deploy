@@ -263,6 +263,14 @@ func (x *executor) resumeStep(ps PlanStep) error {
 		}
 	case model.StepUpdateAlias:
 		return x.resumeUpdateAlias(ps)
+	case model.StepPreflight, model.StepValidateStage, model.StepValidateService:
+		// The alias controller (X6) has no retry flag: the engine lets the FIRST step of a resume run again behind its own FAILED
+		// row when it has no effect and is of the same kind (engine.AllowAfterFailed, spent by the first Run).
+		if last, ok := x.kit.Engine.Last(); ok && last.Status == model.StepFailed && last.Kind == ps.Kind {
+			old := x.ctx
+			x.ctx = engine.AllowAfterFailed(old)
+			defer func() { x.ctx = old }()
+		}
 	case model.StepUpdateUnpublishedField:
 		// runtimeField sends its specs straight to the engine, not through the Kit's steps: the retry flag goes on the first one.
 		if x.kit.retry.take() && len(ps.Spec.Runtime) > 0 {
