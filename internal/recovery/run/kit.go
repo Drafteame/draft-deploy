@@ -45,6 +45,9 @@ type Clients struct {
 	IAM         resources.IAM
 	API         apiv2.APIGatewayV2
 	APIPerms    apiv2.LambdaPermissions
+	// Logs sets the retention of the log groups after a forward deploy, as the
+	// non-recoverable deploy does. Optional: nil skips it (no retention applied).
+	Logs awsapi.CloudWatchLogs
 }
 
 // Kit holds the steps of ONE operation, wired with the lease Guard. G1-B runs
