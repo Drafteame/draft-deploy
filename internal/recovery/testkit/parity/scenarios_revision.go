@@ -162,6 +162,16 @@ var revisionIDOps = Scenario{
 				c.cleanupPC(name, "live")
 			}
 		}()
+		// unconfirmed: measure. PutFunctionEventInvokeConfig with Qualifier=alias (only the
+		// call without qualifier was measured); the config is deleted right after.
+		op("put_event_invoke_config_alias", func() error {
+			_, err := c.Cl.PutFunctionEventInvokeConfig(c.Ctx, &lambda.PutFunctionEventInvokeConfigInput{FunctionName: fnName(name), Qualifier: live, MaximumRetryAttempts: aws.Int32(0)})
+			return err
+		})
+		op("delete_event_invoke_config_alias", func() error {
+			_, err := c.Cl.DeleteFunctionEventInvokeConfig(c.Ctx, &lambda.DeleteFunctionEventInvokeConfigInput{FunctionName: fnName(name), Qualifier: live})
+			return err
+		})
 		op("put_provisioned_concurrency_alias", func() error {
 			_, err := c.Cl.PutProvisionedConcurrencyConfig(c.Ctx, &lambda.PutProvisionedConcurrencyConfigInput{FunctionName: fnName(name), Qualifier: live, ProvisionedConcurrentExecutions: aws.Int32(1)})
 			provOn = err == nil
@@ -243,6 +253,10 @@ var revisionIDOps = Scenario{
 		"remove_permission_qualified_alias.latest": ex("same"),
 		"remove_permission_qualified_alias.alias":  ex("changed"),
 		"update_alias_routing.alias":               unsure("changed"),
+		"put_event_invoke_config_alias.latest":     unsure("same"),
+		"put_event_invoke_config_alias.version":    unsure("same"),
+		"put_event_invoke_config_alias.aliasFn":    unsure("same"),
+		"put_event_invoke_config_alias.alias":      unsure("same"),
 		"update_alias_routing.latest":              unsure("same"),
 		"add_permission.latest":                    unsure("same"), // T0 run 19bf12f0: update_with_pre_permission_revision accepted the old RevisionId
 	},

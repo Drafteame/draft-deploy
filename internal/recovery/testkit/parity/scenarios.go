@@ -24,7 +24,7 @@ func Scenarios() []Scenario {
 		updateCode, updateConfig, updateInProgressConflict,
 		publishVersion, publishStale, versionImmutable,
 		aliasLifecycle, aliasRouting, aliasErrors,
-		reservedConcurrency, provisionedConcurrency,
+		reservedConcurrency, provisionedConcurrency, pcMove,
 		permissionsRevision, permissionsQualifier, permissionsDuplicate, revisionIDOps,
 		tags, deleteFunction, listVersionsPaging,
 		notFoundErrors, staleRevision412, validationErrors,
@@ -163,6 +163,8 @@ var updateCode = Scenario{
 		// Does the RevisionId move between the InProgress response and the settled state?
 		c.Rec("settled.revisionId", changed(aws.ToString(before.RevisionId), aws.ToString(cfg.RevisionId)))
 		c.Rec("settled.revisionEqualsResponse", yes(aws.ToString(out.RevisionId) == aws.ToString(cfg.RevisionId)))
+		// unconfirmed: measure. Two more reads (3 s apart on AWS): does the settled RevisionId stay?
+		c.Rec("settled.stable", c.StableAfterSettle(name, cfg))
 		afterRev := aws.ToString(cfg.RevisionId)
 		// Same bytes again: the hash stays; does the revision move?
 		out2, err := c.Cl.UpdateFunctionCode(c.Ctx, &lambda.UpdateFunctionCodeInput{FunctionName: fnName(name), ZipFile: Code("b")})
@@ -188,7 +190,8 @@ var updateCode = Scenario{
 		// Measured in T0 run d15f566a: the settled RevisionId differs from the one of
 		// the response, so production chains the settled one (steps/lambda).
 		"settled.revisionId":             ex("changed"),
-		"settled.revisionEqualsResponse": ex("no"), // T0 run d15f566a: fake=yes aws=no (the settled RevisionId is not the one of the response)
+		"settled.revisionEqualsResponse": ex("no"),      // T0 run d15f566a: fake=yes aws=no (the settled RevisionId is not the one of the response)
+		"settled.stable":                 unsure("yes"), // unconfirmed: measure
 		"update_same.codeSha256":         ex("same"),
 		"update_same.revisionId":         unsure("changed"),
 		"update_publish.version":         ex("1"),
@@ -224,6 +227,8 @@ var updateConfig = Scenario{
 		// Does the RevisionId move between the InProgress response and the settled state?
 		c.Rec("settled.revisionId", changed(aws.ToString(before.RevisionId), aws.ToString(cfg.RevisionId)))
 		c.Rec("settled.revisionEqualsResponse", yes(aws.ToString(out.RevisionId) == aws.ToString(cfg.RevisionId)))
+		// unconfirmed: measure. Two more reads (3 s apart on AWS): does the settled RevisionId stay?
+		c.Rec("settled.stable", c.StableAfterSettle(name, cfg))
 		// Empty environment clears it.
 		_, err = c.Cl.UpdateFunctionConfiguration(c.Ctx, &lambda.UpdateFunctionConfigurationInput{FunctionName: fnName(name), Environment: &types.Environment{Variables: map[string]string{}}})
 		c.Err("clear_env", err)
@@ -243,7 +248,8 @@ var updateConfig = Scenario{
 		"settled.lastUpdateStatus":       ex("Successful"),
 		"settled.memory":                 ex("256"),
 		"settled.revisionId":             ex("changed"),
-		"settled.revisionEqualsResponse": ex("no"), // T0 run d15f566a: fake=yes aws=no (the settled RevisionId is not the one of the response)
+		"settled.revisionEqualsResponse": ex("no"),      // T0 run d15f566a: fake=yes aws=no (the settled RevisionId is not the one of the response)
+		"settled.stable":                 unsure("yes"), // unconfirmed: measure
 		"clear_env.environment":          unsure("<nil>"),
 	},
 }
