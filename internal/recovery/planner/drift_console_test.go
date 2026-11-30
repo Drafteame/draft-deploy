@@ -77,11 +77,6 @@ func TestConsoleChangeBlocksBeforeAWS(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
-		{"reserved concurrency", "reservedConcurrency", func(t *testing.T, l *fakes.Lambda) {
-			if _, err := l.PutFunctionConcurrency(t.Context(), &lambda.PutFunctionConcurrencyInput{FunctionName: aws.String(name), ReservedConcurrentExecutions: aws.Int32(7)}); err != nil {
-				t.Fatal(err)
-			}
-		}},
 		{"tag", "tags.team", func(t *testing.T, l *fakes.Lambda) {
 			if _, err := l.TagResource(t.Context(), &lambda.TagResourceInput{Resource: aws.String(fakes.FunctionARN(name)), Tags: map[string]string{"team": "other"}}); err != nil {
 				t.Fatal(err)
@@ -246,9 +241,10 @@ func driftStoreBaseline(t *testing.T, good model.Snapshot) model.Snapshot {
 	return doc.Snapshot
 }
 
-// Real observe -> real Put/Get -> real observe again -> clean; then the same
-// keys with other values and a changed published RevisionId is "unobservable".
-func TestEnvValueChangeWithSameKeysIsUnobservableDrift(t *testing.T) {
+// Real observe -> real Put/Get -> real observe again -> clean; then a changed
+// published RevisionId on the SAME version number (what AWS does on provisioned
+// concurrency or qualified permissions) is not drift.
+func TestRevisionChangeOnSameVersionIsNotDrift(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	lam := fakes.NewLambda(nil)
@@ -280,10 +276,8 @@ func TestEnvValueChangeWithSameKeysIsUnobservableDrift(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var de *DriftError
-	err = CheckDrift(&base, now)
-	if !errors.As(err, &de) || len(de.Report.Drifts) != 1 || de.Report.Drifts[0].Reason != DriftReasonUnobservable {
-		t.Fatalf("err = %v", err)
+	if err := CheckDrift(&base, now); err != nil {
+		t.Fatalf("same version, moved RevisionId: err = %v, want no drift", err)
 	}
 }
 

@@ -405,8 +405,29 @@ func TestResumeRejectsAPackageRefThatIsNotTheVerifiedPackage(t *testing.T) {
 	}
 }
 
-// A change outside the version (reserved concurrency) of a function the operation never touched is drift too.
+// A change outside the version (a tag) of a function the operation never touched is drift too.
 func TestResumeBlocksOutOfVersionDriftInUntouchedFunctions(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.serverlessFn("b", "code-b")
+	e.seedService()
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"}, pkgFn{key: "b", code: "code-b"})
+	e.blockHealth("a", "2")
+	s, _, _ := execute(t, e, e.execInput(h, "x1"))
+	e.die(s)
+	e.lam.SetInvokeHandler(e.names["a"], "2", func(string, []byte) (fakes.InvokeResult, error) { return fakes.InvokeResult{}, nil })
+	if _, err := e.lam.TagResource(t.Context(), &lambda.TagResourceInput{Resource: ptr(e.chuFunctionARN(t, "b")), Tags: map[string]string{"team": "other"}}); err != nil {
+		t.Fatal(err)
+	}
+	in, _ := e.resumeInput(t, h)
+	rep, err := Resume(t.Context(), e.execDeps(), in)
+	if !errors.Is(err, alias.ErrAliasDrift) || rep.Reason != string(model.BlockDrift) || !strings.Contains(err.Error(), "b.tags.team") {
+		t.Fatalf("err = %v, report = %+v", err, rep)
+	}
+}
+
+// Reserved and provisioned concurrency are not drift (autoscaling changes them): a resume does not block on them.
+func TestResumeDoesNotBlockOnConcurrencyDifferences(t *testing.T) {
 	e := newEnv(t)
 	e.serverlessFn("a", "code-a")
 	e.serverlessFn("b", "code-b")
@@ -419,9 +440,12 @@ func TestResumeBlocksOutOfVersionDriftInUntouchedFunctions(t *testing.T) {
 	if _, err := e.lam.PutFunctionConcurrency(t.Context(), &lambda.PutFunctionConcurrencyInput{FunctionName: ptr(e.names["b"]), ReservedConcurrentExecutions: ptr(int32(7))}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := e.lam.PutProvisionedConcurrencyConfig(t.Context(), &lambda.PutProvisionedConcurrencyConfigInput{FunctionName: ptr(e.names["b"]), Qualifier: ptr("live"), ProvisionedConcurrentExecutions: ptr(int32(3))}); err != nil {
+		t.Fatal(err)
+	}
 	in, _ := e.resumeInput(t, h)
 	rep, err := Resume(t.Context(), e.execDeps(), in)
-	if !errors.Is(err, alias.ErrAliasDrift) || rep.Reason != string(model.BlockDrift) || !strings.Contains(err.Error(), "b.reservedConcurrency") {
-		t.Fatalf("err = %v, report = %+v", err, rep)
+	if err != nil || rep.Reason == string(model.BlockDrift) {
+		t.Fatalf("err = %v, report = %+v, want no drift block", err, rep)
 	}
 }

@@ -114,6 +114,22 @@ persisted: not in S3, not in DynamoDB, not in spans, not in logs. This is a rule
 - **L1** fills `Env` (memory), `EnvKeys` (sorted) and `RevisionID`, and decides which other observable fields explain a RevisionId
   change. If the RevisionId changed and no observable field explains it, that is drift with the reason
   `revision changed: unobservable change (env values?)`.
+- **Version-number rule (L3).** If the alias serves the SAME version number as the baseline (a numeric key of `FunctionSnapshot.AliasRouting`;
+  the baseline has no other field with it; an alias on `$LATEST` is mutable, so it keeps the RevisionId detection), a changed `Published.RevisionID` is NEVER drift. A published version is immutable (code
+  and env cannot change); AWS moves its RevisionId on metadata only (provisioned concurrency on the alias, qualified permissions;
+  measured against AWS dev). An env VALUE change can only come from a DIFFERENT version, and that already shows as `alias.routing`
+  drift; a change of `EnvKeys` stays `env.<NAME>` drift. When the version number cannot be compared (no routing in the baseline or
+  the observation) the old rule applies: an unexplained RevisionId change is `env.values` drift.
+- **Concurrency is not drift (L3); the deploy is declarative.** `reservedConcurrency` and `provisionedConcurrency` are NOT drift
+  fields. `DetectDrift` returns the differences in `DriftReport.Info` (field name and the numeric values of the baseline and of AWS,
+  or `(unset)`); they never change `Status`, never block, and never appear in drift output. `run` reports each one as a line of
+  `Result.Warnings` (so `Report.Warnings`), one per function and field, numbers only, decided from the plan: `warning: ... it will be
+  removed because the service configuration does not declare it (same as the non-recoverable deploy)` when the plan removes the
+  value, `warning: ... it will be set to N` when the configuration declares another value, and `info: ... this is not drift and this
+  deploy does not change it` when the plan takes no action. No telemetry entry is added. The deploy itself is unchanged: a
+  provisioned/reserved concurrency that the service configuration does not declare is REMOVED, as in the non-recoverable deploy.
+  Autoscaling of these values (Application Auto Scaling) is not compatible with draft-deploy. Resume, adopt and rollback use the
+  same `DetectDrift`, so they treat the difference the same way.
 - **S4** persists only `EnvKeys` and `RevisionID` (it gets that for free from the type; its tests must stop expecting values).
 - **L3** compares keys and RevisionId (not values). A baseline without `EnvKeys`/`RevisionID` is not comparable in them (see the L3
   obligation above): no drift is reported from their absence.

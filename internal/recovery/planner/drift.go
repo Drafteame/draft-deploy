@@ -3,6 +3,7 @@ package planner
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -35,9 +36,12 @@ import (
 //	                            field explains it (reason DriftReasonUnobservable)
 //	ephemeralStorageMb, tracing, deadLetter, kmsKeyArn, fileSystemConfigs,
 //	logging, vpc.ipv6AllowedForDualStack   only when the baseline is new format
-//	reservedConcurrency, provisionedConcurrency
 //	asyncInvoke.<key>           per key
 //	tags.<key>                  per key (a map); aws:* tags are ignored
+//
+// Reported as INFO, never as drift (DriftReport.Info): reservedConcurrency and
+// provisionedConcurrency. Autoscaling and operators change them by design, and
+// they live outside the published version, so a difference never blocks.
 //
 // Ignored on purpose (they change by themselves or by legitimate
 // draft-deploy operations, so they are not a console change):
@@ -157,6 +161,18 @@ type DriftReport struct {
 	NotObserved []string
 	// BlockReason is model.BlockDrift when there is drift, empty otherwise.
 	BlockReason model.BlockReason
+	// Info lists differences that are NOT drift (concurrency changed by
+	// autoscaling or by hand). They never block and never change Status. Sorted
+	// by function key, then field. Numbers only: nothing sensitive.
+	Info []DriftInfo
+}
+
+// DriftInfo is one informational difference between the baseline and AWS now.
+type DriftInfo struct {
+	Function string // function key
+	Field    string // reservedConcurrency or provisionedConcurrency
+	Baseline string // number, or (unset)
+	Observed string // number, or (unset)
 }
 
 // Drifted reports whether the report holds drift (also under an unstable status).
@@ -201,6 +217,7 @@ func DetectDrift(baseline *model.Snapshot, observed model.Snapshot) DriftReport 
 			rep.Drifts = append(rep.Drifts, Drift{Function: k, Field: "exists", Baseline: "true", Observed: "false"})
 		default:
 			rep.Drifts = append(rep.Drifts, driftFunction(k, b, o)...)
+			rep.Info = append(rep.Info, driftConcurrencyInfo(k, b, o)...)
 		}
 	}
 	if len(rep.Drifts) > 0 {
@@ -286,9 +303,6 @@ func driftFunction(key string, b, o model.FunctionSnapshot) []Drift {
 	add("vpc.subnetIds", driftList(bp.VPCSubnetIDs, true), driftList(op.VPCSubnetIDs, true))
 	add("vpc.securityGroupIds", driftList(bp.VPCSecurityGroupIDs, true), driftList(op.VPCSecurityGroupIDs, true))
 
-	add("reservedConcurrency", driftInt(b.ReservedConcurrency), driftInt(o.ReservedConcurrency))
-	add("provisionedConcurrency", driftInt(b.ProvisionedConcurrency), driftInt(o.ProvisionedConcurrency))
-
 	if driftEnvComparable(b) {
 		out = append(out, driftEnvKeys(key, bp, op)...)
 	}
@@ -299,7 +313,13 @@ func driftFunction(key string, b, o model.FunctionSnapshot) []Drift {
 	// A changed RevisionId of the published configuration that nothing above
 	// explains is a change we cannot observe (env values): drift. When an
 	// observable field explains it, only that field is reported.
-	if len(out) == 0 && driftRevisionChanged(b, o) {
+	//
+	// Exception: the alias serves the SAME version number as the baseline. A
+	// published version is immutable (code and env cannot change), and AWS moves
+	// its RevisionId on metadata only (provisioned concurrency on the alias,
+	// qualified permissions; measured against AWS). An env VALUE change can only
+	// come from a DIFFERENT version, which already shows as alias.routing drift.
+	if len(out) == 0 && driftRevisionChanged(b, o) && !driftSameVersion(b, o) {
 		out = append(out, Drift{Function: key, Field: "env.values", Baseline: driftHidden, Observed: driftHidden, Sensitive: true, Reason: DriftReasonUnobservable})
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Field < out[j].Field })
@@ -315,6 +335,37 @@ const DriftReasonUnobservable = "revision changed: unobservable change (env valu
 // "Política de env en el baseline"); nothing is reported from their absence.
 func driftEnvComparable(b model.FunctionSnapshot) bool {
 	return b.Published.RevisionID != "" || len(b.Published.EnvKeys) > 0
+}
+
+// driftSameVersion: the alias serves the same version number in both photos.
+// The number is the key of AliasRouting (version -> weight; the baseline has no
+// other field with it), and only a numeric one: $LATEST is mutable. An empty
+// routing on either side means the number is unknown, so it is NOT the same version (stays as before: drift).
+func driftSameVersion(b, o model.FunctionSnapshot) bool {
+	if len(b.AliasRouting) == 0 || !maps.Equal(b.AliasRouting, o.AliasRouting) {
+		return false
+	}
+	// $LATEST (or any non-numeric key) is not an immutable published version.
+	for v := range b.AliasRouting {
+		if _, err := strconv.ParseUint(v, 10, 64); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// driftConcurrencyInfo reports reserved and provisioned concurrency differences
+// as info (not drift).
+func driftConcurrencyInfo(key string, b, o model.FunctionSnapshot) []DriftInfo {
+	var out []DriftInfo
+	add := func(field string, bv, ov *int32) {
+		if driftInt(bv) != driftInt(ov) {
+			out = append(out, DriftInfo{Function: key, Field: field, Baseline: driftInt(bv), Observed: driftInt(ov)})
+		}
+	}
+	add("provisionedConcurrency", b.ProvisionedConcurrency, o.ProvisionedConcurrency)
+	add("reservedConcurrency", b.ReservedConcurrency, o.ReservedConcurrency)
+	return out
 }
 
 func driftRevisionChanged(b, o model.FunctionSnapshot) bool {

@@ -414,7 +414,7 @@ func TestResumeBlocksDriftAfterACutBetweenThePutAndTheCloseAndDoesNotClose(t *te
 	opID := s.r.opID
 	e.die(s)
 	// Someone changes a function by hand.
-	if _, err := e.lam.PutFunctionConcurrency(t.Context(), &lambda.PutFunctionConcurrencyInput{FunctionName: ptr(e.names["b"]), ReservedConcurrentExecutions: ptr(int32(9))}); err != nil {
+	if _, err := e.lam.TagResource(t.Context(), &lambda.TagResourceInput{Resource: ptr(e.chuFunctionARN(t, "b")), Tags: map[string]string{"team": "other"}}); err != nil {
 		t.Fatal(err)
 	}
 	before := e.state(t)

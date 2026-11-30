@@ -124,6 +124,7 @@ func (x *executor) execute() (*Result, error) {
 		return x.failBeforeAlias(err)
 	}
 	x.warnLatest()
+	x.warnConcurrency()
 	for _, ps := range x.plan.Steps {
 		if err := x.ctx.Err(); err != nil {
 			return x.fail(err)
@@ -656,6 +657,37 @@ func (x *executor) warnLatest() {
 			x.warn(fmt.Sprintf("the $LATEST configuration of %s differs from the manifest in: %s; this deploy publishes no version of it, so the next deploy that does will overwrite it", f.Key, fields))
 		}
 	}
+}
+
+// warnConcurrency reports the provisioned and reserved concurrency that differ
+// from the baseline (autoscaling or a manual change). They are not drift and
+// never block. The deploy is declarative, as the non-recoverable one: when the
+// plan removes the value (the service configuration does not declare it) or sets
+// another one, the line is a warning that says so; when the plan takes no action
+// on the field it is an info line. Numbers only.
+func (x *executor) warnConcurrency() {
+	for _, i := range x.plan.Drift.Info {
+		change := x.concurrencyChange(i.Function, i.Field)
+		head := fmt.Sprintf("%s of %s is %s in AWS and was %s in the baseline", i.Field, i.Function, i.Observed, i.Baseline)
+		switch {
+		case change == nil:
+			x.warn("info: " + head + "; this is not drift and this deploy does not change it")
+		case change.Remove:
+			x.warn("warning: " + head + "; it will be removed because the service configuration does not declare it (same as the non-recoverable deploy)")
+		default:
+			x.warn(fmt.Sprintf("warning: %s; it will be set to %d", head, change.Value))
+		}
+	}
+}
+
+// concurrencyChange is the plan's change of a concurrency field of a function, nil when the plan has none.
+func (x *executor) concurrencyChange(function, field string) *ConcurrencyChange {
+	for _, ps := range x.plan.Steps {
+		if ps.Kind == model.StepUpdateUnpublishedField && ps.Function == function && ps.Field == field && ps.Spec.Concurrency != nil {
+			return ps.Spec.Concurrency
+		}
+	}
+	return nil
 }
 
 func (x *executor) warn(msg string) { x.warnings = append(x.warnings, msg) }
