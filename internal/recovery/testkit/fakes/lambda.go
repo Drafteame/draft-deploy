@@ -19,6 +19,10 @@ import (
 // whose response never reached the caller (see Lambda.LoseResponse).
 var ErrResponseLost = errors.New("fakes: response lost after the change was applied")
 
+// defaultSettleReads is how many reads of $LATEST report an update as
+// InProgress before it turns Successful (see SetUpdateSettleReads).
+const defaultSettleReads = 1
+
 const (
 	latestQualifier = "$LATEST"
 	fakeRegion      = "us-east-1"
@@ -61,6 +65,7 @@ type function struct {
 	eventInvoke  map[string]lambda.PutFunctionEventInvokeConfigInput
 	eventInvokeT map[string]time.Time
 	tags         map[string]string
+	settleLeft   int // reads of $LATEST that still report LastUpdateStatus InProgress
 }
 
 // Lambda is an in-memory fake of awsapi.Lambda. It models RevisionId (changes
@@ -79,10 +84,17 @@ type function struct {
 // DeleteProvisionedConcurrencyConfig, the asynchronous invocation config calls and
 // UpdateAlias move it, so they do not. An alias has its own RevisionId.
 //
+// UpdateFunctionCode and UpdateFunctionConfiguration leave the function with
+// LastUpdateStatus InProgress, as AWS does (T0 run 19bf12f0: a PublishVersion or
+// UpdateFunctionCode right after an update got 409 ResourceConflictException):
+// the status turns Successful after SetUpdateSettleReads reads of $LATEST
+// (GetFunction without qualifier or with $LATEST; default 1), and until then
+// another UpdateFunctionCode, UpdateFunctionConfiguration or PublishVersion
+// fails with ResourceConflictException and changes nothing.
+//
 // Known limits, not modeled: provisioned concurrency is not checked against
 // reserved concurrency (the real limit is not verified here); versions are never
-// reclaimed; ListVersionsByFunction does not page; updates are applied
-// instantly (LastUpdateStatus is never InProgress).
+// reclaimed.
 type Lambda struct {
 	mu     sync.Mutex
 	clock  func() time.Time
@@ -93,6 +105,7 @@ type Lambda struct {
 	reject map[string][]error
 
 	provReadyAfter int
+	settleReads    int // reads of $LATEST an update stays InProgress for
 	handlers       map[handlerKey]InvokeHandler
 	invocations    map[string][]Invocation
 	roller         func() float64
@@ -104,11 +117,12 @@ func NewLambda(clock func() time.Time) *Lambda {
 		clock = time.Now
 	}
 	return &Lambda{
-		clock:  clock,
-		funcs:  map[string]*function{},
-		calls:  map[string]int{},
-		lose:   map[string]int{},
-		reject: map[string][]error{},
+		clock:       clock,
+		settleReads: defaultSettleReads,
+		funcs:       map[string]*function{},
+		calls:       map[string]int{},
+		lose:        map[string]int{},
+		reject:      map[string][]error{},
 
 		handlers:    map[handlerKey]InvokeHandler{},
 		invocations: map[string][]Invocation{},
@@ -255,6 +269,28 @@ func (f *function) bumpRevision(l *Lambda) {
 	f.latest.RevisionId = aws.String(l.nextRev())
 }
 
+// busy is the 409 AWS answers to a change of a function whose
+// previous update has not finished.
+func (f *function) busy() error {
+	if f.latest.LastUpdateStatus == types.LastUpdateStatusInProgress {
+		return &types.ResourceConflictException{Message: aws.String(
+			"The operation cannot be performed at this time. An update is in progress for resource: " + aws.ToString(f.latest.FunctionArn))}
+	}
+	return nil
+}
+
+// startUpdate marks the function as updating after a code or configuration
+// change: InProgress until settleReads reads of $LATEST have happened.
+func (f *function) startUpdate(l *Lambda) {
+	if l.settleReads <= 0 {
+		f.latest.LastUpdateStatus = types.LastUpdateStatusSuccessful
+		f.settleLeft = 0
+		return
+	}
+	f.latest.LastUpdateStatus = types.LastUpdateStatusInProgress
+	f.settleLeft = l.settleReads
+}
+
 func (f *function) version(q string) (*types.FunctionConfiguration, bool) {
 	for _, v := range f.versions {
 		if aws.ToString(v.cfg.Version) == q {
@@ -294,6 +330,7 @@ func (f *function) publish(l *Lambda, desc *string) *types.FunctionConfiguration
 	c.Version = aws.String(strconv.Itoa(n))
 	c.FunctionArn = aws.String(FunctionARN(aws.ToString(f.latest.FunctionName)) + ":" + strconv.Itoa(n))
 	c.RevisionId = aws.String(l.nextRev())
+	c.LastUpdateStatus = types.LastUpdateStatusSuccessful // a version is a settled snapshot
 	if desc != nil {
 		c.Description = desc
 	}
@@ -446,11 +483,15 @@ func (l *Lambda) UpdateFunctionCode(_ context.Context, in *lambda.UpdateFunction
 		if err != nil {
 			return nil, err
 		}
+		if err := f.busy(); err != nil {
+			return nil, err
+		}
 		if err := checkRevision(aws.ToString(f.latest.RevisionId), in.RevisionId); err != nil {
 			return nil, err
 		}
 		f.latest.CodeSha256 = aws.String(codeSha(in.ZipFile, in.S3Bucket, in.S3Key, in.S3ObjectVersion, in.ImageUri))
 		f.touch(l)
+		f.startUpdate(l)
 		cfg := f.latest
 		if in.Publish {
 			cfg = *f.publish(l, nil)
@@ -471,6 +512,9 @@ func (l *Lambda) UpdateFunctionConfiguration(_ context.Context, in *lambda.Updat
 		}
 		f, err := l.fn(aws.ToString(in.FunctionName))
 		if err != nil {
+			return nil, err
+		}
+		if err := f.busy(); err != nil {
 			return nil, err
 		}
 		if err := checkRevision(aws.ToString(f.latest.RevisionId), in.RevisionId); err != nil {
@@ -517,6 +561,7 @@ func (l *Lambda) UpdateFunctionConfiguration(_ context.Context, in *lambda.Updat
 			c.EphemeralStorage = in.EphemeralStorage
 		}
 		f.touch(l)
+		f.startUpdate(l)
 		out := copyFields(&lambda.UpdateFunctionConfigurationOutput{}, f.latest)
 		return out, nil
 	})
@@ -527,6 +572,9 @@ func (l *Lambda) PublishVersion(_ context.Context, in *lambda.PublishVersionInpu
 	return mutate(l, "PublishVersion", func() (*lambda.PublishVersionOutput, error) {
 		f, err := l.fn(aws.ToString(in.FunctionName))
 		if err != nil {
+			return nil, err
+		}
+		if err := f.busy(); err != nil {
 			return nil, err
 		}
 		if err := checkRevision(aws.ToString(f.latest.RevisionId), in.RevisionId); err != nil {
@@ -821,6 +869,16 @@ func (l *Lambda) GetFunction(_ context.Context, in *lambda.GetFunctionInput, _ .
 		if err != nil {
 			return nil, err
 		}
+		if q := aws.ToString(in.Qualifier); (q == "" || q == latestQualifier) && f.latest.LastUpdateStatus == types.LastUpdateStatusInProgress {
+			// This read still sees the update in progress (c is already a copy);
+			// the next one after the last pending read sees it settled.
+			if f.settleLeft > 0 {
+				f.settleLeft--
+			} else {
+				f.latest.LastUpdateStatus = types.LastUpdateStatusSuccessful
+				c.LastUpdateStatus = types.LastUpdateStatusSuccessful
+			}
+		}
 		out := &lambda.GetFunctionOutput{Configuration: c, Tags: copyTags(f.tags)}
 		if f.reserved != nil {
 			out.Concurrency = &types.Concurrency{ReservedConcurrentExecutions: f.reserved}
@@ -991,4 +1049,30 @@ func (l *Lambda) ProvisionedConfigCount(fnName string) int {
 		return 0
 	}
 	return len(f.provisioned)
+}
+
+// SetUpdateSettleReads sets how many reads of $LATEST (GetFunction without
+// qualifier or with $LATEST) a function stays InProgress for after an update, for
+// the updates made from now on. The default is 1; 0 makes updates instantaneous
+// (they report Successful at once and nothing conflicts), which is what a test that
+// does not exercise the wait wants.
+func (l *Lambda) SetUpdateSettleReads(n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.settleReads = n
+}
+
+// SettleUpdate finishes an update in progress at once (test helper, not a call).
+func (l *Lambda) SettleUpdate(fnName string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	f, err := l.fn(fnName)
+	if err != nil {
+		return err
+	}
+	if f.latest.LastUpdateStatus == types.LastUpdateStatusInProgress {
+		f.latest.LastUpdateStatus = types.LastUpdateStatusSuccessful
+	}
+	f.settleLeft = 0
+	return nil
 }

@@ -25,7 +25,19 @@ var (
 
 const fn = "tracehttp-dev-handler"
 
+// newLambda returns a fake whose updates settle at once, so the tests of every
+// other behavior can chain updates and publications. The InProgress window has its
+// own tests (newLambdaSettling).
 func newLambda(t *testing.T) *fakes.Lambda {
+	t.Helper()
+	l := newLambdaSettling(t)
+	l.SetUpdateSettleReads(0)
+	return l
+}
+
+// newLambdaSettling keeps the default behavior: an update leaves the function
+// InProgress for one read.
+func newLambdaSettling(t *testing.T) *fakes.Lambda {
 	t.Helper()
 	l := fakes.NewLambda(nil)
 	_, err := l.CreateFunction(t.Context(), &lambda.CreateFunctionInput{

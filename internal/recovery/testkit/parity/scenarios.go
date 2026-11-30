@@ -15,7 +15,7 @@ import (
 
 const (
 	notModeled = "El fake de B1 no implementa AddPermission, RemovePermission ni GetPolicy: todos los hechos de este escenario salen NOT_MODELED."
-	instant    = "El fake aplica los cambios al instante: nunca informa Pending ni InProgress (lastUpdateStatus queda vacio)."
+	instant    = "El fake crea la funcion directamente en Active y no informa LastUpdateStatus de una funcion recien creada (las actualizaciones si pasan por InProgress)."
 )
 
 // Scenarios is the table of the suite.
@@ -187,10 +187,6 @@ var updateCode = Scenario{
 		"update_same.revisionId":   unsure("changed"),
 		"update_publish.version":   ex("1"),
 	},
-	KnownFake: map[string]Known{
-		"update.lastUpdateStatus":  {FakeVal: "", Reason: instant},
-		"settled.lastUpdateStatus": {FakeVal: "", Reason: instant},
-	},
 }
 
 var updateConfig = Scenario{
@@ -239,10 +235,6 @@ var updateConfig = Scenario{
 		"settled.memory":           ex("256"),
 		"clear_env.environment":    unsure("<nil>"),
 	},
-	KnownFake: map[string]Known{
-		"update.lastUpdateStatus":  {FakeVal: "", Reason: instant},
-		"settled.lastUpdateStatus": {FakeVal: "", Reason: instant},
-	},
 }
 
 var updateInProgressConflict = Scenario{
@@ -267,15 +259,12 @@ var updateInProgressConflict = Scenario{
 		"first.err":               ex("ok"),
 		"second_immediately.err":  ex("ResourceConflictException"),
 		"second_immediately.http": ex("409"),
-		"publish_immediately.err": unsure("ResourceConflictException"),
-		"code_immediately.err":    unsure("ResourceConflictException"),
-		"second_after_settle.err": ex("ok"),
-	},
-	KnownFake: map[string]Known{
-		"second_immediately.err":  {FakeVal: "ok", Reason: "El fake nunca esta ocupado, asi que no da 409 por funcion en actualizacion. Hay que inyectarlo con RejectNext. " + instant},
-		"second_immediately.http": {FakeVal: "<missing>", Reason: "El fake nunca esta ocupado, asi que no da 409 por funcion en actualizacion. Hay que inyectarlo con RejectNext. " + instant},
-		"publish_immediately.err": {FakeVal: "ok", Reason: "Idem: el fake no modela la funcion ocupada."},
-		"code_immediately.err":    {FakeVal: "ok", Reason: "Idem: el fake no modela la funcion ocupada."},
+		// T0 run 19bf12f0: AWS answered 409 to both.
+		"publish_immediately.err":  ex("ResourceConflictException"),
+		"publish_immediately.http": ex("409"),
+		"code_immediately.err":     ex("ResourceConflictException"),
+		"code_immediately.http":    ex("409"),
+		"second_after_settle.err":  ex("ok"),
 	},
 }
 
@@ -1020,10 +1009,13 @@ var validationErrors = Scenario{
 		name := c.Setup("valid")
 		_, err := c.Cl.UpdateFunctionConfiguration(c.Ctx, &lambda.UpdateFunctionConfigurationInput{FunctionName: fnName(name), MemorySize: aws.Int32(1)})
 		c.Err("memory_too_small", err)
+		c.Settle(name) // an accepted update leaves the function busy
 		_, err = c.Cl.UpdateFunctionConfiguration(c.Ctx, &lambda.UpdateFunctionConfigurationInput{FunctionName: fnName(name), Timeout: aws.Int32(100000)})
 		c.Err("timeout_too_big", err)
+		c.Settle(name)
 		_, err = c.Cl.UpdateFunctionConfiguration(c.Ctx, &lambda.UpdateFunctionConfigurationInput{FunctionName: fnName(name), Runtime: types.Runtime("pythonx.y")})
 		c.Err("invalid_runtime", err)
+		c.Settle(name)
 		bad := c.Tgt.NewName(c.T, "bad name!")
 		_, err = c.Create(bad, nil)
 		c.Err("create_invalid_name", err)

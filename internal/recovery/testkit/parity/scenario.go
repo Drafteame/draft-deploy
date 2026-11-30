@@ -150,7 +150,9 @@ func (c *Ctx) SettleQ(name, qualifier string) *types.FunctionConfiguration {
 		if time.Now().After(deadline) || c.Ctx.Err() != nil {
 			c.T.Fatalf("settle %s: still %s/%s after 5m", name, cfg.State, cfg.LastUpdateStatus)
 		}
-		time.Sleep(2 * time.Second)
+		if c.Tgt.Fake() == nil { // the fake settles by reads, not by time
+			time.Sleep(2 * time.Second)
+		}
 	}
 }
 

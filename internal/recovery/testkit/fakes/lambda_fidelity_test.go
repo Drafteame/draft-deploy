@@ -625,3 +625,134 @@ func TestLambdaRevisionIdUnconfirmedOperationsStayUnchanged(t *testing.T) {
 		t.Fatalf("RevisionId of $LATEST changed %s -> %s", before, after)
 	}
 }
+
+func updateStatus(t *testing.T, l *fakes.Lambda) types.LastUpdateStatus {
+	t.Helper()
+	return latest(t, l).LastUpdateStatus
+}
+
+// T0 run 19bf12f0, update_in_progress_409: right after an update the function is
+// InProgress and UpdateFunctionConfiguration, PublishVersion and UpdateFunctionCode
+// answer 409 ResourceConflictException until it settles.
+func TestLambdaUpdateLeavesFunctionInProgressAnd409UntilSettled(t *testing.T) {
+	t.Parallel()
+	f := aws.String(fn)
+	calls := map[string]func(l *fakes.Lambda) error{
+		"UpdateFunctionConfiguration": func(l *fakes.Lambda) error {
+			_, err := setMemory(t, l, 256, nil)
+			return err
+		},
+		"PublishVersion": func(l *fakes.Lambda) error {
+			_, err := l.PublishVersion(t.Context(), &lambda.PublishVersionInput{FunctionName: f})
+			return err
+		},
+		"UpdateFunctionCode": func(l *fakes.Lambda) error {
+			_, err := l.UpdateFunctionCode(t.Context(), &lambda.UpdateFunctionCodeInput{FunctionName: f, ZipFile: []byte("v3")})
+			return err
+		},
+	}
+	for first, start := range map[string]func(l *fakes.Lambda) (types.LastUpdateStatus, error){
+		"config": func(l *fakes.Lambda) (types.LastUpdateStatus, error) {
+			out, err := setMemory(t, l, 192, nil)
+			return out.LastUpdateStatus, err
+		},
+		"code": func(l *fakes.Lambda) (types.LastUpdateStatus, error) {
+			out, err := l.UpdateFunctionCode(t.Context(), &lambda.UpdateFunctionCodeInput{FunctionName: f, ZipFile: []byte("v2")})
+			return out.LastUpdateStatus, err
+		},
+	} {
+		for name, call := range calls {
+			t.Run(first+"/"+name, func(t *testing.T) {
+				t.Parallel()
+				l := newLambdaSettling(t)
+				st, err := start(l)
+				if err != nil || st != types.LastUpdateStatusInProgress {
+					t.Fatalf("update output status = %q, err %v", st, err)
+				}
+				before := latest(t, l) // this read is the one InProgress read
+				if before.LastUpdateStatus != types.LastUpdateStatusInProgress {
+					t.Fatalf("first read status = %q", before.LastUpdateStatus)
+				}
+				err = call(l)
+				if !isType[*types.ResourceConflictException](err) {
+					t.Fatalf("%s while InProgress: err = %v", name, err)
+				}
+				if after := latest(t, l); after.LastUpdateStatus != types.LastUpdateStatusSuccessful {
+					t.Fatalf("status after the pending read = %q", after.LastUpdateStatus)
+				}
+				if aws.ToString(latest(t, l).RevisionId) != aws.ToString(before.RevisionId) || aws.ToString(latest(t, l).CodeSha256) != aws.ToString(before.CodeSha256) {
+					t.Fatalf("the rejected %s changed the function", name)
+				}
+				if err := call(l); err != nil {
+					t.Fatalf("%s once settled: %v", name, err)
+				}
+			})
+		}
+	}
+}
+
+func TestLambdaSettleReadsAreConfigurable(t *testing.T) {
+	t.Parallel()
+	l := newLambdaSettling(t)
+	l.SetUpdateSettleReads(3)
+	if _, err := setMemory(t, l, 192, nil); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 3; i++ {
+		if st := updateStatus(t, l); st != types.LastUpdateStatusInProgress {
+			t.Fatalf("read %d: status %q, want InProgress", i, st)
+		}
+	}
+	if st := updateStatus(t, l); st != types.LastUpdateStatusSuccessful {
+		t.Fatalf("read 4: status %q, want Successful", st)
+	}
+	// 0 settles at once; SettleUpdate settles an update in progress.
+	l.SetUpdateSettleReads(0)
+	out, err := setMemory(t, l, 256, nil)
+	if err != nil || out.LastUpdateStatus != types.LastUpdateStatusSuccessful {
+		t.Fatalf("instant update: %q, %v", out.LastUpdateStatus, err)
+	}
+	l.SetUpdateSettleReads(5)
+	if _, err := setMemory(t, l, 512, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.SettleUpdate(fn); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := setMemory(t, l, 1024, nil); err != nil {
+		t.Fatalf("update after SettleUpdate: %v", err)
+	}
+}
+
+func TestLambdaOnlyLatestReadsAdvanceTheUpdate(t *testing.T) {
+	t.Parallel()
+	l := newLambdaSettling(t)
+	withAlias(t, l) // publishes before any update: settled
+	if _, err := setMemory(t, l, 192, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{"1", "live"} {
+		out, err := l.GetFunction(t.Context(), &lambda.GetFunctionInput{FunctionName: aws.String(fn), Qualifier: aws.String(q)})
+		if err != nil || out.Configuration.LastUpdateStatus == types.LastUpdateStatusInProgress {
+			t.Fatalf("qualifier %s: %v status %q (a published version is a settled snapshot)", q, err, out.Configuration.LastUpdateStatus)
+		}
+	}
+	if _, err := l.ListVersionsByFunction(t.Context(), &lambda.ListVersionsByFunctionInput{FunctionName: aws.String(fn)}); err != nil {
+		t.Fatal(err)
+	}
+	if st := updateStatus(t, l); st != types.LastUpdateStatusInProgress {
+		t.Fatalf("reads of a version or a list advanced the update: %q", st)
+	}
+}
+
+func TestLambdaUpdateCodeWithPublishYieldsASettledVersion(t *testing.T) {
+	t.Parallel()
+	l := newLambdaSettling(t)
+	out, err := l.UpdateFunctionCode(t.Context(), &lambda.UpdateFunctionCodeInput{FunctionName: aws.String(fn), ZipFile: []byte("v2"), Publish: true})
+	if err != nil || aws.ToString(out.Version) != "1" || out.LastUpdateStatus != types.LastUpdateStatusSuccessful {
+		t.Fatalf("publish in the update call: %+v, %v", out, err)
+	}
+	if st := updateStatus(t, l); st != types.LastUpdateStatusInProgress {
+		t.Fatalf("$LATEST status = %q, want InProgress", st)
+	}
+}
