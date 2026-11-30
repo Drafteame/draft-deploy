@@ -1005,3 +1005,114 @@ func TestLambdaListVersionsRespectsMaxItemsAndMarker(t *testing.T) {
 		t.Fatalf("bad marker: %v", err)
 	}
 }
+
+// T0 run 19bf12f0 (validation_errors, alias_routing): AWS answered HTTP 400 to
+// all of these. The error code is ValidationException from the API
+// documentation (unconfirmed by the log, except for the environment keys and
+// the function name pattern).
+func TestLambdaValidatesInputs(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	withAlias(t, l)
+	f := aws.String(fn)
+	role := aws.String("arn:aws:iam::123456789012:role/r")
+	upd := func(in lambda.UpdateFunctionConfigurationInput) error {
+		in.FunctionName = f
+		_, err := l.UpdateFunctionConfiguration(t.Context(), &in)
+		return err
+	}
+	create := func(name string, mut func(*lambda.CreateFunctionInput)) error {
+		in := &lambda.CreateFunctionInput{FunctionName: aws.String(name), Role: role, Runtime: types.RuntimeProvidedal2023}
+		mut(in)
+		_, err := l.CreateFunction(t.Context(), in)
+		return err
+	}
+	none := func(*lambda.CreateFunctionInput) {}
+	weight := func(w float64) *types.AliasRoutingConfiguration {
+		return &types.AliasRoutingConfiguration{AdditionalVersionWeights: map[string]float64{"1": w}}
+	}
+	cases := map[string]error{
+		"memory 1":       upd(lambda.UpdateFunctionConfigurationInput{MemorySize: aws.Int32(1)}),
+		"memory 127":     upd(lambda.UpdateFunctionConfigurationInput{MemorySize: aws.Int32(127)}),
+		"memory 10241":   upd(lambda.UpdateFunctionConfigurationInput{MemorySize: aws.Int32(10241)}),
+		"timeout 0":      upd(lambda.UpdateFunctionConfigurationInput{Timeout: aws.Int32(0)}),
+		"timeout 901":    upd(lambda.UpdateFunctionConfigurationInput{Timeout: aws.Int32(901)}),
+		"runtime":        upd(lambda.UpdateFunctionConfigurationInput{Runtime: types.Runtime("pythonx.y")}),
+		"role":           upd(lambda.UpdateFunctionConfigurationInput{Role: aws.String("not-an-arn")}),
+		"create name":    create("bad name!", none),
+		"create memory":  create("n1", func(in *lambda.CreateFunctionInput) { in.MemorySize = aws.Int32(64) }),
+		"create timeout": create("n2", func(in *lambda.CreateFunctionInput) { in.Timeout = aws.Int32(1000) }),
+		"create runtime": create("n3", func(in *lambda.CreateFunctionInput) { in.Runtime = "nope" }),
+		"create role":    create("n4", func(in *lambda.CreateFunctionInput) { in.Role = aws.String("not-an-arn") }),
+		"lookup name": func() error {
+			_, err := l.GetFunction(t.Context(), &lambda.GetFunctionInput{FunctionName: aws.String("x y!")})
+			return err
+		}(),
+		"reserved negative": func() error {
+			_, err := l.PutFunctionConcurrency(t.Context(), &lambda.PutFunctionConcurrencyInput{FunctionName: f, ReservedConcurrentExecutions: aws.Int32(-1)})
+			return err
+		}(),
+		"provisioned zero": func() error {
+			_, err := l.PutProvisionedConcurrencyConfig(t.Context(), &lambda.PutProvisionedConcurrencyConfigInput{FunctionName: f, Qualifier: aws.String("live"), ProvisionedConcurrentExecutions: aws.Int32(0)})
+			return err
+		}(),
+		"weight over 1": func() error {
+			_, err := l.UpdateAlias(t.Context(), &lambda.UpdateAliasInput{FunctionName: f, Name: aws.String("live"), RoutingConfig: weight(1.5)})
+			return err
+		}(),
+		"weight negative": func() error {
+			_, err := l.CreateAlias(t.Context(), &lambda.CreateAliasInput{FunctionName: f, Name: aws.String("w"), FunctionVersion: aws.String("1"), RoutingConfig: weight(-0.1)})
+			return err
+		}(),
+	}
+	for name, err := range cases {
+		if apiCode(err) != "ValidationException" {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+	if m := aws.ToInt32(latest(t, l).MemorySize); m != 128 {
+		t.Fatalf("a rejected update changed the memory to %d", m)
+	}
+	// Valid edges and a name with a dot or an ARN are accepted.
+	for _, in := range []lambda.UpdateFunctionConfigurationInput{{MemorySize: aws.Int32(128)}, {MemorySize: aws.Int32(10240)}, {Timeout: aws.Int32(900)}, {Timeout: aws.Int32(1)}, {Role: role}} {
+		if err := upd(in); err != nil {
+			t.Fatalf("valid input rejected: %v", err)
+		}
+	}
+	if _, err := l.GetFunction(t.Context(), &lambda.GetFunctionInput{FunctionName: aws.String(fakes.FunctionARN(fn))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.GetFunction(t.Context(), &lambda.GetFunctionInput{FunctionName: aws.String("no.such")}); !isType[*types.ResourceNotFoundException](err) {
+		t.Fatalf("a valid but unknown name: %v", err)
+	}
+	if _, err := l.PutFunctionConcurrency(t.Context(), &lambda.PutFunctionConcurrencyInput{FunctionName: f, ReservedConcurrentExecutions: aws.Int32(0)}); err != nil {
+		t.Fatalf("reserved concurrency 0 (throttle everything) is valid: %v", err)
+	}
+}
+
+// T0 run 19bf12f0: delete_function delete_missing_version (fake=404 aws=ok) and
+// provisioned_concurrency delete_again (fake=404 aws=ok).
+func TestLambdaDeletesOfMissingThingsAreOK(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	withAlias(t, l)
+	f := aws.String(fn)
+	if _, err := l.DeleteFunction(t.Context(), &lambda.DeleteFunctionInput{FunctionName: f, Qualifier: aws.String("99")}); err != nil {
+		t.Fatalf("delete a version that does not exist: %v", err)
+	}
+	if _, err := l.DeleteFunction(t.Context(), &lambda.DeleteFunctionInput{FunctionName: aws.String("ghost"), Qualifier: aws.String("99")}); !isType[*types.ResourceNotFoundException](err) {
+		t.Fatalf("delete a version of a function that does not exist: %v", err)
+	}
+	putProv(t, l, 1)
+	for i := range 2 {
+		if _, err := l.DeleteProvisionedConcurrencyConfig(t.Context(), &lambda.DeleteProvisionedConcurrencyConfigInput{FunctionName: f, Qualifier: aws.String("live")}); err != nil {
+			t.Fatalf("delete provisioned concurrency, attempt %d: %v", i+1, err)
+		}
+	}
+	if _, err := l.GetProvisionedConcurrencyConfig(t.Context(), &lambda.GetProvisionedConcurrencyConfigInput{FunctionName: f, Qualifier: aws.String("live")}); !isType[*types.ProvisionedConcurrencyConfigNotFoundException](err) {
+		t.Fatalf("get after delete is still a 404: %v", err)
+	}
+	if _, err := l.DeleteProvisionedConcurrencyConfig(t.Context(), &lambda.DeleteProvisionedConcurrencyConfigInput{FunctionName: f, Qualifier: aws.String("$LATEST")}); !isType[*types.InvalidParameterValueException](err) {
+		t.Fatalf("$LATEST is still not a valid target: %v", err)
+	}
+}

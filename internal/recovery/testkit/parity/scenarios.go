@@ -457,9 +457,7 @@ var aliasRouting = Scenario{
 		"routing_missing_version.err":  ex("ResourceNotFoundException"), // T0 run 19bf12f0: fake and AWS agree
 		"routing_on_latest.err":        unsure("InvalidParameterValueException"),
 		"routing_weight_over_1.err":    unsure("ValidationException"),
-	},
-	KnownFake: map[string]Known{
-		"routing_weight_over_1.err": {FakeVal: "ok", Reason: "El fake no valida el rango del peso (0 a 1)."},
+		"routing_weight_over_1.http":   ex("400"), // T0 run 19bf12f0
 	},
 }
 
@@ -585,7 +583,7 @@ var provisionedConcurrency = Scenario{
 		"delete.err":            ex("ok"),
 		"get_after_delete.err":  ex("ProvisionedConcurrencyConfigNotFoundException"),
 		"get_after_delete.http": ex("404"),
-		"delete_again.err":      unsure("ProvisionedConcurrencyConfigNotFoundException"),
+		"delete_again.err":      ex("ok"), // T0 run 19bf12f0: fake=404 aws=ok
 	},
 	KnownFake: map[string]Known{
 		"put.status": {FakeVal: "READY", Reason: "El fake devuelve READY al instante (salvo SetProvisionedReadyAfter); AWS empieza en IN_PROGRESS."},
@@ -878,8 +876,7 @@ var deleteFunction = Scenario{
 		"delete_alias_as_qualifier.err":    unsure("InvalidParameterValueException"),
 		"delete_latest_qualifier.err":      unsure("InvalidParameterValueException"),
 		"delete_free_version.err":          ex("ok"),
-		"delete_missing_version.err":       ex("ResourceNotFoundException"),
-		"delete_missing_version.http":      ex("404"),
+		"delete_missing_version.err":       ex("ok"), // T0 run 19bf12f0: fake=404 aws=ok
 		"after.versions":                   ex("$LATEST,1"),
 		"delete.err":                       ex("ok"),
 		"get_after_delete.err":             ex("ResourceNotFoundException"),
@@ -1020,23 +1017,24 @@ var validationErrors = Scenario{
 		c.Rec("memory_after", num(c.Latest(name).MemorySize))
 	},
 	Expect: map[string]Expectation{
-		"memory_too_small.err":    unsure("ValidationException"),
-		"timeout_too_big.err":     unsure("ValidationException"),
-		"invalid_runtime.err":     unsure("InvalidParameterValueException"),
-		"create_invalid_name.err": unsure("ValidationException"),
-		"create_invalid_role.err": unsure("ValidationException"),
-		"publish_bad_sha.err":     unsure("InvalidParameterValueException"),
-		"reserved_negative.err":   unsure("ValidationException"),
-		"memory_after":            ex("128"),
+		// T0 run 19bf12f0: AWS answered 400 to each of these; the code is from the documentation.
+		"memory_too_small.http":    ex("400"),
+		"timeout_too_big.http":     ex("400"),
+		"invalid_runtime.http":     ex("400"),
+		"create_invalid_name.http": ex("400"),
+		"create_invalid_role.http": ex("400"),
+		"reserved_negative.http":   ex("400"),
+		"memory_too_small.err":     unsure("ValidationException"),
+		"timeout_too_big.err":      unsure("ValidationException"),
+		"invalid_runtime.err":      unsure("ValidationException"),
+		"create_invalid_name.err":  unsure("ValidationException"),
+		"create_invalid_role.err":  unsure("ValidationException"),
+		"publish_bad_sha.err":      unsure("InvalidParameterValueException"),
+		"reserved_negative.err":    unsure("ValidationException"),
+		"memory_after":             ex("128"),
 	},
 	KnownFake: map[string]Known{
-		"memory_too_small.err":    {FakeVal: "ok", Reason: "El fake acepta cualquier MemorySize."},
-		"timeout_too_big.err":     {FakeVal: "ok", Reason: "El fake acepta cualquier Timeout."},
-		"invalid_runtime.err":     {FakeVal: "ok", Reason: "El fake acepta cualquier Runtime."},
-		"create_invalid_name.err": {FakeVal: "ok", Reason: "El fake acepta cualquier nombre."},
-		"create_invalid_role.err": {FakeVal: "ok", Reason: "El fake acepta cualquier Role."},
-		"reserved_negative.err":   {FakeVal: "ok", Reason: "El fake acepta concurrencia negativa."},
-		"memory_after":            {FakeVal: "1", Reason: "Consecuencia de que el fake acepte MemorySize=1."},
+		"memory_after": {FakeVal: "<nil>", Reason: "El fake no aplica el default MemorySize=128 al crear (ver create_function_state)."},
 	},
 }
 

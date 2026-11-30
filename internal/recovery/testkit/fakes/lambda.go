@@ -199,6 +199,9 @@ func (l *Lambda) nextRev() string {
 func (l *Lambda) now() string { return l.clock().UTC().Format("2006-01-02T15:04:05.000+0000") }
 
 func (l *Lambda) fn(name string) (*function, error) {
+	if err := checkLookupName(name); err != nil {
+		return nil, err
+	}
 	f, ok := l.funcs[baseName(name)]
 	if !ok {
 		return nil, notFound("Function not found: " + FunctionARN(baseName(name)))
@@ -376,6 +379,9 @@ func sumString(s string) uint64 {
 // CreateFunction implements awsapi.LambdaWriter.
 func (l *Lambda) CreateFunction(_ context.Context, in *lambda.CreateFunctionInput, _ ...func(*lambda.Options)) (*lambda.CreateFunctionOutput, error) {
 	return mutate(l, "CreateFunction", func() (*lambda.CreateFunctionOutput, error) {
+		if err := firstErr(checkCreateName(aws.ToString(in.FunctionName)), checkMemory(in.MemorySize), checkTimeout(in.Timeout), checkRuntime(in.Runtime), checkRole(in.Role)); err != nil {
+			return nil, err
+		}
 		if in.Environment != nil {
 			if err := checkEnvironment(in.Environment.Variables); err != nil {
 				return nil, err
@@ -485,7 +491,9 @@ func (l *Lambda) DeleteFunction(_ context.Context, in *lambda.DeleteFunctionInpu
 			delete(f.policies, q)
 			return &lambda.DeleteFunctionOutput{}, nil
 		}
-		return nil, notFound("Function version not found: " + q)
+		// AWS answers OK to the deletion of a version that does not exist (T0 run
+		// 19bf12f0, delete_function delete_missing_version: fake=404 aws=ok).
+		return &lambda.DeleteFunctionOutput{}, nil
 	})
 }
 
@@ -518,6 +526,9 @@ func (l *Lambda) UpdateFunctionCode(_ context.Context, in *lambda.UpdateFunction
 // that are set in the input change.
 func (l *Lambda) UpdateFunctionConfiguration(_ context.Context, in *lambda.UpdateFunctionConfigurationInput, _ ...func(*lambda.Options)) (*lambda.UpdateFunctionConfigurationOutput, error) {
 	return mutate(l, "UpdateFunctionConfiguration", func() (*lambda.UpdateFunctionConfigurationOutput, error) {
+		if err := firstErr(checkMemory(in.MemorySize), checkTimeout(in.Timeout), checkRuntime(in.Runtime), checkRole(in.Role)); err != nil {
+			return nil, err
+		}
 		if in.Environment != nil {
 			if err := checkEnvironment(in.Environment.Variables); err != nil {
 				return nil, err
@@ -640,6 +651,11 @@ func aliasOutput(f *function, a *alias) lambda.GetAliasOutput {
 // CreateAlias implements awsapi.LambdaWriter.
 func (l *Lambda) CreateAlias(_ context.Context, in *lambda.CreateAliasInput, _ ...func(*lambda.Options)) (*lambda.CreateAliasOutput, error) {
 	return mutate(l, "CreateAlias", func() (*lambda.CreateAliasOutput, error) {
+		if in.RoutingConfig != nil {
+			if err := checkWeights(in.RoutingConfig.AdditionalVersionWeights); err != nil {
+				return nil, err
+			}
+		}
 		f, err := l.fn(aws.ToString(in.FunctionName))
 		if err != nil {
 			return nil, err
@@ -670,6 +686,11 @@ func (l *Lambda) CreateAlias(_ context.Context, in *lambda.CreateAliasInput, _ .
 // clears the routing; a nil one leaves it alone.
 func (l *Lambda) UpdateAlias(_ context.Context, in *lambda.UpdateAliasInput, _ ...func(*lambda.Options)) (*lambda.UpdateAliasOutput, error) {
 	return mutate(l, "UpdateAlias", func() (*lambda.UpdateAliasOutput, error) {
+		if in.RoutingConfig != nil {
+			if err := checkWeights(in.RoutingConfig.AdditionalVersionWeights); err != nil {
+				return nil, err
+			}
+		}
 		f, err := l.fn(aws.ToString(in.FunctionName))
 		if err != nil {
 			return nil, err
@@ -709,6 +730,9 @@ func (l *Lambda) UpdateAlias(_ context.Context, in *lambda.UpdateAliasInput, _ .
 // PutFunctionConcurrency implements awsapi.LambdaWriter.
 func (l *Lambda) PutFunctionConcurrency(_ context.Context, in *lambda.PutFunctionConcurrencyInput, _ ...func(*lambda.Options)) (*lambda.PutFunctionConcurrencyOutput, error) {
 	return mutate(l, "PutFunctionConcurrency", func() (*lambda.PutFunctionConcurrencyOutput, error) {
+		if err := checkReserved(in.ReservedConcurrentExecutions); err != nil {
+			return nil, err
+		}
 		f, err := l.fn(aws.ToString(in.FunctionName))
 		if err != nil {
 			return nil, err
@@ -748,6 +772,9 @@ func (f *function) provisionedTarget(q *string) (string, error) {
 // PutProvisionedConcurrencyConfig implements awsapi.LambdaWriter.
 func (l *Lambda) PutProvisionedConcurrencyConfig(_ context.Context, in *lambda.PutProvisionedConcurrencyConfigInput, _ ...func(*lambda.Options)) (*lambda.PutProvisionedConcurrencyConfigOutput, error) {
 	return mutate(l, "PutProvisionedConcurrencyConfig", func() (*lambda.PutProvisionedConcurrencyConfigOutput, error) {
+		if err := checkProvisioned(in.ProvisionedConcurrentExecutions); err != nil {
+			return nil, err
+		}
 		f, err := l.fn(aws.ToString(in.FunctionName))
 		if err != nil {
 			return nil, err
@@ -785,9 +812,8 @@ func (l *Lambda) DeleteProvisionedConcurrencyConfig(_ context.Context, in *lambd
 		if err != nil {
 			return nil, err
 		}
-		if _, ok := f.provisioned[q]; !ok {
-			return nil, &types.ProvisionedConcurrencyConfigNotFoundException{Message: aws.String("No provisioned concurrency config for " + q)}
-		}
+		// Deleting a config that is not there is OK on AWS (T0 run 19bf12f0,
+		// provisioned_concurrency delete_again: fake=404 aws=ok).
 		delete(f.provisioned, q)
 		return &lambda.DeleteProvisionedConcurrencyConfigOutput{}, nil
 	})
@@ -1120,5 +1146,14 @@ func (l *Lambda) SettleUpdate(fnName string) error {
 		f.latest.LastUpdateStatus = types.LastUpdateStatusSuccessful
 	}
 	f.settleLeft = 0
+	return nil
+}
+
+func firstErr(errs ...error) error {
+	for _, e := range errs {
+		if e != nil {
+			return e
+		}
+	}
 	return nil
 }

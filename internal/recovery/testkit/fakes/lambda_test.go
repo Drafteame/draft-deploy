@@ -45,7 +45,7 @@ func newLambdaSettling(t *testing.T) *fakes.Lambda {
 		FunctionName: aws.String(fn),
 		Runtime:      types.RuntimeProvidedal2023,
 		Handler:      aws.String("bootstrap"),
-		Role:         aws.String("arn:aws:iam::123:role/r"),
+		Role:         aws.String("arn:aws:iam::123456789012:role/r"),
 		MemorySize:   aws.Int32(128),
 		Timeout:      aws.Int32(10),
 		Code:         &types.FunctionCode{ZipFile: []byte("v1")},
