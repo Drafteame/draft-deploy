@@ -874,8 +874,10 @@ func TestLambdaAddPermissionIsGuardedByThePolicyRevision(t *testing.T) {
 	if aws.ToString(p2.RevisionId) == aws.ToString(p1.RevisionId) {
 		t.Fatal("AddPermission did not move the policy RevisionId")
 	}
-	// The retry of the first call, with its old revision, is stale.
-	if err := addPerm(l, "s2", p1.RevisionId, nil); !isType[*types.PreconditionFailedException](err) {
+	// The retry of the call that already succeeded, with its old revision: the
+	// duplicate statement id is evaluated before the revision (T0 run d15f566a,
+	// dup_stale_revision and retry_same_call: 409, not 412).
+	if err := addPerm(l, "s2", p1.RevisionId, nil); !isType[*types.ResourceConflictException](err) {
 		t.Fatalf("retry with the old policy revision: %v", err)
 	}
 	// A new statement id with the old revision is still stale.

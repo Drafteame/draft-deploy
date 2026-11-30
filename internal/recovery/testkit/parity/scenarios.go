@@ -814,14 +814,17 @@ var permissionsDuplicate = Scenario{
 		c.Rec("function.revisionAfterRejections", changed(afterFirst, c.Rev(name)))
 	},
 	Expect: map[string]Expectation{
-		"first.err":                        ex("ok"),
-		"dup_no_revision.err":              ex("ResourceConflictException"),
-		"dup_no_revision.http":             ex("409"),
-		"dup_current_revision.err":         ex("ResourceConflictException"),
-		"dup_stale_revision.err":           unsure("PreconditionFailedException"),
+		"first.err":                ex("ok"),
+		"dup_no_revision.err":      ex("ResourceConflictException"),
+		"dup_no_revision.http":     ex("409"),
+		"dup_current_revision.err": ex("ResourceConflictException"),
+		// T0 run d15f566a: fake=412 aws=409: the duplicate statement id is evaluated before the revision.
+		"dup_stale_revision.err":           ex("ResourceConflictException"),
+		"dup_stale_revision.http":          ex("409"),
 		"new_sid_stale_revision.err":       ex("PreconditionFailedException"),
 		"new_sid_stale_revision.http":      ex("412"),
-		"retry_same_call.err":              unsure("PreconditionFailedException"),
+		"retry_same_call.err":              ex("ResourceConflictException"), // T0 run d15f566a: fake=412 aws=409
+		"retry_same_call.http":             ex("409"),
 		"function.revisionAfterRejections": unsure("same"),
 	},
 }

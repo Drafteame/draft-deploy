@@ -114,8 +114,9 @@ func (f *function) policyDoc(p *policy) string {
 // has its own RevisionId: a RevisionId that is not the current policy revision
 // (including any RevisionId on a function with no policy yet) fails with 412
 // PreconditionFailedException, and the function's RevisionId is not moved. The
-// order of the checks (revision before duplicate statement id) is not confirmed
-// by the log. For a qualifier that is an alias the
+// duplicate statement id is evaluated BEFORE the revision precondition (T0 run
+// d15f566a, permissions_duplicate_vs_stale: a duplicate Sid with a stale RevisionId
+// got 409 ResourceConflictException, not 412). For a qualifier that is an alias the
 // valid RevisionId is the alias's, and a successful call moves it.
 func (l *Lambda) AddPermission(_ context.Context, in *lambda.AddPermissionInput, _ ...func(*lambda.Options)) (*lambda.AddPermissionOutput, error) {
 	return mutate(l, "AddPermission", func() (*lambda.AddPermissionOutput, error) {
@@ -131,9 +132,6 @@ func (l *Lambda) AddPermission(_ context.Context, in *lambda.AddPermissionInput,
 		}
 		key := policyKey(in.Qualifier)
 		p := f.policies[key]
-		if err := f.checkPolicyRevision(key, p, in.RevisionId); err != nil {
-			return nil, err
-		}
 		sid := aws.ToString(in.StatementId)
 		if p != nil {
 			for _, s := range p.statements {
@@ -141,6 +139,9 @@ func (l *Lambda) AddPermission(_ context.Context, in *lambda.AddPermissionInput,
 					return nil, &types.ResourceConflictException{Message: aws.String("The statement id (" + sid + ") provided already exists. Please provide a new statement id, or remove the existing statement.")}
 				}
 			}
+		}
+		if err := f.checkPolicyRevision(key, p, in.RevisionId); err != nil {
+			return nil, err
 		}
 		if p == nil {
 			p = &policy{}
