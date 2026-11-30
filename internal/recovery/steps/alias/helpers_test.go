@@ -134,6 +134,7 @@ func newEnv(t *testing.T, noAlias bool) *env {
 		t.Fatal(err)
 	}
 	e.lam = fakes.NewLambda(e.clock.Now)
+	e.lam.SetUpdateSettleReads(0) // the fixture seeds with update + publish; these tests do not exercise the InProgress window
 	if _, err := e.lam.CreateFunction(t.Context(), &lambda.CreateFunctionInput{
 		FunctionName: aws.String(fnName), Runtime: lambdatypes.RuntimeProvidedal2023, Handler: aws.String("bootstrap"),
 		Role: aws.String("arn:aws:iam::123456789012:role/r"), MemorySize: aws.Int32(128), Timeout: aws.Int32(10),
