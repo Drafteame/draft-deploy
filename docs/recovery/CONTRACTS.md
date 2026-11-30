@@ -83,8 +83,7 @@ shows it (R6); R1 only refuses with a clear message.
   does not leave IN_PROGRESS in time the step fails with `ErrProvisionedTimeout` (class validation, closed FAILED: it rolls back).
   A missing or READY config costs one read and no sleep. A Put refused with "Alias with weights" is resent up to 3 times after
   the same wait and a `Guard` (the legacy deployer's rule, `internal/deployer/provisioned.go`). The legacy deployer does not wait
-  before a Delete; the step does. What AWS answers to a Put or Delete during IN_PROGRESS is NOT measured (see
-  `provisioned_concurrency_put_during_in_progress` in `parity-runbook.md`); the wait is the safe behavior whatever it answers.
+  before a Delete; the step does. AWS rejects a Put during IN_PROGRESS with 400 `InvalidParameterValueException` (changed or same value; measured, T0 parity run, scenario `provisioned_concurrency_put_during_in_progress` in `parity-runbook.md`), so this wait is necessary. A Delete during IN_PROGRESS is NOT measured.
 - **X6 baseline:** persist `BlueVersion` and the traffic class of X6's Baseline and NEVER recompute it once the alias moved.
 - **Alias baseline persistence (contract-11):** `FunctionRow` (`OP#<id>#FUNCTION#<fn>`) carries the additive, omitempty fields
   `BlueVersion` (string) and `TrafficClass` (`model.TrafficClass`: `low` | `with_traffic`, same values as
