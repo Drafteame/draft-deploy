@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 )
@@ -117,5 +118,105 @@ func TestStatusBlockedMarksInterruptedOnboardingOnlyAtGenerationZero(t *testing.
 	var out bytes.Buffer
 	if err := got.WriteJSON(&out); err != nil || strings.Count(out.String(), "interruptedOnboarding") != 1 {
 		t.Fatalf("exactly one entry carries the field: %s", out.String())
+	}
+}
+
+// liveOnboardingState is the STATE a running first deploy leaves for its whole
+// window: BUSY, generation 0, op-0 without a row, and a lease that is valid.
+func liveOnboardingState(av model.Availability) model.State {
+	st := onboardingState(av, 0)
+	st.LeaseOwner = "run-live"
+	st.LeaseRunID = "1"
+	st.LeaseEpoch = 1
+	st.LeaseExpiresAt = statusTestNow.Add(5 * time.Minute).UnixMilli()
+	return st
+}
+
+func TestStatusLiveOnboardingIsInProgressNotInterrupted(t *testing.T) {
+	t.Parallel()
+	for _, av := range []model.Availability{model.AvailabilityBusy, model.AvailabilityBlocked} {
+		t.Run(string(av), func(t *testing.T) {
+			t.Parallel()
+			e := newStatusEnv(t)
+			e.put(liveOnboardingState(av))
+			got, err := statusReader(e).Service(t.Context(), statusReq("orders", "prod"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.InterruptedOnboarding || !got.OnboardingInProgress || got.SuggestedCommand != "" || len(got.Warnings) != 0 || got.Lease == nil || got.Generation != 0 {
+				t.Fatalf("got %+v", got)
+			}
+			var out bytes.Buffer
+			if err := got.WriteText(&out, statusTestNow); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(out.String(), "Onboarding:   in progress") || !strings.Contains(out.String(), "Reservation:  owner run-live") {
+				t.Errorf("text:\n%s", out.String())
+			}
+			for _, bad := range []string{"interrupted", "resume", "died", "nothing was recorded"} {
+				if strings.Contains(out.String(), bad) {
+					t.Errorf("text must not contain %q:\n%s", bad, out.String())
+				}
+			}
+			out.Reset()
+			if err := got.WriteJSON(&out); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(out.String(), `"onboardingInProgress": true`) || strings.Contains(out.String(), "interruptedOnboarding") || strings.Contains(out.String(), `"suggestedCommand"`) {
+				t.Errorf("json:\n%s", out.String())
+			}
+		})
+	}
+}
+
+func TestStatusExpiredLeaseOnboardingIsInterrupted(t *testing.T) {
+	t.Parallel()
+	e := newStatusEnv(t)
+	st := liveOnboardingState(model.AvailabilityBusy)
+	st.LeaseExpiresAt = statusTestNow.Add(-time.Second).UnixMilli()
+	e.put(st)
+	got, err := statusReader(e).Service(t.Context(), statusReq("orders", "prod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.InterruptedOnboarding || got.OnboardingInProgress || got.SuggestedCommand == "" {
+		t.Fatalf("got %+v", got)
+	}
+	var out bytes.Buffer
+	if err := got.WriteText(&out, statusTestNow); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "Onboarding:   interrupted") || !strings.Contains(out.String(), "draft-deploy resume") || strings.Contains(out.String(), "died") {
+		t.Errorf("text:\n%s", out.String())
+	}
+}
+
+func TestStatusBlockedLiveOnboardingIsInProgress(t *testing.T) {
+	t.Parallel()
+	e := newStatusEnv(t)
+	e.put(liveOnboardingState(model.AvailabilityBlocked))
+	got, err := statusReader(e).Blocked(t.Context())
+	if err != nil || got.Count != 1 {
+		t.Fatalf("err=%v got=%+v", err, got)
+	}
+	o := got.Blocked[0]
+	if o.InterruptedOnboarding || !o.OnboardingInProgress || o.SuggestedCommand != "" || strings.Contains(o.Message, "resume") {
+		t.Fatalf("entry %+v", o)
+	}
+	var out bytes.Buffer
+	if err := got.WriteJSON(&out); err != nil || strings.Contains(out.String(), "interruptedOnboarding") || !strings.Contains(out.String(), `"onboardingInProgress": true`) {
+		t.Fatalf("%s", out.String())
+	}
+}
+
+func TestStatusBlockedExpiredLeaseOnboardingIsInterrupted(t *testing.T) {
+	t.Parallel()
+	e := newStatusEnv(t)
+	st := liveOnboardingState(model.AvailabilityBlocked)
+	st.LeaseExpiresAt = statusTestNow.Add(-time.Second).UnixMilli()
+	e.put(st)
+	got, err := statusReader(e).Blocked(t.Context())
+	if err != nil || got.Count != 1 || !got.Blocked[0].InterruptedOnboarding || got.Blocked[0].OnboardingInProgress || got.Blocked[0].SuggestedCommand == "" {
+		t.Fatalf("err=%v got=%+v", err, got)
 	}
 }

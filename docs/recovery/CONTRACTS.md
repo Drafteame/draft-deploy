@@ -1135,10 +1135,15 @@ and S1 emits the `own_write_recognized` event itself. S1 also registers its sent
 ## R6: `status` and `cancel` output and telemetry (rd/r6-status-cancel)
 
 - Interrupted onboarding (see "Onboarding interrumpido"): `status` detects STATE BUSY or BLOCKED with `generation=0` whose active OP row is
-  missing, prints "Onboarding: interrupted" and suggests `draft-deploy resume`. JSON schemaVersion 1, additive and `omitempty`:
-  `interruptedOnboarding: true` and `suggestedCommand` at the top level of `status --json` (`operation` is null), and
-  `interruptedOnboarding: true` on the entry of `status --blocked --json` (`reason` is "" and `suggestedCommand` is `resume`). A missing
-  OP row at `generation > 0` is NOT marked: it stays a warning in `status` and an entry without a reason in `--blocked`.
+  missing. A live first deploy leaves exactly this shape for its whole window (between reserving and its final transaction), so the lease
+  decides: with no lease owner or an expired lease (`expiresAtMs <= now`, the same comparison as `lease.expired`) it prints "Onboarding:
+  interrupted" and suggests `draft-deploy resume`; with a valid lease it prints "Onboarding: in progress" and suggests nothing. The text
+  says only what is known (STATE reserved, no OP row, lease state), never that the deploy "died" or that "nothing was recorded". JSON
+  schemaVersion 1, additive and `omitempty`: `interruptedOnboarding: true` (unchanged meaning: interrupted only) and `suggestedCommand` at
+  the top level of `status --json` (`operation` is null), plus the new `onboardingInProgress: true` for the live case (never together with
+  `interruptedOnboarding`, no `suggestedCommand`). The same two fields appear on the entry of `status --blocked --json` (`reason` is "";
+  `suggestedCommand` is `resume` when interrupted and "" when in progress). A missing OP row at `generation > 0` is NOT marked: it stays a
+  warning in `status` and an entry without a reason in `--blocked`.
 
 - `status --json` and `status --blocked --json` stay at `schemaVersion` 1. Added, optional and additive: `operation.traceId` (status) and
   `blocked[].traceId` (`--blocked`), the trace id of the FIRST run of the operation, taken from `Op.TraceParent`; omitted when the

@@ -123,7 +123,8 @@ type StatusBlock struct {
 //	lease         object|null   owner, runId, epoch, expiresAtMs, expired
 //	operation     object|null   id, kind, status, phase, direction, baseGeneration, packageRef, traceId (optional)
 //	block         object|null   reason, message, blockedStep, step, suggestedCommand
-//	interruptedOnboarding bool  optional, true only for an interrupted first deploy (then suggestedCommand is set)
+//	interruptedOnboarding bool  optional, true only for an interrupted first deploy: no OP row and the lease expired or has no owner (then suggestedCommand is set)
+//	onboardingInProgress  bool  optional, true for a first deploy with no OP row yet whose lease is still valid (no suggestedCommand)
 //	suggestedCommand string     optional, only with interruptedOnboarding
 //	steps         array   number, kind, status, desired, result, in order
 //	warnings      array   only present when something looked inconsistent
@@ -139,14 +140,18 @@ type ServiceStatus struct {
 	Lease         *StatusLease       `json:"lease"`
 	Operation     *StatusOperation   `json:"operation"`
 	Block         *StatusBlock       `json:"block"`
-	// InterruptedOnboarding is true when the first deploy of the service died
-	// after reserving STATE: BUSY or BLOCKED, generation 0 and no OP row for
-	// the active operation. Optional (omitted when false); SuggestedCommand is
-	// then `draft-deploy resume ...`.
-	InterruptedOnboarding bool         `json:"interruptedOnboarding,omitempty"`
-	SuggestedCommand      string       `json:"suggestedCommand,omitempty"`
-	Steps                 []StatusStep `json:"steps"`
-	Warnings              []string     `json:"warnings,omitempty"`
+	// InterruptedOnboarding is true when the first deploy of the service
+	// reserved STATE (BUSY or BLOCKED, generation 0, no OP row for the active
+	// operation) and its lease has expired or has no owner. Optional (omitted
+	// when false); SuggestedCommand is then `draft-deploy resume ...`.
+	InterruptedOnboarding bool `json:"interruptedOnboarding,omitempty"`
+	// OnboardingInProgress is true for the same STATE shape while the lease is
+	// still valid: a live first deploy between reserving and its final
+	// transaction. Optional (omitted when false); never with SuggestedCommand.
+	OnboardingInProgress bool         `json:"onboardingInProgress,omitempty"`
+	SuggestedCommand     string       `json:"suggestedCommand,omitempty"`
+	Steps                []StatusStep `json:"steps"`
+	Warnings             []string     `json:"warnings,omitempty"`
 }
 
 // Service reads the state of one service with consistent reads only.
@@ -182,6 +187,10 @@ func (r *StatusReader) Service(ctx context.Context, req StatusRequest) (ServiceS
 	}
 	op, err := r.store.GetOp(ctx, pk, state.ActiveOperationID)
 	if errors.Is(err, store.ErrNotFound) && statusInterruptedOnboarding(state) {
+		if statusLeaseLive(state, r.now().UnixMilli()) {
+			out.OnboardingInProgress = true
+			return out, nil
+		}
 		out.InterruptedOnboarding = true
 		out.SuggestedCommand = statusResumeCommand(req.Service, req.Stage)
 		return out, nil
@@ -216,6 +225,14 @@ func (r *StatusReader) Service(ctx context.Context, req StatusRequest) (ServiceS
 // not an onboarding and stays a read problem.
 func statusInterruptedOnboarding(st model.State) bool {
 	return st.Generation == 0 && (st.Availability == model.AvailabilityBusy || st.Availability == model.AvailabilityBlocked)
+}
+
+// statusLeaseLive reports whether STATE carries a lease owner whose lease has
+// not expired at nowMs. A live onboarding keeps STATE BUSY, generation 0 and no
+// OP row for its whole window, so only a dead lease means it was interrupted.
+// The same expiry comparison as StatusLease.Expired.
+func statusLeaseLive(st model.State, nowMs int64) bool {
+	return st.LeaseOwner != "" && st.LeaseExpiresAt > nowMs
 }
 
 func statusResumeCommand(service, stage string) string {
@@ -291,8 +308,11 @@ func (s ServiceStatus) WriteText(w io.Writer, now time.Time) error {
 	} else {
 		b.s("Operation:    none\n")
 	}
+	if s.OnboardingInProgress {
+		b.s("Onboarding:   in progress (the first deploy of this service reserved it and holds a valid lease; no operation row yet)\n")
+	}
 	if s.InterruptedOnboarding {
-		b.s("Onboarding:   interrupted (the first deploy of this service died after reserving it; nothing was recorded)\n")
+		b.s("Onboarding:   interrupted (the first deploy of this service reserved it, has no operation row and its lease expired or has no owner)\n")
 		b.f("Next:         %s\n", s.SuggestedCommand)
 	}
 	if k := s.Block; k != nil {
