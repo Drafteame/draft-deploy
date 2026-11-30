@@ -3,7 +3,9 @@ package run
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
@@ -186,5 +188,71 @@ func TestExecuteCloseDoesNotWaitForAFunctionWithoutProvisionedConcurrency(t *tes
 	}
 	if observations != 2 || n != observations*perObservation {
 		t.Fatalf("observations = %d (want 2), reads = %d (want %d): the close observed again with no provisioned concurrency anywhere", observations, n, 2*perObservation)
+	}
+}
+
+// The lease renewer stays ALIVE during the wait of the close: the wait of a PC that is IN_PROGRESS
+// lasts longer than the lease (5 minutes) and only the renewals keep it. The renewer is stopped only
+// after the baseline is written, right before Close, so the lease is still held there.
+//
+// The clock is virtual and shared with the renewer goroutine, so every wait of the close checks that
+// the renewer really renewed once a lease-minute of virtual time has passed with no renewal: that is
+// what makes the test deterministic (the renewer only needs real time to run, never the other way).
+func TestExecuteCloseRenewsTheLeaseWhileItWaitsForTheProvisionedConcurrency(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.lam.SetProvisionedReadyAfter(0)
+	e.seedServiceWithPC(2)
+	e.lam.SetProvisionedReadyAfter(60) // reads that report IN_PROGRESS after the move: 60 waits of 10 s
+	cfg := baseConfig()
+	cfg["provisionedConcurrency"] = set(2)
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2", config: cfg})
+
+	var closeWaits atomic.Int64
+	var lastRenewals atomic.Int64
+	lastAt := e.clk.Now()
+	d := e.execDeps()
+	d.Sleep = func(ctx context.Context, dur time.Duration) error {
+		if err := e.clk.Sleep(ctx, dur); err != nil {
+			return err
+		}
+		if dur != stableWait { // the renewer sleeps store.RenewEvery; only the wait of the close counts
+			return nil
+		}
+		closeWaits.Add(1)
+		if n := e.flaky.updates.Load(); n != lastRenewals.Load() {
+			lastRenewals.Store(n)
+			lastAt = e.clk.Now()
+			return nil
+		}
+		if e.clk.Now().Sub(lastAt) >= 2*time.Minute { // the renewer must have renewed by now
+			deadline := time.Now().Add(2 * time.Second)
+			for e.flaky.updates.Load() == lastRenewals.Load() && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			if e.flaky.updates.Load() == lastRenewals.Load() {
+				t.Error("no lease renewal in the wait of the close: the renewer is not alive")
+				return context.Canceled
+			}
+		}
+		return nil
+	}
+	s, err := Run(t.Context(), d, e.execInput(h, "x1"))
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	t.Cleanup(func() { s.Finish(nil) })
+	res, err := s.Execute()
+	if err != nil || res.Status != model.OpSucceeded {
+		t.Fatalf("err = %v result %+v: the lease was not held at Close", err, res)
+	}
+	if waited := time.Duration(closeWaits.Load()) * stableWait; waited <= store.LeaseDuration {
+		t.Fatalf("the close waited %s, not longer than the lease (%s): the scenario proves nothing", waited, store.LeaseDuration)
+	}
+	if lastRenewals.Load() == 0 {
+		t.Fatal("no renewal was seen during the wait of the close")
+	}
+	if st, err := e.store.GetState(t.Context(), rPK); err != nil || st.Generation != 2 || st.LeaseOwner != "" {
+		t.Fatalf("state %+v err %v: want generation 2 and the lease released by the Close", st, err)
 	}
 }

@@ -30,6 +30,8 @@ var testPK = model.PartitionKey("123456789012", "us-east-1", "svc", "dev")
 type countingDB struct {
 	awsapi.DynamoDB
 	writes atomic.Int64
+	// updates counts the UpdateItem calls: the lease renewals.
+	updates atomic.Int64
 }
 
 func (c *countingDB) PutItem(ctx context.Context, in *dynamodb.PutItemInput, o ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error) {
@@ -39,6 +41,7 @@ func (c *countingDB) PutItem(ctx context.Context, in *dynamodb.PutItemInput, o .
 
 func (c *countingDB) UpdateItem(ctx context.Context, in *dynamodb.UpdateItemInput, o ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error) {
 	c.writes.Add(1)
+	c.updates.Add(1)
 	return c.DynamoDB.UpdateItem(ctx, in, o...)
 }
 
