@@ -93,7 +93,7 @@ type observeSnap struct {
 
 func TestObserveFullyConfiguredFunction(t *testing.T) {
 	t.Parallel()
-	l := fakes.NewLambda(nil)
+	l := newFake()
 	create(t, l, "fn")
 	v1 := publish(t, l, "fn")
 	makeAlias(t, l, "fn", v1, nil)
@@ -161,7 +161,7 @@ func TestObserveFullyConfiguredFunction(t *testing.T) {
 
 func TestObserveWeightedAliasRouting(t *testing.T) {
 	t.Parallel()
-	l := fakes.NewLambda(nil)
+	l := newFake()
 	create(t, l, "fn")
 	v1 := publish(t, l, "fn")
 	v2 := publishNew(t, l, "fn", 256)
@@ -182,7 +182,7 @@ func TestObserveWeightedAliasRouting(t *testing.T) {
 
 func TestObserveFunctionWithoutAlias(t *testing.T) {
 	t.Parallel()
-	l := fakes.NewLambda(nil)
+	l := newFake()
 	create(t, l, "fn")
 	publish(t, l, "fn")
 	got, err := observeOne(t, l, "fn")
@@ -199,7 +199,7 @@ func TestObserveFunctionWithoutAlias(t *testing.T) {
 
 func TestObserveAbsentFunctionIsNotAnError(t *testing.T) {
 	t.Parallel()
-	l := fakes.NewLambda(nil)
+	l := newFake()
 	create(t, l, "here")
 	s, err := observe.Observe(t.Context(), l, aliasLive, []observe.Target{{Key: "gone", Name: "gone"}, {Key: "here", Name: "here"}})
 	if err != nil {
@@ -216,7 +216,7 @@ func TestObserveAbsentFunctionIsNotAnError(t *testing.T) {
 
 func TestObserveReservedConcurrencyAbsentVersusZero(t *testing.T) {
 	t.Parallel()
-	l := fakes.NewLambda(nil)
+	l := newFake()
 	create(t, l, "none")
 	create(t, l, "zero")
 	if _, err := l.PutFunctionConcurrency(t.Context(), &lambda.PutFunctionConcurrencyInput{FunctionName: aws.String("zero"), ReservedConcurrentExecutions: aws.Int32(0)}); err != nil {
@@ -244,7 +244,7 @@ func TestObserveProvisionedStatusesAreAllReported(t *testing.T) {
 	} {
 		t.Run(string(st), func(t *testing.T) {
 			t.Parallel()
-			l := fakes.NewLambda(nil)
+			l := newFake()
 			create(t, l, "fn")
 			v := publish(t, l, "fn")
 			makeAlias(t, l, "fn", v, nil)
@@ -267,7 +267,7 @@ func TestObserveProvisionedStatusesAreAllReported(t *testing.T) {
 
 func TestObserveWithoutAsyncConfigOrProvisioned(t *testing.T) {
 	t.Parallel()
-	l := fakes.NewLambda(nil)
+	l := newFake()
 	create(t, l, "fn")
 	v := publish(t, l, "fn")
 	makeAlias(t, l, "fn", v, nil)
@@ -282,7 +282,7 @@ func TestObserveWithoutAsyncConfigOrProvisioned(t *testing.T) {
 
 func TestObserveAsyncPartialConfig(t *testing.T) {
 	t.Parallel()
-	l := fakes.NewLambda(nil)
+	l := newFake()
 	create(t, l, "fn")
 	v := publish(t, l, "fn")
 	makeAlias(t, l, "fn", v, nil)
@@ -300,7 +300,7 @@ func TestObserveAsyncPartialConfig(t *testing.T) {
 
 func TestObserveVersionsSortedNumerically(t *testing.T) {
 	t.Parallel()
-	l := fakes.NewLambda(nil)
+	l := newFake()
 	create(t, l, "fn")
 	var want []string
 	for i := 1; i <= 12; i++ {
@@ -348,7 +348,7 @@ func (p *pagedLambda) ListVersionsByFunction(ctx context.Context, in *lambda.Lis
 
 func TestObservePaginatesVersions(t *testing.T) {
 	t.Parallel()
-	l := fakes.NewLambda(nil)
+	l := newFake()
 	create(t, l, "fn")
 	var want []string
 	for i := range 25 {
@@ -369,7 +369,7 @@ func TestObservePaginatesVersions(t *testing.T) {
 
 func TestObserveRepeatedMarkerFailsInsteadOfLooping(t *testing.T) {
 	t.Parallel()
-	l := fakes.NewLambda(nil)
+	l := newFake()
 	create(t, l, "fn")
 	for i := range 6 {
 		publishNew(t, l, "fn", int32(130+i))
@@ -386,7 +386,7 @@ func TestObserveAccessDeniedFailsEverything(t *testing.T) {
 	for _, method := range []string{"GetFunction", "GetAlias", "ListVersionsByFunction", "GetFunctionConcurrency", "GetProvisionedConcurrencyConfig", "GetFunctionEventInvokeConfig", "ListTags"} {
 		t.Run(method, func(t *testing.T) {
 			t.Parallel()
-			l := fakes.NewLambda(nil)
+			l := newFake()
 			for _, n := range []string{"a", "b", "c"} {
 				create(t, l, n)
 				v := publish(t, l, n)
@@ -414,7 +414,7 @@ func TestObserveAccessDeniedFailsEverything(t *testing.T) {
 
 func TestObserveCancelledContext(t *testing.T) {
 	t.Parallel()
-	l := fakes.NewLambda(nil)
+	l := newFake()
 	create(t, l, "fn")
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -433,7 +433,7 @@ func TestObserveCancelledContext(t *testing.T) {
 
 func TestObserveIsDeterministic(t *testing.T) {
 	t.Parallel()
-	l := fakes.NewLambda(nil)
+	l := newFake()
 	var targets []observe.Target
 	for i := range 9 {
 		n := fmt.Sprintf("fn-%d", 8-i)
@@ -468,7 +468,7 @@ func TestObserveIsDeterministic(t *testing.T) {
 
 func TestObserveKeyDiffersFromAWSName(t *testing.T) {
 	t.Parallel()
-	l := fakes.NewLambda(nil)
+	l := newFake()
 	create(t, l, "svc-dev-handler")
 	s, err := observe.Observe(t.Context(), l, aliasLive, []observe.Target{{Key: "handler", Name: "svc-dev-handler"}})
 	if err != nil {
@@ -481,7 +481,7 @@ func TestObserveKeyDiffersFromAWSName(t *testing.T) {
 
 func TestObserveRejectsBadInput(t *testing.T) {
 	t.Parallel()
-	l := fakes.NewLambda(nil)
+	l := newFake()
 	cases := map[string]struct {
 		alias   string
 		targets []observe.Target
@@ -503,7 +503,7 @@ func TestObserveRejectsBadInput(t *testing.T) {
 
 func TestObserveNoTargetsGivesEmptySnapshot(t *testing.T) {
 	t.Parallel()
-	s, err := observe.Observe(t.Context(), fakes.NewLambda(nil), aliasLive, nil)
+	s, err := observe.Observe(t.Context(), newFake(), aliasLive, nil)
 	if err != nil || s.Functions == nil || len(s.Functions) != 0 {
 		t.Fatalf("got %+v, %v", s, err)
 	}
@@ -528,7 +528,7 @@ func TestObserveIsReadOnly(t *testing.T) {
 		}
 	}
 	// 2. Behaviour: a full observation makes zero write calls on the fake.
-	l := fakes.NewLambda(nil)
+	l := newFake()
 	create(t, l, "fn")
 	v := publish(t, l, "fn")
 	makeAlias(t, l, "fn", v, nil)
@@ -597,7 +597,7 @@ func (h *hook) ListTags(ctx context.Context, in *lambda.ListTagsInput, o ...func
 
 func liveFn(t *testing.T, name string) (*fakes.Lambda, string) {
 	t.Helper()
-	l := fakes.NewLambda(nil)
+	l := newFake()
 	create(t, l, name)
 	v := publish(t, l, name)
 	makeAlias(t, l, name, v, nil)
@@ -638,7 +638,7 @@ func TestObserveFunctionDeletedBeforeAsyncReadFailsEverything(t *testing.T) {
 
 func TestObserveAsyncConfigIsOnlyReadOnTheAlias(t *testing.T) {
 	t.Parallel()
-	l := fakes.NewLambda(nil)
+	l := newFake()
 	create(t, l, "fn")
 	// A config on $LATEST (no qualifier) must not leak into the snapshot.
 	if _, err := l.PutFunctionEventInvokeConfig(t.Context(), &lambda.PutFunctionEventInvokeConfigInput{FunctionName: aws.String("fn"), MaximumRetryAttempts: aws.Int32(2)}); err != nil {
@@ -729,7 +729,7 @@ func TestObserveListTagsUsesUnqualifiedARN(t *testing.T) {
 
 func TestObserveParallelismIsBounded(t *testing.T) {
 	t.Parallel()
-	l := fakes.NewLambda(nil)
+	l := newFake()
 	var targets []observe.Target
 	for i := range 12 {
 		n := fmt.Sprintf("fn-%02d", i)
@@ -797,7 +797,7 @@ func (b *blockingLambda) GetFunction(ctx context.Context, in *lambda.GetFunction
 
 func TestObserveFirstErrorCancelsTheRestWithoutHanging(t *testing.T) {
 	t.Parallel()
-	l := fakes.NewLambda(nil)
+	l := newFake()
 	var targets []observe.Target
 	for i := range 20 {
 		n := fmt.Sprintf("fn-%02d", i)

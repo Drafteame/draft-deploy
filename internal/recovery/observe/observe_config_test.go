@@ -295,3 +295,12 @@ func TestObserveEmptyLogFormatDefaultsToText(t *testing.T) {
 		t.Errorf("logging: %+v / %+v, want %+v", fs.Published.Logging, fs.Latest.Logging, want)
 	}
 }
+
+// newFake returns a fake whose updates settle at once: these tests seed their
+// functions with an update followed by a publication and do not exercise the
+// InProgress window (the fake leaves a function InProgress after an update, as AWS does).
+func newFake() *fakes.Lambda {
+	l := fakes.NewLambda(nil)
+	l.SetUpdateSettleReads(0)
+	return l
+}
