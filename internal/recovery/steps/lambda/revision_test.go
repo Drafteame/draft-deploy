@@ -128,19 +128,34 @@ func TestIsStaleRevisionFallsBackToTheHTTPStatus(t *testing.T) {
 	}
 }
 
-// The refresh after our own code or config change is the revision of the OUTPUT
-// of our call. If somebody else changes the function right after it, the next
-// step carries OUR revision and is refused (412); it must not adopt theirs.
+// The chained RevisionId after our own code or config change is the one of the
+// SETTLED function (AWS moves it after the response), and only when the settled
+// configuration is what we asked for. If somebody else changed what we asked for
+// right after our mutation, their RevisionId is NOT adopted as ours: the saved
+// value is forgotten, the step reports the mismatch, and the next call that carries
+// a RevisionId is refused locally (ErrRevisionRequired) until the caller Observes,
+// so the concurrent change is decided by the verification path, not chained over.
 func TestRefreshAfterOwnChangeIgnoresAnotherActorsRevision(t *testing.T) {
 	t.Parallel()
-	for name, first := range map[string]func(r *lambda.Revisions, e *env) error{
-		"config": func(r *lambda.Revisions, e *env) error {
-			_, err := r.UpdateSettings(t.Context(), lambda.SettingsChange{Function: fnName, Settings: lambda.Settings{MemoryMB: 256}})
-			return err
+	type tc struct {
+		first   func(r *lambda.Revisions, e *env) error
+		foreign awslambda.UpdateFunctionConfigurationInput
+		code    bool
+	}
+	for name, c := range map[string]tc{
+		"config": {
+			first: func(r *lambda.Revisions, e *env) error {
+				_, err := r.UpdateSettings(t.Context(), lambda.SettingsChange{Function: fnName, Settings: lambda.Settings{MemoryMB: 256}})
+				return err
+			},
+			foreign: awslambda.UpdateFunctionConfigurationInput{FunctionName: aws.String(fnName), MemorySize: aws.Int32(512)},
 		},
-		"code": func(r *lambda.Revisions, e *env) error {
-			_, err := r.UpdateCode(t.Context(), e.code("ver-1"))
-			return err
+		"code": {
+			first: func(r *lambda.Revisions, e *env) error {
+				_, err := r.UpdateCode(t.Context(), e.code("ver-1"))
+				return err
+			},
+			code: true,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -149,28 +164,37 @@ func TestRefreshAfterOwnChangeIgnoresAnotherActorsRevision(t *testing.T) {
 			am := &afterMutation{probe: e.lam}
 			r, _ := e.revisionsOn(am)
 			r.Seed(fnName, aws.ToString(e.latest().RevisionId))
-			am.hook = func() { // another actor, between our mutation and any later read
-				if _, err := e.lam.Lambda.UpdateFunctionConfiguration(t.Context(), &awslambda.UpdateFunctionConfigurationInput{
-					FunctionName: aws.String(fnName), Description: aws.String("other"),
-				}); err != nil {
+			am.hook = func() { // another actor changes what we asked for, between our mutation and any later read
+				var err error
+				if c.code {
+					_, err = e.lam.Lambda.UpdateFunctionCode(t.Context(), &awslambda.UpdateFunctionCodeInput{FunctionName: aws.String(fnName), ZipFile: []byte("theirs")})
+				} else {
+					in := c.foreign
+					_, err = e.lam.Lambda.UpdateFunctionConfiguration(t.Context(), &in)
+				}
+				if err != nil {
 					t.Fatal(err)
 				}
 			}
-			if err := first(r, e); err != nil {
-				t.Fatal(err)
+			if err := c.first(r, e); !errors.Is(err, lambda.ErrLatestMismatch) {
+				t.Fatalf("err = %v, want a latest mismatch", err)
 			}
 			theirs := aws.ToString(e.latest().RevisionId)
-			if got := r.Current(fnName); got != am.outs[0] || got == theirs {
-				t.Fatalf("saved %q, want our output %q and not theirs %q", got, am.outs[0], theirs)
+			if got := r.Current(fnName); got != "" {
+				t.Fatalf("saved %q (our response %q, theirs %q): a foreign revision must not be chained", got, am.outs[0], theirs)
 			}
 			am.hook = func() {}
-			// The next step is refused: it does not overwrite the other actor's change.
+			// The next step does not run on top of the other actor's change.
 			_, err := r.UpdateSettings(t.Context(), lambda.SettingsChange{Function: fnName, Settings: lambda.Settings{TimeoutSec: 20}})
-			if !lambda.IsStaleRevision(err) {
-				t.Fatalf("err = %v, want a stale RevisionId", err)
+			if !errors.Is(err, lambda.ErrRevisionRequired) {
+				t.Fatalf("err = %v, want ErrRevisionRequired", err)
 			}
 			if aws.ToInt32(e.latest().Timeout) == 20 {
-				t.Fatal("the stale step must not change the function")
+				t.Fatal("the refused step must not change the function")
+			}
+			// After Observe the caller decides with the real state in hand.
+			if got, err := r.Observe(t.Context(), fnName); err != nil || got != theirs {
+				t.Fatalf("Observe = %q, %v; want %q", got, err, theirs)
 			}
 		})
 	}

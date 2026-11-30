@@ -322,6 +322,16 @@ func (e *env) stepsWithRevisions(on func(fn, rev string)) *lambda.Steps {
 	return s
 }
 
+// stepsOnWithCallback is stepsWithRevisions over another Lambda client.
+func (e *env) stepsOnWithCallback(api awsapi.Lambda, on func(fn, rev string)) *lambda.Steps {
+	e.t.Helper()
+	s, err := lambda.New(lambda.Config{Engine: e.engine(), Lambda: api, OpID: opID, Guard: e.stepGuard, OnRevision: on, Clock: e.clock})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return s
+}
+
 func (e *env) stepsOn(r lambda.Runner, api awsapi.Lambda) *lambda.Steps {
 	e.t.Helper()
 	s, err := lambda.New(lambda.Config{Engine: r, Lambda: api, OpID: opID, Guard: e.stepGuard, Clock: e.clock, PollInterval: 2 * time.Second, ReadyTimeout: 10 * time.Second})

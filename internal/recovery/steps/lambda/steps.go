@@ -228,6 +228,30 @@ func (c Code) diff(cfg *lambdatypes.FunctionConfiguration) []string {
 	return d
 }
 
+// adoptSettledRevision hands OnRevision the RevisionId of the SETTLED $LATEST.
+// AWS moves the RevisionId of $LATEST between the response of UpdateFunctionCode
+// or UpdateFunctionConfiguration and the settled state (T0 parity run:
+// settled.revisionEqualsResponse = no), so the one in the response is stale for
+// the next call that carries a RevisionId (it would get 412, which the engine does
+// not retry). It is called only after the settled configuration matched what the
+// step asked for. When it does not match (someone else changed the function
+// meanwhile) the foreign RevisionId is NOT adopted: OnRevision is not called, the
+// step ends with a mismatch, and Revisions.after Forgets the saved value, so the
+// next RevisionId-carrying call needs Observe or Seed and the verification path
+// decides, instead of silently chaining on top of a concurrent change.
+//
+// lambda.revision_id.after is the same settled value; it is not recorded for the
+// RevisionId of the response, which is stale by then, nor on a mismatch.
+func (s *Steps) adoptSettledRevision(ctx context.Context, function string, cfg *lambdatypes.FunctionConfiguration) {
+	if cfg == nil || cfg.RevisionId == nil {
+		return
+	}
+	telemetry.Annotate(ctx, telemetry.LambdaRevisionAfter(aws.ToString(cfg.RevisionId)))
+	if s.onRevision != nil {
+		s.onRevision(function, aws.ToString(cfg.RevisionId))
+	}
+}
+
 // UpdateCode points $LATEST at the verified ZIP (step UPDATE_CODE). It does not
 // publish.
 func (s *Steps) UpdateCode(ctx context.Context, c Code) (engine.Result, error) {
@@ -257,15 +281,9 @@ func (s *Steps) UpdateCode(ctx context.Context, c Code) (engine.Result, error) {
 		if err := s.guard(); err != nil { // rule 5: nothing between the guard and the call
 			return "", err
 		}
-		out, err := s.api.UpdateFunctionCode(ctx, in, singleAttempt)
+		_, err := s.api.UpdateFunctionCode(ctx, in, singleAttempt)
 		if err != nil {
 			return "", safe("UpdateFunctionCode", err)
-		}
-		if out != nil && out.RevisionId != nil {
-			if s.onRevision != nil {
-				s.onRevision(c.Function, aws.ToString(out.RevisionId))
-			}
-			telemetry.Annotate(ctx, telemetry.LambdaRevisionAfter(aws.ToString(out.RevisionId)))
 		}
 		cfg, err := s.settled(ctx, c.Function)
 		if err != nil {
@@ -274,6 +292,7 @@ func (s *Steps) UpdateCode(ctx context.Context, c Code) (engine.Result, error) {
 		if d := c.diff(cfg); len(d) > 0 {
 			return "", &mismatchError{kind: ErrLatestMismatch, fields: d}
 		}
+		s.adoptSettledRevision(ctx, c.Function, cfg)
 		return codeResult(c.CodeSHA256), nil
 	}
 	return s.step(ctx, model.StepUpdateCode, c.Function, c.desired(), c.AfterFailed, call, s.VerifyCode(c))
@@ -343,15 +362,9 @@ func (s *Steps) UpdateSettings(ctx context.Context, c SettingsChange) (engine.Re
 		if err := s.guard(); err != nil { // rule 5: nothing between the guard and the call
 			return "", err
 		}
-		out, err := s.api.UpdateFunctionConfiguration(ctx, in, singleAttempt)
+		_, err := s.api.UpdateFunctionConfiguration(ctx, in, singleAttempt)
 		if err != nil {
 			return "", safe("UpdateFunctionConfiguration", err)
-		}
-		if out != nil && out.RevisionId != nil {
-			if s.onRevision != nil {
-				s.onRevision(c.Function, aws.ToString(out.RevisionId))
-			}
-			telemetry.Annotate(ctx, telemetry.LambdaRevisionAfter(aws.ToString(out.RevisionId)))
 		}
 		cfg, err := s.settled(ctx, c.Function)
 		if err != nil {
@@ -364,6 +377,7 @@ func (s *Steps) UpdateSettings(ctx context.Context, c SettingsChange) (engine.Re
 		if len(d) > 0 {
 			return "", &mismatchError{kind: ErrLatestMismatch, fields: d}
 		}
+		s.adoptSettledRevision(ctx, c.Function, cfg)
 		return "", nil
 	}
 	return s.step(ctx, model.StepUpdatePublishedConfig, c.Function, st.desired(), c.AfterFailed, call, s.VerifySettings(c))
