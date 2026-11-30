@@ -10,6 +10,7 @@ import (
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
+	"github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
 	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
@@ -340,5 +341,6 @@ func productionClients(cfg awssdk.Config, account string) run.Clients {
 	return run.Clients{
 		Lambda: lam, Reader: reader, Invoker: lam, Metrics: cloudwatch.NewFromConfig(cfg), Aliases: reader, Triggers: lam, Lifecycle: reader,
 		Permissions: lam, EventBridge: eventbridge.NewFromConfig(cfg), IAM: resources.NewAWSIAM(cfg), API: api, APIPerms: api,
+		Logs: cloudwatchlogs.NewFromConfig(cfg),
 	}
 }

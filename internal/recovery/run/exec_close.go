@@ -11,6 +11,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 
+	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
 	"github.com/Drafteame/draft-deploy/internal/recovery/planner"
@@ -24,6 +25,7 @@ func (x *executor) finish() (*Result, error) {
 	if err := x.ctx.Err(); err != nil {
 		return x.fail(err)
 	}
+	x.applyLogRetention()
 	x.prune()
 	return x.closeWith(model.DirectionForward, nil)
 }
@@ -257,6 +259,56 @@ func init() {
 		}
 		return "", false
 	})
+}
+
+// applyLogRetention sets the retention of each function's log group, as the
+// non-recoverable deploy does (deployer.applyLogRetention): after the deploy
+// succeeded, one PutRetentionPolicy per function with logRetentionDays > 0 (the
+// call is idempotent, so there is no read first), a missing log group skipped, and
+// a failure only a warning. It is not a step: it has no ledger row, no INTENT and
+// nothing to verify or retry, so it cannot leave the operation in an ambiguous
+// state. It runs after the last step (the traffic is already where it is going to
+// stay) and before the close, with the lease held, so a deploy that starts right
+// after the release cannot interleave with it; every call goes through the lease
+// Guard. A rolled-back or failed operation never reaches it, as in the
+// non-recoverable deploy.
+func (x *executor) applyLogRetention() {
+	logs := x.r.d.Clients.Logs
+	if logs == nil {
+		return
+	}
+	for _, key := range slices.Sorted(maps.Keys(x.s.Manifest.Functions)) {
+		fn := x.s.Manifest.Functions[key]
+		days := manifestInt(fn.Config["logRetentionDays"])
+		if days <= 0 {
+			continue
+		}
+		if err := x.s.Lease.Guard(); err != nil {
+			x.warn(fmt.Sprintf("%s: setting log retention skipped: %v", fn.Name, err))
+			return
+		}
+		if _, err := deployer.SetLogRetention(x.ctx, logs, deployer.LogGroupName(fn.Name), days); err != nil {
+			x.warn(fmt.Sprintf("%s: setting log retention failed: %v", fn.Name, err))
+		}
+	}
+}
+
+// manifestInt is the integer of a SET manifest field (0 when it is absent, not
+// SET or not a number). The value is an int in memory and a float64 after the
+// JSON round trip of the package.
+func manifestInt(f model.ManifestField) int {
+	if f.Action != model.FieldSet {
+		return 0
+	}
+	switch v := f.Value.(type) {
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case float64:
+		return int(v)
+	}
+	return 0
 }
 
 // prune is X9. It never fails the deploy: a prune error is information. It runs

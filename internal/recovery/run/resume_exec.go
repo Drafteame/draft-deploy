@@ -108,6 +108,7 @@ func (x *executor) executeResume() (*Result, error) {
 	if err := x.ctx.Err(); err != nil {
 		return x.fail(err)
 	}
+	x.applyLogRetention()
 	x.prune()
 	return x.closeResume()
 }
