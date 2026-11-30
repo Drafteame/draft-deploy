@@ -508,3 +508,35 @@ func TestLambdaLostResponseOnAllFifteenWriters(t *testing.T) {
 		})
 	}
 }
+
+// T0 run 19bf12f0 (us-east-2): AWS rejected the environment key "A" with a 400
+// ValidationException because keys must match [a-zA-Z]([a-zA-Z0-9_])+.
+func TestLambdaRejectsInvalidEnvironmentKeys(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	revBefore := aws.ToString(latest(t, l).RevisionId)
+	for _, k := range []string{"A", "1AB", "_AB", "A-B", "A B", ""} {
+		_, err := l.UpdateFunctionConfiguration(t.Context(), &lambda.UpdateFunctionConfigurationInput{
+			FunctionName: aws.String(fn), Environment: &types.Environment{Variables: map[string]string{k: "v"}}})
+		if apiCode(err) != "ValidationException" {
+			t.Fatalf("UpdateFunctionConfiguration key %q: err = %v", k, err)
+		}
+		_, err = l.CreateFunction(t.Context(), &lambda.CreateFunctionInput{
+			FunctionName: aws.String("other"), Environment: &types.Environment{Variables: map[string]string{k: "v"}}})
+		if apiCode(err) != "ValidationException" {
+			t.Fatalf("CreateFunction key %q: err = %v", k, err)
+		}
+	}
+	if aws.ToString(latest(t, l).RevisionId) != revBefore {
+		t.Fatal("a rejected update moved the RevisionId")
+	}
+	if _, err := l.GetFunction(t.Context(), &lambda.GetFunctionInput{FunctionName: aws.String("other")}); err == nil {
+		t.Fatal("a rejected CreateFunction created the function")
+	}
+	for _, k := range []string{"AB", "PARITY_A", "a1", "Key_2"} {
+		if _, err := l.UpdateFunctionConfiguration(t.Context(), &lambda.UpdateFunctionConfigurationInput{
+			FunctionName: aws.String(fn), Environment: &types.Environment{Variables: map[string]string{k: "v"}}}); err != nil {
+			t.Fatalf("valid key %q rejected: %v", k, err)
+		}
+	}
+}

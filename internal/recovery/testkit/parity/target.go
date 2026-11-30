@@ -383,7 +383,9 @@ func (a *awsTarget) deleteOwned(t *testing.T, name string) {
 		return
 	}
 	out, err := a.cl.GetFunction(ctx, &lambda.GetFunctionInput{FunctionName: aws.String(name)})
-	if code, _ := errInfo(err); code == "ResourceNotFoundException" {
+	if code, _ := errInfo(err); code == "ResourceNotFoundException" || code == "ValidationException" {
+		// ValidationException: the name is not a valid function name (the
+		// validation_errors scenario asks for one on purpose), so nothing was created.
 		return
 	} else if err != nil {
 		t.Errorf("parity cleanup: cannot read %s, delete it by hand (see runbook): %v", name, err)

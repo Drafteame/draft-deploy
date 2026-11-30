@@ -204,7 +204,7 @@ var updateConfig = Scenario{
 			MemorySize:   aws.Int32(256),
 			Timeout:      aws.Int32(5),
 			Description:  aws.String("parity"),
-			Environment:  &types.Environment{Variables: map[string]string{"A": "b"}},
+			Environment:  &types.Environment{Variables: map[string]string{"PARITY_A": "b"}},
 		})
 		c.Err("update", err)
 		c.must(err, "UpdateFunctionConfiguration")
@@ -230,7 +230,7 @@ var updateConfig = Scenario{
 		"update.memory":            ex("256"),
 		"update.timeout":           ex("5"),
 		"update.description":       ex("parity"),
-		"update.environment":       ex("A=b"),
+		"update.environment":       ex("PARITY_A=b"),
 		"update.handlerKept":       ex("yes"),
 		"update.runtimeKept":       ex("yes"),
 		"update.revisionId":        ex("changed"),
@@ -466,13 +466,12 @@ var aliasRouting = Scenario{
 		"clear.functionVersion":        ex("2"),
 		"update_no_routing.routing":    unsure("1=0.5"),
 		"routing_includes_primary.err": unsure("InvalidParameterValueException"),
-		"routing_missing_version.err":  unsure("InvalidParameterValueException"),
+		"routing_missing_version.err":  ex("ResourceNotFoundException"), // T0 run 19bf12f0: fake and AWS agree
 		"routing_on_latest.err":        unsure("InvalidParameterValueException"),
 		"routing_weight_over_1.err":    unsure("ValidationException"),
 	},
 	KnownFake: map[string]Known{
-		"routing_missing_version.err": {FakeVal: "ResourceNotFoundException", Reason: "El fake responde 404 (ResourceNotFound); AWS probablemente 400 InvalidParameterValue. Sin verificar."},
-		"routing_weight_over_1.err":   {FakeVal: "ok", Reason: "El fake no valida el rango del peso (0 a 1)."},
+		"routing_weight_over_1.err": {FakeVal: "ok", Reason: "El fake no valida el rango del peso (0 a 1)."},
 	},
 }
 
@@ -658,31 +657,30 @@ var permissionsRevision = Scenario{
 		c.Err("update_with_pre_permission_revision", err)
 	},
 	Expect: map[string]Expectation{
-		"add.err":                                 ex("ok"),
-		"add.latestRevision":                      unsure("changed"),
-		"policy.err":                              ex("ok"),
-		"policy.revisionEqualsLatest":             unsure("yes"),
-		"policy.hasStatement":                     ex("yes"),
-		"add_duplicate_sid.err":                   ex("ResourceConflictException"),
-		"add_duplicate_sid.http":                  ex("409"),
-		"add_stale_revision.err":                  ex("PreconditionFailedException"),
-		"add_stale_revision.http":                 ex("412"),
-		"add_current_revision.err":                ex("ok"),
-		"remove_stale_revision.err":               ex("PreconditionFailedException"),
-		"remove_stale_revision.http":              ex("412"),
-		"remove.err":                              ex("ok"),
-		"remove.latestRevision":                   unsure("changed"),
-		"remove_again.err":                        ex("ResourceNotFoundException"),
-		"remove_again.http":                       ex("404"),
-		"remove_last.err":                         ex("ok"),
-		"policy_empty.err":                        ex("ResourceNotFoundException"),
-		"policy_empty.http":                       ex("404"),
-		"update_with_pre_permission_revision.err": unsure("PreconditionFailedException"),
+		"add.err":                     ex("ok"),
+		"add.latestRevision":          unsure("changed"),
+		"policy.err":                  ex("ok"),
+		"policy.revisionEqualsLatest": unsure("yes"),
+		"policy.hasStatement":         ex("yes"),
+		"add_duplicate_sid.err":       ex("ResourceConflictException"),
+		"add_duplicate_sid.http":      ex("409"),
+		"add_stale_revision.err":      ex("PreconditionFailedException"),
+		"add_stale_revision.http":     ex("412"),
+		"add_current_revision.err":    ex("ok"),
+		"remove_stale_revision.err":   ex("PreconditionFailedException"),
+		"remove_stale_revision.http":  ex("412"),
+		"remove.err":                  ex("ok"),
+		"remove.latestRevision":       unsure("changed"),
+		"remove_again.err":            ex("ResourceNotFoundException"),
+		"remove_again.http":           ex("404"),
+		"remove_last.err":             ex("ok"),
+		"policy_empty.err":            ex("ResourceNotFoundException"),
+		"policy_empty.http":           ex("404"),
+		// T0 run 19bf12f0: the update with the RevisionId read before the permission was accepted,
+		// so a permission change does not move the function's RevisionId.
+		"update_with_pre_permission_revision.err": ex("ok"),
 	},
 	NotModeled: []string{"add", "policy", "add_duplicate_sid", "add_stale_revision", "add_current_revision", "remove_stale_revision", "remove", "remove_again", "remove_last", "policy_empty"},
-	KnownFake: map[string]Known{
-		"update_with_pre_permission_revision.err": {FakeVal: "ok", Reason: "El fake no mueve el RevisionId con un permiso (ni modela permisos), asi que acepta el RevisionId anterior."},
-	},
 }
 
 var permissionsQualifier = Scenario{
@@ -776,7 +774,11 @@ var permissionsDuplicate = Scenario{
 	Run: func(c *Ctx) {
 		name := c.Setup("permdup")
 		r0 := c.Rev(name)
-		_, err := c.Cl.AddPermission(c.Ctx, c.perm(name, "d1", aws.String(r0), nil))
+		// The first AddPermission carries no RevisionId: a function with no policy
+		// yet has no policy revision, and AWS answered 412 to the function's
+		// RevisionId here (T0 run 19bf12f0). AddPermission is guarded by the
+		// revision of the POLICY (GetPolicy), not by the function's.
+		_, err := c.Cl.AddPermission(c.Ctx, c.perm(name, "d1", nil, nil))
 		c.Err("first", err)
 		if errors.Is(err, errNotModeled) {
 			return

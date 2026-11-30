@@ -190,14 +190,14 @@ func TestLambdaUpdateConfigurationPartial(t *testing.T) {
 	l := newLambda(t)
 	_, err := l.UpdateFunctionConfiguration(t.Context(), &lambda.UpdateFunctionConfigurationInput{
 		FunctionName: aws.String(fn),
-		Environment:  &types.Environment{Variables: map[string]string{"A": "1"}},
+		Environment:  &types.Environment{Variables: map[string]string{"VAR_A": "1"}},
 		Layers:       []string{"arn:aws:lambda:us-east-1:1:layer:x:1"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	c := latest(t, l)
-	if c.Environment.Variables["A"] != "1" || len(c.Layers) != 1 || aws.ToInt32(c.Timeout) != 10 || aws.ToString(c.Handler) != "bootstrap" {
+	if c.Environment.Variables["VAR_A"] != "1" || len(c.Layers) != 1 || aws.ToInt32(c.Timeout) != 10 || aws.ToString(c.Handler) != "bootstrap" {
 		t.Fatalf("partial update wrong: %+v", c)
 	}
 }

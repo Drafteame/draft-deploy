@@ -27,7 +27,7 @@ var revisionIDOps = Scenario{
 	Run: func(c *Ctx) {
 		name := c.Setup("revops")
 		c.Update(name, func(in *lambda.UpdateFunctionConfigurationInput) {
-			in.Environment = &types.Environment{Variables: map[string]string{"A": "1"}}
+			in.Environment = &types.Environment{Variables: map[string]string{"PARITY_A": "1"}}
 			in.MemorySize = aws.Int32(128)
 		})
 		v1 := c.PublishNew(name, "v1")
@@ -107,10 +107,10 @@ var revisionIDOps = Scenario{
 		op("update_config_nothing", upd(func(*lambda.UpdateFunctionConfigurationInput) {}))
 		op("update_config_same_memory", upd(func(in *lambda.UpdateFunctionConfigurationInput) { in.MemorySize = aws.Int32(128) }))
 		op("update_config_memory_only", upd(func(in *lambda.UpdateFunctionConfigurationInput) { in.MemorySize = aws.Int32(192) }))
-		op("update_config_env_same_keys_same_values", upd(env(map[string]string{"A": "1"})))
-		op("update_config_env_same_keys_new_value", upd(env(map[string]string{"A": "2"})))
-		op("update_config_env_same_keys_same_length_value", upd(env(map[string]string{"A": "3"})))
-		op("update_config_env_new_key", upd(env(map[string]string{"A": "3", "B": "1"})))
+		op("update_config_env_same_keys_same_values", upd(env(map[string]string{"PARITY_A": "1"})))
+		op("update_config_env_same_keys_new_value", upd(env(map[string]string{"PARITY_A": "2"})))
+		op("update_config_env_same_keys_same_length_value", upd(env(map[string]string{"PARITY_A": "3"})))
+		op("update_config_env_new_key", upd(env(map[string]string{"PARITY_A": "3", "PARITY_B": "1"})))
 		op("update_code_new_bytes", func() error {
 			_, err := c.Cl.UpdateFunctionCode(c.Ctx, &lambda.UpdateFunctionCodeInput{FunctionName: fnName(name), ZipFile: Code("n1")})
 			return err

@@ -317,6 +317,11 @@ func sumString(s string) uint64 {
 // CreateFunction implements awsapi.LambdaWriter.
 func (l *Lambda) CreateFunction(_ context.Context, in *lambda.CreateFunctionInput, _ ...func(*lambda.Options)) (*lambda.CreateFunctionOutput, error) {
 	return mutate(l, "CreateFunction", func() (*lambda.CreateFunctionOutput, error) {
+		if in.Environment != nil {
+			if err := checkEnvironment(in.Environment.Variables); err != nil {
+				return nil, err
+			}
+		}
 		name := aws.ToString(in.FunctionName)
 		if _, ok := l.funcs[name]; ok {
 			return nil, &types.ResourceConflictException{Message: aws.String("Function already exist: " + name)}
@@ -448,6 +453,11 @@ func (l *Lambda) UpdateFunctionCode(_ context.Context, in *lambda.UpdateFunction
 // that are set in the input change.
 func (l *Lambda) UpdateFunctionConfiguration(_ context.Context, in *lambda.UpdateFunctionConfigurationInput, _ ...func(*lambda.Options)) (*lambda.UpdateFunctionConfigurationOutput, error) {
 	return mutate(l, "UpdateFunctionConfiguration", func() (*lambda.UpdateFunctionConfigurationOutput, error) {
+		if in.Environment != nil {
+			if err := checkEnvironment(in.Environment.Variables); err != nil {
+				return nil, err
+			}
+		}
 		f, err := l.fn(aws.ToString(in.FunctionName))
 		if err != nil {
 			return nil, err
