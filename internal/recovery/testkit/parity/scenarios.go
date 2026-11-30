@@ -185,10 +185,10 @@ var updateCode = Scenario{
 		"update.lastUpdateStatus":  ex("InProgress"),
 		"settled.lastUpdateStatus": ex("Successful"),
 		"settled.codeSha256":       ex("changed"),
-		// Open question for the owner's next T0 run: production stores the response
-		// RevisionId and does not re-read it (steps/lambda OnRevision).
-		"settled.revisionId":             unsure("changed"),
-		"settled.revisionEqualsResponse": unsure("yes"),
+		// Measured in T0 run d15f566a: the settled RevisionId differs from the one of
+		// the response, so production chains the settled one (steps/lambda).
+		"settled.revisionId":             ex("changed"),
+		"settled.revisionEqualsResponse": ex("no"), // T0 run d15f566a: fake=yes aws=no (the settled RevisionId is not the one of the response)
 		"update_same.codeSha256":         ex("same"),
 		"update_same.revisionId":         unsure("changed"),
 		"update_publish.version":         ex("1"),
@@ -242,8 +242,8 @@ var updateConfig = Scenario{
 		"update.lastUpdateStatus":        ex("InProgress"),
 		"settled.lastUpdateStatus":       ex("Successful"),
 		"settled.memory":                 ex("256"),
-		"settled.revisionId":             unsure("changed"),
-		"settled.revisionEqualsResponse": unsure("yes"),
+		"settled.revisionId":             ex("changed"),
+		"settled.revisionEqualsResponse": ex("no"), // T0 run d15f566a: fake=yes aws=no (the settled RevisionId is not the one of the response)
 		"clear_env.environment":          unsure("<nil>"),
 	},
 }
