@@ -58,6 +58,11 @@ type provConfig struct {
 	status    types.ProvisionedConcurrencyStatusEnum
 	reason    string
 	pending   int // reads that still report IN_PROGRESS
+	// moveFrom is the version the alias pointed to before the UpdateAlias that is
+	// re-provisioning this config ("" when no move is in progress). When the config
+	// turns READY the RevisionIds of the alias and of both versions move, see
+	// finishMove.
+	moveFrom string
 }
 
 type function struct {
@@ -104,6 +109,12 @@ type function struct {
 // (GetFunction without qualifier or with $LATEST; default 1), and until then
 // another UpdateFunctionCode, UpdateFunctionConfiguration or PublishVersion
 // fails with ResourceConflictException and changes nothing.
+//
+// Moving an alias that has provisioned concurrency to another version (UpdateAlias,
+// a rollback included) re-provisions it (T0 run 272be83e): the status goes
+// IN_PROGRESS, the RevisionId of the new version moves right away, and when the
+// config turns READY the RevisionIds of the alias and of both versions move (see
+// reprovision). Moving an alias without provisioned concurrency changes nothing new.
 //
 // Known limits, not modeled: provisioned concurrency is not checked against
 // reserved concurrency (the real limit is not verified here); versions are never
@@ -320,6 +331,35 @@ func (f *function) bumpAliasTarget(l *Lambda, q string) {
 	}
 	for _, v := range f.versions {
 		if aws.ToString(v.cfg.Version) == a.version {
+			v.cfg.RevisionId = aws.String(l.nextRev())
+		}
+	}
+}
+
+// reprovision models what AWS does when an alias that has provisioned concurrency
+// is moved to another version (T0 run 272be83e, provisioned_concurrency_alias_move):
+// the config goes IN_PROGRESS again (it is provisioned for the new version, about 3
+// minutes on AWS) and the RevisionId of the new version moves right after the
+// call. When the config turns READY (finishMove) the RevisionIds of the alias,
+// the old version and the new one move. It becomes READY after the same number of
+// reads as a first Put (SetProvisionedReadyAfter), and at least one read reports
+// IN_PROGRESS. It applies to a move back (rollback) as well. A change of
+// description or routing weights alone does not re-provision (unconfirmed).
+func (f *function) reprovision(l *Lambda, a *alias, p *provConfig, oldVersion string) {
+	p.status, p.reason = types.ProvisionedConcurrencyStatusEnumInProgress, ""
+	p.pending = max(l.provReadyAfter, 1)
+	p.moveFrom = oldVersion
+	f.bumpAliasTarget(l, a.name)
+}
+
+// finishMove moves the RevisionIds that AWS moves when the re-provisioning of a
+// moved alias ends: the alias, the version it pointed to and the one it points to.
+func (f *function) finishMove(l *Lambda, a *alias, p *provConfig) {
+	from := p.moveFrom
+	p.moveFrom = ""
+	a.revisionID = l.nextRev()
+	for _, v := range f.versions {
+		if ver := aws.ToString(v.cfg.Version); ver == from || ver == a.version {
 			v.cfg.RevisionId = aws.String(l.nextRev())
 		}
 	}
@@ -760,12 +800,16 @@ func (l *Lambda) UpdateAlias(_ context.Context, in *lambda.UpdateAliasInput, _ .
 		if err := f.checkRouting(newVersion, newWeights); err != nil {
 			return nil, err
 		}
+		oldVersion := a.version
 		a.version = newVersion
 		a.weights = newWeights
 		if in.Description != nil {
 			a.description = *in.Description
 		}
 		a.revisionID = l.nextRev()
+		if p := f.provisioned[a.name]; p != nil && newVersion != oldVersion {
+			f.reprovision(l, a, p, oldVersion)
+		}
 		return copyFields(&lambda.UpdateAliasOutput{}, aliasOutput(f, a)), nil
 	})
 }
@@ -1077,6 +1121,10 @@ func (l *Lambda) GetProvisionedConcurrencyConfig(_ context.Context, in *lambda.G
 				p.pending--
 			} else if p.pending == 0 {
 				p.status = types.ProvisionedConcurrencyStatusEnumReady
+				if a, ok := f.aliases[q]; ok && p.moveFrom != "" {
+					f.finishMove(l, a, p)
+				}
+				p.moveFrom = ""
 				out = p.view()
 			}
 		}

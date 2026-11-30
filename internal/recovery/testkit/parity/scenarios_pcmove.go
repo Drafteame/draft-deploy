@@ -65,7 +65,7 @@ var pcMove = Scenario{
 	Doc: "Riesgo: mover un alias que tiene provisioned concurrency reasigna la PC a la version nueva y cambia el RevisionId de la version de forma asincrona. " +
 		"Funcion con v1 y v2, alias live -> v1 con PC 1 (se espera READY); UpdateAlias live -> v2; se registran los RevisionId de v1, v2, el alias y $LATEST " +
 		"justo despues de la llamada, cuando la PC del alias queda READY y ~3 s despues, cada uno 'same'/'changed' respecto de la lectura anterior. " +
-		"El fake no modela ningun movimiento asincrono (sin confirmar: medir). La PC se borra dentro del escenario (1 unidad, minutos).",
+		"El fake modela lo medido en T0 run 272be83e (la PC vuelve a IN_PROGRESS y los RevisionId se mueven al quedar READY). La PC se borra dentro del escenario (1 unidad, minutos).",
 	Run: func(c *Ctx) {
 		name := c.Setup("pcmove")
 		v1 := c.PublishNew(name, "v1")
@@ -114,25 +114,26 @@ var pcMove = Scenario{
 		c.pause(3 * time.Second)
 		rec("move_later", ready, read())
 	},
+	// Measured against AWS in T0 run 272be83e. Moving the alias re-provisions the PC for the new version
+	// (IN_PROGRESS, about 3 minutes) and moves the RevisionId of the new version right after the call; when the PC
+	// is READY again the RevisionIds of the alias, v1 and v2 move. $LATEST never moves.
 	Expect: map[string]Expectation{
-		"setup.pcStatus": ex("READY"),
-		"move.err":       unsure("ok"), // unconfirmed: measure
-		// unconfirmed: measure. The fake moves the alias RevisionId only; AWS may also move the versions
-		// (the PC is reassigned to the new version) and do it later than the call.
-		"move.aliasRevision":        unsure("changed"),
-		"move.v1Revision":           unsure("same"),
-		"move.v2Revision":           unsure("same"),
-		"move.latestRevision":       unsure("same"),
-		"move.pcStatus":             unsure("READY"),
-		"move_ready.pcStatus":       unsure("READY"),
-		"move_ready.v1Revision":     unsure("same"),
-		"move_ready.v2Revision":     unsure("same"),
-		"move_ready.aliasRevision":  unsure("same"),
-		"move_ready.latestRevision": unsure("same"),
-		"move_later.v1Revision":     unsure("same"),
-		"move_later.v2Revision":     unsure("same"),
-		"move_later.aliasRevision":  unsure("same"),
-		"move_later.latestRevision": unsure("same"),
+		"setup.pcStatus":            ex("READY"),
+		"move.err":                  ex("ok"),
+		"move.aliasRevision":        ex("changed"),
+		"move.v1Revision":           ex("same"),
+		"move.v2Revision":           ex("changed"),
+		"move.latestRevision":       ex("same"),
+		"move.pcStatus":             ex("IN_PROGRESS"),
+		"move_ready.pcStatus":       ex("READY"),
+		"move_ready.v1Revision":     ex("changed"),
+		"move_ready.v2Revision":     ex("changed"),
+		"move_ready.aliasRevision":  ex("changed"),
+		"move_ready.latestRevision": ex("same"),
+		"move_later.v1Revision":     ex("same"),
+		"move_later.v2Revision":     ex("same"),
+		"move_later.aliasRevision":  ex("same"),
+		"move_later.latestRevision": ex("same"),
 	},
 }
 
