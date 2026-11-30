@@ -133,7 +133,8 @@ type Lambda struct {
 	reject map[string][]error
 
 	provReadyAfter int
-	settleReads    int // reads of $LATEST an update stays InProgress for
+	rejectPutInPC  error // when set, a Put on a config that is IN_PROGRESS fails with it
+	settleReads    int   // reads of $LATEST an update stays InProgress for
 	revOnSettle    bool
 	handlers       map[handlerKey]InvokeHandler
 	invocations    map[string][]Invocation
@@ -870,6 +871,9 @@ func (l *Lambda) PutProvisionedConcurrencyConfig(_ context.Context, in *lambda.P
 		if err != nil {
 			return nil, err
 		}
+		if old := f.provisioned[q]; old != nil && old.status == types.ProvisionedConcurrencyStatusEnumInProgress && l.rejectPutInPC != nil {
+			return nil, l.rejectPutInPC
+		}
 		p := &provConfig{requested: aws.ToInt32(in.ProvisionedConcurrentExecutions), status: types.ProvisionedConcurrencyStatusEnumReady}
 		if l.provReadyAfter > 0 {
 			p.status, p.pending = types.ProvisionedConcurrencyStatusEnumInProgress, l.provReadyAfter
@@ -1192,6 +1196,30 @@ func (l *Lambda) SetProvisionedReadyAfter(n int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.provReadyAfter = n
+}
+
+// SetRejectPutDuringProvisioning makes PutProvisionedConcurrencyConfig fail, and
+// change nothing, while the existing config of the qualifier is IN_PROGRESS (for
+// example right after an alias move). code is the error the fake returns:
+// "ResourceConflictException" or "InvalidParameterValueException"; "" turns it
+// off, which is the default: today the fake ACCEPTS a Put during IN_PROGRESS.
+// Unconfirmed: what AWS answers is measured by the parity scenario
+// provisioned_concurrency_put_during_in_progress, and the owner corrects the
+// default from that measurement. It panics on another code.
+func (l *Lambda) SetRejectPutDuringProvisioning(code string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	const msg = "The provisioned concurrency of the alias is being updated (unconfirmed message)"
+	switch code {
+	case "":
+		l.rejectPutInPC = nil
+	case "ResourceConflictException":
+		l.rejectPutInPC = &types.ResourceConflictException{Message: aws.String(msg)}
+	case "InvalidParameterValueException":
+		l.rejectPutInPC = &types.InvalidParameterValueException{Message: aws.String(msg)}
+	default:
+		panic("fakes: SetRejectPutDuringProvisioning: unsupported code " + code)
+	}
 }
 
 // SetProvisionedStatus forces the status (and reason) of an existing config,
