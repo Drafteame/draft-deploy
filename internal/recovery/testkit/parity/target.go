@@ -40,7 +40,7 @@ const (
 )
 
 // Client is the Lambda surface a scenario may use: the recoverable-mode
-// surface plus the resource policy calls the B1 fake does not model.
+// surface plus the resource policy calls.
 type Client interface {
 	awsapi.Lambda
 	AddPermission(ctx context.Context, in *lambda.AddPermissionInput, opts ...func(*lambda.Options)) (*lambda.AddPermissionOutput, error)
@@ -73,20 +73,6 @@ func newRunID() string {
 
 // ---- fake target ------------------------------------------------------------
 
-type fakeClient struct{ *fakes.Lambda }
-
-func (fakeClient) AddPermission(context.Context, *lambda.AddPermissionInput, ...func(*lambda.Options)) (*lambda.AddPermissionOutput, error) {
-	return nil, errNotModeled
-}
-
-func (fakeClient) RemovePermission(context.Context, *lambda.RemovePermissionInput, ...func(*lambda.Options)) (*lambda.RemovePermissionOutput, error) {
-	return nil, errNotModeled
-}
-
-func (fakeClient) GetPolicy(context.Context, *lambda.GetPolicyInput, ...func(*lambda.Options)) (*lambda.GetPolicyOutput, error) {
-	return nil, errNotModeled
-}
-
 type fakeTarget struct {
 	l     *fakes.Lambda
 	runID string
@@ -97,7 +83,7 @@ func newFakeTarget() *fakeTarget {
 }
 
 func (f *fakeTarget) Name() string    { return "fake" }
-func (f *fakeTarget) Client() Client  { return fakeClient{f.l} }
+func (f *fakeTarget) Client() Client  { return f.l }
 func (f *fakeTarget) RoleARN() string { return "arn:aws:iam::123456789012:role/parity" }
 func (f *fakeTarget) Fake() *fakes.Lambda {
 	return f.l
@@ -383,7 +369,9 @@ func (a *awsTarget) deleteOwned(t *testing.T, name string) {
 		return
 	}
 	out, err := a.cl.GetFunction(ctx, &lambda.GetFunctionInput{FunctionName: aws.String(name)})
-	if code, _ := errInfo(err); code == "ResourceNotFoundException" {
+	if code, _ := errInfo(err); code == "ResourceNotFoundException" || code == "ValidationException" {
+		// ValidationException: the name is not a valid function name (the
+		// validation_errors scenario asks for one on purpose), so nothing was created.
 		return
 	} else if err != nil {
 		t.Errorf("parity cleanup: cannot read %s, delete it by hand (see runbook): %v", name, err)

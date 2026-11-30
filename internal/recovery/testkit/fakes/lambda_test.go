@@ -14,25 +14,38 @@ import (
 )
 
 var (
-	_ awsapi.Lambda         = (*fakes.Lambda)(nil)
-	_ awsapi.LambdaReader   = (*fakes.Lambda)(nil)
-	_ awsapi.LambdaWriter   = (*fakes.Lambda)(nil)
-	_ awsapi.LambdaInvoker  = (*fakes.Lambda)(nil)
-	_ awsapi.S3             = (*fakes.S3)(nil)
-	_ awsapi.GitHub         = (*fakes.GitHub)(nil)
-	_ awsapi.CloudFormation = (*fakes.CloudFormation)(nil)
+	_ awsapi.Lambda            = (*fakes.Lambda)(nil)
+	_ awsapi.LambdaReader      = (*fakes.Lambda)(nil)
+	_ awsapi.LambdaWriter      = (*fakes.Lambda)(nil)
+	_ awsapi.LambdaInvoker     = (*fakes.Lambda)(nil)
+	_ awsapi.LambdaPermissions = (*fakes.Lambda)(nil)
+	_ awsapi.S3                = (*fakes.S3)(nil)
+	_ awsapi.GitHub            = (*fakes.GitHub)(nil)
+	_ awsapi.CloudFormation    = (*fakes.CloudFormation)(nil)
 )
 
 const fn = "tracehttp-dev-handler"
 
+// newLambda returns a fake whose updates settle at once, so the tests of every
+// other behavior can chain updates and publications. The InProgress window has its
+// own tests (newLambdaSettling).
 func newLambda(t *testing.T) *fakes.Lambda {
+	t.Helper()
+	l := newLambdaSettling(t)
+	l.SetUpdateSettleReads(0)
+	return l
+}
+
+// newLambdaSettling keeps the default behavior: an update leaves the function
+// InProgress for one read.
+func newLambdaSettling(t *testing.T) *fakes.Lambda {
 	t.Helper()
 	l := fakes.NewLambda(nil)
 	_, err := l.CreateFunction(t.Context(), &lambda.CreateFunctionInput{
 		FunctionName: aws.String(fn),
 		Runtime:      types.RuntimeProvidedal2023,
 		Handler:      aws.String("bootstrap"),
-		Role:         aws.String("arn:aws:iam::123:role/r"),
+		Role:         aws.String("arn:aws:iam::123456789012:role/r"),
 		MemorySize:   aws.Int32(128),
 		Timeout:      aws.Int32(10),
 		Code:         &types.FunctionCode{ZipFile: []byte("v1")},
@@ -126,22 +139,17 @@ func TestLambdaRevisionIdChangesOnEveryModification(t *testing.T) {
 	step("publish version", func() error { publish(t, l); return nil })
 }
 
-func TestLambdaRevisionIdUnchangedByOutOfVersionFields(t *testing.T) {
+// The asynchronous invocation config is not known to move the RevisionId (the
+// T0 run did not measure it), so the fake keeps it unchanged.
+func TestLambdaRevisionIdUnchangedByEventInvokeConfig(t *testing.T) {
 	t.Parallel()
 	l := newLambda(t)
 	before := aws.ToString(latest(t, l).RevisionId)
-	ctx := t.Context()
-	if _, err := l.PutFunctionConcurrency(ctx, &lambda.PutFunctionConcurrencyInput{FunctionName: aws.String(fn), ReservedConcurrentExecutions: aws.Int32(5)}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := l.TagResource(ctx, &lambda.TagResourceInput{Resource: aws.String(fakes.FunctionARN(fn)), Tags: map[string]string{"a": "b"}}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := l.PutFunctionEventInvokeConfig(ctx, &lambda.PutFunctionEventInvokeConfigInput{FunctionName: aws.String(fn), MaximumRetryAttempts: aws.Int32(0)}); err != nil {
+	if _, err := l.PutFunctionEventInvokeConfig(t.Context(), &lambda.PutFunctionEventInvokeConfigInput{FunctionName: aws.String(fn), MaximumRetryAttempts: aws.Int32(0)}); err != nil {
 		t.Fatal(err)
 	}
 	if after := aws.ToString(latest(t, l).RevisionId); after != before {
-		t.Fatalf("RevisionId changed %s -> %s; the SPEC says these fields are not covered by it", before, after)
+		t.Fatalf("RevisionId changed %s -> %s", before, after)
 	}
 }
 
@@ -190,14 +198,14 @@ func TestLambdaUpdateConfigurationPartial(t *testing.T) {
 	l := newLambda(t)
 	_, err := l.UpdateFunctionConfiguration(t.Context(), &lambda.UpdateFunctionConfigurationInput{
 		FunctionName: aws.String(fn),
-		Environment:  &types.Environment{Variables: map[string]string{"A": "1"}},
+		Environment:  &types.Environment{Variables: map[string]string{"VAR_A": "1"}},
 		Layers:       []string{"arn:aws:lambda:us-east-1:1:layer:x:1"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	c := latest(t, l)
-	if c.Environment.Variables["A"] != "1" || len(c.Layers) != 1 || aws.ToInt32(c.Timeout) != 10 || aws.ToString(c.Handler) != "bootstrap" {
+	if c.Environment.Variables["VAR_A"] != "1" || len(c.Layers) != 1 || aws.ToInt32(c.Timeout) != 10 || aws.ToString(c.Handler) != "bootstrap" {
 		t.Fatalf("partial update wrong: %+v", c)
 	}
 }

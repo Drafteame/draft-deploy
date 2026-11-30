@@ -150,7 +150,9 @@ func (c *Ctx) SettleQ(name, qualifier string) *types.FunctionConfiguration {
 		if time.Now().After(deadline) || c.Ctx.Err() != nil {
 			c.T.Fatalf("settle %s: still %s/%s after 5m", name, cfg.State, cfg.LastUpdateStatus)
 		}
-		time.Sleep(2 * time.Second)
+		if c.Tgt.Fake() == nil { // the fake settles by reads, not by time
+			time.Sleep(2 * time.Second)
+		}
 	}
 }
 
@@ -183,6 +185,16 @@ func (c *Ctx) PublishNew(name, desc string) string {
 	out, err := c.Cl.PublishVersion(c.Ctx, &lambda.PublishVersionInput{FunctionName: aws.String(name)})
 	c.must(err, "setup PublishVersion")
 	return aws.ToString(out.Version)
+}
+
+// PolicyRev returns the RevisionId of the resource policy of a qualifier (nil:
+// $LATEST), the one AddPermission and RemovePermission check. It fails the half
+// when there is no policy.
+func (c *Ctx) PolicyRev(name string, qualifier *string) string {
+	c.T.Helper()
+	out, err := c.Cl.GetPolicy(c.Ctx, &lambda.GetPolicyInput{FunctionName: aws.String(name), Qualifier: qualifier})
+	c.must(err, "GetPolicy")
+	return aws.ToString(out.RevisionId)
 }
 
 // RejectNext injects an error on the fake; it is a no-op on AWS (scenarios that

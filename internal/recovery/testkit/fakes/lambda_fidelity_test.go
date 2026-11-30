@@ -1,7 +1,10 @@
 package fakes_test
 
 import (
+	"context"
 	"errors"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -506,5 +509,655 @@ func TestLambdaLostResponseOnAllFifteenWriters(t *testing.T) {
 				t.Fatal("the change was not applied")
 			}
 		})
+	}
+}
+
+// T0 run 19bf12f0 (us-east-2): AWS rejected the environment key "A" with a 400
+// ValidationException because keys must match [a-zA-Z]([a-zA-Z0-9_])+.
+func TestLambdaRejectsInvalidEnvironmentKeys(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	revBefore := aws.ToString(latest(t, l).RevisionId)
+	for _, k := range []string{"A", "1AB", "_AB", "A-B", "A B", ""} {
+		_, err := l.UpdateFunctionConfiguration(t.Context(), &lambda.UpdateFunctionConfigurationInput{
+			FunctionName: aws.String(fn), Environment: &types.Environment{Variables: map[string]string{k: "v"}}})
+		if apiCode(err) != "ValidationException" {
+			t.Fatalf("UpdateFunctionConfiguration key %q: err = %v", k, err)
+		}
+		_, err = l.CreateFunction(t.Context(), &lambda.CreateFunctionInput{
+			FunctionName: aws.String("other"), Environment: &types.Environment{Variables: map[string]string{k: "v"}}})
+		if apiCode(err) != "ValidationException" {
+			t.Fatalf("CreateFunction key %q: err = %v", k, err)
+		}
+	}
+	if aws.ToString(latest(t, l).RevisionId) != revBefore {
+		t.Fatal("a rejected update moved the RevisionId")
+	}
+	if _, err := l.GetFunction(t.Context(), &lambda.GetFunctionInput{FunctionName: aws.String("other")}); err == nil {
+		t.Fatal("a rejected CreateFunction created the function")
+	}
+	for _, k := range []string{"AB", "PARITY_A", "a1", "Key_2"} {
+		if _, err := l.UpdateFunctionConfiguration(t.Context(), &lambda.UpdateFunctionConfigurationInput{
+			FunctionName: aws.String(fn), Environment: &types.Environment{Variables: map[string]string{k: "v"}}}); err != nil {
+			t.Fatalf("valid key %q rejected: %v", k, err)
+		}
+	}
+}
+
+// T0 run 19bf12f0: PutFunctionConcurrency, PutProvisionedConcurrencyConfig,
+// TagResource and UntagResource moved the RevisionId of $LATEST on AWS (the
+// tags and untag effect was reported by the owner: the log only shows that the
+// revision differs after both; DeleteFunctionConcurrency is by symmetry).
+func TestLambdaRevisionIdMovesWithConcurrencyAndTags(t *testing.T) {
+	t.Parallel()
+	f := aws.String(fn)
+	arn := aws.String(fakes.FunctionARN(fn))
+	cases := []struct {
+		name string
+		call func(l *fakes.Lambda) error
+	}{
+		{"PutFunctionConcurrency", func(l *fakes.Lambda) error {
+			_, err := l.PutFunctionConcurrency(t.Context(), &lambda.PutFunctionConcurrencyInput{FunctionName: f, ReservedConcurrentExecutions: aws.Int32(1)})
+			return err
+		}},
+		{"DeleteFunctionConcurrency", func(l *fakes.Lambda) error {
+			_, err := l.DeleteFunctionConcurrency(t.Context(), &lambda.DeleteFunctionConcurrencyInput{FunctionName: f})
+			return err
+		}},
+		{"PutProvisionedConcurrencyConfig", func(l *fakes.Lambda) error {
+			_, err := l.PutProvisionedConcurrencyConfig(t.Context(), &lambda.PutProvisionedConcurrencyConfigInput{FunctionName: f, Qualifier: aws.String("live"), ProvisionedConcurrentExecutions: aws.Int32(1)})
+			return err
+		}},
+		{"TagResource", func(l *fakes.Lambda) error {
+			_, err := l.TagResource(t.Context(), &lambda.TagResourceInput{Resource: arn, Tags: map[string]string{"a": "b"}})
+			return err
+		}},
+		{"UntagResource", func(l *fakes.Lambda) error {
+			_, err := l.UntagResource(t.Context(), &lambda.UntagResourceInput{Resource: arn, TagKeys: []string{"service"}})
+			return err
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			l := newLambda(t)
+			withAlias(t, l)
+			before := aws.ToString(latest(t, l).RevisionId)
+			aliasBefore, _ := l.GetAlias(t.Context(), &lambda.GetAliasInput{FunctionName: f, Name: aws.String("live")})
+			if err := tc.call(l); err != nil {
+				t.Fatal(err)
+			}
+			if after := aws.ToString(latest(t, l).RevisionId); after == before {
+				t.Fatalf("%s did not move the RevisionId of $LATEST", tc.name)
+			}
+			// It is a change of the function resource, not of its code: nothing new to publish.
+			if v := publish(t, l); v != "1" {
+				t.Fatalf("%s made $LATEST publishable: version %s", tc.name, v)
+			}
+			aliasAfter, _ := l.GetAlias(t.Context(), &lambda.GetAliasInput{FunctionName: f, Name: aws.String("live")})
+			if aws.ToString(aliasAfter.RevisionId) != aws.ToString(aliasBefore.RevisionId) {
+				t.Fatalf("%s moved the alias RevisionId", tc.name)
+			}
+		})
+	}
+}
+
+// Not confirmed by the T0 log, so the fake keeps them unchanged: the next owner
+// run settles them.
+func TestLambdaRevisionIdUnconfirmedOperationsStayUnchanged(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	withAlias(t, l)
+	if _, err := l.PutProvisionedConcurrencyConfig(t.Context(), &lambda.PutProvisionedConcurrencyConfigInput{FunctionName: aws.String(fn), Qualifier: aws.String("live"), ProvisionedConcurrentExecutions: aws.Int32(1)}); err != nil {
+		t.Fatal(err)
+	}
+	before := aws.ToString(latest(t, l).RevisionId)
+	if _, err := l.DeleteProvisionedConcurrencyConfig(t.Context(), &lambda.DeleteProvisionedConcurrencyConfigInput{FunctionName: aws.String(fn), Qualifier: aws.String("live")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.PutFunctionEventInvokeConfig(t.Context(), &lambda.PutFunctionEventInvokeConfigInput{FunctionName: aws.String(fn), MaximumRetryAttempts: aws.Int32(0)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.DeleteFunctionEventInvokeConfig(t.Context(), &lambda.DeleteFunctionEventInvokeConfigInput{FunctionName: aws.String(fn)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.UpdateAlias(t.Context(), &lambda.UpdateAliasInput{FunctionName: aws.String(fn), Name: aws.String("live"), Description: aws.String("d")}); err != nil {
+		t.Fatal(err)
+	}
+	if after := aws.ToString(latest(t, l).RevisionId); after != before {
+		t.Fatalf("RevisionId of $LATEST changed %s -> %s", before, after)
+	}
+}
+
+func updateStatus(t *testing.T, l *fakes.Lambda) types.LastUpdateStatus {
+	t.Helper()
+	return latest(t, l).LastUpdateStatus
+}
+
+// T0 run 19bf12f0, update_in_progress_409: right after an update the function is
+// InProgress and UpdateFunctionConfiguration, PublishVersion and UpdateFunctionCode
+// answer 409 ResourceConflictException until it settles.
+func TestLambdaUpdateLeavesFunctionInProgressAnd409UntilSettled(t *testing.T) {
+	t.Parallel()
+	f := aws.String(fn)
+	calls := map[string]func(l *fakes.Lambda) error{
+		"UpdateFunctionConfiguration": func(l *fakes.Lambda) error {
+			_, err := setMemory(t, l, 256, nil)
+			return err
+		},
+		"PublishVersion": func(l *fakes.Lambda) error {
+			_, err := l.PublishVersion(t.Context(), &lambda.PublishVersionInput{FunctionName: f})
+			return err
+		},
+		"UpdateFunctionCode": func(l *fakes.Lambda) error {
+			_, err := l.UpdateFunctionCode(t.Context(), &lambda.UpdateFunctionCodeInput{FunctionName: f, ZipFile: []byte("v3")})
+			return err
+		},
+	}
+	for first, start := range map[string]func(l *fakes.Lambda) (types.LastUpdateStatus, error){
+		"config": func(l *fakes.Lambda) (types.LastUpdateStatus, error) {
+			out, err := setMemory(t, l, 192, nil)
+			return out.LastUpdateStatus, err
+		},
+		"code": func(l *fakes.Lambda) (types.LastUpdateStatus, error) {
+			out, err := l.UpdateFunctionCode(t.Context(), &lambda.UpdateFunctionCodeInput{FunctionName: f, ZipFile: []byte("v2")})
+			return out.LastUpdateStatus, err
+		},
+	} {
+		for name, call := range calls {
+			t.Run(first+"/"+name, func(t *testing.T) {
+				t.Parallel()
+				l := newLambdaSettling(t)
+				st, err := start(l)
+				if err != nil || st != types.LastUpdateStatusInProgress {
+					t.Fatalf("update output status = %q, err %v", st, err)
+				}
+				before := latest(t, l) // this read is the one InProgress read
+				if before.LastUpdateStatus != types.LastUpdateStatusInProgress {
+					t.Fatalf("first read status = %q", before.LastUpdateStatus)
+				}
+				err = call(l)
+				if !isType[*types.ResourceConflictException](err) {
+					t.Fatalf("%s while InProgress: err = %v", name, err)
+				}
+				if after := latest(t, l); after.LastUpdateStatus != types.LastUpdateStatusSuccessful {
+					t.Fatalf("status after the pending read = %q", after.LastUpdateStatus)
+				}
+				if aws.ToString(latest(t, l).RevisionId) != aws.ToString(before.RevisionId) || aws.ToString(latest(t, l).CodeSha256) != aws.ToString(before.CodeSha256) {
+					t.Fatalf("the rejected %s changed the function", name)
+				}
+				if err := call(l); err != nil {
+					t.Fatalf("%s once settled: %v", name, err)
+				}
+			})
+		}
+	}
+}
+
+func TestLambdaSettleReadsAreConfigurable(t *testing.T) {
+	t.Parallel()
+	l := newLambdaSettling(t)
+	l.SetUpdateSettleReads(3)
+	if _, err := setMemory(t, l, 192, nil); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 3; i++ {
+		if st := updateStatus(t, l); st != types.LastUpdateStatusInProgress {
+			t.Fatalf("read %d: status %q, want InProgress", i, st)
+		}
+	}
+	if st := updateStatus(t, l); st != types.LastUpdateStatusSuccessful {
+		t.Fatalf("read 4: status %q, want Successful", st)
+	}
+	// 0 settles at once; SettleUpdate settles an update in progress.
+	l.SetUpdateSettleReads(0)
+	out, err := setMemory(t, l, 256, nil)
+	if err != nil || out.LastUpdateStatus != types.LastUpdateStatusSuccessful {
+		t.Fatalf("instant update: %q, %v", out.LastUpdateStatus, err)
+	}
+	l.SetUpdateSettleReads(5)
+	if _, err := setMemory(t, l, 512, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.SettleUpdate(fn); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := setMemory(t, l, 1024, nil); err != nil {
+		t.Fatalf("update after SettleUpdate: %v", err)
+	}
+}
+
+func TestLambdaOnlyLatestReadsAdvanceTheUpdate(t *testing.T) {
+	t.Parallel()
+	l := newLambdaSettling(t)
+	withAlias(t, l) // publishes before any update: settled
+	if _, err := setMemory(t, l, 192, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{"1", "live"} {
+		out, err := l.GetFunction(t.Context(), &lambda.GetFunctionInput{FunctionName: aws.String(fn), Qualifier: aws.String(q)})
+		if err != nil || out.Configuration.LastUpdateStatus == types.LastUpdateStatusInProgress {
+			t.Fatalf("qualifier %s: %v status %q (a published version is a settled snapshot)", q, err, out.Configuration.LastUpdateStatus)
+		}
+	}
+	if _, err := l.ListVersionsByFunction(t.Context(), &lambda.ListVersionsByFunctionInput{FunctionName: aws.String(fn)}); err != nil {
+		t.Fatal(err)
+	}
+	if st := updateStatus(t, l); st != types.LastUpdateStatusInProgress {
+		t.Fatalf("reads of a version or a list advanced the update: %q", st)
+	}
+}
+
+func TestLambdaUpdateCodeWithPublishYieldsASettledVersion(t *testing.T) {
+	t.Parallel()
+	l := newLambdaSettling(t)
+	out, err := l.UpdateFunctionCode(t.Context(), &lambda.UpdateFunctionCodeInput{FunctionName: aws.String(fn), ZipFile: []byte("v2"), Publish: true})
+	if err != nil || aws.ToString(out.Version) != "1" || out.LastUpdateStatus != types.LastUpdateStatusSuccessful {
+		t.Fatalf("publish in the update call: %+v, %v", out, err)
+	}
+	if st := updateStatus(t, l); st != types.LastUpdateStatusInProgress {
+		t.Fatalf("$LATEST status = %q, want InProgress", st)
+	}
+}
+
+func addPerm(l *fakes.Lambda, sid string, rev, qualifier *string) error {
+	_, err := l.AddPermission(context.Background(), &lambda.AddPermissionInput{
+		FunctionName: aws.String(fn), StatementId: aws.String(sid), Action: aws.String("lambda:InvokeFunction"),
+		Principal: aws.String("events.amazonaws.com"), RevisionId: rev, Qualifier: qualifier,
+	})
+	return err
+}
+
+func getPolicy(t *testing.T, l *fakes.Lambda, qualifier *string) *lambda.GetPolicyOutput {
+	t.Helper()
+	out, err := l.GetPolicy(t.Context(), &lambda.GetPolicyInput{FunctionName: aws.String(fn), Qualifier: qualifier})
+	if err != nil {
+		t.Fatalf("GetPolicy: %v", err)
+	}
+	return out
+}
+
+// T0 run 19bf12f0 (permissions_duplicate_vs_stale): the first AddPermission, on
+// a function with no policy, carried the function's RevisionId and AWS answered
+// 412 "Call the GetPolicy API to retrieve the latest Revision Id". AddPermission
+// is guarded by the revision of the policy.
+func TestLambdaAddPermissionIsGuardedByThePolicyRevision(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	r0 := latest(t, l).RevisionId
+	if err := addPerm(l, "s1", r0, nil); !isType[*types.PreconditionFailedException](err) {
+		t.Fatalf("first AddPermission with the function RevisionId: %v", err)
+	}
+	if _, err := l.GetPolicy(t.Context(), &lambda.GetPolicyInput{FunctionName: aws.String(fn)}); !isType[*types.ResourceNotFoundException](err) {
+		t.Fatalf("a rejected AddPermission created a policy: %v", err)
+	}
+	if err := addPerm(l, "s1", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	p1 := getPolicy(t, l, nil)
+	if aws.ToString(p1.RevisionId) == "" || aws.ToString(p1.RevisionId) == aws.ToString(r0) {
+		t.Fatalf("policy RevisionId %q must exist and differ from the function's %q", aws.ToString(p1.RevisionId), aws.ToString(r0))
+	}
+	if !strings.Contains(aws.ToString(p1.Policy), `"Sid":"s1"`) {
+		t.Fatalf("policy %s lacks the statement", aws.ToString(p1.Policy))
+	}
+	// A permission does not move the function's RevisionId (T0 run: an update with
+	// the RevisionId read before the permission was accepted).
+	if got := aws.ToString(latest(t, l).RevisionId); got != aws.ToString(r0) {
+		t.Fatalf("AddPermission moved the function RevisionId %s -> %s", aws.ToString(r0), got)
+	}
+	if _, err := setMemory(t, l, 256, r0); err != nil {
+		t.Fatalf("update with the pre-permission RevisionId: %v", err)
+	}
+	// The function's current RevisionId is not the policy's.
+	if err := addPerm(l, "s2", latest(t, l).RevisionId, nil); !isType[*types.PreconditionFailedException](err) {
+		t.Fatalf("AddPermission with the function RevisionId: %v", err)
+	}
+	if err := addPerm(l, "s2", p1.RevisionId, nil); err != nil {
+		t.Fatalf("AddPermission with the policy RevisionId: %v", err)
+	}
+	p2 := getPolicy(t, l, nil)
+	if aws.ToString(p2.RevisionId) == aws.ToString(p1.RevisionId) {
+		t.Fatal("AddPermission did not move the policy RevisionId")
+	}
+	// The retry of the first call, with its old revision, is stale.
+	if err := addPerm(l, "s2", p1.RevisionId, nil); !isType[*types.PreconditionFailedException](err) {
+		t.Fatalf("retry with the old policy revision: %v", err)
+	}
+	// Duplicate statement id with the current revision, and without any.
+	for _, rev := range []*string{p2.RevisionId, nil} {
+		if err := addPerm(l, "s2", rev, nil); !isType[*types.ResourceConflictException](err) {
+			t.Fatalf("duplicate statement id: %v", err)
+		}
+	}
+	if got := aws.ToString(getPolicy(t, l, nil).RevisionId); got != aws.ToString(p2.RevisionId) {
+		t.Fatal("a rejected AddPermission moved the policy RevisionId")
+	}
+}
+
+func TestLambdaRemovePermissionAndPolicyLifecycle(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	ctx := t.Context()
+	remove := func(sid string, rev *string) error {
+		_, err := l.RemovePermission(ctx, &lambda.RemovePermissionInput{FunctionName: aws.String(fn), StatementId: aws.String(sid), RevisionId: rev})
+		return err
+	}
+	if err := remove("s1", nil); !isType[*types.ResourceNotFoundException](err) {
+		t.Fatalf("RemovePermission with no policy: %v", err)
+	}
+	if err := addPerm(l, "s1", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := addPerm(l, "s2", getPolicy(t, l, nil).RevisionId, nil); err != nil {
+		t.Fatal(err)
+	}
+	cur := getPolicy(t, l, nil).RevisionId
+	if err := remove("s2", aws.String("stale")); !isType[*types.PreconditionFailedException](err) {
+		t.Fatalf("stale revision: %v", err)
+	}
+	if err := remove("nope", cur); !isType[*types.ResourceNotFoundException](err) {
+		t.Fatalf("missing statement: %v", err)
+	}
+	if err := remove("s2", latest(t, l).RevisionId); !isType[*types.PreconditionFailedException](err) {
+		t.Fatalf("the function RevisionId is not accepted: %v", err)
+	}
+	if err := remove("s2", cur); err != nil {
+		t.Fatal(err)
+	}
+	after := getPolicy(t, l, nil)
+	if aws.ToString(after.RevisionId) == aws.ToString(cur) || strings.Contains(aws.ToString(after.Policy), "s2") {
+		t.Fatalf("RemovePermission did not change the policy: %+v", after)
+	}
+	if err := remove("s2", nil); !isType[*types.ResourceNotFoundException](err) {
+		t.Fatalf("removing again: %v", err)
+	}
+	if err := remove("s1", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.GetPolicy(ctx, &lambda.GetPolicyInput{FunctionName: aws.String(fn)}); !isType[*types.ResourceNotFoundException](err) {
+		t.Fatalf("GetPolicy after removing the last statement: %v", err)
+	}
+}
+
+func TestLambdaPoliciesArePerQualifier(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	withAlias(t, l)
+	live := aws.String("live")
+	if err := addPerm(l, "q", nil, live); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.GetPolicy(t.Context(), &lambda.GetPolicyInput{FunctionName: aws.String(fn)}); !isType[*types.ResourceNotFoundException](err) {
+		t.Fatalf("the alias statement leaked into the $LATEST policy: %v", err)
+	}
+	pq := getPolicy(t, l, live)
+	if !strings.Contains(aws.ToString(pq.Policy), fakes.FunctionARN(fn)+":live") {
+		t.Fatalf("policy of the alias: %s", aws.ToString(pq.Policy))
+	}
+	if err := addPerm(l, "q2", latest(t, l).RevisionId, live); !isType[*types.PreconditionFailedException](err) {
+		t.Fatalf("the function RevisionId on a qualified policy: %v", err)
+	}
+	if err := addPerm(l, "q2", aws.String(aws.ToString(latest(t, l).RevisionId)), nil); !isType[*types.PreconditionFailedException](err) {
+		t.Fatalf("a revision on a function with no $LATEST policy: %v", err)
+	}
+	if err := addPerm(l, "q2", pq.RevisionId, live); err != nil {
+		t.Fatal(err)
+	}
+	if err := addPerm(l, "x", nil, aws.String("nope")); !isType[*types.ResourceNotFoundException](err) {
+		t.Fatalf("missing qualifier: %v", err)
+	}
+	// $LATEST and no qualifier are the same policy.
+	if err := addPerm(l, "l1", nil, aws.String("$LATEST")); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(aws.ToString(getPolicy(t, l, nil).Policy), `"l1"`) {
+		t.Fatal("$LATEST qualifier and no qualifier are different policies")
+	}
+}
+
+func publishMany(t *testing.T, l *fakes.Lambda, n int) {
+	t.Helper()
+	for i := range n {
+		if _, err := setMemory(t, l, int32(128+i), nil); err != nil {
+			t.Fatal(err)
+		}
+		publish(t, l)
+	}
+}
+
+func listPage(t *testing.T, l *fakes.Lambda, max *int32, marker *string) *lambda.ListVersionsByFunctionOutput {
+	t.Helper()
+	out, err := l.ListVersionsByFunction(t.Context(), &lambda.ListVersionsByFunctionInput{FunctionName: aws.String(fn), MaxItems: max, Marker: marker})
+	if err != nil {
+		t.Fatalf("ListVersionsByFunction: %v", err)
+	}
+	return out
+}
+
+// T0 run 19bf12f0 (list_versions_paging): AWS pages ListVersionsByFunction with
+// MaxItems and Marker/NextMarker; the fake returned everything at once.
+func TestLambdaListVersionsPagesLike50ByDefault(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	publishMany(t, l, 120)
+	var got []string
+	var marker *string
+	pages := 0
+	for {
+		out := listPage(t, l, nil, marker)
+		pages++
+		if len(out.Versions) > 50 {
+			t.Fatalf("page %d has %d versions, the default page is 50", pages, len(out.Versions))
+		}
+		for _, v := range out.Versions {
+			got = append(got, aws.ToString(v.Version))
+		}
+		if out.NextMarker == nil {
+			break
+		}
+		if len(out.Versions) != 50 {
+			t.Fatalf("page %d is short (%d) but has a NextMarker", pages, len(out.Versions))
+		}
+		marker = out.NextMarker
+	}
+	if pages != 3 || len(got) != 121 || got[0] != "$LATEST" || got[1] != "1" || got[120] != "120" {
+		t.Fatalf("pages %d, %d versions, first %v last %s", pages, len(got), got[:2], got[len(got)-1])
+	}
+	for i := 1; i < len(got); i++ {
+		if got[i] != strconv.Itoa(i) {
+			t.Fatalf("version %d is %q: not contiguous and ordered", i, got[i])
+		}
+	}
+}
+
+func TestLambdaListVersionsRespectsMaxItemsAndMarker(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	publishMany(t, l, 3)
+	p1 := listPage(t, l, aws.Int32(2), nil)
+	if len(p1.Versions) != 2 || p1.NextMarker == nil || aws.ToString(p1.Versions[0].Version) != "$LATEST" || aws.ToString(p1.Versions[1].Version) != "1" {
+		t.Fatalf("page 1: %+v", p1)
+	}
+	p2 := listPage(t, l, aws.Int32(2), p1.NextMarker)
+	if len(p2.Versions) != 2 || p2.NextMarker != nil || aws.ToString(p2.Versions[0].Version) != "2" || aws.ToString(p2.Versions[1].Version) != "3" {
+		t.Fatalf("page 2: %+v", p2)
+	}
+	// Exactly MaxItems left: no NextMarker.
+	if p := listPage(t, l, aws.Int32(4), nil); len(p.Versions) != 4 || p.NextMarker != nil {
+		t.Fatalf("exact page: %d versions, marker %v", len(p.Versions), p.NextMarker)
+	}
+	// A version deleted between two pages does not break the marker.
+	p1 = listPage(t, l, aws.Int32(2), nil)
+	if _, err := l.DeleteFunction(t.Context(), &lambda.DeleteFunctionInput{FunctionName: aws.String(fn), Qualifier: aws.String("2")}); err != nil {
+		t.Fatal(err)
+	}
+	if p := listPage(t, l, aws.Int32(2), p1.NextMarker); len(p.Versions) != 1 || aws.ToString(p.Versions[0].Version) != "3" {
+		t.Fatalf("page after a deletion: %+v", p.Versions)
+	}
+	// Documented validation (unconfirmed by the T0 log).
+	for _, bad := range []int32{0, -1, 10001} {
+		if _, err := l.ListVersionsByFunction(t.Context(), &lambda.ListVersionsByFunctionInput{FunctionName: aws.String(fn), MaxItems: aws.Int32(bad)}); apiCode(err) != "ValidationException" {
+			t.Fatalf("MaxItems %d: %v", bad, err)
+		}
+	}
+	if _, err := l.ListVersionsByFunction(t.Context(), &lambda.ListVersionsByFunctionInput{FunctionName: aws.String(fn), Marker: aws.String("garbage")}); !isType[*types.InvalidParameterValueException](err) {
+		t.Fatalf("bad marker: %v", err)
+	}
+}
+
+// T0 run 19bf12f0 (validation_errors, alias_routing): AWS answered HTTP 400 to
+// all of these. The error code is ValidationException from the API
+// documentation (unconfirmed by the log, except for the environment keys and
+// the function name pattern).
+func TestLambdaValidatesInputs(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	withAlias(t, l)
+	f := aws.String(fn)
+	role := aws.String("arn:aws:iam::123456789012:role/r")
+	upd := func(in lambda.UpdateFunctionConfigurationInput) error {
+		in.FunctionName = f
+		_, err := l.UpdateFunctionConfiguration(t.Context(), &in)
+		return err
+	}
+	create := func(name string, mut func(*lambda.CreateFunctionInput)) error {
+		in := &lambda.CreateFunctionInput{FunctionName: aws.String(name), Role: role, Runtime: types.RuntimeProvidedal2023}
+		mut(in)
+		_, err := l.CreateFunction(t.Context(), in)
+		return err
+	}
+	none := func(*lambda.CreateFunctionInput) {}
+	weight := func(w float64) *types.AliasRoutingConfiguration {
+		return &types.AliasRoutingConfiguration{AdditionalVersionWeights: map[string]float64{"1": w}}
+	}
+	cases := map[string]error{
+		"memory 1":       upd(lambda.UpdateFunctionConfigurationInput{MemorySize: aws.Int32(1)}),
+		"memory 127":     upd(lambda.UpdateFunctionConfigurationInput{MemorySize: aws.Int32(127)}),
+		"memory 10241":   upd(lambda.UpdateFunctionConfigurationInput{MemorySize: aws.Int32(10241)}),
+		"timeout 0":      upd(lambda.UpdateFunctionConfigurationInput{Timeout: aws.Int32(0)}),
+		"timeout 901":    upd(lambda.UpdateFunctionConfigurationInput{Timeout: aws.Int32(901)}),
+		"runtime":        upd(lambda.UpdateFunctionConfigurationInput{Runtime: types.Runtime("pythonx.y")}),
+		"role":           upd(lambda.UpdateFunctionConfigurationInput{Role: aws.String("not-an-arn")}),
+		"create name":    create("bad name!", none),
+		"create memory":  create("n1", func(in *lambda.CreateFunctionInput) { in.MemorySize = aws.Int32(64) }),
+		"create timeout": create("n2", func(in *lambda.CreateFunctionInput) { in.Timeout = aws.Int32(1000) }),
+		"create runtime": create("n3", func(in *lambda.CreateFunctionInput) { in.Runtime = "nope" }),
+		"create role":    create("n4", func(in *lambda.CreateFunctionInput) { in.Role = aws.String("not-an-arn") }),
+		"lookup name": func() error {
+			_, err := l.GetFunction(t.Context(), &lambda.GetFunctionInput{FunctionName: aws.String("x y!")})
+			return err
+		}(),
+		"reserved negative": func() error {
+			_, err := l.PutFunctionConcurrency(t.Context(), &lambda.PutFunctionConcurrencyInput{FunctionName: f, ReservedConcurrentExecutions: aws.Int32(-1)})
+			return err
+		}(),
+		"provisioned zero": func() error {
+			_, err := l.PutProvisionedConcurrencyConfig(t.Context(), &lambda.PutProvisionedConcurrencyConfigInput{FunctionName: f, Qualifier: aws.String("live"), ProvisionedConcurrentExecutions: aws.Int32(0)})
+			return err
+		}(),
+		"weight over 1": func() error {
+			_, err := l.UpdateAlias(t.Context(), &lambda.UpdateAliasInput{FunctionName: f, Name: aws.String("live"), RoutingConfig: weight(1.5)})
+			return err
+		}(),
+		"weight negative": func() error {
+			_, err := l.CreateAlias(t.Context(), &lambda.CreateAliasInput{FunctionName: f, Name: aws.String("w"), FunctionVersion: aws.String("1"), RoutingConfig: weight(-0.1)})
+			return err
+		}(),
+	}
+	for name, err := range cases {
+		if apiCode(err) != "ValidationException" {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+	if m := aws.ToInt32(latest(t, l).MemorySize); m != 128 {
+		t.Fatalf("a rejected update changed the memory to %d", m)
+	}
+	// Valid edges and a name with a dot or an ARN are accepted.
+	for _, in := range []lambda.UpdateFunctionConfigurationInput{{MemorySize: aws.Int32(128)}, {MemorySize: aws.Int32(10240)}, {Timeout: aws.Int32(900)}, {Timeout: aws.Int32(1)}, {Role: role}} {
+		if err := upd(in); err != nil {
+			t.Fatalf("valid input rejected: %v", err)
+		}
+	}
+	if _, err := l.GetFunction(t.Context(), &lambda.GetFunctionInput{FunctionName: aws.String(fakes.FunctionARN(fn))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.GetFunction(t.Context(), &lambda.GetFunctionInput{FunctionName: aws.String("no.such")}); !isType[*types.ResourceNotFoundException](err) {
+		t.Fatalf("a valid but unknown name: %v", err)
+	}
+	if _, err := l.PutFunctionConcurrency(t.Context(), &lambda.PutFunctionConcurrencyInput{FunctionName: f, ReservedConcurrentExecutions: aws.Int32(0)}); err != nil {
+		t.Fatalf("reserved concurrency 0 (throttle everything) is valid: %v", err)
+	}
+}
+
+// T0 run 19bf12f0: delete_function delete_missing_version (fake=404 aws=ok) and
+// provisioned_concurrency delete_again (fake=404 aws=ok).
+func TestLambdaDeletesOfMissingThingsAreOK(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	withAlias(t, l)
+	f := aws.String(fn)
+	if _, err := l.DeleteFunction(t.Context(), &lambda.DeleteFunctionInput{FunctionName: f, Qualifier: aws.String("99")}); err != nil {
+		t.Fatalf("delete a version that does not exist: %v", err)
+	}
+	if _, err := l.DeleteFunction(t.Context(), &lambda.DeleteFunctionInput{FunctionName: aws.String("ghost"), Qualifier: aws.String("99")}); !isType[*types.ResourceNotFoundException](err) {
+		t.Fatalf("delete a version of a function that does not exist: %v", err)
+	}
+	putProv(t, l, 1)
+	for i := range 2 {
+		if _, err := l.DeleteProvisionedConcurrencyConfig(t.Context(), &lambda.DeleteProvisionedConcurrencyConfigInput{FunctionName: f, Qualifier: aws.String("live")}); err != nil {
+			t.Fatalf("delete provisioned concurrency, attempt %d: %v", i+1, err)
+		}
+	}
+	if _, err := l.GetProvisionedConcurrencyConfig(t.Context(), &lambda.GetProvisionedConcurrencyConfigInput{FunctionName: f, Qualifier: aws.String("live")}); !isType[*types.ProvisionedConcurrencyConfigNotFoundException](err) {
+		t.Fatalf("get after delete is still a 404: %v", err)
+	}
+	if _, err := l.DeleteProvisionedConcurrencyConfig(t.Context(), &lambda.DeleteProvisionedConcurrencyConfigInput{FunctionName: f, Qualifier: aws.String("$LATEST")}); !isType[*types.InvalidParameterValueException](err) {
+		t.Fatalf("$LATEST is still not a valid target: %v", err)
+	}
+}
+
+func TestLambdaRevisionMovesOnSettleIsOptIn(t *testing.T) {
+	t.Parallel()
+	for _, on := range []bool{false, true} {
+		l := newLambdaSettling(t)
+		l.SetRevisionMovesOnSettle(on)
+		out, err := setMemory(t, l, 192, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		latest(t, l)            // the InProgress read
+		settled := latest(t, l) // the settled read
+		if settled.LastUpdateStatus != types.LastUpdateStatusSuccessful {
+			t.Fatalf("not settled: %q", settled.LastUpdateStatus)
+		}
+		same := aws.ToString(settled.RevisionId) == aws.ToString(out.RevisionId)
+		if same == on {
+			t.Fatalf("moveOnSettle=%v: response revision equals the settled one = %v", on, same)
+		}
+		if again := latest(t, l); aws.ToString(again.RevisionId) != aws.ToString(settled.RevisionId) {
+			t.Fatal("the revision kept moving after the update settled")
+		}
+		// The response revision is stale exactly when the mode is on.
+		_, err = setMemory(t, l, 256, out.RevisionId)
+		if on != isType[*types.PreconditionFailedException](err) {
+			t.Fatalf("moveOnSettle=%v: update with the response revision: %v", on, err)
+		}
+	}
+}
+
+// The role check only rejects what the T0 log confirmed ("not-an-arn" is a 400):
+// a short account id is accepted, as the fixtures of the other tests use one.
+func TestLambdaRoleValidationIsAsStrictAsTheLogConfirms(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	for role, ok := range map[string]bool{
+		"arn:aws:iam::123:role/r": true, "arn:aws:iam::123456789012:role/svc/r": true,
+		"not-an-arn": false, "arn:aws:s3:::bucket": false, "arn:aws:iam::123456789012:user/u": false,
+	} {
+		_, err := l.UpdateFunctionConfiguration(t.Context(), &lambda.UpdateFunctionConfigurationInput{FunctionName: aws.String(fn), Role: aws.String(role)})
+		if (err == nil) != ok {
+			t.Errorf("role %q: err = %v, want ok=%v", role, err, ok)
+		}
 	}
 }

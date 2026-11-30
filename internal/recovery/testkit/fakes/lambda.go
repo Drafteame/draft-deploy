@@ -19,6 +19,16 @@ import (
 // whose response never reached the caller (see Lambda.LoseResponse).
 var ErrResponseLost = errors.New("fakes: response lost after the change was applied")
 
+// defaultSettleReads is how many reads of $LATEST report an update as
+// InProgress before it turns Successful (see SetUpdateSettleReads).
+const defaultSettleReads = 1
+
+const (
+	// defaultListPage is the page size of ListVersionsByFunction when MaxItems is not set.
+	defaultListPage  = 50
+	listMarkerPrefix = "v-"
+)
+
 const (
 	latestQualifier = "$LATEST"
 	fakeRegion      = "us-east-1"
@@ -61,6 +71,8 @@ type function struct {
 	eventInvoke  map[string]lambda.PutFunctionEventInvokeConfigInput
 	eventInvokeT map[string]time.Time
 	tags         map[string]string
+	policies     map[string]*policy // by qualifier ("" is $LATEST), see lambda_policy.go
+	settleLeft   int                // reads of $LATEST that still report LastUpdateStatus InProgress
 }
 
 // Lambda is an in-memory fake of awsapi.Lambda. It models RevisionId (changes
@@ -71,15 +83,29 @@ type function struct {
 // change (LoseResponse) or reject a call without applying it (RejectNext), and
 // it implements awsapi.LambdaInvoker (see Invoke).
 //
-// RevisionId follows the SPEC (it changes with code, configuration, version
-// publication and alias changes, and not with concurrency, tags or async
-// invocation config). That is the SPEC's statement, not something verified
-// against real AWS.
+// RevisionId of $LATEST changes with code, configuration and version publication,
+// and (confirmed by the T0 parity run against AWS, run 19bf12f0) with
+// PutFunctionConcurrency, PutProvisionedConcurrencyConfig, TagResource and
+// UntagResource. DeleteFunctionConcurrency does the same on the owner's word and
+// by symmetry; the log does not show it. It is not known whether
+// DeleteProvisionedConcurrencyConfig, the asynchronous invocation config calls and
+// UpdateAlias move it, so they do not. An alias has its own RevisionId.
+//
+// UpdateFunctionCode and UpdateFunctionConfiguration leave the function with
+// LastUpdateStatus InProgress, as AWS does (T0 run 19bf12f0: a PublishVersion or
+// UpdateFunctionCode right after an update got 409 ResourceConflictException):
+// the status turns Successful after SetUpdateSettleReads reads of $LATEST
+// (GetFunction without qualifier or with $LATEST; default 1), and until then
+// another UpdateFunctionCode, UpdateFunctionConfiguration or PublishVersion
+// fails with ResourceConflictException and changes nothing.
 //
 // Known limits, not modeled: provisioned concurrency is not checked against
 // reserved concurrency (the real limit is not verified here); versions are never
-// reclaimed; ListVersionsByFunction does not page; updates are applied
-// instantly (LastUpdateStatus is never InProgress).
+// reclaimed.
+//
+// Resource policies (AddPermission, RemovePermission, GetPolicy) have their own
+// RevisionId, separate from the function's, and do not move the function's (see
+// lambda_policy.go).
 type Lambda struct {
 	mu     sync.Mutex
 	clock  func() time.Time
@@ -90,6 +116,8 @@ type Lambda struct {
 	reject map[string][]error
 
 	provReadyAfter int
+	settleReads    int // reads of $LATEST an update stays InProgress for
+	revOnSettle    bool
 	handlers       map[handlerKey]InvokeHandler
 	invocations    map[string][]Invocation
 	roller         func() float64
@@ -101,11 +129,12 @@ func NewLambda(clock func() time.Time) *Lambda {
 		clock = time.Now
 	}
 	return &Lambda{
-		clock:  clock,
-		funcs:  map[string]*function{},
-		calls:  map[string]int{},
-		lose:   map[string]int{},
-		reject: map[string][]error{},
+		clock:       clock,
+		settleReads: defaultSettleReads,
+		funcs:       map[string]*function{},
+		calls:       map[string]int{},
+		lose:        map[string]int{},
+		reject:      map[string][]error{},
 
 		handlers:    map[handlerKey]InvokeHandler{},
 		invocations: map[string][]Invocation{},
@@ -171,6 +200,9 @@ func (l *Lambda) nextRev() string {
 func (l *Lambda) now() string { return l.clock().UTC().Format("2006-01-02T15:04:05.000+0000") }
 
 func (l *Lambda) fn(name string) (*function, error) {
+	if err := checkLookupName(name); err != nil {
+		return nil, err
+	}
 	f, ok := l.funcs[baseName(name)]
 	if !ok {
 		return nil, notFound("Function not found: " + FunctionARN(baseName(name)))
@@ -244,6 +276,36 @@ func (f *function) touch(l *Lambda) {
 	f.dirty = true
 }
 
+// bumpRevision moves the RevisionId of $LATEST without marking it changed since
+// the last published version: PublishVersion still has nothing to publish. AWS
+// does this for reserved and provisioned concurrency and for tags (T0 run
+// 19bf12f0), which change the function resource but not its code or configuration.
+func (f *function) bumpRevision(l *Lambda) {
+	f.latest.RevisionId = aws.String(l.nextRev())
+}
+
+// busy is the 409 AWS answers to a change of a function whose
+// previous update has not finished.
+func (f *function) busy() error {
+	if f.latest.LastUpdateStatus == types.LastUpdateStatusInProgress {
+		return &types.ResourceConflictException{Message: aws.String(
+			"The operation cannot be performed at this time. An update is in progress for resource: " + aws.ToString(f.latest.FunctionArn))}
+	}
+	return nil
+}
+
+// startUpdate marks the function as updating after a code or configuration
+// change: InProgress until settleReads reads of $LATEST have happened.
+func (f *function) startUpdate(l *Lambda) {
+	if l.settleReads <= 0 {
+		f.latest.LastUpdateStatus = types.LastUpdateStatusSuccessful
+		f.settleLeft = 0
+		return
+	}
+	f.latest.LastUpdateStatus = types.LastUpdateStatusInProgress
+	f.settleLeft = l.settleReads
+}
+
 func (f *function) version(q string) (*types.FunctionConfiguration, bool) {
 	for _, v := range f.versions {
 		if aws.ToString(v.cfg.Version) == q {
@@ -283,6 +345,7 @@ func (f *function) publish(l *Lambda, desc *string) *types.FunctionConfiguration
 	c.Version = aws.String(strconv.Itoa(n))
 	c.FunctionArn = aws.String(FunctionARN(aws.ToString(f.latest.FunctionName)) + ":" + strconv.Itoa(n))
 	c.RevisionId = aws.String(l.nextRev())
+	c.LastUpdateStatus = types.LastUpdateStatusSuccessful // a version is a settled snapshot
 	if desc != nil {
 		c.Description = desc
 	}
@@ -317,6 +380,14 @@ func sumString(s string) uint64 {
 // CreateFunction implements awsapi.LambdaWriter.
 func (l *Lambda) CreateFunction(_ context.Context, in *lambda.CreateFunctionInput, _ ...func(*lambda.Options)) (*lambda.CreateFunctionOutput, error) {
 	return mutate(l, "CreateFunction", func() (*lambda.CreateFunctionOutput, error) {
+		if err := firstErr(checkCreateName(aws.ToString(in.FunctionName)), checkMemory(in.MemorySize), checkTimeout(in.Timeout), checkRuntime(in.Runtime), checkRole(in.Role)); err != nil {
+			return nil, err
+		}
+		if in.Environment != nil {
+			if err := checkEnvironment(in.Environment.Variables); err != nil {
+				return nil, err
+			}
+		}
 		name := aws.ToString(in.FunctionName)
 		if _, ok := l.funcs[name]; ok {
 			return nil, &types.ResourceConflictException{Message: aws.String("Function already exist: " + name)}
@@ -354,6 +425,7 @@ func (l *Lambda) CreateFunction(_ context.Context, in *lambda.CreateFunctionInpu
 			eventInvoke:  map[string]lambda.PutFunctionEventInvokeConfigInput{},
 			eventInvokeT: map[string]time.Time{},
 			tags:         copyTags(in.Tags),
+			policies:     map[string]*policy{},
 		}
 		l.funcs[name] = f
 		out := copyFields(&lambda.CreateFunctionOutput{}, f.latest)
@@ -417,9 +489,12 @@ func (l *Lambda) DeleteFunction(_ context.Context, in *lambda.DeleteFunctionInpu
 			delete(f.provisioned, q)
 			delete(f.eventInvoke, q)
 			delete(f.eventInvokeT, q)
+			delete(f.policies, q)
 			return &lambda.DeleteFunctionOutput{}, nil
 		}
-		return nil, notFound("Function version not found: " + q)
+		// AWS answers OK to the deletion of a version that does not exist (T0 run
+		// 19bf12f0, delete_function delete_missing_version: fake=404 aws=ok).
+		return &lambda.DeleteFunctionOutput{}, nil
 	})
 }
 
@@ -430,11 +505,15 @@ func (l *Lambda) UpdateFunctionCode(_ context.Context, in *lambda.UpdateFunction
 		if err != nil {
 			return nil, err
 		}
+		if err := f.busy(); err != nil {
+			return nil, err
+		}
 		if err := checkRevision(aws.ToString(f.latest.RevisionId), in.RevisionId); err != nil {
 			return nil, err
 		}
 		f.latest.CodeSha256 = aws.String(codeSha(in.ZipFile, in.S3Bucket, in.S3Key, in.S3ObjectVersion, in.ImageUri))
 		f.touch(l)
+		f.startUpdate(l)
 		cfg := f.latest
 		if in.Publish {
 			cfg = *f.publish(l, nil)
@@ -448,8 +527,19 @@ func (l *Lambda) UpdateFunctionCode(_ context.Context, in *lambda.UpdateFunction
 // that are set in the input change.
 func (l *Lambda) UpdateFunctionConfiguration(_ context.Context, in *lambda.UpdateFunctionConfigurationInput, _ ...func(*lambda.Options)) (*lambda.UpdateFunctionConfigurationOutput, error) {
 	return mutate(l, "UpdateFunctionConfiguration", func() (*lambda.UpdateFunctionConfigurationOutput, error) {
+		if err := firstErr(checkMemory(in.MemorySize), checkTimeout(in.Timeout), checkRuntime(in.Runtime), checkRole(in.Role)); err != nil {
+			return nil, err
+		}
+		if in.Environment != nil {
+			if err := checkEnvironment(in.Environment.Variables); err != nil {
+				return nil, err
+			}
+		}
 		f, err := l.fn(aws.ToString(in.FunctionName))
 		if err != nil {
+			return nil, err
+		}
+		if err := f.busy(); err != nil {
 			return nil, err
 		}
 		if err := checkRevision(aws.ToString(f.latest.RevisionId), in.RevisionId); err != nil {
@@ -496,6 +586,7 @@ func (l *Lambda) UpdateFunctionConfiguration(_ context.Context, in *lambda.Updat
 			c.EphemeralStorage = in.EphemeralStorage
 		}
 		f.touch(l)
+		f.startUpdate(l)
 		out := copyFields(&lambda.UpdateFunctionConfigurationOutput{}, f.latest)
 		return out, nil
 	})
@@ -506,6 +597,9 @@ func (l *Lambda) PublishVersion(_ context.Context, in *lambda.PublishVersionInpu
 	return mutate(l, "PublishVersion", func() (*lambda.PublishVersionOutput, error) {
 		f, err := l.fn(aws.ToString(in.FunctionName))
 		if err != nil {
+			return nil, err
+		}
+		if err := f.busy(); err != nil {
 			return nil, err
 		}
 		if err := checkRevision(aws.ToString(f.latest.RevisionId), in.RevisionId); err != nil {
@@ -558,6 +652,11 @@ func aliasOutput(f *function, a *alias) lambda.GetAliasOutput {
 // CreateAlias implements awsapi.LambdaWriter.
 func (l *Lambda) CreateAlias(_ context.Context, in *lambda.CreateAliasInput, _ ...func(*lambda.Options)) (*lambda.CreateAliasOutput, error) {
 	return mutate(l, "CreateAlias", func() (*lambda.CreateAliasOutput, error) {
+		if in.RoutingConfig != nil {
+			if err := checkWeights(in.RoutingConfig.AdditionalVersionWeights); err != nil {
+				return nil, err
+			}
+		}
 		f, err := l.fn(aws.ToString(in.FunctionName))
 		if err != nil {
 			return nil, err
@@ -588,6 +687,11 @@ func (l *Lambda) CreateAlias(_ context.Context, in *lambda.CreateAliasInput, _ .
 // clears the routing; a nil one leaves it alone.
 func (l *Lambda) UpdateAlias(_ context.Context, in *lambda.UpdateAliasInput, _ ...func(*lambda.Options)) (*lambda.UpdateAliasOutput, error) {
 	return mutate(l, "UpdateAlias", func() (*lambda.UpdateAliasOutput, error) {
+		if in.RoutingConfig != nil {
+			if err := checkWeights(in.RoutingConfig.AdditionalVersionWeights); err != nil {
+				return nil, err
+			}
+		}
 		f, err := l.fn(aws.ToString(in.FunctionName))
 		if err != nil {
 			return nil, err
@@ -627,11 +731,15 @@ func (l *Lambda) UpdateAlias(_ context.Context, in *lambda.UpdateAliasInput, _ .
 // PutFunctionConcurrency implements awsapi.LambdaWriter.
 func (l *Lambda) PutFunctionConcurrency(_ context.Context, in *lambda.PutFunctionConcurrencyInput, _ ...func(*lambda.Options)) (*lambda.PutFunctionConcurrencyOutput, error) {
 	return mutate(l, "PutFunctionConcurrency", func() (*lambda.PutFunctionConcurrencyOutput, error) {
+		if err := checkReserved(in.ReservedConcurrentExecutions); err != nil {
+			return nil, err
+		}
 		f, err := l.fn(aws.ToString(in.FunctionName))
 		if err != nil {
 			return nil, err
 		}
 		f.reserved = in.ReservedConcurrentExecutions
+		f.bumpRevision(l)
 		return &lambda.PutFunctionConcurrencyOutput{ReservedConcurrentExecutions: in.ReservedConcurrentExecutions}, nil
 	})
 }
@@ -644,6 +752,7 @@ func (l *Lambda) DeleteFunctionConcurrency(_ context.Context, in *lambda.DeleteF
 			return nil, err
 		}
 		f.reserved = nil
+		f.bumpRevision(l)
 		return &lambda.DeleteFunctionConcurrencyOutput{}, nil
 	})
 }
@@ -664,6 +773,9 @@ func (f *function) provisionedTarget(q *string) (string, error) {
 // PutProvisionedConcurrencyConfig implements awsapi.LambdaWriter.
 func (l *Lambda) PutProvisionedConcurrencyConfig(_ context.Context, in *lambda.PutProvisionedConcurrencyConfigInput, _ ...func(*lambda.Options)) (*lambda.PutProvisionedConcurrencyConfigOutput, error) {
 	return mutate(l, "PutProvisionedConcurrencyConfig", func() (*lambda.PutProvisionedConcurrencyConfigOutput, error) {
+		if err := checkProvisioned(in.ProvisionedConcurrentExecutions); err != nil {
+			return nil, err
+		}
 		f, err := l.fn(aws.ToString(in.FunctionName))
 		if err != nil {
 			return nil, err
@@ -677,6 +789,7 @@ func (l *Lambda) PutProvisionedConcurrencyConfig(_ context.Context, in *lambda.P
 			p.status, p.pending = types.ProvisionedConcurrencyStatusEnumInProgress, l.provReadyAfter
 		}
 		f.provisioned[q] = p
+		f.bumpRevision(l)
 		out := p.view()
 		return &lambda.PutProvisionedConcurrencyConfigOutput{
 			RequestedProvisionedConcurrentExecutions: out.RequestedProvisionedConcurrentExecutions,
@@ -700,9 +813,8 @@ func (l *Lambda) DeleteProvisionedConcurrencyConfig(_ context.Context, in *lambd
 		if err != nil {
 			return nil, err
 		}
-		if _, ok := f.provisioned[q]; !ok {
-			return nil, &types.ProvisionedConcurrencyConfigNotFoundException{Message: aws.String("No provisioned concurrency config for " + q)}
-		}
+		// Deleting a config that is not there is OK on AWS (T0 run 19bf12f0,
+		// provisioned_concurrency delete_again: fake=404 aws=ok).
 		delete(f.provisioned, q)
 		return &lambda.DeleteProvisionedConcurrencyConfigOutput{}, nil
 	})
@@ -766,6 +878,7 @@ func (l *Lambda) TagResource(_ context.Context, in *lambda.TagResourceInput, _ .
 		for k, v := range in.Tags {
 			f.tags[k] = v
 		}
+		f.bumpRevision(l)
 		return &lambda.TagResourceOutput{}, nil
 	})
 }
@@ -780,6 +893,7 @@ func (l *Lambda) UntagResource(_ context.Context, in *lambda.UntagResourceInput,
 		for _, k := range in.TagKeys {
 			delete(f.tags, k)
 		}
+		f.bumpRevision(l)
 		return &lambda.UntagResourceOutput{}, nil
 	})
 }
@@ -794,6 +908,20 @@ func (l *Lambda) GetFunction(_ context.Context, in *lambda.GetFunctionInput, _ .
 		c, err := f.resolve(aws.ToString(in.Qualifier))
 		if err != nil {
 			return nil, err
+		}
+		if q := aws.ToString(in.Qualifier); (q == "" || q == latestQualifier) && f.latest.LastUpdateStatus == types.LastUpdateStatusInProgress {
+			// This read still sees the update in progress (c is already a copy);
+			// the next one after the last pending read sees it settled.
+			if f.settleLeft > 0 {
+				f.settleLeft--
+			} else {
+				f.latest.LastUpdateStatus = types.LastUpdateStatusSuccessful
+				c.LastUpdateStatus = types.LastUpdateStatusSuccessful
+				if l.revOnSettle {
+					f.bumpRevision(l)
+					c.RevisionId = f.latest.RevisionId
+				}
+			}
 		}
 		out := &lambda.GetFunctionOutput{Configuration: c, Tags: copyTags(f.tags)}
 		if f.reserved != nil {
@@ -819,17 +947,50 @@ func (l *Lambda) GetAlias(_ context.Context, in *lambda.GetAliasInput, _ ...func
 	})
 }
 
-// ListVersionsByFunction implements awsapi.LambdaReader. $LATEST comes first.
-// There is no paging: every version is returned at once.
+// ListVersionsByFunction implements awsapi.LambdaReader. $LATEST comes first,
+// then the published versions in ascending order. Like AWS it returns at most
+// MaxItems versions (default 50) and a NextMarker while there are more; pass it as
+// Marker to get the next page. The marker is opaque to callers (here the number of
+// the first version of the next page). MaxItems outside 1..10000 and a malformed
+// Marker are rejected as the API documents; neither is confirmed by the T0 log.
 func (l *Lambda) ListVersionsByFunction(_ context.Context, in *lambda.ListVersionsByFunctionInput, _ ...func(*lambda.Options)) (*lambda.ListVersionsByFunctionOutput, error) {
 	return read(l, "ListVersionsByFunction", func() (*lambda.ListVersionsByFunctionOutput, error) {
 		f, err := l.fn(aws.ToString(in.FunctionName))
 		if err != nil {
 			return nil, err
 		}
-		out := &lambda.ListVersionsByFunctionOutput{Versions: []types.FunctionConfiguration{f.latest}}
+		limit := int32(defaultListPage)
+		if in.MaxItems != nil {
+			limit = *in.MaxItems
+			if limit < 1 || limit > 10000 {
+				return nil, validationError("1 validation error detected: Value '" + strconv.Itoa(int(limit)) + "' at 'maxItems' failed to satisfy constraint: Member must have value between 1 and 10000")
+			}
+		}
+		all := make([]types.FunctionConfiguration, 0, len(f.versions)+1)
+		all = append(all, f.latest)
 		for _, v := range f.versions {
-			out.Versions = append(out.Versions, v.cfg)
+			all = append(all, v.cfg)
+		}
+		start := 0
+		if m := aws.ToString(in.Marker); m != "" {
+			from, ok := strings.CutPrefix(m, listMarkerPrefix)
+			n, err := strconv.Atoi(from)
+			if !ok || err != nil {
+				return nil, &types.InvalidParameterValueException{Message: aws.String("Invalid marker: " + m)}
+			}
+			// The first version at or after the marker (versions may have been deleted since).
+			start = len(all)
+			for i := 1; i < len(all); i++ {
+				if v, _ := strconv.Atoi(aws.ToString(all[i].Version)); v >= n {
+					start = i
+					break
+				}
+			}
+		}
+		end := min(start+int(limit), len(all))
+		out := &lambda.ListVersionsByFunctionOutput{Versions: all[start:end]}
+		if end < len(all) {
+			out.NextMarker = aws.String(listMarkerPrefix + aws.ToString(all[end].Version))
 		}
 		return out, nil
 	})
@@ -965,4 +1126,56 @@ func (l *Lambda) ProvisionedConfigCount(fnName string) int {
 		return 0
 	}
 	return len(f.provisioned)
+}
+
+// SetUpdateSettleReads sets how many reads of $LATEST (GetFunction without
+// qualifier or with $LATEST) a function stays InProgress for after an update, for
+// the updates made from now on. The default is 1; 0 makes updates instantaneous
+// (they report Successful at once and nothing conflicts), which is what a test that
+// does not exercise the wait wants.
+func (l *Lambda) SetUpdateSettleReads(n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.settleReads = n
+}
+
+// SettleUpdate finishes an update in progress at once (test helper, not a call).
+func (l *Lambda) SettleUpdate(fnName string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	f, err := l.fn(fnName)
+	if err != nil {
+		return err
+	}
+	if f.latest.LastUpdateStatus == types.LastUpdateStatusInProgress {
+		f.latest.LastUpdateStatus = types.LastUpdateStatusSuccessful
+		if l.revOnSettle {
+			f.bumpRevision(l)
+		}
+	}
+	f.settleLeft = 0
+	return nil
+}
+
+func firstErr(errs ...error) error {
+	for _, e := range errs {
+		if e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
+// SetRevisionMovesOnSettle makes the RevisionId of $LATEST change when an
+// update settles (the read that turns InProgress into Successful, or
+// SettleUpdate), so the RevisionId an update call returned is no longer the
+// current one afterwards. Off by default: whether AWS does this is UNCONFIRMED
+// (T0 parity scenarios update_code and update_config record
+// settled.revisionEqualsResponse for the owner's next run). Turn it on only to
+// see what code that stores the revision from the update response does if AWS
+// does move it. Updates made with settle reads of 0 are not affected.
+func (l *Lambda) SetRevisionMovesOnSettle(on bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.revOnSettle = on
 }

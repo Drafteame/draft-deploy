@@ -35,7 +35,7 @@ func secretFunction(t *testing.T, l *fakes.Lambda, name string) {
 func TestObserveSpansTreeAndAttributes(t *testing.T) {
 	t.Parallel()
 	rec, ctx := telemetrytest.NewRecorder(t)
-	l := fakes.NewLambda(nil)
+	l := newFake()
 	secretFunction(t, l, "svc-dev-a")
 	secretFunction(t, l, "svc-dev-b")
 	targets := []observe.Target{{Key: "a", Name: "svc-dev-a"}, {Key: "b", Name: "svc-dev-b"}}
@@ -76,7 +76,7 @@ func TestObserveSpansTreeAndAttributes(t *testing.T) {
 func TestObserveSpanOfAbsentFunctionHasOnlyItsName(t *testing.T) {
 	t.Parallel()
 	rec, ctx := telemetrytest.NewRecorder(t)
-	_, err := observe.Observe(ctx, fakes.NewLambda(nil), aliasLive, []observe.Target{{Key: "k", Name: "svc-dev-new"}})
+	_, err := observe.Observe(ctx, newFake(), aliasLive, []observe.Target{{Key: "k", Name: "svc-dev-new"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +93,7 @@ func TestObserveSpanHangsFromRun(t *testing.T) {
 	t.Parallel()
 	rec, ctx := telemetrytest.NewRecorder(t)
 	ctx, endRun := telemetry.StartRun(ctx, telemetry.RunInfo{Command: telemetry.CommandDeploy}, "")
-	if _, err := observe.Observe(ctx, fakes.NewLambda(nil), aliasLive, nil); err != nil {
+	if _, err := observe.Observe(ctx, newFake(), aliasLive, nil); err != nil {
 		t.Fatal(err)
 	}
 	endRun(nil)
@@ -106,7 +106,7 @@ func TestObserveSpanHangsFromRun(t *testing.T) {
 func TestObserveSpansOnAccessDenied(t *testing.T) {
 	t.Parallel()
 	rec, ctx := telemetrytest.NewRecorder(t)
-	l := fakes.NewLambda(nil)
+	l := newFake()
 	secretFunction(t, l, "svc-dev-a")
 	l.RejectNext("GetFunction", &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "not allowed"})
 
@@ -123,7 +123,7 @@ func TestObserveSpansOnAccessDenied(t *testing.T) {
 func TestObserveSpanInvalidInputIsValidation(t *testing.T) {
 	t.Parallel()
 	rec, ctx := telemetrytest.NewRecorder(t)
-	if _, err := observe.Observe(ctx, fakes.NewLambda(nil), "", nil); !errors.Is(err, observe.ErrInvalidInput) {
+	if _, err := observe.Observe(ctx, newFake(), "", nil); !errors.Is(err, observe.ErrInvalidInput) {
 		t.Fatalf("got %v", err)
 	}
 	rec.One(t, telemetry.SpanObserve).RequireError(t, telemetry.ClassValidation)
@@ -137,7 +137,7 @@ func TestObserveSpanCanceledContext(t *testing.T) {
 	rec, ctx := telemetrytest.NewRecorder(t)
 	ctx, cancel := context.WithCancel(ctx)
 	cancel()
-	l := fakes.NewLambda(nil)
+	l := newFake()
 	secretFunction(t, l, "svc-dev-a")
 	if _, err := observe.Observe(ctx, l, aliasLive, []observe.Target{{Key: "a", Name: "svc-dev-a"}}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("got %v", err)
@@ -150,7 +150,7 @@ func TestObserveSpanCanceledContext(t *testing.T) {
 
 func TestObserveWithoutProviderIsUnchanged(t *testing.T) {
 	t.Parallel()
-	l := fakes.NewLambda(nil)
+	l := newFake()
 	secretFunction(t, l, "svc-dev-a")
 	snap, err := observe.Observe(t.Context(), l, aliasLive, []observe.Target{{Key: "a", Name: "svc-dev-a"}})
 	if err != nil || !snap.Functions["a"].Exists {

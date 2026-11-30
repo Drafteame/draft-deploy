@@ -285,6 +285,10 @@ func newEnv(t *testing.T) *env {
 	}
 	e.lease = &guardLease{Lease: l}
 	e.lam = &probe{Lambda: fakes.NewLambda(e.clock.Now), log: e.logEvent}
+	// Updates settle at once: the tests script their own InProgress reads (probe.busy), so
+	// the polls they count are the scripted ones, and fixtures that update then publish
+	// (or hook "another actor" after our mutation) do not hit the 409 of the fake's own window.
+	e.lam.Lambda.SetUpdateSettleReads(0)
 	if _, err := e.lam.CreateFunction(t.Context(), &awslambda.CreateFunctionInput{
 		FunctionName: aws.String(fnName), Runtime: lambdatypes.RuntimeProvidedal2023, Handler: aws.String("bootstrap"),
 		Role: aws.String("arn:aws:iam::123456789012:role/r"), MemorySize: aws.Int32(128), Timeout: aws.Int32(10),

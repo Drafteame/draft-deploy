@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 
@@ -67,7 +66,7 @@ func TestExecUnreachableScenariosArePinned(t *testing.T) {
 	for _, sc := range scenarios {
 		p := baseParams()
 		if sc.setup != nil {
-			sc.setup(&p, newEndpoint(fakes.NewLambda(func() time.Time { return fixedNow })))
+			sc.setup(&p, newEndpoint(newFakeLambda()))
 		}
 		if _, why := execInputsFor(sc.name, p, ""); why != "" {
 			got[sc.name] = true

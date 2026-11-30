@@ -132,17 +132,10 @@ La suite borra al terminar cada escenario y al final de la corrida. Si se interr
 | `too_many_requests_429`, `resource_in_use` | Solo fake (no se provocan en AWS) | |
 | `states_inactive_failed` | Solo fake: el fake no puede representar Inactive ni Failed | X3/X5 |
 
-## 10. Divergencias del fake ya sospechadas (sin AWS)
+## 10. Known fake divergences after the first T0 run (run 19bf12f0, us-east-2)
 
-Estas salen de leer `testkit/fakes/lambda.go` y de lo que se sabe de Lambda; estan declaradas en `KnownFake` (o `NotModeled`, para las llamadas que el fake no implementa) y la corrida de Nico las confirma o refuta; las del escenario `revision_id_changing_operations` no se declaran: se miden y salen en la tabla operacion x recurso:
+The fake was corrected for what that run confirmed: RevisionId of $LATEST moves with PutFunctionConcurrency, PutProvisionedConcurrencyConfig, TagResource and UntagResource; updates leave the function InProgress (409 on a change until it settles, `SetUpdateSettleReads`); resource policies (AddPermission, RemovePermission, GetPolicy) have their own RevisionId and do not move the function's; ListVersionsByFunction pages (default 50, Marker/NextMarker); DeleteFunction of a missing version and a repeated DeleteProvisionedConcurrencyConfig return OK; invalid inputs return a ValidationException (HTTP 400); environment keys must match `[a-zA-Z]([a-zA-Z0-9_])+`.
 
-- Estados asincronos: el fake crea la funcion en `Active` y nunca informa `Pending` ni `LastUpdateStatus=InProgress/Successful`; AWS si. El codigo que espera la transicion no la ejercita con el fake.
-- Funcion ocupada: AWS responde 409 `ResourceConflictException` a un segundo cambio mientras el primero esta `InProgress`; el fake no (solo con `RejectNext`).
-- Defaults: el fake no completa MemorySize 128, Timeout 3, PackageType Zip, arquitectura x86_64, ephemeral 512, tracing PassThrough, SnapStart None, LoggingConfig.
-- `UpdateFunctionConfiguration` sin cambios mueve el RevisionId del fake siempre; en AWS esta por medir (tabla operacion x recurso).
-- Permisos: el fake no implementa `AddPermission`, `RemovePermission` ni `GetPolicy`, asi que X7 usa un fake local y ningun test comprueba que un permiso mueva el RevisionId.
-- Paginacion: `ListVersionsByFunction` ignora `MaxItems` y no devuelve `NextMarker`.
-- Validaciones: el fake acepta MemorySize, Timeout, Runtime, Role, nombres y concurrencia fuera de rango; AWS responde `ValidationException` o `InvalidParameterValueException`.
-- Provisioned concurrency: el fake responde `READY` al instante.
-- Routing con una version que no existe: el fake responde 404, AWS probablemente 400 (no verificado).
-- Errores: el fake devuelve los tipos del SDK sin envolver y sin estado HTTP; la suite lo deriva de la tabla `docStatus` (documentada en la referencia de la API).
+Still unconfirmed until the next owner run (the `revision_id_changing_operations` scenario aborted on the environment key): whether DeleteFunctionConcurrency, DeleteProvisionedConcurrencyConfig, the event invoke config calls, UpdateAlias and qualified permissions move the RevisionId of $LATEST, the version, the alias and GetAlias; whether the RevisionId changes between the InProgress response of an update and the settled state (`settled.revisionEqualsResponse` in `update_code` and `update_config`; the fake can model it with `SetRevisionMovesOnSettle`, off by default); the order of the checks when a request is both stale and a duplicate; the exact error code of the validations other than the environment keys.
+
+Remaining declared divergences are listed in `KnownFake` of each scenario (defaults of CreateFunction, Pending state, provisioned concurrency READY at once, the states Inactive and Failed).

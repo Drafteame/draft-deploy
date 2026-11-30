@@ -197,7 +197,7 @@ var scenarios = []scenario{
 // what the deploy did.
 func runScenario(t *testing.T, sc scenario) Golden {
 	t.Helper()
-	l := fakes.NewLambda(func() time.Time { return fixedNow })
+	l := newFakeLambda()
 	e := newEndpoint(l)
 	l.SetProvisionedReadyAfter(0)
 	if sc.seed != nil {

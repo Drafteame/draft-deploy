@@ -156,6 +156,7 @@ func newRBFxWith(t *testing.T, prep func(*rbFx), keys ...string) *rbFx {
 		t.Fatal(err)
 	}
 	lam := fakes.NewLambda(clk.Now)
+	lam.SetUpdateSettleReads(0) // seeders update and publish back to back; not about the InProgress window
 	s3 := fakes.NewS3(clk.Now)
 	s3.CreateBucket("pkg", true)
 	f := &rbFx{t: t, clk: clk, db: db, st: st, lam: lam, s3: s3, bl: baseline.NewS3(s3, "pkg"), gh: fakes.NewGitHub(), api: &rbAPI{stage: "dep-1"},

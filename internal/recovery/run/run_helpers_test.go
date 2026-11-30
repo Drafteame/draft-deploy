@@ -207,6 +207,7 @@ func newEnv(t *testing.T) *env {
 	}
 	e.store = st
 	e.lam = fakes.NewLambda(e.clk.Now)
+	e.lam.SetUpdateSettleReads(0) // seeders update and publish back to back; not about the InProgress window
 	e.s3 = fakes.NewS3(e.clk.Now)
 	e.s3.CreateBucket(rBucket, true)
 	e.pkgs = pkgstore.New(e.s3, rBucket)

@@ -52,11 +52,11 @@ func TestObserveEnvKeysSortedValuesOnlyInMemoryAndRevisionIDs(t *testing.T) {
 	_ = v1
 	h := withConfig(l,
 		func(c *types.FunctionConfiguration) {
-			c.Environment = envOf(map[string]string{"Z": sentinel, "A": "a"})
+			c.Environment = envOf(map[string]string{"ZZ": sentinel, "AA": "a"})
 			c.RevisionId = aws.String("latest-rev")
 		},
 		func(c *types.FunctionConfiguration) {
-			c.Environment = envOf(map[string]string{"M": sentinel, "B": "b", "C": "c"})
+			c.Environment = envOf(map[string]string{"MM": sentinel, "BB": "b", "CC": "c"})
 			c.RevisionId = aws.String("published-rev")
 		})
 	s, err := observe.Observe(t.Context(), h, aliasLive, []observe.Target{{Key: "fn", Name: "fn"}})
@@ -64,13 +64,13 @@ func TestObserveEnvKeysSortedValuesOnlyInMemoryAndRevisionIDs(t *testing.T) {
 		t.Fatal(err)
 	}
 	fs := s.Functions["fn"]
-	if !reflect.DeepEqual(fs.Published.EnvKeys, []string{"B", "C", "M"}) || fs.Published.RevisionID != "published-rev" {
+	if !reflect.DeepEqual(fs.Published.EnvKeys, []string{"BB", "CC", "MM"}) || fs.Published.RevisionID != "published-rev" {
 		t.Errorf("published keys/revision: %v %q", fs.Published.EnvKeys, fs.Published.RevisionID)
 	}
-	if !reflect.DeepEqual(fs.Latest.EnvKeys, []string{"A", "Z"}) || fs.Latest.RevisionID != "latest-rev" {
+	if !reflect.DeepEqual(fs.Latest.EnvKeys, []string{"AA", "ZZ"}) || fs.Latest.RevisionID != "latest-rev" {
 		t.Errorf("latest keys/revision: %v %q", fs.Latest.EnvKeys, fs.Latest.RevisionID)
 	}
-	if fs.Published.Env["M"] != sentinel || fs.Latest.Env["Z"] != sentinel {
+	if fs.Published.Env["MM"] != sentinel || fs.Latest.Env["ZZ"] != sentinel {
 		t.Errorf("values must be in memory: %v %v", fs.Published.Env, fs.Latest.Env)
 	}
 	// Serialization never carries a value.
@@ -294,4 +294,13 @@ func TestObserveEmptyLogFormatDefaultsToText(t *testing.T) {
 	if !reflect.DeepEqual(fs.Published.Logging, want) || !reflect.DeepEqual(fs.Latest.Logging, want) {
 		t.Errorf("logging: %+v / %+v, want %+v", fs.Published.Logging, fs.Latest.Logging, want)
 	}
+}
+
+// newFake returns a fake whose updates settle at once: these tests seed their
+// functions with an update followed by a publication and do not exercise the
+// InProgress window (the fake leaves a function InProgress after an update, as AWS does).
+func newFake() *fakes.Lambda {
+	l := fakes.NewLambda(nil)
+	l.SetUpdateSettleReads(0)
+	return l
 }
