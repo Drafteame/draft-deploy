@@ -878,6 +878,10 @@ func TestLambdaAddPermissionIsGuardedByThePolicyRevision(t *testing.T) {
 	if err := addPerm(l, "s2", p1.RevisionId, nil); !isType[*types.PreconditionFailedException](err) {
 		t.Fatalf("retry with the old policy revision: %v", err)
 	}
+	// A new statement id with the old revision is still stale.
+	if err := addPerm(l, "s3", p1.RevisionId, nil); !isType[*types.PreconditionFailedException](err) {
+		t.Fatalf("new statement id with the old policy revision: %v", err)
+	}
 	// Duplicate statement id with the current revision, and without any.
 	for _, rev := range []*string{p2.RevisionId, nil} {
 		if err := addPerm(l, "s2", rev, nil); !isType[*types.ResourceConflictException](err) {
@@ -915,6 +919,10 @@ func TestLambdaRemovePermissionAndPolicyLifecycle(t *testing.T) {
 	}
 	if err := remove("s2", latest(t, l).RevisionId); !isType[*types.PreconditionFailedException](err) {
 		t.Fatalf("the function RevisionId is not accepted: %v", err)
+	}
+	// A statement that does not exist is a 404 even with a stale RevisionId (T0 run d15f566a).
+	if err := remove("nope", aws.String("stale")); !isType[*types.ResourceNotFoundException](err) {
+		t.Fatalf("missing statement with a stale revision: %v", err)
 	}
 	if err := remove("s2", cur); err != nil {
 		t.Fatal(err)
@@ -967,6 +975,99 @@ func TestLambdaPoliciesArePerQualifier(t *testing.T) {
 	}
 	if !strings.Contains(aws.ToString(getPolicy(t, l, nil).Policy), `"l1"`) {
 		t.Fatal("$LATEST qualifier and no qualifier are different policies")
+	}
+}
+
+// T0 run d15f566a (permissions_qualifier_revision, revision_id_changing_operations):
+// for a qualifier that is an alias the RevisionId of the policy IS the alias
+// RevisionId; AddPermission and RemovePermission with Qualifier=alias change it
+// and leave $LATEST and the version alone.
+func TestLambdaAliasPolicyRevisionIsTheAliasRevision(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	withAlias(t, l)
+	f := aws.String(fn)
+	live := aws.String("live")
+	aliasRev := func() string {
+		a, err := l.GetAlias(t.Context(), &lambda.GetAliasInput{FunctionName: f, Name: live})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return aws.ToString(a.RevisionId)
+	}
+	versionRev := func() string {
+		out, err := l.GetFunction(t.Context(), &lambda.GetFunctionInput{FunctionName: f, Qualifier: live})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return aws.ToString(out.Configuration.RevisionId)
+	}
+	l0, v0, a0 := aws.ToString(latest(t, l).RevisionId), versionRev(), aliasRev()
+	if err := addPerm(l, "q0", nil, live); err != nil {
+		t.Fatal(err)
+	}
+	a1 := aliasRev()
+	if a1 == a0 {
+		t.Fatal("AddPermission with Qualifier=alias did not change the alias RevisionId")
+	}
+	if got := aws.ToString(getPolicy(t, l, live).RevisionId); got != a1 {
+		t.Fatalf("GetPolicy(alias).RevisionId %s is not the alias RevisionId %s", got, a1)
+	}
+	if aws.ToString(latest(t, l).RevisionId) != l0 || versionRev() != v0 {
+		t.Fatal("a qualified permission moved $LATEST or the version RevisionId")
+	}
+	// Accepted: the alias RevisionId. Not accepted: $LATEST's, GetFunction(qualifier)'s, a stale one.
+	for name, rev := range map[string]string{"latest": l0, "getFunctionQualifier": v0, "stale": a0} {
+		if err := addPerm(l, "x-"+name, aws.String(rev), live); !isType[*types.PreconditionFailedException](err) {
+			t.Fatalf("AddPermission with the %s RevisionId: %v", name, err)
+		}
+	}
+	if err := addPerm(l, "q1", aws.String(a1), live); err != nil {
+		t.Fatal(err)
+	}
+	a2 := aliasRev()
+	if a2 == a1 || aws.ToString(getPolicy(t, l, live).RevisionId) != a2 {
+		t.Fatalf("second AddPermission: alias %s -> %s, policy %s", a1, a2, aws.ToString(getPolicy(t, l, live).RevisionId))
+	}
+	// RemovePermission: the version's RevisionId (GetFunction(qualifier)) is a 412
+	// for a statement that exists, a 404 for one that does not.
+	rm := func(sid string, rev string) error {
+		_, err := l.RemovePermission(t.Context(), &lambda.RemovePermissionInput{FunctionName: f, StatementId: aws.String(sid), Qualifier: live, RevisionId: aws.String(rev)})
+		return err
+	}
+	if err := rm("q1", v0); !isType[*types.PreconditionFailedException](err) {
+		t.Fatalf("remove existing statement with the version RevisionId: %v", err)
+	}
+	if err := rm("never-added", v0); !isType[*types.ResourceNotFoundException](err) {
+		t.Fatalf("remove missing statement with the version RevisionId: %v", err)
+	}
+	if err := rm("q1", a2); err != nil {
+		t.Fatal(err)
+	}
+	a3 := aliasRev()
+	if a3 == a2 {
+		t.Fatal("RemovePermission with Qualifier=alias did not change the alias RevisionId")
+	}
+	// Removing the last statement also moves the alias RevisionId (T0 run: remove_permission_qualified_alias.alias changed).
+	if err := rm("q0", a3); err != nil {
+		t.Fatal(err)
+	}
+	if aliasRev() == a3 {
+		t.Fatal("removing the last statement did not change the alias RevisionId")
+	}
+	if aws.ToString(latest(t, l).RevisionId) != l0 || versionRev() != v0 {
+		t.Fatal("a qualified permission moved $LATEST or the version RevisionId")
+	}
+	// Moving the alias changes the RevisionId the policy is guarded by (single source of truth).
+	if err := addPerm(l, "r0", nil, live); err != nil {
+		t.Fatal(err)
+	}
+	pol := aws.ToString(getPolicy(t, l, live).RevisionId)
+	if _, err := l.UpdateAlias(t.Context(), &lambda.UpdateAliasInput{FunctionName: f, Name: live, Description: aws.String("d")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := addPerm(l, "r1", aws.String(pol), live); !isType[*types.PreconditionFailedException](err) {
+		t.Fatalf("policy revision read before UpdateAlias: %v", err)
 	}
 }
 

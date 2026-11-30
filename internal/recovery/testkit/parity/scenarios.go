@@ -753,16 +753,32 @@ var permissionsQualifier = Scenario{
 		c.Err("remove_with_policy_revision", err)
 		_, err = c.Cl.RemovePermission(c.Ctx, &lambda.RemovePermissionInput{FunctionName: fnName(name), StatementId: aws.String("q1"), Qualifier: live, RevisionId: aws.String(getQ())})
 		c.Err("remove_with_getFunctionQualifier", err)
+		// The step above removes a statement that was never added. Same call for one
+		// that exists (q4, added with the alias RevisionId): which RevisionId does
+		// RemovePermission take, the alias's (policy's) or GetFunction(qualifier)'s?
+		// The fake says the alias's, so GetFunction(qualifier)'s is a 412 (unconfirmed: measure).
+		_, err = c.Cl.RemovePermission(c.Ctx, &lambda.RemovePermissionInput{FunctionName: fnName(name), StatementId: aws.String("q4"), Qualifier: live, RevisionId: aws.String(getQ())})
+		c.Err("remove_existing_with_getFunctionQualifier", err)
 	},
 	Expect: map[string]Expectation{
 		"add_first.err":                          ex("ok"),
 		"add_first.latestRevision":               unsure("same"),
-		"add_with_a_latest.err":                  unsure("PreconditionFailedException"), // the function RevisionId is not the policy's
-		"add_with_b_getFunctionQualifier.err":    unsure("PreconditionFailedException"),
-		"add_with_c_getPolicyQualifier.err":      unsure("ok"),
-		"add_with_d_alias.err":                   unsure("PreconditionFailedException"),
-		"add_with_e_stale_before_first_add.err":  unsure("PreconditionFailedException"),
-		"add_with_e_stale_before_first_add.http": unsure("412"),
+		"add_first.aliasRevision":                ex("changed"), // T0 run d15f566a: fake=same aws=changed
+		"policy.qualifierEqualsAlias":            ex("yes"),     // T0 run d15f566a: the policy revision of an alias IS the alias revision
+		"add_with_a_latest.err":                  ex("PreconditionFailedException"),
+		"add_with_b_getFunctionQualifier.err":    ex("PreconditionFailedException"),
+		"add_with_c_getPolicyQualifier.err":      ex("ok"),
+		"add_with_d_alias.err":                   ex("ok"), // T0 run d15f566a: fake=412 aws=ok
+		"add_with_d_alias.latestRevision":        ex("same"),
+		"add_with_e_stale_before_first_add.err":  ex("PreconditionFailedException"),
+		"add_with_e_stale_before_first_add.http": ex("412"),
+		// T0 run d15f566a: AWS answered 404 (fake=412). The statement q1 had never been added (its AddPermission was
+		// the 412 of add_with_a_latest), so the 404 says a missing statement wins over the revision check.
+		"remove_with_getFunctionQualifier.err":  ex("ResourceNotFoundException"),
+		"remove_with_getFunctionQualifier.http": ex("404"),
+		// unconfirmed: measure
+		"remove_existing_with_getFunctionQualifier.err":  unsure("PreconditionFailedException"),
+		"remove_existing_with_getFunctionQualifier.http": unsure("412"),
 	},
 }
 

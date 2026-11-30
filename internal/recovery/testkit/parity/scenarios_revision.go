@@ -237,8 +237,13 @@ var revisionIDOps = Scenario{
 		"delete_provisioned_concurrency_alias.version": ex("changed"),
 		"delete_provisioned_concurrency_alias.aliasFn": ex("changed"),
 		"delete_provisioned_concurrency_alias.alias":   ex("same"),
-		"update_alias_routing.alias":                   unsure("changed"),
-		"update_alias_routing.latest":                  unsure("same"),
-		"add_permission.latest":                        unsure("same"), // T0 run 19bf12f0: update_with_pre_permission_revision accepted the old RevisionId
+		// T0 run d15f566a: a qualified permission moves the alias, nothing else.
+		"add_permission_qualified_alias.latest":    ex("same"),
+		"add_permission_qualified_alias.alias":     ex("changed"),
+		"remove_permission_qualified_alias.latest": ex("same"),
+		"remove_permission_qualified_alias.alias":  ex("changed"),
+		"update_alias_routing.alias":               unsure("changed"),
+		"update_alias_routing.latest":              unsure("same"),
+		"add_permission.latest":                    unsure("same"), // T0 run 19bf12f0: update_with_pre_permission_revision accepted the old RevisionId
 	},
 }
