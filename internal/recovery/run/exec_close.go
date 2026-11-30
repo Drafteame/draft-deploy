@@ -33,7 +33,7 @@ func (x *executor) finish() (*Result, error) {
 // the lease in the same transaction. A FORWARD close ends SUCCEEDED; a ROLLBACK close
 // (the operation was moved to ROLLING_BACK first) ends ROLLED_BACK with cause.
 func (x *executor) closeWith(dir model.Direction, cause error) (*Result, error) {
-	final, err := x.observeFinal()
+	final, err := x.observeFinal(dir == model.DirectionForward)
 	if err != nil {
 		return x.fail(fmt.Errorf("observing AWS after the steps: %w", err))
 	}
@@ -130,8 +130,10 @@ func provisionedSettling(snap model.Snapshot) bool {
 // Failed one refuses. Provisioned concurrency that is still IN_PROGRESS (an alias move
 // re-provisions it) is waited for too and the observation is repeated once it is READY,
 // so that the baseline carries the RevisionIds of after it: it is not a failed deploy.
-// If it never gets there the close refuses (checkFinal).
-func (x *executor) observeFinal() (model.Snapshot, error) {
+// If it never gets there a forward close refuses (FinalStateError, BLOCKED CHECK_FAILED), the
+// package asking for provisioned concurrency or not; a rollback close does not (it writes what
+// AWS has).
+func (x *executor) observeFinal(forward bool) (model.Snapshot, error) {
 	targets := targetsFor(x.s.Manifest, nil)
 	for _, f := range x.plan.Functions {
 		if f.Class == model.ClassDelete {
@@ -163,6 +165,11 @@ func (x *executor) observeFinal() (model.Snapshot, error) {
 			return snap, &FinalStateError{Reason: "a function is not Active with a successful last update"}
 		case reobserve:
 			reobserve = false
+		case forward && provisionedSettling(snap):
+			// The wait is exhausted: whether or not the package asks for provisioned concurrency
+			// (checkFinal only compares what it asks), the baseline would carry IN_PROGRESS and the
+			// RevisionIds from before it settles, which the next deploy would read as drift.
+			return snap, &FinalStateError{Reason: "provisioned concurrency is still IN_PROGRESS after the bounded wait: the baseline would carry RevisionIds that are about to change"}
 		default:
 			return snap, nil
 		}

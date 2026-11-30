@@ -475,7 +475,7 @@ func (x *executor) resumeUpdateAlias(ps PlanStep) error {
 // baseline: one that an earlier attempt stored for this generation (it died before the close) is
 // adopted, when AWS still matches it, instead of written again.
 func (x *executor) closeResume() (*Result, error) {
-	final, err := x.observeFinal()
+	final, err := x.observeFinal(true)
 	if err != nil {
 		return x.fail(fmt.Errorf("observing AWS after the steps: %w", err))
 	}

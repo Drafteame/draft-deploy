@@ -112,3 +112,28 @@ func TestExecuteDoesNotCloseWhileTheProvisionedConcurrencyStaysInProgress(t *tes
 		t.Fatalf("closed anyway: %+v", st)
 	}
 }
+
+// The package does NOT ask for provisioned concurrency, but the alias has it and it never leaves
+// IN_PROGRESS after the move. checkFinal only compares what the package asks for, so without a
+// check of its own the close would write a baseline with IN_PROGRESS and the RevisionIds from
+// before the settle and end SUCCEEDED. It blocks instead.
+func TestExecuteDoesNotCloseWhenAPackageWithoutProvisionedConcurrencyLeavesOneInProgress(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.lam.SetProvisionedReadyAfter(0)
+	e.seedServiceWithPC(2)
+	e.lam.SetProvisionedReadyAfter(100000)
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2", config: baseConfig()}) // no provisionedConcurrency key
+	_, res, err := execute(t, e, e.execInput(h, "x1"))
+	var be *BlockedError
+	var fe *FinalStateError
+	if !errors.As(err, &be) || !errors.As(err, &fe) || be.Reason != model.BlockCheckFailed {
+		t.Fatalf("err = %v result %+v", err, res)
+	}
+	if res != nil && res.Status == model.OpSucceeded {
+		t.Fatalf("closed SUCCEEDED: %+v", res)
+	}
+	if st, _ := e.store.GetState(t.Context(), rPK); st.Generation != 1 {
+		t.Fatalf("a baseline was written anyway: %+v", st)
+	}
+}
