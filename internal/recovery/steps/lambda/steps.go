@@ -121,12 +121,26 @@ type Config struct {
 	// Guard is the lease guard (G1 passes lease.Guard). Required. It runs right
 	// before every mutating call and before every poll read.
 	Guard func() error
-	// OnRevision, when not nil, receives the RevisionId that OUR mutation produced:
-	// the one in the output of UpdateFunctionCode and UpdateFunctionConfiguration,
-	// called right after a successful mutation, before any other call, with the
-	// function name. A later GetFunction could return a revision written by
-	// someone else in between; this one cannot. It does not change Desired or
-	// Result. Not called when the mutation fails or the output has no RevisionId.
+	// OnRevision, when not nil, receives the SETTLED RevisionId of $LATEST after
+	// UpdateFunctionCode and UpdateFunctionConfiguration, with the function name.
+	// It is NOT the RevisionId in the response of the call: AWS moves the
+	// RevisionId of $LATEST between that response and the settled state (T0 run
+	// d15f566a, settled.revisionEqualsResponse = no), so the response one would
+	// get a 412 on the next call that carries a RevisionId. It is handed
+	// (adoptSettledRevision) only after the settled configuration matched what the
+	// step requested.
+	//
+	// It is NOT handed when the settled configuration does not match what the
+	// step requested (someone else changed a requested field meanwhile): that
+	// foreign RevisionId is not adopted, the step ends with a mismatch and the
+	// caller must Observe or Seed again. It is not handed either when the
+	// mutation fails or the settled configuration has no RevisionId. It does not
+	// change Desired or Result.
+	//
+	// Documented limit: a foreign change of a field the step did NOT request
+	// leaves the settled configuration matching, so it cannot be told apart from
+	// the move AWS makes on settle and its RevisionId is adopted
+	// (TestUnrelatedForeignChangeIsNotDetectableAndIsAdopted).
 	//
 	// Not covered (residual window, the caller must refresh by reading): the
 	// output of PublishVersion carries the RevisionId of the NEW VERSION, not of

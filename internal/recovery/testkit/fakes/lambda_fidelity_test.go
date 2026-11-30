@@ -680,6 +680,15 @@ func TestLambdaProvisionedConcurrencyOnAnAliasMovesTheVersionRevision(t *testing
 	}
 }
 
+func listedVersions(t *testing.T, l *fakes.Lambda) []types.FunctionConfiguration {
+	t.Helper()
+	out, err := l.ListVersionsByFunction(t.Context(), &lambda.ListVersionsByFunctionInput{FunctionName: aws.String(fn)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out.Versions
+}
+
 func updateStatus(t *testing.T, l *fakes.Lambda) types.LastUpdateStatus {
 	t.Helper()
 	return latest(t, l).LastUpdateStatus
@@ -719,6 +728,7 @@ func TestLambdaUpdateLeavesFunctionInProgressAnd409UntilSettled(t *testing.T) {
 			t.Run(first+"/"+name, func(t *testing.T) {
 				t.Parallel()
 				l := newLambdaSettling(t)
+				l.SetRevisionMovesOnSettle(false)
 				st, err := start(l)
 				if err != nil || st != types.LastUpdateStatusInProgress {
 					t.Fatalf("update output status = %q, err %v", st, err)
@@ -727,18 +737,29 @@ func TestLambdaUpdateLeavesFunctionInProgressAnd409UntilSettled(t *testing.T) {
 				if before.LastUpdateStatus != types.LastUpdateStatusInProgress {
 					t.Fatalf("first read status = %q", before.LastUpdateStatus)
 				}
+				// The state is read BEFORE the rejected call (the InProgress read above) and
+				// compared AFTER it. The RevisionId move on settle is off for this test: with
+				// it on, the revision after the settle would differ from the one before even
+				// when the rejected call changed nothing, and a rejected call that bumped the
+				// revision could not be told apart.
+				versionsBefore := len(listedVersions(t, l))
 				err = call(l)
 				if !isType[*types.ResourceConflictException](err) {
 					t.Fatalf("%s while InProgress: err = %v", name, err)
 				}
-				if after := latest(t, l); after.LastUpdateStatus != types.LastUpdateStatusSuccessful {
+				after := latest(t, l)
+				if after.LastUpdateStatus != types.LastUpdateStatusSuccessful {
 					t.Fatalf("status after the pending read = %q", after.LastUpdateStatus)
 				}
-				// Compared with the settled read: the RevisionId moved on settle (it is not a
-				// change made by the rejected call).
-				settled := latest(t, l)
-				if aws.ToString(latest(t, l).RevisionId) != aws.ToString(settled.RevisionId) || aws.ToString(latest(t, l).CodeSha256) != aws.ToString(before.CodeSha256) {
-					t.Fatalf("the rejected %s changed the function", name)
+				if aws.ToString(after.RevisionId) != aws.ToString(before.RevisionId) ||
+					aws.ToString(after.CodeSha256) != aws.ToString(before.CodeSha256) ||
+					aws.ToInt32(after.MemorySize) != aws.ToInt32(before.MemorySize) ||
+					aws.ToInt32(after.Timeout) != aws.ToInt32(before.Timeout) ||
+					aws.ToString(after.Description) != aws.ToString(before.Description) {
+					t.Fatalf("the rejected %s changed the function: revision %s -> %s, code %s -> %s", name, aws.ToString(before.RevisionId), aws.ToString(after.RevisionId), aws.ToString(before.CodeSha256), aws.ToString(after.CodeSha256))
+				}
+				if got := len(listedVersions(t, l)); got != versionsBefore {
+					t.Fatalf("the rejected %s changed the versions: %d -> %d", name, versionsBefore, got)
 				}
 				if err := call(l); err != nil {
 					t.Fatalf("%s once settled: %v", name, err)

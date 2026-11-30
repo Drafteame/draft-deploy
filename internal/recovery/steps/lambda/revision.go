@@ -34,12 +34,16 @@ import (
 //     so do AddPermission and RemovePermission. The Guard and the single attempt
 //     (RetryMaxAttempts=1) are the ones of X3: nothing but the call after Guard.
 //  4. Refresh: after UpdateFunctionCode and UpdateFunctionConfiguration the value
-//     is the RevisionId of the OUTPUT of our own call, delivered by X3 through
-//     Config.OnRevision (Revisions.OnRevision): no read, so it cannot be the
-//     revision of somebody else who changed the function in between, and the
-//     next step with it gets a 412 instead of overwriting that change. Only if
-//     the callback did not arrive (a step that Verify closed, an output without
-//     RevisionId) the value is re-read from $LATEST.
+//     is the SETTLED RevisionId of $LATEST, delivered by X3 through
+//     Config.OnRevision (Revisions.OnRevision) once the settled configuration
+//     matched what the step requested (the RevisionId in the response of the
+//     call is stale: AWS moves it on settle, T0 run d15f566a). No extra read.
+//     If the settled configuration does not match (a foreign change of a
+//     requested field) the callback is not called and the value is dropped. A
+//     foreign change of a field the step did not request is not detectable and
+//     is adopted. Only if the callback did not arrive (a step that Verify
+//     closed, a settled configuration without RevisionId) the value is re-read
+//     from $LATEST.
 //     RESIDUAL WINDOW: PublishVersion returns the RevisionId of the NEW VERSION
 //     and AddPermission/RemovePermission return none, so after them the refresh
 //     is a read of $LATEST, which can adopt the revision of another actor that
@@ -53,9 +57,11 @@ import (
 //     NEW step; the engine never rereads inside the same step.
 //
 // What is covered: UpdateFunctionCode, UpdateFunctionConfiguration, PublishVersion,
-// AddPermission and RemovePermission. Not covered (AWS has no RevisionId there):
-// concurrency, asynchronous invocation, tags, create and delete; for those the
-// final verification against AWS remains.
+// AddPermission and RemovePermission. Not covered (these calls do not carry a
+// RevisionId): concurrency, asynchronous invocation, tags, create and delete;
+// for those the final verification against AWS remains. Measured in T0: reserved
+// and provisioned concurrency and tag/untag DO move the RevisionId of $LATEST
+// although they do not carry it, so a later call with the saved value gets a 412.
 //
 // Permissions have no step kind of their own: X8 runs them inside its steps
 // (RECONCILE_HTTP_API, SYNC_TRIGGERS), in Spec.Call, and owns their Spec.Verify.
@@ -65,9 +71,11 @@ import (
 // lost and is sent again answers ResourceConflictException ("statement id already
 // exists"), which the engine classifies as a retryable conflict although the
 // permission is there; and a RemovePermission sent again answers not found.
-// ASSUMPTION, not verified against real AWS: a permission change moves the
-// function RevisionId and the RevisionId sent with a Qualifier is compared with
-// that of $LATEST.
+// Measured in T0: a permission change does NOT move the RevisionId of $LATEST or
+// of the configuration (update_with_pre_permission_revision accepted); a
+// permission with a QUALIFIER that is an alias moves the RevisionId of the ALIAS
+// (permissions_qualifier_revision, remove/add_permission_qualified_alias), and
+// that is the one the call must carry.
 
 // ErrRevisionRequired: a mutation without a RevisionId. Nothing was written and
 // AWS was not called.
