@@ -108,6 +108,9 @@ func enable(t *testing.T, actor string) {
 	t.Helper()
 	recovery.Flags = recovery.Config{StateTable: table, PackageBucket: bucket}
 	t.Setenv("GITHUB_ACTOR", actor)
+	// GitHub Actions also defines GITHUB_TRIGGERING_ACTOR, which is read first: pin it too so the
+	// test does not depend on the environment it runs in.
+	t.Setenv("GITHUB_TRIGGERING_ACTOR", actor)
 	t.Setenv("GITHUB_RUN_ID", "4822")
 	t.Setenv("GITHUB_RUN_ATTEMPT", "1")
 	t.Setenv("GITHUB_REPOSITORY", "Drafteame/platform-test")
