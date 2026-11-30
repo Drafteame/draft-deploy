@@ -540,3 +540,88 @@ func TestLambdaRejectsInvalidEnvironmentKeys(t *testing.T) {
 		}
 	}
 }
+
+// T0 run 19bf12f0: PutFunctionConcurrency, PutProvisionedConcurrencyConfig,
+// TagResource and UntagResource moved the RevisionId of $LATEST on AWS (the
+// tags and untag effect was reported by the owner: the log only shows that the
+// revision differs after both; DeleteFunctionConcurrency is by symmetry).
+func TestLambdaRevisionIdMovesWithConcurrencyAndTags(t *testing.T) {
+	t.Parallel()
+	f := aws.String(fn)
+	arn := aws.String(fakes.FunctionARN(fn))
+	cases := []struct {
+		name string
+		call func(l *fakes.Lambda) error
+	}{
+		{"PutFunctionConcurrency", func(l *fakes.Lambda) error {
+			_, err := l.PutFunctionConcurrency(t.Context(), &lambda.PutFunctionConcurrencyInput{FunctionName: f, ReservedConcurrentExecutions: aws.Int32(1)})
+			return err
+		}},
+		{"DeleteFunctionConcurrency", func(l *fakes.Lambda) error {
+			_, err := l.DeleteFunctionConcurrency(t.Context(), &lambda.DeleteFunctionConcurrencyInput{FunctionName: f})
+			return err
+		}},
+		{"PutProvisionedConcurrencyConfig", func(l *fakes.Lambda) error {
+			_, err := l.PutProvisionedConcurrencyConfig(t.Context(), &lambda.PutProvisionedConcurrencyConfigInput{FunctionName: f, Qualifier: aws.String("live"), ProvisionedConcurrentExecutions: aws.Int32(1)})
+			return err
+		}},
+		{"TagResource", func(l *fakes.Lambda) error {
+			_, err := l.TagResource(t.Context(), &lambda.TagResourceInput{Resource: arn, Tags: map[string]string{"a": "b"}})
+			return err
+		}},
+		{"UntagResource", func(l *fakes.Lambda) error {
+			_, err := l.UntagResource(t.Context(), &lambda.UntagResourceInput{Resource: arn, TagKeys: []string{"service"}})
+			return err
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			l := newLambda(t)
+			withAlias(t, l)
+			before := aws.ToString(latest(t, l).RevisionId)
+			aliasBefore, _ := l.GetAlias(t.Context(), &lambda.GetAliasInput{FunctionName: f, Name: aws.String("live")})
+			if err := tc.call(l); err != nil {
+				t.Fatal(err)
+			}
+			if after := aws.ToString(latest(t, l).RevisionId); after == before {
+				t.Fatalf("%s did not move the RevisionId of $LATEST", tc.name)
+			}
+			// It is a change of the function resource, not of its code: nothing new to publish.
+			if v := publish(t, l); v != "1" {
+				t.Fatalf("%s made $LATEST publishable: version %s", tc.name, v)
+			}
+			aliasAfter, _ := l.GetAlias(t.Context(), &lambda.GetAliasInput{FunctionName: f, Name: aws.String("live")})
+			if aws.ToString(aliasAfter.RevisionId) != aws.ToString(aliasBefore.RevisionId) {
+				t.Fatalf("%s moved the alias RevisionId", tc.name)
+			}
+		})
+	}
+}
+
+// Not confirmed by the T0 log, so the fake keeps them unchanged: the next owner
+// run settles them.
+func TestLambdaRevisionIdUnconfirmedOperationsStayUnchanged(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	withAlias(t, l)
+	if _, err := l.PutProvisionedConcurrencyConfig(t.Context(), &lambda.PutProvisionedConcurrencyConfigInput{FunctionName: aws.String(fn), Qualifier: aws.String("live"), ProvisionedConcurrentExecutions: aws.Int32(1)}); err != nil {
+		t.Fatal(err)
+	}
+	before := aws.ToString(latest(t, l).RevisionId)
+	if _, err := l.DeleteProvisionedConcurrencyConfig(t.Context(), &lambda.DeleteProvisionedConcurrencyConfigInput{FunctionName: aws.String(fn), Qualifier: aws.String("live")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.PutFunctionEventInvokeConfig(t.Context(), &lambda.PutFunctionEventInvokeConfigInput{FunctionName: aws.String(fn), MaximumRetryAttempts: aws.Int32(0)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.DeleteFunctionEventInvokeConfig(t.Context(), &lambda.DeleteFunctionEventInvokeConfigInput{FunctionName: aws.String(fn)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.UpdateAlias(t.Context(), &lambda.UpdateAliasInput{FunctionName: aws.String(fn), Name: aws.String("live"), Description: aws.String("d")}); err != nil {
+		t.Fatal(err)
+	}
+	if after := aws.ToString(latest(t, l).RevisionId); after != before {
+		t.Fatalf("RevisionId of $LATEST changed %s -> %s", before, after)
+	}
+}

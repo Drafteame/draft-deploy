@@ -126,22 +126,17 @@ func TestLambdaRevisionIdChangesOnEveryModification(t *testing.T) {
 	step("publish version", func() error { publish(t, l); return nil })
 }
 
-func TestLambdaRevisionIdUnchangedByOutOfVersionFields(t *testing.T) {
+// The asynchronous invocation config is not known to move the RevisionId (the
+// T0 run did not measure it), so the fake keeps it unchanged.
+func TestLambdaRevisionIdUnchangedByEventInvokeConfig(t *testing.T) {
 	t.Parallel()
 	l := newLambda(t)
 	before := aws.ToString(latest(t, l).RevisionId)
-	ctx := t.Context()
-	if _, err := l.PutFunctionConcurrency(ctx, &lambda.PutFunctionConcurrencyInput{FunctionName: aws.String(fn), ReservedConcurrentExecutions: aws.Int32(5)}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := l.TagResource(ctx, &lambda.TagResourceInput{Resource: aws.String(fakes.FunctionARN(fn)), Tags: map[string]string{"a": "b"}}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := l.PutFunctionEventInvokeConfig(ctx, &lambda.PutFunctionEventInvokeConfigInput{FunctionName: aws.String(fn), MaximumRetryAttempts: aws.Int32(0)}); err != nil {
+	if _, err := l.PutFunctionEventInvokeConfig(t.Context(), &lambda.PutFunctionEventInvokeConfigInput{FunctionName: aws.String(fn), MaximumRetryAttempts: aws.Int32(0)}); err != nil {
 		t.Fatal(err)
 	}
 	if after := aws.ToString(latest(t, l).RevisionId); after != before {
-		t.Fatalf("RevisionId changed %s -> %s; the SPEC says these fields are not covered by it", before, after)
+		t.Fatalf("RevisionId changed %s -> %s", before, after)
 	}
 }
 

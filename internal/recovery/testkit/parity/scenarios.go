@@ -510,7 +510,7 @@ var aliasErrors = Scenario{
 
 var reservedConcurrency = Scenario{
 	Name: "reserved_concurrency",
-	Doc:  "Concurrencia reservada: Put/Get/Delete y que no mueve el RevisionId de la funcion. En una cuenta con poca cuota AWS puede rechazar el Put; el reporte lo muestra.",
+	Doc:  "Concurrencia reservada: Put/Get/Delete; el Put mueve el RevisionId de $LATEST (T0 run 19bf12f0). En una cuenta con poca cuota AWS puede rechazar el Put; el reporte lo muestra.",
 	Run: func(c *Ctx) {
 		name := c.Setup("reserved")
 		rev := c.Rev(name)
@@ -539,7 +539,7 @@ var reservedConcurrency = Scenario{
 		"put.err":                   ex("ok"),
 		"put.value":                 ex("1"),
 		"get.value":                 ex("1"),
-		"put.latestRevision":        unsure("same"),
+		"put.latestRevision":        ex("changed"), // T0 run 19bf12f0: fake=same aws=changed
 		"delete.err":                ex("ok"),
 		"get_after_delete.value":    ex("<nil>"),
 		"put_missing_function.err":  ex("ResourceNotFoundException"),
@@ -593,7 +593,7 @@ var provisionedConcurrency = Scenario{
 		"settled.status":        ex("READY"),
 		"settled.allocated":     ex("1"),
 		"settled.available":     ex("1"),
-		"latestRevision":        unsure("same"),
+		"latestRevision":        ex("changed"), // T0 run 19bf12f0: fake=same aws=changed
 		"delete.err":            ex("ok"),
 		"get_after_delete.err":  ex("ProvisionedConcurrencyConfigNotFoundException"),
 		"get_after_delete.http": ex("404"),
@@ -814,7 +814,7 @@ var permissionsDuplicate = Scenario{
 
 var tags = Scenario{
 	Name: "tags",
-	Doc:  "TagResource/UntagResource/ListTags sobre el ARN de la funcion; no mueven el RevisionId (SPEC); 404 en una funcion inexistente. El tag de la suite nunca se toca.",
+	Doc:  "TagResource/UntagResource/ListTags sobre el ARN de la funcion; mueven el RevisionId de $LATEST (T0 run 19bf12f0; la SPEC decia que no); 404 en una funcion inexistente. El tag de la suite nunca se toca.",
 	Run: func(c *Ctx) {
 		name := c.Setup("tags")
 		arn := aws.ToString(c.Latest(name).FunctionArn)
@@ -846,11 +846,11 @@ var tags = Scenario{
 		"tag.err":              ex("ok"),
 		"list.k1":              ex("v1"),
 		"list.suiteTagKept":    ex("yes"),
-		"tag.latestRevision":   unsure("same"),
+		"tag.latestRevision":   ex("changed"), // T0 run 19bf12f0: fake=same aws=changed
 		"get.tagK2":            ex("v2"),
 		"untag.err":            ex("ok"),
 		"untag.k1Gone":         ex("yes"),
-		"untag.latestRevision": unsure("same"),
+		"untag.latestRevision": ex("changed"), // T0 run 19bf12f0: fake=same aws=changed (measured against the revision before the tag)
 		"tag_missing.err":      ex("ResourceNotFoundException"),
 		"tag_missing.http":     ex("404"),
 	},

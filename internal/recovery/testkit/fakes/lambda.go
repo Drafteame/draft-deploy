@@ -71,10 +71,13 @@ type function struct {
 // change (LoseResponse) or reject a call without applying it (RejectNext), and
 // it implements awsapi.LambdaInvoker (see Invoke).
 //
-// RevisionId follows the SPEC (it changes with code, configuration, version
-// publication and alias changes, and not with concurrency, tags or async
-// invocation config). That is the SPEC's statement, not something verified
-// against real AWS.
+// RevisionId of $LATEST changes with code, configuration and version publication,
+// and (confirmed by the T0 parity run against AWS, run 19bf12f0) with
+// PutFunctionConcurrency, PutProvisionedConcurrencyConfig, TagResource and
+// UntagResource. DeleteFunctionConcurrency does the same on the owner's word and
+// by symmetry; the log does not show it. It is not known whether
+// DeleteProvisionedConcurrencyConfig, the asynchronous invocation config calls and
+// UpdateAlias move it, so they do not. An alias has its own RevisionId.
 //
 // Known limits, not modeled: provisioned concurrency is not checked against
 // reserved concurrency (the real limit is not verified here); versions are never
@@ -242,6 +245,14 @@ func (f *function) touch(l *Lambda) {
 	f.latest.RevisionId = aws.String(l.nextRev())
 	f.latest.LastModified = aws.String(l.now())
 	f.dirty = true
+}
+
+// bumpRevision moves the RevisionId of $LATEST without marking it changed since
+// the last published version: PublishVersion still has nothing to publish. AWS
+// does this for reserved and provisioned concurrency and for tags (T0 run
+// 19bf12f0), which change the function resource but not its code or configuration.
+func (f *function) bumpRevision(l *Lambda) {
+	f.latest.RevisionId = aws.String(l.nextRev())
 }
 
 func (f *function) version(q string) (*types.FunctionConfiguration, bool) {
@@ -642,6 +653,7 @@ func (l *Lambda) PutFunctionConcurrency(_ context.Context, in *lambda.PutFunctio
 			return nil, err
 		}
 		f.reserved = in.ReservedConcurrentExecutions
+		f.bumpRevision(l)
 		return &lambda.PutFunctionConcurrencyOutput{ReservedConcurrentExecutions: in.ReservedConcurrentExecutions}, nil
 	})
 }
@@ -654,6 +666,7 @@ func (l *Lambda) DeleteFunctionConcurrency(_ context.Context, in *lambda.DeleteF
 			return nil, err
 		}
 		f.reserved = nil
+		f.bumpRevision(l)
 		return &lambda.DeleteFunctionConcurrencyOutput{}, nil
 	})
 }
@@ -687,6 +700,7 @@ func (l *Lambda) PutProvisionedConcurrencyConfig(_ context.Context, in *lambda.P
 			p.status, p.pending = types.ProvisionedConcurrencyStatusEnumInProgress, l.provReadyAfter
 		}
 		f.provisioned[q] = p
+		f.bumpRevision(l)
 		out := p.view()
 		return &lambda.PutProvisionedConcurrencyConfigOutput{
 			RequestedProvisionedConcurrentExecutions: out.RequestedProvisionedConcurrentExecutions,
@@ -776,6 +790,7 @@ func (l *Lambda) TagResource(_ context.Context, in *lambda.TagResourceInput, _ .
 		for k, v := range in.Tags {
 			f.tags[k] = v
 		}
+		f.bumpRevision(l)
 		return &lambda.TagResourceOutput{}, nil
 	})
 }
@@ -790,6 +805,7 @@ func (l *Lambda) UntagResource(_ context.Context, in *lambda.UntagResourceInput,
 		for _, k := range in.TagKeys {
 			delete(f.tags, k)
 		}
+		f.bumpRevision(l)
 		return &lambda.UntagResourceOutput{}, nil
 	})
 }

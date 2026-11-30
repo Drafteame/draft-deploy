@@ -214,20 +214,22 @@ var revisionIDOps = Scenario{
 			return err
 		})
 	},
-	// Beliefs from the SPEC and from the other tasks, none verified: code,
-	// configuration, publication and alias changes move the revision; tags,
-	// concurrency and asynchronous invocation config do not.
+	// Beliefs, none verified by this scenario (it aborted in T0 run 19bf12f0 on the
+	// environment key bug): code, configuration, publication and alias changes move
+	// the revision; so do tags and concurrency (the T0 run showed that for tags and
+	// reserved/provisioned concurrency Put in their own scenarios); the
+	// asynchronous invocation config is not known to.
 	Expect: map[string]Expectation{
 		"update_config_memory_only.latest":             unsure("changed"),
 		"update_config_env_same_keys_new_value.latest": unsure("changed"),
 		"update_code_new_bytes.latest":                 unsure("changed"),
-		"tag_resource.latest":                          unsure("same"),
-		"untag_resource.latest":                        unsure("same"),
-		"put_function_concurrency.latest":              unsure("same"),
-		"delete_function_concurrency.latest":           unsure("same"),
+		"tag_resource.latest":                          unsure("changed"),
+		"untag_resource.latest":                        unsure("changed"),
+		"put_function_concurrency.latest":              unsure("changed"),
+		"delete_function_concurrency.latest":           unsure("changed"),
 		"put_event_invoke_config.latest":               unsure("same"),
 		"delete_event_invoke_config.latest":            unsure("same"),
-		"put_provisioned_concurrency_alias.latest":     unsure("same"),
+		"put_provisioned_concurrency_alias.latest":     unsure("changed"),
 		"update_alias_routing.alias":                   unsure("changed"),
 		"update_alias_routing.latest":                  unsure("same"),
 		"add_permission.latest":                        unsure("changed"),
