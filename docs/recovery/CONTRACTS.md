@@ -936,6 +936,27 @@ by `go get` as a consequence). No GitHub client library was added: the `GitHub` 
   prepared against). `reauthorize` never overwrites an existing reauthorization record and never touches the adopt fields.
   The reason and the actor are mandatory; `ReauthorizedFromGeneration` is 0 only when the record is absent (generation starts at 1).
 
+## CLI: `deploy --allow-iam-removal --reason` (additive, rd/pilot-iam-flags)
+
+- `deploy` gains the local flag `--allow-iam-removal` (default off). `--reason` already existed (`--adopt-drift`); it is now shared.
+  Both fill `deploy.Options` (`AllowIAMRemoval`, `AdoptReason`) and `Recovery.input` copies them into `run.Input.AllowIAMRemoval`
+  and `run.Input.IAMReason` (trimmed). No existing signature or behavior changed; the planner and the ENSURE_IAM step already
+  enforced the rule (`planner.CheckIAMRule`).
+- Pattern F15 (recoverable-only flags): without `--state-table` and `--package-bucket` the flag is refused in `ExecWith` before
+  any AWS call (`--allow-iam-removal needs --state-table and --package-bucket (the recoverable mode)`); the classic deploy is
+  untouched. `TestDeployWithoutStateTableIsUnchanged` lists the flag on purpose.
+- Rules checked before any client is made or anything is compiled: `--reason` is required and must pass
+  `recover.ValidateAdoptReason` (one plain line, at most 512 bytes: it is logged); the flag cannot be combined with
+  `--adopt-drift` (they share `--reason`); and the service needs a managed role (no role, or a role by ARN, is refused because the
+  IAM rule would not run and the deploy would not be restricted to removals). `--reason` alone is still refused
+  (`--reason needs --adopt-drift or --allow-iam-removal`).
+- Where the reason is kept: the SPEC defines no storage for it and `model.Op` has no field for it, so it is NOT persisted in the
+  ledger. The action logs `--allow-iam-removal: ... actor=<GITHUB_ACTOR> reason="..."` in the CI log. A persisted record would be a
+  new `Op` field (contract change, not done here).
+- Outcomes (`run` tests `TestIAMRemoval_*`): a removal without the flag, without a reason, or together with a code or
+  configuration change is BLOCKED / UNSUPPORTED_CHANGE (exit 2) before any write; with the flag and a reason only the policy
+  write is made.
+
 ## Telemetry (O0, rd/o0-telemetry)
 
 Source of truth: PLAN "Trazas (OpenTelemetry → Datadog)". Package `internal/recovery/telemetry` (helpers, names) and
