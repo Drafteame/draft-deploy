@@ -107,7 +107,7 @@ var pcMove = Scenario{
 		immediate := read()
 		rec("move", base, immediate)
 		c.Rec("move.pcStatus", string(c.pcStatus(name, "live")))
-		c.Rec("move.pcOnV2Alias", yes(aliasVersion(c, name) == v2))
+		c.Rec("move.aliasVersionIsV2", yes(aliasVersion(c, name) == v2))
 		c.Rec("move_ready.pcStatus", string(c.waitPC(name, "live")))
 		ready := read()
 		rec("move_ready", immediate, ready)
