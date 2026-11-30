@@ -918,12 +918,6 @@ var listVersionsPaging = Scenario{
 		"page2.versions":      ex("2,3"),
 		"page2.hasNextMarker": ex("no"),
 	},
-	KnownFake: map[string]Known{
-		"page1.versions":      {FakeVal: "$LATEST,1,2,3", Reason: "El fake no pagina: ignora MaxItems y devuelve todo de una vez, sin NextMarker. El codigo que pagina nunca ejercita el Marker con el fake."},
-		"page1.hasNextMarker": {FakeVal: "no", Reason: "El fake no pagina: ignora MaxItems y devuelve todo de una vez, sin NextMarker. El codigo que pagina nunca ejercita el Marker con el fake."},
-		"page2.versions":      {FakeVal: "<missing>", Reason: "Idem: el fake no pagina."},
-		"page2.hasNextMarker": {FakeVal: "<missing>", Reason: "Idem: el fake no pagina."},
-	},
 }
 
 var notFoundErrors = Scenario{

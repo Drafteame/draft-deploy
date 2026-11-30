@@ -24,6 +24,12 @@ var ErrResponseLost = errors.New("fakes: response lost after the change was appl
 const defaultSettleReads = 1
 
 const (
+	// defaultListPage is the page size of ListVersionsByFunction when MaxItems is not set.
+	defaultListPage  = 50
+	listMarkerPrefix = "v-"
+)
+
+const (
 	latestQualifier = "$LATEST"
 	fakeRegion      = "us-east-1"
 	fakeAccount     = "123456789012"
@@ -910,17 +916,50 @@ func (l *Lambda) GetAlias(_ context.Context, in *lambda.GetAliasInput, _ ...func
 	})
 }
 
-// ListVersionsByFunction implements awsapi.LambdaReader. $LATEST comes first.
-// There is no paging: every version is returned at once.
+// ListVersionsByFunction implements awsapi.LambdaReader. $LATEST comes first,
+// then the published versions in ascending order. Like AWS it returns at most
+// MaxItems versions (default 50) and a NextMarker while there are more; pass it as
+// Marker to get the next page. The marker is opaque to callers (here the number of
+// the first version of the next page). MaxItems outside 1..10000 and a malformed
+// Marker are rejected as the API documents; neither is confirmed by the T0 log.
 func (l *Lambda) ListVersionsByFunction(_ context.Context, in *lambda.ListVersionsByFunctionInput, _ ...func(*lambda.Options)) (*lambda.ListVersionsByFunctionOutput, error) {
 	return read(l, "ListVersionsByFunction", func() (*lambda.ListVersionsByFunctionOutput, error) {
 		f, err := l.fn(aws.ToString(in.FunctionName))
 		if err != nil {
 			return nil, err
 		}
-		out := &lambda.ListVersionsByFunctionOutput{Versions: []types.FunctionConfiguration{f.latest}}
+		limit := int32(defaultListPage)
+		if in.MaxItems != nil {
+			limit = *in.MaxItems
+			if limit < 1 || limit > 10000 {
+				return nil, validationError("1 validation error detected: Value '" + strconv.Itoa(int(limit)) + "' at 'maxItems' failed to satisfy constraint: Member must have value between 1 and 10000")
+			}
+		}
+		all := make([]types.FunctionConfiguration, 0, len(f.versions)+1)
+		all = append(all, f.latest)
 		for _, v := range f.versions {
-			out.Versions = append(out.Versions, v.cfg)
+			all = append(all, v.cfg)
+		}
+		start := 0
+		if m := aws.ToString(in.Marker); m != "" {
+			from, ok := strings.CutPrefix(m, listMarkerPrefix)
+			n, err := strconv.Atoi(from)
+			if !ok || err != nil {
+				return nil, &types.InvalidParameterValueException{Message: aws.String("Invalid marker: " + m)}
+			}
+			// The first version at or after the marker (versions may have been deleted since).
+			start = len(all)
+			for i := 1; i < len(all); i++ {
+				if v, _ := strconv.Atoi(aws.ToString(all[i].Version)); v >= n {
+					start = i
+					break
+				}
+			}
+		}
+		end := min(start+int(limit), len(all))
+		out := &lambda.ListVersionsByFunctionOutput{Versions: all[start:end]}
+		if end < len(all) {
+			out.NextMarker = aws.String(listMarkerPrefix + aws.ToString(all[end].Version))
 		}
 		return out, nil
 	})

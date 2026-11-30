@@ -3,6 +3,7 @@ package fakes_test
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -912,5 +913,95 @@ func TestLambdaPoliciesArePerQualifier(t *testing.T) {
 	}
 	if !strings.Contains(aws.ToString(getPolicy(t, l, nil).Policy), `"l1"`) {
 		t.Fatal("$LATEST qualifier and no qualifier are different policies")
+	}
+}
+
+func publishMany(t *testing.T, l *fakes.Lambda, n int) {
+	t.Helper()
+	for i := range n {
+		if _, err := setMemory(t, l, int32(128+i), nil); err != nil {
+			t.Fatal(err)
+		}
+		publish(t, l)
+	}
+}
+
+func listPage(t *testing.T, l *fakes.Lambda, max *int32, marker *string) *lambda.ListVersionsByFunctionOutput {
+	t.Helper()
+	out, err := l.ListVersionsByFunction(t.Context(), &lambda.ListVersionsByFunctionInput{FunctionName: aws.String(fn), MaxItems: max, Marker: marker})
+	if err != nil {
+		t.Fatalf("ListVersionsByFunction: %v", err)
+	}
+	return out
+}
+
+// T0 run 19bf12f0 (list_versions_paging): AWS pages ListVersionsByFunction with
+// MaxItems and Marker/NextMarker; the fake returned everything at once.
+func TestLambdaListVersionsPagesLike50ByDefault(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	publishMany(t, l, 120)
+	var got []string
+	var marker *string
+	pages := 0
+	for {
+		out := listPage(t, l, nil, marker)
+		pages++
+		if len(out.Versions) > 50 {
+			t.Fatalf("page %d has %d versions, the default page is 50", pages, len(out.Versions))
+		}
+		for _, v := range out.Versions {
+			got = append(got, aws.ToString(v.Version))
+		}
+		if out.NextMarker == nil {
+			break
+		}
+		if len(out.Versions) != 50 {
+			t.Fatalf("page %d is short (%d) but has a NextMarker", pages, len(out.Versions))
+		}
+		marker = out.NextMarker
+	}
+	if pages != 3 || len(got) != 121 || got[0] != "$LATEST" || got[1] != "1" || got[120] != "120" {
+		t.Fatalf("pages %d, %d versions, first %v last %s", pages, len(got), got[:2], got[len(got)-1])
+	}
+	for i := 1; i < len(got); i++ {
+		if got[i] != strconv.Itoa(i) {
+			t.Fatalf("version %d is %q: not contiguous and ordered", i, got[i])
+		}
+	}
+}
+
+func TestLambdaListVersionsRespectsMaxItemsAndMarker(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	publishMany(t, l, 3)
+	p1 := listPage(t, l, aws.Int32(2), nil)
+	if len(p1.Versions) != 2 || p1.NextMarker == nil || aws.ToString(p1.Versions[0].Version) != "$LATEST" || aws.ToString(p1.Versions[1].Version) != "1" {
+		t.Fatalf("page 1: %+v", p1)
+	}
+	p2 := listPage(t, l, aws.Int32(2), p1.NextMarker)
+	if len(p2.Versions) != 2 || p2.NextMarker != nil || aws.ToString(p2.Versions[0].Version) != "2" || aws.ToString(p2.Versions[1].Version) != "3" {
+		t.Fatalf("page 2: %+v", p2)
+	}
+	// Exactly MaxItems left: no NextMarker.
+	if p := listPage(t, l, aws.Int32(4), nil); len(p.Versions) != 4 || p.NextMarker != nil {
+		t.Fatalf("exact page: %d versions, marker %v", len(p.Versions), p.NextMarker)
+	}
+	// A version deleted between two pages does not break the marker.
+	p1 = listPage(t, l, aws.Int32(2), nil)
+	if _, err := l.DeleteFunction(t.Context(), &lambda.DeleteFunctionInput{FunctionName: aws.String(fn), Qualifier: aws.String("2")}); err != nil {
+		t.Fatal(err)
+	}
+	if p := listPage(t, l, aws.Int32(2), p1.NextMarker); len(p.Versions) != 1 || aws.ToString(p.Versions[0].Version) != "3" {
+		t.Fatalf("page after a deletion: %+v", p.Versions)
+	}
+	// Documented validation (unconfirmed by the T0 log).
+	for _, bad := range []int32{0, -1, 10001} {
+		if _, err := l.ListVersionsByFunction(t.Context(), &lambda.ListVersionsByFunctionInput{FunctionName: aws.String(fn), MaxItems: aws.Int32(bad)}); apiCode(err) != "ValidationException" {
+			t.Fatalf("MaxItems %d: %v", bad, err)
+		}
+	}
+	if _, err := l.ListVersionsByFunction(t.Context(), &lambda.ListVersionsByFunctionInput{FunctionName: aws.String(fn), Marker: aws.String("garbage")}); !isType[*types.InvalidParameterValueException](err) {
+		t.Fatalf("bad marker: %v", err)
 	}
 }
