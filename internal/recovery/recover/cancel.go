@@ -153,8 +153,38 @@ type CancelRequest struct {
 	Owner string
 	// RunID is "<github run>/<attempt>", or "local".
 	RunID string
-	// Reason is why the operation is cancelled. Required.
+	// Reason is why the operation is cancelled. Required; one plain line of at
+	// most MaxAdoptReasonBytes (ValidateAdoptReason).
 	Reason string
+	// Actor signs the closure in the OP row (cancelActor). The type only builds
+	// a hash or a role (telemetry.ActorHash, telemetry.ActorRole), never a name
+	// or an email. The zero Actor writes no cancelActor.
+	Actor telemetry.Actor
+}
+
+// CancelActorFromEnv derives the actor of a cancel the way adopt finds who acts:
+// the GitHub login that triggered this run, else the one that started the
+// workflow. What is kept is only its hash; with neither variable (a laptop) the
+// actor is the role "operator". The login itself is never stored.
+func CancelActorFromEnv(getenv func(string) string) telemetry.Actor {
+	for _, k := range []string{"GITHUB_TRIGGERING_ACTOR", "GITHUB_ACTOR"} {
+		if v := strings.TrimSpace(getenv(k)); v != "" {
+			return telemetry.ActorHash(v)
+		}
+	}
+	return telemetry.ActorRole(telemetry.RoleOperator)
+}
+
+// validateCancelReason applies the reason rules of adopt. An empty reason keeps
+// the message of cancel; any other rule broken wraps ErrCancelInput.
+func validateCancelReason(reason string) error {
+	if strings.TrimSpace(reason) == "" {
+		return fmt.Errorf("%w: --reason is required", ErrCancelInput)
+	}
+	if err := ValidateAdoptReason(reason); err != nil {
+		return fmt.Errorf("%w: --reason: %w", ErrCancelInput, err)
+	}
+	return nil
 }
 
 // CancelResult says what cancel closed.
@@ -176,8 +206,8 @@ func cancelReadOnly(k model.StepKind) bool { return k == model.StepPreflight }
 //
 // Telemetry: it opens recovery.run (deploy.command=cancel, linked to the first
 // run of the operation through Op.TraceParent) and, inside it, recovery.cancel.
-// Neither carries the reason or the actor: the closed catalog has no attribute
-// for them and a free text could hold personal data.
+// Neither carries the reason or the actor (they go only to the OP row): a free
+// text could hold personal data.
 func (c *Canceller) Cancel(ctx context.Context, req CancelRequest) (res CancelResult, err error) {
 	ctx, endRun := telemetry.StartRun(ctx, telemetry.RunInfo{
 		Command: telemetry.CommandCancel, Service: req.Service, Stage: req.Stage,
@@ -223,8 +253,8 @@ func cancelFinishRun(ctx context.Context, err error) {
 
 // cancelValidate checks the request without reading anything.
 func cancelValidate(req CancelRequest) error {
-	if strings.TrimSpace(req.Reason) == "" {
-		return fmt.Errorf("%w: --reason is required", ErrCancelInput)
+	if err := validateCancelReason(req.Reason); err != nil {
+		return err
 	}
 	if req.Service == "" || req.Stage == "" || req.Owner == "" {
 		return fmt.Errorf("%w: service, stage and owner are required", ErrCancelInput)
@@ -330,11 +360,17 @@ func (c *Canceller) cancelHeld(ctx context.Context, pk string, req CancelRequest
 		return CancelResult{}, refuse
 	}
 
+	// The audit fields go in the same fenced transaction that closes the op.
+	closeOp := []store.Change{
+		store.Set("status", model.OpCancelled),
+		store.Set("phase", model.PhaseDone),
+		store.Set("cancelReason", strings.TrimSpace(req.Reason)),
+	}
+	if actor := req.Actor.String(); actor != "" {
+		closeOp = append(closeOp, store.Set("cancelActor", actor))
+	}
 	err = c.store.Transact(ctx,
-		store.UpdateRow(model.Key{PK: pk, SK: model.OpSK(opID)}, op.Revision, []store.Change{
-			store.Set("status", model.OpCancelled),
-			store.Set("phase", model.PhaseDone),
-		}, store.Eq("status", op.Status)),
+		store.UpdateRow(model.Key{PK: pk, SK: model.OpSK(opID)}, op.Revision, closeOp, store.Eq("status", op.Status)),
 		store.UpdateState(pk, fence, []store.Change{
 			store.Set("availability", model.AvailabilityAvailable),
 			store.Remove("activeOperationId"),

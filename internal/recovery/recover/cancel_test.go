@@ -3,12 +3,14 @@ package recover
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
 // cancelSetup seeds a service with op1 open and the lease of a dead run.
@@ -397,5 +399,127 @@ func TestCancelWriteFailsWhenActiveOperationChanged(t *testing.T) {
 	st, _ := e.st.GetState(t.Context(), pk)
 	if op.Status != model.OpRunning || st.ActiveOperationID != "op2" || st.Availability != model.AvailabilityBusy {
 		t.Fatalf("nothing may be applied: op=%+v state=%+v", op, st)
+	}
+}
+
+func TestCancelWritesActorAndReasonOnTheCancelledOp(t *testing.T) {
+	t.Parallel()
+	e := newStatusEnv(t)
+	pk := cancelSetup(e)
+	c, _ := cancelOver(e)
+	req := cancelReq("  wrong package  ")
+	req.Actor = telemetry.ActorHash("octocat")
+
+	if _, err := c.Cancel(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	op, _ := e.st.GetOp(t.Context(), pk, "op1")
+	if op.Status != model.OpCancelled || op.CancelReason != "wrong package" || op.CancelActor != telemetry.ActorHash("octocat").String() {
+		t.Fatalf("op %+v", op)
+	}
+	if strings.Contains(op.CancelActor, "octocat") || !strings.HasPrefix(op.CancelActor, "sha256:") {
+		t.Fatalf("cancelActor must be a hash: %q", op.CancelActor)
+	}
+	if op.AdoptActor != "" || op.AdoptReason != "" {
+		t.Fatalf("adopt fields must stay empty: %+v", op)
+	}
+}
+
+func TestCancelWithoutActorWritesNoActor(t *testing.T) {
+	t.Parallel()
+	e := newStatusEnv(t)
+	pk := cancelSetup(e)
+	c, _ := cancelOver(e)
+	if _, err := c.Cancel(t.Context(), cancelReq("no actor")); err != nil {
+		t.Fatal(err)
+	}
+	op, _ := e.st.GetOp(t.Context(), pk, "op1")
+	if op.CancelActor != "" || op.CancelReason != "no actor" {
+		t.Fatalf("op %+v", op)
+	}
+}
+
+func TestCancelActorFromEnv(t *testing.T) {
+	t.Parallel()
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+	for name, tc := range map[string]struct {
+		env  map[string]string
+		want string
+	}{
+		"triggering actor wins": {map[string]string{"GITHUB_TRIGGERING_ACTOR": "alice", "GITHUB_ACTOR": "bob"}, telemetry.ActorHash("alice").String()},
+		"falls back to actor":   {map[string]string{"GITHUB_ACTOR": "bob"}, telemetry.ActorHash("bob").String()},
+		"laptop is a role":      {nil, "role:operator"},
+	} {
+		if got := CancelActorFromEnv(env(tc.env)).String(); got != tc.want {
+			t.Errorf("%s: got %q, want %q", name, got, tc.want)
+		}
+	}
+}
+
+// A bad reason is refused BEFORE the turn: no lease acquired, no write of any
+// kind, the op and the state exactly as they were.
+func TestCancelInvalidReasonWritesNothingNotEvenTheTurn(t *testing.T) {
+	t.Parallel()
+	for name, reason := range map[string]string{
+		"empty":       "",
+		"blank":       "  \t ",
+		"multi-line":  "first\nsecond",
+		"carriage":    "a\rb",
+		"control":     "a\x00b",
+		"too long":    strings.Repeat("x", MaxAdoptReasonBytes+1),
+		"invalid utf": "a\xffb",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newStatusEnv(t)
+			pk := cancelSetup(e)
+			before, _ := e.st.GetState(t.Context(), pk)
+			opBefore, _ := e.st.GetOp(t.Context(), pk, "op1")
+			c, lease := cancelOver(e)
+			req := cancelReq(reason)
+			req.Actor = telemetry.ActorHash("octocat")
+
+			_, err := c.Cancel(t.Context(), req)
+			if !errors.Is(err, ErrCancelInput) {
+				t.Fatalf("err=%v", err)
+			}
+			after, _ := e.st.GetState(t.Context(), pk)
+			opAfter, _ := e.st.GetOp(t.Context(), pk, "op1")
+			if lease.acquires != 0 || lease.releases != 0 || !reflect.DeepEqual(before, after) || !reflect.DeepEqual(opBefore, opAfter) {
+				t.Fatalf("something was written: acquires=%d state %+v -> %+v op %+v -> %+v", lease.acquires, before, after, opBefore, opAfter)
+			}
+		})
+	}
+}
+
+func TestCancelReasonAtTheLimitIsAccepted(t *testing.T) {
+	t.Parallel()
+	e := newStatusEnv(t)
+	pk := cancelSetup(e)
+	c, _ := cancelOver(e)
+	reason := strings.Repeat("x", MaxAdoptReasonBytes)
+	if _, err := c.Cancel(t.Context(), cancelReq(reason)); err != nil {
+		t.Fatal(err)
+	}
+	if op, _ := e.st.GetOp(t.Context(), pk, "op1"); op.CancelReason != reason {
+		t.Fatalf("reason not stored whole: %d bytes", len(op.CancelReason))
+	}
+}
+
+// A refusal never writes the audit fields.
+func TestCancelRefusalWritesNoActorNorReason(t *testing.T) {
+	t.Parallel()
+	e := newStatusEnv(t)
+	pk := statusTestPK("orders", "prod")
+	cancelSetup(e, statusTestStep(pk, "op1", 1, model.StepPreflight, model.StepConfirmed), statusTestStep(pk, "op1", 2, model.StepUpdateAlias, model.StepConfirmed))
+	c, _ := cancelOver(e)
+	req := cancelReq("nope")
+	req.Actor = telemetry.ActorHash("octocat")
+	if _, err := c.Cancel(t.Context(), req); !errors.Is(err, ErrCannotCancel) {
+		t.Fatalf("err=%v", err)
+	}
+	op, _ := e.st.GetOp(t.Context(), pk, "op1")
+	if op.CancelActor != "" || op.CancelReason != "" || op.Status != model.OpRunning {
+		t.Fatalf("op %+v", op)
 	}
 }

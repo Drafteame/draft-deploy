@@ -647,7 +647,7 @@ Secrets are never stored: only references (name and version in SSM or Secrets Ma
 | failReason / failedStep | only if it ended FAILED: why (`VERIFIED_NOT_APPLIED`) and the ledger step to blame | tells `status` and CI why the deploy failed without changing anything; a FAILED op has no `closedGeneration` | VERIFIED_NOT_APPLIED / 9 |
 | closedGeneration | generation left at close | ties each deploy to the baseline it produced, for audit | 13 |
 | blockedAt | when it blocked, epoch milliseconds (UTC), written with blockReason; absent in rows from before the field (`status --blocked` shows it as `since`) | tells how long a service has been blocked (C4 alert age) | 1700000000123 |
-| cancelActor / cancelReason | who canceled and why; only if it ended CANCELLED. The actor is a hash or a role, never a name or email; the reason is short and without PII | cancel signs the closure for audit (R6) | sha256:0123456789abcdef / stuck deploy |
+| cancelActor / cancelReason | who canceled and why; only if it ended CANCELLED. The actor is a hash or a role, never a name or email; the reason is short and without PII | cancel signs the closure for audit (R6); written in the same fenced transaction that closes the op as CANCELLED, never on a refusal | sha256:0123456789abcdef / stuck deploy |
 | adoptActor / adoptReason | who adopted and why; only if it ended ADOPTED | adopt accepts AWS as is; this signs it for audit | role/platform-oncall |
 
 ONBOARD ops additionally carry `observedRef` (`s3://.../observed-op-0.json`, the photo of AWS).
@@ -842,8 +842,8 @@ by `go get` as a consequence). No GitHub client library was added: the `GitHub` 
   interface is separate, so factories that do not resolve the identity stay `ClientFactory`; no production factory is
   changed here.
 - `model.Op` gains `BlockedAt` (epoch ms, with `blockReason`) and `CancelActor`/`CancelReason` (R6); all `omitempty`, so old
-  rows read as before. Nobody writes them yet: `BlockedAt` is written by R1 (`recover.Block`) together with `blockReason`; the
-  `CancelActor`/`CancelReason` pair is written by R6.
+  rows read as before. `BlockedAt` is written by R1 (`recover.Block`) together with `blockReason`; the
+  `CancelActor`/`CancelReason` pair is written by `cancel` on the CANCELLED close (see "cancel audit fields" below).
 - contract-9: `model.OnboardGeneration = 1`; `model.FunctionSnapshot.Latest` (config of `$LATEST`) and `VersionCodeSHA256`
   (code hash per version); `model.PublishedConfig` gains `EphemeralStorageMB`, `Tracing`, `DeadLetter`, `KMSKeyArn`,
   `FileSystemConfigs`, `Logging` and `VPCIPv6AllowedForDualStack` (all `omitempty`). Nobody fills them yet: L1 reads them in a
@@ -1261,3 +1261,5 @@ Additive. The recoverable deploy now applies `logRetentionDays`, as the non-reco
 - `recover.StoreCancelLease` (`NewStoreCancelLease(st)`) adapts both to the existing `recover.CancelLease` interface (unchanged); `cmd/commands/cancel` wires it as `newLease`.
 
 `cancel` semantics (unchanged, now reachable): with the turn held it closes the open operation as CANCELLED and frees the service (AVAILABLE, no `activeOperationId`, lease removed, generation unchanged) in one fenced transaction, only if no step of kind other than PREFLIGHT exists. It works on BUSY with an expired lease, BLOCKED (expired or no lease) and AVAILABLE with an open operation. It refuses, writing nothing but the turn taken and given back: a live lease of another process (`ErrCancelBusy`), an operation with any non-PREFLIGHT step (`ErrCannotCancel`, even INTENT), an operation rolling back (`ErrCannotCancel`), a final operation or a service with no open operation (`ErrNothingToCancel`). On every error after taking the turn it gives it back with a context detached from the caller's (15 s bound), so a cancelled context does not leave the lease held; if even that fails, the lease expires on its own in `LeaseDuration` and is takeable.
+
+Cancel audit fields (additive; no existing signature or behavior changes). `cancel` now writes `cancelReason` and `cancelActor` in the same fenced transaction that closes the op as CANCELLED (no extra write); a refusal or an invalid request writes neither. `recover.CancelRequest` and `recover.CancelOptions` gain `Actor telemetry.Actor` (the type only builds a hash or a role; the zero value writes no `cancelActor`), and `recover.CancelActorFromEnv(getenv)` derives it: `telemetry.ActorHash` of `GITHUB_TRIGGERING_ACTOR`, else `GITHUB_ACTOR` (the same sources adopt reads), else `role:operator` (a laptop). The login is never stored. `--reason` stays required and now goes through `ValidateAdoptReason` (one plain line, at most `MaxAdoptReasonBytes` = 512 bytes) before the turn is taken, so an invalid reason writes nothing, not even the turn; the error still wraps `ErrCancelInput` (and, because it comes from that validator, `ErrAdoptInput`). The reason and the actor reach the OP row only: `recovery.run` and `recovery.cancel` carry neither (a test captures spans and logs with an email-like and a name-like identity and a recognizable reason).

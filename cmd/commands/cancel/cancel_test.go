@@ -183,3 +183,28 @@ func TestCancelCommandIsWired(t *testing.T) {
 		t.Fatalf("op %+v", op)
 	}
 }
+
+func TestCancelCommandWritesHashedActorAndReason(t *testing.T) {
+	st := withFakes(t)
+	t.Setenv("GITHUB_TRIGGERING_ACTOR", "")
+	t.Setenv("GITHUB_ACTOR", "octocat")
+	if _, _, err := run(t, "--service-name", "orders", "--stage", "prod", "--reason", "wrong package"); err != nil {
+		t.Fatal(err)
+	}
+	pk := model.PartitionKey("111111111111", "us-east-1", "orders", "prod")
+	op, _ := st.GetOp(t.Context(), pk, "op1")
+	if op.CancelReason != "wrong package" || !strings.HasPrefix(op.CancelActor, "sha256:") || strings.Contains(op.CancelActor, "octocat") {
+		t.Fatalf("op %+v", op)
+	}
+}
+
+func TestCancelCommandRejectsMultiLineReasonBeforeAnything(t *testing.T) {
+	st := withFakes(t)
+	if _, _, err := run(t, "--service-name", "orders", "--stage", "prod", "--reason", "a\nb"); err == nil || !strings.Contains(err.Error(), "single line") {
+		t.Fatalf("err=%v", err)
+	}
+	pk := model.PartitionKey("111111111111", "us-east-1", "orders", "prod")
+	if op, _ := st.GetOp(t.Context(), pk, "op1"); op.Status != model.OpRunning || op.CancelReason != "" {
+		t.Fatalf("op %+v", op)
+	}
+}
