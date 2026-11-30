@@ -12,9 +12,10 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 )
 
-// newLease returns the reservation used by cancel. S2/G1 set it when the lease
-// lands; until then cancel refuses to run instead of closing without a fence.
-var newLease func(*store.Store) recoverpkg.CancelLease
+// newLease returns the reservation used by cancel: it takes the turn without
+// changing availability or activeOperationId and gives it back on any refusal
+// (recover.StoreCancelLease). Tests replace it with fakes.
+var newLease = func(st *store.Store) recoverpkg.CancelLease { return recoverpkg.NewStoreCancelLease(st) }
 
 // newEnv builds the environment of the command. Tests replace it with fakes so
 // no AWS client is ever created.

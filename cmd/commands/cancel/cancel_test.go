@@ -143,3 +143,43 @@ func TestCancelCommandWithoutReservationWiringRefuses(t *testing.T) {
 		t.Fatal("cancel without a reservation must refuse")
 	}
 }
+
+// TestCancelCommandIsWired: the default newLease is not nil, newEnv hands it to
+// the command, and cancel runs end to end over it (no stub): a BUSY service whose
+// lease expired is cancelled and freed.
+func TestCancelCommandIsWired(t *testing.T) {
+	if newLease == nil {
+		t.Fatal("newLease is not wired")
+	}
+	if recovery.Flags.StateTable == "" {
+		old := recovery.Flags
+		recovery.Flags = recovery.Config{StateTable: table, PackageBucket: "b"}
+		t.Cleanup(func() { recovery.Flags = old })
+	}
+	env, err := newEnv(newCmd(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env.Lease == nil {
+		t.Fatal("the environment of the command has no reservation")
+	}
+
+	realLease := newLease
+	st := withFakes(t)
+	newLease = realLease // withFakes installed a stub; use the real one
+	out, _, err := run(t, "--service-name", "orders", "--stage", "prod", "--reason", "wrong package")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "Cancelled operation op1 of orders/prod") {
+		t.Fatalf("stdout %q", out)
+	}
+	pk := model.PartitionKey("111111111111", "us-east-1", "orders", "prod")
+	state, _ := st.GetState(t.Context(), pk)
+	if state.Availability != model.AvailabilityAvailable || state.ActiveOperationID != "" || state.LeaseOwner != "" {
+		t.Fatalf("state %+v", state)
+	}
+	if op, _ := st.GetOp(t.Context(), pk, "op1"); op.Status != model.OpCancelled {
+		t.Fatalf("op %+v", op)
+	}
+}
