@@ -1356,3 +1356,111 @@ func TestLambdaRoleValidationIsAsStrictAsTheLogConfirms(t *testing.T) {
 		}
 	}
 }
+
+// T0 run 272be83e (provisioned_concurrency_alias_move): moving an alias that has
+// provisioned concurrency re-provisions it. Right after the call the status is
+// IN_PROGRESS and the RevisionId of the new version moved; when it turns READY
+// the RevisionIds of the alias, the old version and the new version move.
+func TestLambdaMovingAnAliasWithProvisionedConcurrencyReprovisions(t *testing.T) {
+	t.Parallel()
+	for _, ready := range []int{0, 2} { // 0: the default, the first read after the move is IN_PROGRESS
+		l := newLambda(t)
+		withAlias(t, l)
+		f := aws.String(fn)
+		publishMany(t, l, 1) // version 2
+		l.SetProvisionedReadyAfter(ready)
+		putProv(t, l, 3)
+		for provStatus(t, l, "live").Status != types.ProvisionedConcurrencyStatusEnumReady {
+		}
+		rev := func(q string) string {
+			out, err := l.GetFunction(t.Context(), &lambda.GetFunctionInput{FunctionName: f, Qualifier: aws.String(q)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return aws.ToString(out.Configuration.RevisionId)
+		}
+		aliasRev := func() string {
+			a, err := l.GetAlias(t.Context(), &lambda.GetAliasInput{FunctionName: f, Name: aws.String("live")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return aws.ToString(a.RevisionId)
+		}
+		move := func(to string) {
+			if _, err := l.UpdateAlias(t.Context(), &lambda.UpdateAliasInput{FunctionName: f, Name: aws.String("live"), FunctionVersion: aws.String(to)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, leg := range []struct{ from, to string }{{"1", "2"}, {"2", "1"}} { // the move and the rollback
+			lat0, from0, to0, al0 := aws.ToString(latest(t, l).RevisionId), rev(leg.from), rev(leg.to), aliasRev()
+			move(leg.to)
+			if got := rev(leg.to); got == to0 {
+				t.Fatalf("ready=%d %s->%s: the new version RevisionId did not move right after the call", ready, leg.from, leg.to)
+			}
+			if aliasRev() == al0 {
+				t.Fatalf("ready=%d %s->%s: the alias RevisionId did not move on UpdateAlias", ready, leg.from, leg.to)
+			}
+			if rev(leg.from) != from0 || aws.ToString(latest(t, l).RevisionId) != lat0 {
+				t.Fatalf("ready=%d %s->%s: the old version or $LATEST moved right after the call", ready, leg.from, leg.to)
+			}
+			immediate := struct{ from, to, alias string }{rev(leg.from), rev(leg.to), aliasRev()}
+			for i := range max(ready, 1) {
+				g := provStatus(t, l, "live")
+				if g.Status != types.ProvisionedConcurrencyStatusEnumInProgress || aws.ToInt32(g.AllocatedProvisionedConcurrentExecutions) != 0 || aws.ToInt32(g.RequestedProvisionedConcurrentExecutions) != 3 {
+					t.Fatalf("ready=%d %s->%s read %d = %+v", ready, leg.from, leg.to, i, g)
+				}
+				if rev(leg.from) != immediate.from || rev(leg.to) != immediate.to || aliasRev() != immediate.alias {
+					t.Fatalf("ready=%d %s->%s: a RevisionId moved while IN_PROGRESS", ready, leg.from, leg.to)
+				}
+			}
+			if g := provStatus(t, l, "live"); g.Status != types.ProvisionedConcurrencyStatusEnumReady || aws.ToInt32(g.AllocatedProvisionedConcurrentExecutions) != 3 {
+				t.Fatalf("ready=%d %s->%s READY read = %+v", ready, leg.from, leg.to, g)
+			}
+			if rev(leg.from) == immediate.from || rev(leg.to) == immediate.to || aliasRev() == immediate.alias {
+				t.Fatalf("ready=%d %s->%s: at READY the RevisionIds of both versions and the alias must move", ready, leg.from, leg.to)
+			}
+			if aws.ToString(latest(t, l).RevisionId) != lat0 {
+				t.Fatalf("ready=%d %s->%s: $LATEST moved", ready, leg.from, leg.to)
+			}
+			settled := struct{ from, to, alias string }{rev(leg.from), rev(leg.to), aliasRev()}
+			provStatus(t, l, "live")
+			if rev(leg.from) != settled.from || rev(leg.to) != settled.to || aliasRev() != settled.alias {
+				t.Fatalf("ready=%d %s->%s: a RevisionId moved after READY", ready, leg.from, leg.to)
+			}
+		}
+	}
+}
+
+// Moving an alias that has no provisioned concurrency, or changing only its
+// description, moves nothing new: no provisioned config appears and the versions
+// keep their RevisionId.
+func TestLambdaMovingAnAliasWithoutProvisionedConcurrencyChangesNothingElse(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	withAlias(t, l)
+	publishMany(t, l, 1)
+	f := aws.String(fn)
+	rev := func(q string) string {
+		out, err := l.GetFunction(t.Context(), &lambda.GetFunctionInput{FunctionName: f, Qualifier: aws.String(q)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return aws.ToString(out.Configuration.RevisionId)
+	}
+	v1, v2 := rev("1"), rev("2")
+	if _, err := l.UpdateAlias(t.Context(), &lambda.UpdateAliasInput{FunctionName: f, Name: aws.String("live"), FunctionVersion: aws.String("2")}); err != nil {
+		t.Fatal(err)
+	}
+	if rev("1") != v1 || rev("2") != v2 || l.ProvisionedConfigCount(fn) != 0 {
+		t.Fatal("a move of an alias without provisioned concurrency changed a version or created a config")
+	}
+	// A description-only update with provisioned concurrency does not re-provision.
+	putProv(t, l, 1)
+	v2 = rev("2")
+	if _, err := l.UpdateAlias(t.Context(), &lambda.UpdateAliasInput{FunctionName: f, Name: aws.String("live"), Description: aws.String("d")}); err != nil {
+		t.Fatal(err)
+	}
+	if g := provStatus(t, l, "live"); g.Status != types.ProvisionedConcurrencyStatusEnumReady || rev("2") != v2 {
+		t.Fatalf("a description-only update re-provisioned: %+v", g)
+	}
+}
