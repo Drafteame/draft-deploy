@@ -74,9 +74,11 @@ shows it (R6); R1 only refuses with a clear message.
   `runtime.DefaultPollTimeout`) and ONE more observation after it is READY, so the baseline carries the RevisionIds of after it.
   If it never gets there: a forward close (`run.observeFinal`) returns `FinalStateError` (BLOCKED `CHECK_FAILED`), whether or not
   the package asks for provisioned concurrency (before, a package without it closed SUCCEEDED with IN_PROGRESS and stale
-  RevisionIds in the baseline); the rollback close (`recover.observeFinal`) fails with `errManual` (a person decides). A
-  rollback close of the run (`closeWith` with direction ROLLBACK) is unchanged: it writes what AWS has. A function without
-  provisioned concurrency never waits.
+  RevisionIds in the baseline); the rollback close (`recover.observeFinal`) fails with `errManual` (a person decides). The
+  rollback close of the run (`closeWith` with direction ROLLBACK) runs the same `run.observeFinal` wait: it also waits for a PC
+  that is IN_PROGRESS (up to 90 x 10 s) and observes again once it is READY. The only thing that is different is that, when the
+  wait is exhausted, it does NOT fail: the `forward` flag governs only `FinalStateError`, so it closes with what AWS has at that
+  moment. A function without provisioned concurrency never waits.
 - **Wait before the provisioned concurrency Put or Delete (`runtime.Steps.ProvisionedConcurrency`):** the step reads the config of
   the alias first and, when it EXISTS and is IN_PROGRESS (right after the alias moved), waits until it is not, with the bounded
   poll of `awaitReady` (`PollTimeout`, default 15 min), and calls `Guard` right before the mutation that follows the wait. If it
@@ -93,6 +95,10 @@ shows it (R6); R1 only refuses with a clear message.
   fails, that error is returned (the state is unknown, not rejected). The same rule applies to the Delete; **the Delete during
   IN_PROGRESS is unmeasured**, so this is a precaution for it, not a known behavior. The step's own handling runs inside `Spec.Call`,
   before the engine classifies the error, so the engine contract is unchanged.
+  **Known limitation:** the resend for "Alias with weights" depends on the TEXT of the AWS error message
+  (`weightedAliasConflict` in `steps/runtime/runtime.go`), exactly like the legacy deployer (`isWeightedAliasConflict`). If AWS
+  changes that wording the resend stops triggering and the error falls into the generic validation rule above (read the config
+  again; resend only if it is IN_PROGRESS, otherwise it is a real error and the step fails with that 400).
 - **X6 baseline:** persist `BlueVersion` and the traffic class of X6's Baseline and NEVER recompute it once the alias moved.
 - **Alias baseline persistence (contract-11):** `FunctionRow` (`OP#<id>#FUNCTION#<fn>`) carries the additive, omitempty fields
   `BlueVersion` (string) and `TrafficClass` (`model.TrafficClass`: `low` | `with_traffic`, same values as

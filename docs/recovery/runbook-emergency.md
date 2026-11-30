@@ -510,6 +510,15 @@ declare it`, `warning: ... it will be set to N`, or `info: ...` when the deploy 
 provisioned concurrency also moves the RevisionId of the published version; that is not drift either, as long as the alias serves
 the same numbered version as the baseline.
 
+**Known limitation: the "Alias with weights" resend depends on the wording of the AWS error.** When the provisioned concurrency
+step is refused because the alias routes to two versions, the step resends the Put after waiting, but it recognizes that refusal
+by the TEXT of the AWS error message ("Alias with weights"), exactly like the legacy deployer. If AWS changes that wording the
+resend no longer triggers and the refusal is handled by the generic validation rule (read the config again; resend only if it is
+IN_PROGRESS, otherwise it is a real error). What you see: the provisioned concurrency step FAILS with a 400
+`InvalidParameterValueException` that mentions the alias and its weights. What to do: read the alias (`get-alias`) and its
+provisioned concurrency config (`get-provisioned-concurrency-config`), wait until the config is READY (and the alias serves one
+version), and then `resume` (or run the deploy again). Do not change the alias weights by hand unless section 5 applies.
+
 ## 13. Checklist for the person who follows this
 
 1. `status`: not BUSY, reservation expired or none (section 3).
