@@ -196,8 +196,9 @@ type ClassifyResult struct {
 //	destinations            AsyncInvoke["onSuccess"/"onFailure"] (out of version)
 //	tags                    Tags, "aws:" tags ignored (out of version)
 //	events                  not compared (SYNC_TRIGGERS covers it)
-//	logRetentionDays        NOT COMPARED: it lives in the log group, which the
-//	                        Snapshot does not hold. MVP limitation (NEEDS_NICO).
+//	logRetentionDays        NOT COMPARED, never drift and never a step: it lives in the log
+//	                        group, which the Snapshot does not hold. run applies it after the
+//	                        deploy (best effort, like the non-recoverable deploy).
 //	handler, snapStart, asyncInvoke
 //	                        compared when present, but prepare does not emit them: inactive.
 //
