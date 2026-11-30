@@ -65,7 +65,8 @@ type function struct {
 	eventInvoke  map[string]lambda.PutFunctionEventInvokeConfigInput
 	eventInvokeT map[string]time.Time
 	tags         map[string]string
-	settleLeft   int // reads of $LATEST that still report LastUpdateStatus InProgress
+	policies     map[string]*policy // by qualifier ("" is $LATEST), see lambda_policy.go
+	settleLeft   int                // reads of $LATEST that still report LastUpdateStatus InProgress
 }
 
 // Lambda is an in-memory fake of awsapi.Lambda. It models RevisionId (changes
@@ -95,6 +96,10 @@ type function struct {
 // Known limits, not modeled: provisioned concurrency is not checked against
 // reserved concurrency (the real limit is not verified here); versions are never
 // reclaimed.
+//
+// Resource policies (AddPermission, RemovePermission, GetPolicy) have their own
+// RevisionId, separate from the function's, and do not move the function's (see
+// lambda_policy.go).
 type Lambda struct {
 	mu     sync.Mutex
 	clock  func() time.Time
@@ -407,6 +412,7 @@ func (l *Lambda) CreateFunction(_ context.Context, in *lambda.CreateFunctionInpu
 			eventInvoke:  map[string]lambda.PutFunctionEventInvokeConfigInput{},
 			eventInvokeT: map[string]time.Time{},
 			tags:         copyTags(in.Tags),
+			policies:     map[string]*policy{},
 		}
 		l.funcs[name] = f
 		out := copyFields(&lambda.CreateFunctionOutput{}, f.latest)
@@ -470,6 +476,7 @@ func (l *Lambda) DeleteFunction(_ context.Context, in *lambda.DeleteFunctionInpu
 			delete(f.provisioned, q)
 			delete(f.eventInvoke, q)
 			delete(f.eventInvokeT, q)
+			delete(f.policies, q)
 			return &lambda.DeleteFunctionOutput{}, nil
 		}
 		return nil, notFound("Function version not found: " + q)

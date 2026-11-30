@@ -14,8 +14,7 @@ import (
 )
 
 const (
-	notModeled = "El fake de B1 no implementa AddPermission, RemovePermission ni GetPolicy: todos los hechos de este escenario salen NOT_MODELED."
-	instant    = "El fake crea la funcion directamente en Active y no informa LastUpdateStatus de una funcion recien creada (las actualizaciones si pasan por InProgress)."
+	instant = "El fake crea la funcion directamente en Active y no informa LastUpdateStatus de una funcion recien creada (las actualizaciones si pasan por InProgress)."
 )
 
 // Scenarios is the table of the suite.
@@ -604,7 +603,7 @@ func permInput(name, sid string, rev *string, qualifier *string) *lambda.AddPerm
 var permissionsRevision = Scenario{
 	Name:       "permissions_revision",
 	Assumption: "X7",
-	Doc:        "Supuesto no verificado de X7: un cambio de permisos (AddPermission/RemovePermission) mueve el RevisionId de la funcion; GetPolicy trae el mismo RevisionId; 409 por StatementId repetido; 412 con RevisionId viejo.",
+	Doc:        "Supuesto de X7: AddPermission/RemovePermission se guardan con el RevisionId de la POLICY (GetPolicy), que no es el de la funcion; el RevisionId de la funcion no se mueve (T0 run 19bf12f0); 409 por StatementId repetido; 412 con RevisionId viejo.",
 	Run: func(c *Ctx) {
 		name := c.Setup("perm")
 		r0 := c.Rev(name)
@@ -625,15 +624,17 @@ var permissionsRevision = Scenario{
 		c.Err("add_duplicate_sid", err)
 		_, err = c.Cl.AddPermission(c.Ctx, c.perm(name, "s2", aws.String(r0), nil))
 		c.Err("add_stale_revision", err)
-		_, err = c.Cl.AddPermission(c.Ctx, c.perm(name, "s2", aws.String(c.Rev(name)), nil))
+		// The revision AddPermission accepts is the policy's, not the function's.
+		_, err = c.Cl.AddPermission(c.Ctx, c.perm(name, "s2", aws.String(c.PolicyRev(name, nil)), nil))
 		c.Err("add_current_revision", err)
-		r2 := c.Rev(name)
+		r2 := c.PolicyRev(name, nil)
+		fn2 := c.Rev(name)
 		_, err = c.Cl.RemovePermission(c.Ctx, &lambda.RemovePermissionInput{FunctionName: fnName(name), StatementId: aws.String("s2"), RevisionId: aws.String(r0)})
 		c.Err("remove_stale_revision", err)
 		_, err = c.Cl.RemovePermission(c.Ctx, &lambda.RemovePermissionInput{FunctionName: fnName(name), StatementId: aws.String("s2"), RevisionId: aws.String(r2)})
 		c.Err("remove", err)
 		if err == nil {
-			c.Rec("remove.latestRevision", changed(r2, c.Rev(name)))
+			c.Rec("remove.latestRevision", changed(fn2, c.Rev(name)))
 		}
 		_, err = c.Cl.RemovePermission(c.Ctx, &lambda.RemovePermissionInput{FunctionName: fnName(name), StatementId: aws.String("s2")})
 		c.Err("remove_again", err)
@@ -646,10 +647,11 @@ var permissionsRevision = Scenario{
 		c.Err("update_with_pre_permission_revision", err)
 	},
 	Expect: map[string]Expectation{
-		"add.err":                     ex("ok"),
-		"add.latestRevision":          unsure("changed"),
+		"add.err": ex("ok"),
+		// The function's RevisionId stays: update_with_pre_permission_revision was accepted (T0 run 19bf12f0).
+		"add.latestRevision":          unsure("same"),
 		"policy.err":                  ex("ok"),
-		"policy.revisionEqualsLatest": unsure("yes"),
+		"policy.revisionEqualsLatest": unsure("no"), // AWS 412 to the function RevisionId in AddPermission (T0 run 19bf12f0): the policy has its own
 		"policy.hasStatement":         ex("yes"),
 		"add_duplicate_sid.err":       ex("ResourceConflictException"),
 		"add_duplicate_sid.http":      ex("409"),
@@ -659,7 +661,7 @@ var permissionsRevision = Scenario{
 		"remove_stale_revision.err":   ex("PreconditionFailedException"),
 		"remove_stale_revision.http":  ex("412"),
 		"remove.err":                  ex("ok"),
-		"remove.latestRevision":       unsure("changed"),
+		"remove.latestRevision":       unsure("same"),
 		"remove_again.err":            ex("ResourceNotFoundException"),
 		"remove_again.http":           ex("404"),
 		"remove_last.err":             ex("ok"),
@@ -669,7 +671,6 @@ var permissionsRevision = Scenario{
 		// so a permission change does not move the function's RevisionId.
 		"update_with_pre_permission_revision.err": ex("ok"),
 	},
-	NotModeled: []string{"add", "policy", "add_duplicate_sid", "add_stale_revision", "add_current_revision", "remove_stale_revision", "remove", "remove_again", "remove_last", "policy_empty"},
 }
 
 var permissionsQualifier = Scenario{
@@ -738,22 +739,21 @@ var permissionsQualifier = Scenario{
 		// Same question for RemovePermission.
 		_, err = c.Cl.RemovePermission(c.Ctx, &lambda.RemovePermissionInput{FunctionName: fnName(name), StatementId: aws.String("q0"), Qualifier: live, RevisionId: aws.String(stale)})
 		c.Err("remove_with_stale", err)
-		_, err = c.Cl.RemovePermission(c.Ctx, &lambda.RemovePermissionInput{FunctionName: fnName(name), StatementId: aws.String("q0"), Qualifier: live, RevisionId: aws.String(c.Rev(name))})
-		c.Err("remove_with_latest", err)
+		_, err = c.Cl.RemovePermission(c.Ctx, &lambda.RemovePermissionInput{FunctionName: fnName(name), StatementId: aws.String("q0"), Qualifier: live, RevisionId: aws.String(policyQ())})
+		c.Err("remove_with_policy_revision", err)
 		_, err = c.Cl.RemovePermission(c.Ctx, &lambda.RemovePermissionInput{FunctionName: fnName(name), StatementId: aws.String("q1"), Qualifier: live, RevisionId: aws.String(getQ())})
 		c.Err("remove_with_getFunctionQualifier", err)
 	},
 	Expect: map[string]Expectation{
 		"add_first.err":                          ex("ok"),
-		"add_first.latestRevision":               unsure("changed"),
-		"add_with_a_latest.err":                  unsure("ok"),
+		"add_first.latestRevision":               unsure("same"),
+		"add_with_a_latest.err":                  unsure("PreconditionFailedException"), // the function RevisionId is not the policy's
 		"add_with_b_getFunctionQualifier.err":    unsure("PreconditionFailedException"),
 		"add_with_c_getPolicyQualifier.err":      unsure("ok"),
 		"add_with_d_alias.err":                   unsure("PreconditionFailedException"),
 		"add_with_e_stale_before_first_add.err":  unsure("PreconditionFailedException"),
 		"add_with_e_stale_before_first_add.http": unsure("412"),
 	},
-	NotModeled: []string{"add_first", "policy", "getFunctionQualifier", "add_with_a_latest", "add_with_b_getFunctionQualifier", "add_with_c_getPolicyQualifier", "add_with_d_alias", "add_with_e_stale_before_first_add", "remove_with_stale", "remove_with_latest", "remove_with_getFunctionQualifier"},
 }
 
 var permissionsDuplicate = Scenario{
@@ -776,7 +776,7 @@ var permissionsDuplicate = Scenario{
 		afterFirst := c.Rev(name)
 		_, err = c.Cl.AddPermission(c.Ctx, c.perm(name, "d1", nil, nil))
 		c.Err("dup_no_revision", err)
-		_, err = c.Cl.AddPermission(c.Ctx, c.perm(name, "d1", aws.String(c.Rev(name)), nil))
+		_, err = c.Cl.AddPermission(c.Ctx, c.perm(name, "d1", aws.String(c.PolicyRev(name, nil)), nil))
 		c.Err("dup_current_revision", err)
 		_, err = c.Cl.AddPermission(c.Ctx, c.perm(name, "d1", aws.String(r0), nil))
 		c.Err("dup_stale_revision", err)
@@ -798,7 +798,6 @@ var permissionsDuplicate = Scenario{
 		"retry_same_call.err":              unsure("PreconditionFailedException"),
 		"function.revisionAfterRejections": unsure("same"),
 	},
-	NotModeled: []string{"first", "dup_no_revision", "dup_current_revision", "dup_stale_revision", "new_sid_stale_revision", "retry_same_call", "function"},
 }
 
 var tags = Scenario{
@@ -959,8 +958,7 @@ var notFoundErrors = Scenario{
 		_, err = cl.GetFunctionEventInvokeConfig(c.Ctx, &lambda.GetFunctionEventInvokeConfigInput{FunctionName: fnName(name)})
 		c.Err("get_event_invoke_config", err)
 	},
-	Expect:     nf404(),
-	NotModeled: []string{"add_permission"},
+	Expect: nf404(),
 }
 
 func nf404() map[string]Expectation {

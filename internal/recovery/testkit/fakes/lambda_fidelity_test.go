@@ -1,7 +1,9 @@
 package fakes_test
 
 import (
+	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -754,5 +756,161 @@ func TestLambdaUpdateCodeWithPublishYieldsASettledVersion(t *testing.T) {
 	}
 	if st := updateStatus(t, l); st != types.LastUpdateStatusInProgress {
 		t.Fatalf("$LATEST status = %q, want InProgress", st)
+	}
+}
+
+func addPerm(l *fakes.Lambda, sid string, rev, qualifier *string) error {
+	_, err := l.AddPermission(context.Background(), &lambda.AddPermissionInput{
+		FunctionName: aws.String(fn), StatementId: aws.String(sid), Action: aws.String("lambda:InvokeFunction"),
+		Principal: aws.String("events.amazonaws.com"), RevisionId: rev, Qualifier: qualifier,
+	})
+	return err
+}
+
+func getPolicy(t *testing.T, l *fakes.Lambda, qualifier *string) *lambda.GetPolicyOutput {
+	t.Helper()
+	out, err := l.GetPolicy(t.Context(), &lambda.GetPolicyInput{FunctionName: aws.String(fn), Qualifier: qualifier})
+	if err != nil {
+		t.Fatalf("GetPolicy: %v", err)
+	}
+	return out
+}
+
+// T0 run 19bf12f0 (permissions_duplicate_vs_stale): the first AddPermission, on
+// a function with no policy, carried the function's RevisionId and AWS answered
+// 412 "Call the GetPolicy API to retrieve the latest Revision Id". AddPermission
+// is guarded by the revision of the policy.
+func TestLambdaAddPermissionIsGuardedByThePolicyRevision(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	r0 := latest(t, l).RevisionId
+	if err := addPerm(l, "s1", r0, nil); !isType[*types.PreconditionFailedException](err) {
+		t.Fatalf("first AddPermission with the function RevisionId: %v", err)
+	}
+	if _, err := l.GetPolicy(t.Context(), &lambda.GetPolicyInput{FunctionName: aws.String(fn)}); !isType[*types.ResourceNotFoundException](err) {
+		t.Fatalf("a rejected AddPermission created a policy: %v", err)
+	}
+	if err := addPerm(l, "s1", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	p1 := getPolicy(t, l, nil)
+	if aws.ToString(p1.RevisionId) == "" || aws.ToString(p1.RevisionId) == aws.ToString(r0) {
+		t.Fatalf("policy RevisionId %q must exist and differ from the function's %q", aws.ToString(p1.RevisionId), aws.ToString(r0))
+	}
+	if !strings.Contains(aws.ToString(p1.Policy), `"Sid":"s1"`) {
+		t.Fatalf("policy %s lacks the statement", aws.ToString(p1.Policy))
+	}
+	// A permission does not move the function's RevisionId (T0 run: an update with
+	// the RevisionId read before the permission was accepted).
+	if got := aws.ToString(latest(t, l).RevisionId); got != aws.ToString(r0) {
+		t.Fatalf("AddPermission moved the function RevisionId %s -> %s", aws.ToString(r0), got)
+	}
+	if _, err := setMemory(t, l, 256, r0); err != nil {
+		t.Fatalf("update with the pre-permission RevisionId: %v", err)
+	}
+	// The function's current RevisionId is not the policy's.
+	if err := addPerm(l, "s2", latest(t, l).RevisionId, nil); !isType[*types.PreconditionFailedException](err) {
+		t.Fatalf("AddPermission with the function RevisionId: %v", err)
+	}
+	if err := addPerm(l, "s2", p1.RevisionId, nil); err != nil {
+		t.Fatalf("AddPermission with the policy RevisionId: %v", err)
+	}
+	p2 := getPolicy(t, l, nil)
+	if aws.ToString(p2.RevisionId) == aws.ToString(p1.RevisionId) {
+		t.Fatal("AddPermission did not move the policy RevisionId")
+	}
+	// The retry of the first call, with its old revision, is stale.
+	if err := addPerm(l, "s2", p1.RevisionId, nil); !isType[*types.PreconditionFailedException](err) {
+		t.Fatalf("retry with the old policy revision: %v", err)
+	}
+	// Duplicate statement id with the current revision, and without any.
+	for _, rev := range []*string{p2.RevisionId, nil} {
+		if err := addPerm(l, "s2", rev, nil); !isType[*types.ResourceConflictException](err) {
+			t.Fatalf("duplicate statement id: %v", err)
+		}
+	}
+	if got := aws.ToString(getPolicy(t, l, nil).RevisionId); got != aws.ToString(p2.RevisionId) {
+		t.Fatal("a rejected AddPermission moved the policy RevisionId")
+	}
+}
+
+func TestLambdaRemovePermissionAndPolicyLifecycle(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	ctx := t.Context()
+	remove := func(sid string, rev *string) error {
+		_, err := l.RemovePermission(ctx, &lambda.RemovePermissionInput{FunctionName: aws.String(fn), StatementId: aws.String(sid), RevisionId: rev})
+		return err
+	}
+	if err := remove("s1", nil); !isType[*types.ResourceNotFoundException](err) {
+		t.Fatalf("RemovePermission with no policy: %v", err)
+	}
+	if err := addPerm(l, "s1", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := addPerm(l, "s2", getPolicy(t, l, nil).RevisionId, nil); err != nil {
+		t.Fatal(err)
+	}
+	cur := getPolicy(t, l, nil).RevisionId
+	if err := remove("s2", aws.String("stale")); !isType[*types.PreconditionFailedException](err) {
+		t.Fatalf("stale revision: %v", err)
+	}
+	if err := remove("nope", cur); !isType[*types.ResourceNotFoundException](err) {
+		t.Fatalf("missing statement: %v", err)
+	}
+	if err := remove("s2", latest(t, l).RevisionId); !isType[*types.PreconditionFailedException](err) {
+		t.Fatalf("the function RevisionId is not accepted: %v", err)
+	}
+	if err := remove("s2", cur); err != nil {
+		t.Fatal(err)
+	}
+	after := getPolicy(t, l, nil)
+	if aws.ToString(after.RevisionId) == aws.ToString(cur) || strings.Contains(aws.ToString(after.Policy), "s2") {
+		t.Fatalf("RemovePermission did not change the policy: %+v", after)
+	}
+	if err := remove("s2", nil); !isType[*types.ResourceNotFoundException](err) {
+		t.Fatalf("removing again: %v", err)
+	}
+	if err := remove("s1", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.GetPolicy(ctx, &lambda.GetPolicyInput{FunctionName: aws.String(fn)}); !isType[*types.ResourceNotFoundException](err) {
+		t.Fatalf("GetPolicy after removing the last statement: %v", err)
+	}
+}
+
+func TestLambdaPoliciesArePerQualifier(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	withAlias(t, l)
+	live := aws.String("live")
+	if err := addPerm(l, "q", nil, live); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.GetPolicy(t.Context(), &lambda.GetPolicyInput{FunctionName: aws.String(fn)}); !isType[*types.ResourceNotFoundException](err) {
+		t.Fatalf("the alias statement leaked into the $LATEST policy: %v", err)
+	}
+	pq := getPolicy(t, l, live)
+	if !strings.Contains(aws.ToString(pq.Policy), fakes.FunctionARN(fn)+":live") {
+		t.Fatalf("policy of the alias: %s", aws.ToString(pq.Policy))
+	}
+	if err := addPerm(l, "q2", latest(t, l).RevisionId, live); !isType[*types.PreconditionFailedException](err) {
+		t.Fatalf("the function RevisionId on a qualified policy: %v", err)
+	}
+	if err := addPerm(l, "q2", aws.String(aws.ToString(latest(t, l).RevisionId)), nil); !isType[*types.PreconditionFailedException](err) {
+		t.Fatalf("a revision on a function with no $LATEST policy: %v", err)
+	}
+	if err := addPerm(l, "q2", pq.RevisionId, live); err != nil {
+		t.Fatal(err)
+	}
+	if err := addPerm(l, "x", nil, aws.String("nope")); !isType[*types.ResourceNotFoundException](err) {
+		t.Fatalf("missing qualifier: %v", err)
+	}
+	// $LATEST and no qualifier are the same policy.
+	if err := addPerm(l, "l1", nil, aws.String("$LATEST")); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(aws.ToString(getPolicy(t, l, nil).Policy), `"l1"`) {
+		t.Fatal("$LATEST qualifier and no qualifier are different policies")
 	}
 }

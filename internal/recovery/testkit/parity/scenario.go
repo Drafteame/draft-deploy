@@ -187,6 +187,16 @@ func (c *Ctx) PublishNew(name, desc string) string {
 	return aws.ToString(out.Version)
 }
 
+// PolicyRev returns the RevisionId of the resource policy of a qualifier (nil:
+// $LATEST), the one AddPermission and RemovePermission check. It fails the half
+// when there is no policy.
+func (c *Ctx) PolicyRev(name string, qualifier *string) string {
+	c.T.Helper()
+	out, err := c.Cl.GetPolicy(c.Ctx, &lambda.GetPolicyInput{FunctionName: aws.String(name), Qualifier: qualifier})
+	c.must(err, "GetPolicy")
+	return aws.ToString(out.RevisionId)
+}
+
 // RejectNext injects an error on the fake; it is a no-op on AWS (scenarios that
 // use it are FakeOnly).
 func (c *Ctx) fake() *fakes.Lambda { return c.Tgt.Fake() }

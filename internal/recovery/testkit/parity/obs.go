@@ -13,8 +13,8 @@ import (
 	"github.com/aws/smithy-go"
 )
 
-// errNotModeled is what the fake target returns for calls the B1 fake does not
-// implement (AddPermission, RemovePermission, GetPolicy).
+// errNotModeled is what a target returns for a call the B1 fake does not
+// implement (none today: the policy calls are modeled since the T0 run).
 var errNotModeled = errors.New("parity: call not modeled by the fake")
 
 // docStatus is the HTTP status the Lambda API reference documents for each

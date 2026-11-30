@@ -23,7 +23,6 @@ var revisionIDOps = Scenario{
 		"(aliasFn) GetFunction con Qualifier=alias, (alias) GetAlias. El drift de env se basa en las claves de env mas el RevisionId de la config publicada; " +
 		"incluye cambiar el valor de una variable sin cambiar las claves. El reporte arma la tabla operacion x recurso. " +
 		"Cada llamada se mide tras esperar a que la funcion quede Active e inactiva (si no, el RevisionId de Pending/InProgress confundiria la medicion).",
-	NotModeled: []string{"add_permission", "remove_permission", "add_permission_qualified_alias", "remove_permission_qualified_alias"},
 	Run: func(c *Ctx) {
 		name := c.Setup("revops")
 		c.Update(name, func(in *lambda.UpdateFunctionConfigurationInput) {
@@ -232,6 +231,6 @@ var revisionIDOps = Scenario{
 		"put_provisioned_concurrency_alias.latest":     unsure("changed"),
 		"update_alias_routing.alias":                   unsure("changed"),
 		"update_alias_routing.latest":                  unsure("same"),
-		"add_permission.latest":                        unsure("changed"),
+		"add_permission.latest":                        unsure("same"), // T0 run 19bf12f0: update_with_pre_permission_revision accepted the old RevisionId
 	},
 }

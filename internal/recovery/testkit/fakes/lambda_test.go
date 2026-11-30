@@ -14,13 +14,14 @@ import (
 )
 
 var (
-	_ awsapi.Lambda         = (*fakes.Lambda)(nil)
-	_ awsapi.LambdaReader   = (*fakes.Lambda)(nil)
-	_ awsapi.LambdaWriter   = (*fakes.Lambda)(nil)
-	_ awsapi.LambdaInvoker  = (*fakes.Lambda)(nil)
-	_ awsapi.S3             = (*fakes.S3)(nil)
-	_ awsapi.GitHub         = (*fakes.GitHub)(nil)
-	_ awsapi.CloudFormation = (*fakes.CloudFormation)(nil)
+	_ awsapi.Lambda            = (*fakes.Lambda)(nil)
+	_ awsapi.LambdaReader      = (*fakes.Lambda)(nil)
+	_ awsapi.LambdaWriter      = (*fakes.Lambda)(nil)
+	_ awsapi.LambdaInvoker     = (*fakes.Lambda)(nil)
+	_ awsapi.LambdaPermissions = (*fakes.Lambda)(nil)
+	_ awsapi.S3                = (*fakes.S3)(nil)
+	_ awsapi.GitHub            = (*fakes.GitHub)(nil)
+	_ awsapi.CloudFormation    = (*fakes.CloudFormation)(nil)
 )
 
 const fn = "tracehttp-dev-handler"
