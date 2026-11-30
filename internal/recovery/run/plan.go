@@ -72,6 +72,9 @@ type StepSpec struct {
 	// UPDATE_UNPUBLISHED_FIELD: one or two ready engine specs (tags are a set and
 	// a remove), run in order with Kit.Engine.Run.
 	Runtime []engine.Spec
+	// Concurrency describes the reserved/provisioned concurrency change of an
+	// UPDATE_UNPUBLISHED_FIELD step (nil for the other fields); report only.
+	Concurrency *ConcurrencyChange
 	// PUBLISH_VERSION: Kit.Revisions.Publish. Its result's Version goes into
 	// Alias.Version.
 	Publish *lambdasteps.Publish
@@ -190,7 +193,7 @@ func buildPlan(pi planInput) ([]PlanStep, error) {
 			if err != nil {
 				return nil, fmt.Errorf("function %q: %w", cs.Function, err)
 			}
-			add(cs.Kind, cs.Function, cs.Field, StepSpec{Runtime: specs})
+			add(cs.Kind, cs.Function, cs.Field, StepSpec{Runtime: specs, Concurrency: concurrencyChange(m, cs.Field)})
 		case model.StepPublishVersion:
 			sha, err := lambdasteps.CodeSHA256FromHex(m.ZipSHA256)
 			if err != nil {
@@ -352,6 +355,31 @@ func (pi planInput) syncInput(key string) (triggers.SyncInput, bool) {
 
 func (pi planInput) functionARN(name string) string {
 	return fmt.Sprintf("arn:aws:lambda:%s:%s:function:%s", pi.in.Region, pi.in.Account, name)
+}
+
+// ConcurrencyChange is what an UPDATE_UNPUBLISHED_FIELD step of reserved or
+// provisioned concurrency does: remove the value (the service configuration
+// does not declare it) or set Value. Numbers only; used to word the report.
+type ConcurrencyChange struct {
+	Remove bool
+	Value  int32
+}
+
+// concurrencyChange is nil for a field that is not a concurrency one.
+func concurrencyChange(m model.ManifestFunction, field string) *ConcurrencyChange {
+	var key string
+	switch field {
+	case planner.ClassifyFieldReserved:
+		key = planner.ClassifyKeyReservedConcurrency
+	case planner.ClassifyFieldProvisioned:
+		key = planner.ClassifyKeyProvisioned
+	default:
+		return nil
+	}
+	if v, _ := cfgInt32Ptr(m, key); v != nil {
+		return &ConcurrencyChange{Value: *v}
+	}
+	return &ConcurrencyChange{Remove: true}
 }
 
 // runtimeSpecs builds the engine specs of one out-of-version field.

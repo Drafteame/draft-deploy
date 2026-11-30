@@ -339,10 +339,19 @@ func driftEnvComparable(b model.FunctionSnapshot) bool {
 
 // driftSameVersion: the alias serves the same version number in both photos.
 // The number is the key of AliasRouting (version -> weight; the baseline has no
-// other field with it). An empty routing on either side means the number is
-// unknown, so it is NOT the same version (stays as before: drift).
+// other field with it), and only a numeric one: $LATEST is mutable. An empty
+// routing on either side means the number is unknown, so it is NOT the same version (stays as before: drift).
 func driftSameVersion(b, o model.FunctionSnapshot) bool {
-	return len(b.AliasRouting) > 0 && maps.Equal(b.AliasRouting, o.AliasRouting)
+	if len(b.AliasRouting) == 0 || !maps.Equal(b.AliasRouting, o.AliasRouting) {
+		return false
+	}
+	// $LATEST (or any non-numeric key) is not an immutable published version.
+	for v := range b.AliasRouting {
+		if _, err := strconv.ParseUint(v, 10, 64); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // driftConcurrencyInfo reports reserved and provisioned concurrency differences

@@ -227,3 +227,18 @@ func TestFakeReservedConcurrencyIsInfo(t *testing.T) {
 		t.Fatalf("report = %+v, want clean with info %+v", rep, want)
 	}
 }
+
+// An alias on $LATEST is not an immutable version: the RevisionId detection of
+// env value changes stays as it was.
+func TestLatestAliasKeepsRevisionDrift(t *testing.T) {
+	t.Parallel()
+	bs := driftStored(driftBase())
+	bs.AliasRouting = map[string]float64{"$LATEST": 1}
+	obs := driftClone(bs)
+	obs.Published.RevisionID = "pub-rev-moved"
+	b := driftSnap(bs)
+	rep := DetectDrift(&b, driftSnap(obs))
+	if len(rep.Drifts) != 1 || rep.Drifts[0].Reason != DriftReasonUnobservable {
+		t.Fatalf("report = %+v, want env.values drift", rep)
+	}
+}
