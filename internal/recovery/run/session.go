@@ -186,6 +186,15 @@ type Session struct {
 	r       *runner // what Execute needs from Run (Deps, Input, clock)
 }
 
+// guardCall is engine.GuardCall of the session's engine, for the steps that build their specs
+// (the plan) before the Kit exists and mutate again after a wait.
+func (s *Session) guardCall() error {
+	if s.Kit == nil || s.Kit.Engine == nil {
+		return errors.New("run: no engine to guard a step with")
+	}
+	return s.Kit.Engine.GuardCall()
+}
+
 // Finish stops the renewal, cancels the work context and ends recovery.run. It
 // does NOT release the lease nor change the OP: that is the close of G1-B (or a
 // block). Call it exactly once when the run ends; it is idempotent.
@@ -581,7 +590,7 @@ func (r *runner) evaluate(ctx context.Context, s *Session, manifest model.Manife
 		}
 		plan.IAM = dec
 	}
-	steps, err := buildPlan(planInput{in: in, d: d, manifest: manifest, pkg: s.Package, observed: observed, class: class, rt: &runtime.Steps{Lambda: d.Clients.Lambda, Clock: r.clk}})
+	steps, err := buildPlan(planInput{in: in, d: d, manifest: manifest, pkg: s.Package, observed: observed, class: class, rt: &runtime.Steps{Lambda: d.Clients.Lambda, Clock: r.clk, Guard: s.guardCall}})
 	if err != nil {
 		return model.BlockCheckFailed, err
 	}

@@ -115,7 +115,7 @@ func newKit(ctx context.Context, k kitInput) (*Kit, error) {
 		Engine: runner, Ledger: k.store, PK: k.pk, OpID: k.opID, Lambda: k.clients.Lambda, Guard: guard,
 		Aliases: k.clients.Aliases, Triggers: k.clients.Lifecycle, Clock: k.clock,
 	}
-	kit.Runtime = &runtime.Steps{Lambda: k.clients.Lambda, Clock: k.clock}
+	kit.Runtime = &runtime.Steps{Lambda: k.clients.Lambda, Clock: k.clock, Guard: eng.GuardCall}
 	if k.clients.Invoker != nil && k.clients.Metrics != nil {
 		kit.Alias, err = alias.New(alias.Config{Engine: eng, Steps: k.store, PK: k.pk, OpID: k.opID, Lambda: k.clients.Lambda, Invoker: k.clients.Invoker, Metrics: k.clients.Metrics, Clock: k.clock, Rollout: k.rollout})
 		if err != nil {
