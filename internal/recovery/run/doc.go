@@ -145,6 +145,13 @@
 // concurrency is READY and equal, reserved concurrency and tags are as requested.
 // Asynchronous invoke is not compared (its observed shape differs from the package's).
 //
+// Provisioned concurrency that is still IN_PROGRESS when the steps end is not a failure:
+// moving an alias that has it re-provisions it (about 3 minutes, T0 run 272be83e), and the
+// RevisionIds of the alias and of both versions change when it turns READY. When the
+// package asks for the same value no step waits for it, so the close does (up to 15 minutes,
+// 10 s apart) and observes once more after READY, so the baseline holds the RevisionIds the
+// next deploy finds. If it never gets there the close refuses. The rollback close does the same.
+//
 // Session.Finish goes after the close or the block, for every disposition: Deploy
 // calls it for Done and Resume sessions too.
 //
