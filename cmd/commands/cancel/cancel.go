@@ -42,7 +42,9 @@ touched, cancel refuses and points at resume or rollback.
 
   draft-deploy cancel --service-name igaming --stage prod --reason "wrong package"
 
---reason is required. cancel takes the reservation like any command: if another
+--reason is required: one plain line of at most 512 bytes. It is written in the
+operation (cancelReason) with a hash or role of who cancelled (cancelActor), never
+a name or an email. cancel takes the reservation like any command: if another
 deploy holds it, cancel fails with "busy".
 
 Needs --state-table and --package-bucket (or their environment variables).`,
@@ -58,6 +60,7 @@ Needs --state-table and --package-bucket (or their environment variables).`,
 					opts.RunID = id + "/" + os.Getenv("GITHUB_RUN_ATTEMPT")
 				}
 			}
+			opts.Actor = recoverpkg.CancelActorFromEnv(os.Getenv)
 			return recoverpkg.RunCancel(cmd.Context(), env, opts)
 		},
 	}

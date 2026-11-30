@@ -7,11 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strings"
 	"time"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
 // ErrRecoveryDisabled: the recoverable mode is off (no state table and package
@@ -143,16 +143,18 @@ func RunStatus(ctx context.Context, env CommandEnv, opts StatusOptions) error {
 type CancelOptions struct {
 	Service, Stage, Account, Region string
 	Reason, RunID                   string
+	// Actor signs the cancel (cancelActor); a hash or a role. Zero: not written.
+	Actor telemetry.Actor
 }
 
 // RunCancel runs `cancel`.
 func RunCancel(ctx context.Context, env CommandEnv, opts CancelOptions) error {
-	if strings.TrimSpace(opts.Reason) == "" {
-		// Checked before anything else: a missing reason never reaches AWS.
+	if rerr := validateCancelReason(opts.Reason); rerr != nil {
+		// Checked before anything else: a bad reason never reaches AWS.
 		if !env.Config.Enabled() {
 			return ErrRecoveryDisabled
 		}
-		return fmt.Errorf("%w: --reason is required", ErrCancelInput)
+		return rerr
 	}
 	st, _, err := env.open(ctx)
 	if err != nil {
@@ -168,7 +170,7 @@ func RunCancel(ctx context.Context, env CommandEnv, opts CancelOptions) error {
 	runID := statusOr(opts.RunID, "local")
 	res, err := NewCanceller(st, env.Lease(st)).Cancel(ctx, CancelRequest{
 		Account: account, Region: region, Service: opts.Service, Stage: opts.Stage,
-		Owner: "cancel:" + runID + ":" + env.newID(), RunID: runID, Reason: opts.Reason,
+		Owner: "cancel:" + runID + ":" + env.newID(), RunID: runID, Reason: opts.Reason, Actor: opts.Actor,
 	})
 	if err != nil {
 		return err
