@@ -51,7 +51,7 @@ func (r *rollbacker) newKit() (*rollbackKit, error) {
 	}); err != nil {
 		return nil, err
 	}
-	k.runtime = &runtime.Steps{Lambda: c.Lambda, Clock: clk}
+	k.runtime = &runtime.Steps{Lambda: c.Lambda, Clock: clk, Guard: eng.GuardCall}
 	k.life = &lifecycle.Steps{
 		Engine: eng, Ledger: r.d.Store, PK: r.pk, OpID: opID, Lambda: c.Lambda, Guard: r.lease.Guard,
 		Aliases: c.Aliases, Triggers: c.Lifecycle, Clock: clk,

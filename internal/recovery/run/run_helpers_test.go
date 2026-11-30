@@ -43,8 +43,9 @@ var rPK = model.PartitionKey(rAccount, rRegion, rService, rStage)
 // vclock is a virtual clock: Sleep advances it and returns at once, so no test
 // waits. The Store uses the same clock.
 type vclock struct {
-	mu sync.Mutex
-	t  time.Time
+	mu     sync.Mutex
+	t      time.Time
+	sleeps []time.Duration // every Sleep, in order
 }
 
 func newVClock() *vclock { return &vclock{t: time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC)} }
@@ -59,8 +60,18 @@ func (c *vclock) Sleep(ctx context.Context, d time.Duration) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	c.mu.Lock()
+	c.sleeps = append(c.sleeps, d)
+	c.mu.Unlock()
 	c.Advance(d)
 	return nil
+}
+
+// slept returns a copy of the durations of every Sleep so far.
+func (c *vclock) slept() []time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]time.Duration(nil), c.sleeps...)
 }
 
 // flakyDDB fails UpdateItem and TransactWriteItems on demand (the renewal).

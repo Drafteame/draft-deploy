@@ -50,6 +50,17 @@
 // never by repeating blind. UpdateAlias carries the RevisionId read when the move
 // was decided (a stale one is a 412: verified, then FAILED or CONFIRMED).
 //
+// A 412 that only means "the RevisionId of the alias moved" is resent: an alias
+// that has provisioned concurrency changes its RevisionId when the
+// re-provisioning of a moved alias ends (T0 run 272be83e), which can happen between
+// the read and the call. After a 412 the alias is read again and, only if its
+// version and weights are exactly what the first read saw, the call is sent again
+// with the new RevisionId (Lease.Guard right before it), up to three calls in all
+// and with no wait, inside the same Call: one INTENT and one close in the ledger. A
+// different routing is somebody else's change: the 412 is returned as it is, the
+// engine verifies, and the step is FAILED (CONFIRMED if the alias already is where
+// we wanted). Rollbacks and restores go through the same move, so they get the same.
+//
 // The Lambda client that mutates must be built with RetryMaxAttempts=1 (the
 // engine does the retrying and, with Verify, reads AWS before declaring "not
 // applied").

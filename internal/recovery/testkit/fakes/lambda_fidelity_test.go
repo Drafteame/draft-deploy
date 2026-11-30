@@ -1464,3 +1464,63 @@ func TestLambdaMovingAnAliasWithoutProvisionedConcurrencyChangesNothingElse(t *t
 		t.Fatalf("a description-only update re-provisioned: %+v", g)
 	}
 }
+
+// The fake ACCEPTS a Put during IN_PROGRESS by default (unconfirmed: the parity
+// scenario provisioned_concurrency_put_during_in_progress measures AWS). The switch
+// SetRejectPutDuringProvisioning makes it fail with the given error and change
+// nothing, only while the config is IN_PROGRESS.
+func TestLambdaPutProvisionedConcurrencyDuringInProgressIsAcceptedUnlessSwitchedOn(t *testing.T) {
+	t.Parallel()
+	setup := func(code string) (*fakes.Lambda, *lambda.PutProvisionedConcurrencyConfigInput) {
+		l := newLambda(t)
+		withAlias(t, l)
+		publishMany(t, l, 1) // version 2
+		l.SetProvisionedReadyAfter(3)
+		putProv(t, l, 1)
+		for provStatus(t, l, "live").Status != types.ProvisionedConcurrencyStatusEnumReady {
+		}
+		l.SetRejectPutDuringProvisioning(code)
+		if _, err := l.UpdateAlias(t.Context(), &lambda.UpdateAliasInput{FunctionName: aws.String(fn), Name: aws.String("live"), FunctionVersion: aws.String("2")}); err != nil {
+			t.Fatal(err)
+		}
+		return l, &lambda.PutProvisionedConcurrencyConfigInput{FunctionName: aws.String(fn), Qualifier: aws.String("live"), ProvisionedConcurrentExecutions: aws.Int32(2)}
+	}
+	t.Run("default accepts", func(t *testing.T) {
+		l, in := setup("")
+		if _, err := l.PutProvisionedConcurrencyConfig(t.Context(), in); err != nil {
+			t.Fatalf("default Put during IN_PROGRESS: %v", err)
+		}
+		if got := aws.ToInt32(provStatus(t, l, "live").RequestedProvisionedConcurrentExecutions); got != 2 {
+			t.Fatalf("requested = %d, want 2", got)
+		}
+	})
+	for code, is := range map[string]func(error) bool{
+		"ResourceConflictException":      isType[*types.ResourceConflictException],
+		"InvalidParameterValueException": isType[*types.InvalidParameterValueException],
+	} {
+		t.Run("rejects "+code, func(t *testing.T) {
+			l, in := setup(code)
+			_, err := l.PutProvisionedConcurrencyConfig(t.Context(), in)
+			if err == nil || !is(err) {
+				t.Fatalf("Put during IN_PROGRESS err = %v, want %s", err, code)
+			}
+			if got := aws.ToInt32(provStatus(t, l, "live").RequestedProvisionedConcurrentExecutions); got != 1 {
+				t.Fatalf("a rejected Put changed the config: requested = %d", got)
+			}
+			for provStatus(t, l, "live").Status != types.ProvisionedConcurrencyStatusEnumReady {
+			}
+			if _, err := l.PutProvisionedConcurrencyConfig(t.Context(), in); err != nil {
+				t.Fatalf("Put once READY: %v", err)
+			}
+			l.SetRejectPutDuringProvisioning("")
+		})
+	}
+	t.Run("unsupported code panics", func(t *testing.T) {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("no panic")
+			}
+		}()
+		newLambda(t).SetRejectPutDuringProvisioning("Nope")
+	})
+}

@@ -148,7 +148,7 @@ func (r *runner) evaluateResume(ctx context.Context, s *Session, manifest model.
 		}
 		plan.IAM = dec
 	}
-	steps, err := buildPlan(planInput{in: in, d: d, manifest: manifest, pkg: s.Package, observed: pre, class: class, rt: &runtime.Steps{Lambda: d.Clients.Lambda, Clock: r.clk}})
+	steps, err := buildPlan(planInput{in: in, d: d, manifest: manifest, pkg: s.Package, observed: pre, class: class, rt: &runtime.Steps{Lambda: d.Clients.Lambda, Clock: r.clk, Guard: s.guardCall}})
 	if err != nil {
 		return model.BlockCheckFailed, err
 	}

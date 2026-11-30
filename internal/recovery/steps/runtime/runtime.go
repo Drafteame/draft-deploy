@@ -42,6 +42,11 @@
 //
 // The engine runs Lease.Guard right before Call, so every Call makes AT MOST ONE
 // mutation (rule 5); a tag change is therefore two steps (TagsSet, TagsRemove).
+// The one exception is ProvisionedConcurrency: it waits for a config that is
+// IN_PROGRESS before its Put or Delete (the alias was just moved) and resends a Put
+// refused with "Alias with weights" (3 attempts, as the legacy deployer), so it
+// calls Steps.Guard (engine.GuardCall) right before the mutation that follows a wait
+// and before each resend.
 // The reads of the provisioned wait and of Verify do not mutate and take no guard
 // (rule 5 is about mutations). They do take time: the provisioned wait, and its
 // Verify, poll until PollTimeout (default 15 min) with the lease held, and the
@@ -117,6 +122,10 @@ type Steps struct {
 	// PollInterval and PollTimeout drive the wait for READY.
 	PollInterval time.Duration // default DefaultPollInterval
 	PollTimeout  time.Duration // default DefaultPollTimeout
+	// Guard is Lease.Guard (engine.GuardCall) for the mutations of ProvisionedConcurrency that
+	// come after a wait or a resend: the engine's own Guard ran before Call, possibly minutes
+	// earlier. nil: no extra guard (tests). A refusal is returned from Call as it is.
+	Guard func() error
 }
 
 func (s *Steps) clock() engine.Clock {
@@ -243,7 +252,15 @@ func checkAlias(alias string) error {
 
 // ProvisionedConcurrency sets the provisioned concurrency of an alias (never
 // $LATEST) and waits until AWS reports it READY; nil removes it. A value is at
-// least 1 (Lambda rejects 0: remove it instead).
+// least 1 (Lambda rejects 0: remove it instead). BEFORE the Put or the Delete it
+// reads the config of the alias and, when it exists and is IN_PROGRESS (Lambda
+// re-provisions it when the alias moves), waits until it is not (PollTimeout, then
+// ErrProvisionedTimeout, the same failure as awaitReady). Real AWS is unmeasured
+// for a Put during IN_PROGRESS (parity scenario
+// provisioned_concurrency_put_during_in_progress); the wait is the safe behavior
+// whatever it answers, and the legacy deployer does it (applyProvisionedConcurrency).
+// The legacy deployer does not wait before a Delete; here it does, because a
+// Delete of a config that is re-provisioning is equally unmeasured.
 func (s *Steps) ProvisionedConcurrency(function, alias string, value *int32) (engine.Spec, error) {
 	if function == "" {
 		return engine.Spec{}, invalid("function is required")
@@ -255,6 +272,18 @@ func (s *Steps) ProvisionedConcurrency(function, alias string, value *int32) (en
 		return engine.Spec{}, invalid("provisioned concurrency %d: use nil to remove it", *value)
 	}
 	call := func(ctx context.Context) (string, error) {
+		// A config that is IN_PROGRESS (right after the alias moved, Lambda re-provisions it
+		// for the new version) may refuse a change, and what AWS answers is unmeasured: wait
+		// for it before the mutation, as the legacy deployer does (applyProvisionedConcurrency).
+		waited, err := s.awaitIdle(ctx, function, alias, false)
+		if err != nil {
+			return "", err
+		}
+		if waited {
+			if err := s.guard(); err != nil {
+				return "", err
+			}
+		}
 		if value == nil {
 			_, err := s.Lambda.DeleteProvisionedConcurrencyConfig(ctx, &lambda.DeleteProvisionedConcurrencyConfigInput{
 				FunctionName: aws.String(function), Qualifier: aws.String(alias),
@@ -266,10 +295,23 @@ func (s *Steps) ProvisionedConcurrency(function, alias string, value *int32) (en
 			return "", err
 		}
 		telemetry.Annotate(ctx, telemetry.LambdaProvisionedRequested(int64(*value)))
-		if _, err := s.Lambda.PutProvisionedConcurrencyConfig(ctx, &lambda.PutProvisionedConcurrencyConfigInput{
-			FunctionName: aws.String(function), Qualifier: aws.String(alias), ProvisionedConcurrentExecutions: value,
-		}); err != nil {
-			return "", err
+		for attempt := 1; ; attempt++ {
+			_, err := s.Lambda.PutProvisionedConcurrencyConfig(ctx, &lambda.PutProvisionedConcurrencyConfigInput{
+				FunctionName: aws.String(function), Qualifier: aws.String(alias), ProvisionedConcurrentExecutions: value,
+			})
+			if err == nil {
+				break
+			}
+			// The legacy deployer's retry: the alias move started after the wait saw it idle.
+			if !weightedAliasConflict(err) || attempt >= maxPutAttempts {
+				return "", err
+			}
+			if _, err := s.awaitIdle(ctx, function, alias, true); err != nil {
+				return "", err
+			}
+			if err := s.guard(); err != nil {
+				return "", err
+			}
 		}
 		wctx, done := engine.StartWait(ctx)
 		state, polls, err := s.awaitReady(wctx, function, alias, *value)
@@ -309,6 +351,82 @@ func (s *Steps) ProvisionedConcurrency(function, alias string, value *int32) (en
 		return false, "", nil // FAILED, not ready in time, or another value
 	}
 	return spec(function, canon(provisionedDesired{alias, "provisioned_concurrency", function, value}), call, verify), nil
+}
+
+// maxPutAttempts is how many times the Put is sent when AWS answers "Alias with weights"
+// (the legacy deployer's provisionedPutMaxAttempt).
+const maxPutAttempts = 3
+
+func (s *Steps) guard() error {
+	if s.Guard == nil {
+		return nil
+	}
+	return s.Guard()
+}
+
+// weightedAliasConflict is the 400 Lambda answers to a change of the provisioned
+// concurrency of an alias that routes to two versions (the legacy isWeightedAliasConflict).
+func weightedAliasConflict(err error) bool {
+	var bad *types.InvalidParameterValueException
+	return errors.As(err, &bad) && strings.Contains(bad.ErrorMessage(), "Alias with weights")
+}
+
+// awaitIdle reads the provisioned config of the alias and, when it EXISTS and is
+// IN_PROGRESS (and, with weights, also while the alias routes to two versions), polls
+// until it is not, or PollTimeout passes (ErrProvisionedTimeout, as awaitReady). A missing
+// config, or one that is READY or FAILED, is not waited for: that makes one read and no
+// sleep. waited says whether it had to wait.
+func (s *Steps) awaitIdle(ctx context.Context, function, alias string, weights bool) (waited bool, err error) {
+	clk := s.clock()
+	deadline := clk.Now().Add(s.timeout())
+	var polls int64
+	var done func(int64, error)
+	defer func() {
+		if done != nil {
+			done(polls, err)
+		}
+	}()
+	for {
+		busy, err := s.provisioningBusy(ctx, function, alias, weights)
+		polls++
+		if err != nil || !busy {
+			return waited, err
+		}
+		if !waited {
+			waited = true
+			ctx, done = engine.StartWait(ctx)
+		}
+		if !clk.Now().Before(deadline) {
+			return waited, ErrProvisionedTimeout
+		}
+		if err := clk.Sleep(ctx, s.interval()); err != nil {
+			return waited, err
+		}
+	}
+}
+
+// provisioningBusy says whether the config of the alias exists and is IN_PROGRESS, or (with
+// weights) the alias routes to two versions.
+func (s *Steps) provisioningBusy(ctx context.Context, function, alias string, weights bool) (bool, error) {
+	out, err := s.Lambda.GetProvisionedConcurrencyConfig(ctx, &lambda.GetProvisionedConcurrencyConfigInput{
+		FunctionName: aws.String(function), Qualifier: aws.String(alias),
+	})
+	var none *types.ProvisionedConcurrencyConfigNotFoundException
+	switch {
+	case errors.As(err, &none):
+		return false, nil
+	case err != nil:
+		return false, err
+	case out.Status == types.ProvisionedConcurrencyStatusEnumInProgress:
+		return true, nil
+	case !weights:
+		return false, nil
+	}
+	al, err := s.Lambda.GetAlias(ctx, &lambda.GetAliasInput{FunctionName: aws.String(function), Name: aws.String(alias)})
+	if err != nil {
+		return false, err
+	}
+	return al.RoutingConfig != nil && len(al.RoutingConfig.AdditionalVersionWeights) > 0, nil
 }
 
 type readyState struct{ ready, failed bool }

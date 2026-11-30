@@ -138,6 +138,18 @@ func (e *Engine) call(sctx context.Context, st *stepState, spec Spec) (string, e
 	return result, nil
 }
 
+// GuardCall is Lease.Guard for a step that makes more than one AWS call inside its
+// Spec.Call (a bounded re-read and resend): rule 5 wants a Guard right before each
+// of them, and the engine only runs one before Call. A refusal has the meaning of the
+// engine's own: AWS was not called by this attempt and the step stays INTENT. Return
+// it from Call as it is.
+func (e *Engine) GuardCall() error {
+	if gerr := e.cfg.Lease.Guard(); gerr != nil {
+		return &guardError{err: gerr}
+	}
+	return nil
+}
+
 // persist writes one row change in its own phase span, with retries, and
 // annotates the span with what the write did.
 func (e *Engine) persist(sctx context.Context, st *stepState, phase telemetry.PhaseName, w store.Write) (err error) {

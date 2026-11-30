@@ -19,6 +19,13 @@ import (
 const (
 	finalTries = 5
 	finalWait  = 2 * time.Second
+
+	// provisionedTries and provisionedWait bound the wait for provisioned concurrency
+	// that is still IN_PROGRESS: restoring an alias that has it re-provisions it (about 3
+	// minutes on AWS) and the RevisionIds of the alias and of both versions settle only
+	// when it is READY. 90 reads 10 s apart are the 15 minutes of the deploy's own wait.
+	provisionedTries = 90
+	provisionedWait  = 10 * time.Second
 )
 
 // closeOp ends the operation ROLLED_BACK: a NEW observation of AWS, checked against
@@ -88,15 +95,20 @@ func (r *rollbacker) finalTargets() []observe.Target {
 func createdKey(name string) string { return "created:" + name }
 
 // observeFinal reads AWS after the rollback. A function that is still Pending or
-// updating is waited for a bounded time; a Failed one refuses.
+// updating is waited for a bounded time; a Failed one refuses. Provisioned concurrency
+// that is IN_PROGRESS (restoring an alias re-provisions it) is waited for too, and the
+// observation is repeated once it is READY, so that the baseline carries the RevisionIds
+// of after it.
 func (r *rollbacker) observeFinal() (model.Snapshot, error) {
 	targets := r.finalTargets()
-	for try := 1; ; try++ {
+	pendingTries, provisionedReads := 0, 0
+	reobserve := false // the observation that first saw READY read the versions before it: read again
+	for {
 		snap, err := observe.Observe(r.work, r.d.Clients.reader(), r.in.aliasName(), targets)
 		if err != nil {
 			return snap, err
 		}
-		pending := false
+		pending, settling := false, false
 		for _, fs := range snap.Functions {
 			switch {
 			case !fs.Exists:
@@ -104,15 +116,28 @@ func (r *rollbacker) observeFinal() (model.Snapshot, error) {
 				return snap, fmt.Errorf("%w: function %s is Failed", errManual, fs.Name)
 			case (fs.State != "" && fs.State != string(lambdatypes.StateActive)) || fs.LastUpdateStatus == string(lambdatypes.LastUpdateStatusInProgress):
 				pending = true
+			case fs.ProvisionedConcurrency != nil && fs.ProvisionedStatus == string(lambdatypes.ProvisionedConcurrencyStatusEnumInProgress):
+				settling = true
 			}
 		}
-		if !pending {
+		wait := finalWait
+		switch {
+		case pending:
+			if pendingTries++; pendingTries >= finalTries {
+				return snap, fmt.Errorf("%w: a function is still updating after the rollback", errManual)
+			}
+		case settling:
+			if provisionedReads++; provisionedReads >= provisionedTries {
+				return snap, fmt.Errorf("%w: the provisioned concurrency is still IN_PROGRESS after the rollback", errManual)
+			}
+			wait, reobserve = provisionedWait, true
+		case reobserve:
+			reobserve = false
+			continue
+		default:
 			return snap, nil
 		}
-		if try >= finalTries {
-			return snap, fmt.Errorf("%w: a function is still updating after the rollback", errManual)
-		}
-		if err := r.d.clock().Sleep(r.work, finalWait); err != nil {
+		if err := r.d.clock().Sleep(r.work, wait); err != nil {
 			return snap, err
 		}
 	}
