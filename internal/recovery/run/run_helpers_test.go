@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -86,6 +87,8 @@ type flakyDDB struct {
 	// after is called once after the first STATE read returns.
 	after func()
 	lose  int
+	// updates counts the UpdateItem calls that reach the fake: the lease renewals.
+	updates atomic.Int64
 }
 
 func (f *flakyDDB) barrier(n int) {
@@ -164,6 +167,7 @@ func (f *flakyDDB) GetItem(ctx context.Context, in *dynamodb.GetItemInput, o ...
 func (f *flakyDDB) setFail(err error) { f.mu.Lock(); f.fail = err; f.mu.Unlock() }
 func (f *flakyDDB) failure() error    { f.mu.Lock(); defer f.mu.Unlock(); return f.fail }
 func (f *flakyDDB) UpdateItem(ctx context.Context, in *dynamodb.UpdateItemInput, o ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error) {
+	f.updates.Add(1)
 	if err := f.failure(); err != nil {
 		return nil, err
 	}

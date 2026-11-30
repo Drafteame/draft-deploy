@@ -1,7 +1,10 @@
 package recover
 
 import (
+	"context"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
@@ -9,6 +12,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
+	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 )
 
 // The rollback moves an alias that has provisioned concurrency back to the previous
@@ -99,7 +103,92 @@ func TestRollbackCloseDoesNotWaitForAFunctionWithoutProvisionedConcurrency(t *te
 		t.Fatalf("rollback: %v", err)
 	}
 	f.requireClosed(t, res)
-	if n := f.lam.CallCount("GetProvisionedConcurrencyConfig") - reads; n > 10 {
-		t.Fatalf("%d reads of the provisioned concurrency of functions that have none: the close is waiting", n)
+	// EXACT: the close makes ONE observation of the functions and does not repeat it. The baseline is
+	// one direct observation of the same functions: every extra observation or wait adds reads.
+	n := f.lam.CallCount("GetProvisionedConcurrencyConfig") - reads
+	r0 := f.lam.CallCount("GetProvisionedConcurrencyConfig")
+	if _, err := observe.Observe(t.Context(), f.lam, "live", []observe.Target{{Key: "a", Name: rbName("a")}, {Key: "b", Name: rbName("b")}}); err != nil {
+		t.Fatal(err)
+	}
+	perObservation := f.lam.CallCount("GetProvisionedConcurrencyConfig") - r0
+	if perObservation == 0 {
+		t.Fatal("an observation does not read the provisioned concurrency: the baseline is meaningless")
+	}
+	if n != perObservation {
+		t.Fatalf("%d reads of the provisioned concurrency, want exactly %d (one observation): the close observed again", n, perObservation)
+	}
+}
+
+// renewCheckClock is the clock of the work: every wait of the close (provisionedWait) checks that the
+// lease renewal really renewed once two lease-minutes of virtual time passed with none. The virtual
+// clock is shared with the renewal goroutine, which only needs real time to run: that makes the test
+// deterministic.
+type renewCheckClock struct {
+	*rbClock
+	t         *testing.T
+	updates   *atomic.Int64
+	closeWait atomic.Int64
+	seen      atomic.Int64
+	lastAt    time.Time
+}
+
+func (c *renewCheckClock) Sleep(ctx context.Context, d time.Duration) error {
+	if err := c.rbClock.Sleep(ctx, d); err != nil {
+		return err
+	}
+	if d != provisionedWait {
+		return nil
+	}
+	c.closeWait.Add(1)
+	if n := c.updates.Load(); n != c.seen.Load() {
+		c.seen.Store(n)
+		c.lastAt = c.Now()
+		return nil
+	}
+	if c.Now().Sub(c.lastAt) >= 2*time.Minute {
+		deadline := time.Now().Add(2 * time.Second)
+		for c.updates.Load() == c.seen.Load() && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if c.updates.Load() == c.seen.Load() {
+			c.t.Error("no lease renewal in the wait of the close: the renewal is not alive")
+			return context.Canceled
+		}
+	}
+	return nil
+}
+
+// The lease renewal stays ALIVE during the wait of the close: the wait for a PC that is IN_PROGRESS
+// lasts longer than the lease (5 minutes) and only the renewals keep it. The renewal stops after the
+// baseline is written, right before Close, so the lease is still held there.
+func TestRollbackCloseRenewsTheLeaseWhileItWaitsForTheProvisionedConcurrency(t *testing.T) {
+	f := newRBFxWith(t, func(f *rbFx) {
+		f.lam.SetProvisionedReadyAfter(0)
+		if _, err := f.lam.PutProvisionedConcurrencyConfig(t.Context(), &lambda.PutProvisionedConcurrencyConfigInput{
+			FunctionName: aws.String(rbName("a")), Qualifier: aws.String("live"), ProvisionedConcurrentExecutions: aws.Int32(2)}); err != nil {
+			t.Fatal(err)
+		}
+	}, "a")
+	f.startDeploy(map[string]model.Classification{"a": model.ClassCodeOnly})
+	f.recordBaseline("a", "1", model.TrafficLow)
+	f.step(model.StepUpdateCode, model.StepConfirmed, map[string]any{"codeSha256": "x"})
+	f.lam.SetProvisionedReadyAfter(60) // reads that report IN_PROGRESS after each move: 60 waits of 10 s
+	f.moveToGreen("a", model.StepConfirmed)
+	f.step(model.StepValidateStage, model.StepFailed, map[string]any{"alias": "live", "function": rbName("a"), "kind": "stage", "version": "2"})
+	f.block()
+
+	d := f.deps()
+	c := &renewCheckClock{rbClock: f.clk, t: t, updates: &f.db.updates, lastAt: f.clk.Now()}
+	d.Clock = c
+	res, err := Rollback(t.Context(), d, f.input("exec-2"))
+	if err != nil {
+		t.Fatalf("rollback: %v: the lease was not held at Close", err)
+	}
+	f.requireClosed(t, res)
+	if waited := time.Duration(c.closeWait.Load()) * provisionedWait; waited <= store.LeaseDuration {
+		t.Fatalf("the close waited %s, not longer than the lease (%s): the scenario proves nothing", waited, store.LeaseDuration)
+	}
+	if c.seen.Load() == 0 {
+		t.Fatal("no renewal was seen during the wait of the close")
 	}
 }

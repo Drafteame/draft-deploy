@@ -150,7 +150,9 @@
 // RevisionIds of the alias and of both versions change when it turns READY. When the
 // package asks for the same value no step waits for it, so the close does (up to 15 minutes,
 // 10 s apart) and observes once more after READY, so the baseline holds the RevisionIds the
-// next deploy finds. If it never gets there the close refuses. The rollback close does the same.
+// next deploy finds. If it never gets there a forward close refuses. The rollback close of the run
+// waits and observes again the same way, but when the wait is exhausted it does NOT fail: the
+// forward flag only governs FinalStateError, so it closes with what AWS has.
 //
 // Session.Finish goes after the close or the block, for every disposition: Deploy
 // calls it for Done and Resume sessions too.
