@@ -50,8 +50,8 @@ func (e *env) requested() int32 {
 	return aws.ToInt32(out.RequestedProvisionedConcurrentExecutions)
 }
 
-// After an alias move the config is IN_PROGRESS. Unmeasured on AWS, a Put then may be refused (the
-// fake switch models that): the step waits for READY before the Put, with a guard right before it.
+// After an alias move the config is IN_PROGRESS. AWS refuses a Put then with a 400 (measured; the fake
+// does it by default, the switch picks another error): the step waits for READY before the Put, with a guard right before it.
 func TestProvisionedConcurrencyWaitsForTheReprovisioningBeforeAChangedPut(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)

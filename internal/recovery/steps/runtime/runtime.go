@@ -255,12 +255,14 @@ func checkAlias(alias string) error {
 // least 1 (Lambda rejects 0: remove it instead). BEFORE the Put or the Delete it
 // reads the config of the alias and, when it exists and is IN_PROGRESS (Lambda
 // re-provisions it when the alias moves), waits until it is not (PollTimeout, then
-// ErrProvisionedTimeout, the same failure as awaitReady). Real AWS is unmeasured
-// for a Put during IN_PROGRESS (parity scenario
-// provisioned_concurrency_put_during_in_progress); the wait is the safe behavior
-// whatever it answers, and the legacy deployer does it (applyProvisionedConcurrency).
-// The legacy deployer does not wait before a Delete; here it does, because a
-// Delete of a config that is re-provisioning is equally unmeasured.
+// ErrProvisionedTimeout, the same failure as awaitReady). AWS REJECTS a Put during
+// IN_PROGRESS with 400 InvalidParameterValueException (measured, parity scenario
+// provisioned_concurrency_put_during_in_progress), so the wait is necessary, and the
+// legacy deployer does it (applyProvisionedConcurrency). The wait cannot close the race
+// (the alias move can start right after the read), so a Put or Delete refused with a
+// validation error is never final without reading the config again: see afterRefusal.
+// The legacy deployer does not wait before a Delete; here it does, because a Delete
+// during IN_PROGRESS is NOT measured.
 func (s *Steps) ProvisionedConcurrency(function, alias string, value *int32) (engine.Spec, error) {
 	if function == "" {
 		return engine.Spec{}, invalid("function is required")
@@ -273,8 +275,8 @@ func (s *Steps) ProvisionedConcurrency(function, alias string, value *int32) (en
 	}
 	call := func(ctx context.Context) (string, error) {
 		// A config that is IN_PROGRESS (right after the alias moved, Lambda re-provisions it
-		// for the new version) may refuse a change, and what AWS answers is unmeasured: wait
-		// for it before the mutation, as the legacy deployer does (applyProvisionedConcurrency).
+		// for the new version) refuses a Put with a 400: wait for it before the mutation, as
+		// the legacy deployer does (applyProvisionedConcurrency).
 		waited, err := s.awaitIdle(ctx, function, alias, false)
 		if err != nil {
 			return "", err
@@ -285,14 +287,22 @@ func (s *Steps) ProvisionedConcurrency(function, alias string, value *int32) (en
 			}
 		}
 		if value == nil {
-			_, err := s.Lambda.DeleteProvisionedConcurrencyConfig(ctx, &lambda.DeleteProvisionedConcurrencyConfigInput{
-				FunctionName: aws.String(function), Qualifier: aws.String(alias),
-			})
-			var none *types.ProvisionedConcurrencyConfigNotFoundException
-			if errors.As(err, &none) {
-				return "", nil // already removed: the desired state
+			for attempt := 1; ; attempt++ {
+				_, err := s.Lambda.DeleteProvisionedConcurrencyConfig(ctx, &lambda.DeleteProvisionedConcurrencyConfigInput{
+					FunctionName: aws.String(function), Qualifier: aws.String(alias),
+				})
+				var none *types.ProvisionedConcurrencyConfigNotFoundException
+				if errors.As(err, &none) {
+					return "", nil // already removed: the desired state
+				}
+				if err == nil {
+					return "", nil
+				}
+				// Unmeasured for a Delete (only the Put is): the same rule, in case AWS answers it the same way.
+				if retry, rerr := s.afterRefusal(ctx, function, alias, err, attempt, false); !retry {
+					return "", rerr
+				}
 			}
-			return "", err
 		}
 		telemetry.Annotate(ctx, telemetry.LambdaProvisionedRequested(int64(*value)))
 		for attempt := 1; ; attempt++ {
@@ -302,15 +312,8 @@ func (s *Steps) ProvisionedConcurrency(function, alias string, value *int32) (en
 			if err == nil {
 				break
 			}
-			// The legacy deployer's retry: the alias move started after the wait saw it idle.
-			if !weightedAliasConflict(err) || attempt >= maxPutAttempts {
-				return "", err
-			}
-			if _, err := s.awaitIdle(ctx, function, alias, true); err != nil {
-				return "", err
-			}
-			if err := s.guard(); err != nil {
-				return "", err
+			if retry, rerr := s.afterRefusal(ctx, function, alias, err, attempt, true); !retry {
+				return "", rerr
 			}
 		}
 		wctx, done := engine.StartWait(ctx)
@@ -362,6 +365,48 @@ func (s *Steps) guard() error {
 		return nil
 	}
 	return s.Guard()
+}
+
+// afterRefusal decides what the step does with an error of the Put (or Delete) of the
+// provisioned concurrency: retry says whether to send it again (the wait and the Guard
+// already happened); when it is false, err is what the step returns.
+//
+// A 400 InvalidParameterValueException is what AWS answers to a Put while the alias's
+// config is IN_PROGRESS (measured, T0 parity run), but it is also what a real validation
+// error looks like, and the wait before the Put cannot close the race (the alias move
+// can start between that read and the Put). So an error of class validation is never taken as
+// definitive without reading the config again: when it EXISTS and is IN_PROGRESS the step
+// waits for it to settle (awaitIdle, PollTimeout) and resends; in any other state (READY,
+// FAILED, absent) the error is real and is returned as it is. After maxPutAttempts
+// attempts with the config still IN_PROGRESS it is ErrProvisionedTimeout. A refusal with
+// "Alias with weights" (Put only) is resent after the wait with the weights check, as the
+// legacy deployer does. The Guard runs before EVERY resend. If the re-read itself fails,
+// that error is returned: the state is unknown, not rejected. Not measured for a Delete.
+func (s *Steps) afterRefusal(ctx context.Context, function, alias string, err error, attempt int, isPut bool) (retry bool, out error) {
+	weights := isPut && weightedAliasConflict(err)
+	if !weights {
+		if telemetry.ClassifyError(err) != telemetry.ClassValidation {
+			return false, err
+		}
+		busy, rerr := s.provisioningBusy(ctx, function, alias, false)
+		switch {
+		case rerr != nil:
+			return false, rerr
+		case !busy:
+			return false, err
+		case attempt >= maxPutAttempts:
+			return false, ErrProvisionedTimeout
+		}
+	} else if attempt >= maxPutAttempts {
+		return false, err
+	}
+	if _, werr := s.awaitIdle(ctx, function, alias, weights); werr != nil {
+		return false, werr
+	}
+	if gerr := s.guard(); gerr != nil {
+		return false, gerr
+	}
+	return true, nil
 }
 
 // weightedAliasConflict is the 400 Lambda answers to a change of the provisioned
