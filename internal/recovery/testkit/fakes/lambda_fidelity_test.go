@@ -1145,3 +1145,19 @@ func TestLambdaRevisionMovesOnSettleIsOptIn(t *testing.T) {
 		}
 	}
 }
+
+// The role check only rejects what the T0 log confirmed ("not-an-arn" is a 400):
+// a short account id is accepted, as the fixtures of the other tests use one.
+func TestLambdaRoleValidationIsAsStrictAsTheLogConfirms(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	for role, ok := range map[string]bool{
+		"arn:aws:iam::123:role/r": true, "arn:aws:iam::123456789012:role/svc/r": true,
+		"not-an-arn": false, "arn:aws:s3:::bucket": false, "arn:aws:iam::123456789012:user/u": false,
+	} {
+		_, err := l.UpdateFunctionConfiguration(t.Context(), &lambda.UpdateFunctionConfigurationInput{FunctionName: aws.String(fn), Role: aws.String(role)})
+		if (err == nil) != ok {
+			t.Errorf("role %q: err = %v, want ok=%v", role, err, ok)
+		}
+	}
+}
