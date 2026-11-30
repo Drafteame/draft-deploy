@@ -106,10 +106,31 @@ func (e *FinalStateError) Error() string {
 // Is makes errors.Is(err, ErrAliasMismatch) true: it is the same family of refusal.
 func (e *FinalStateError) Is(t error) bool { return t == ErrAliasMismatch }
 
+// Bound of the wait for provisioned concurrency that is still IN_PROGRESS when the steps
+// are done: moving an alias that has it re-provisions it for the new version (about 3
+// minutes on AWS, T0 run 272be83e) and only then do the RevisionIds of the alias and
+// of both versions settle. 90 reads 10 s apart is the 15 minutes of the runtime
+// step's own wait (runtime.DefaultPollTimeout).
+const provisionedFinalTries = 90
+
+// provisionedSettling: a function of the observation has provisioned concurrency that
+// has not reached READY (or FAILED) yet.
+func provisionedSettling(snap model.Snapshot) bool {
+	for _, fs := range snap.Functions {
+		if fs.Exists && fs.ProvisionedConcurrency != nil && fs.ProvisionedStatus == "IN_PROGRESS" {
+			return true
+		}
+	}
+	return false
+}
+
 // observeFinal reads AWS after the steps: the functions of the package and the ones
 // the plan deleted. A function that is still Pending or updating is waited for (the
 // same bounded wait as the plan, and the same stability check, planner.Classify); a
-// Failed one refuses.
+// Failed one refuses. Provisioned concurrency that is still IN_PROGRESS (an alias move
+// re-provisions it) is waited for too and the observation is repeated once it is READY,
+// so that the baseline carries the RevisionIds of after it: it is not a failed deploy.
+// If it never gets there the close refuses (checkFinal).
 func (x *executor) observeFinal() (model.Snapshot, error) {
 	targets := targetsFor(x.s.Manifest, nil)
 	for _, f := range x.plan.Functions {
@@ -117,19 +138,31 @@ func (x *executor) observeFinal() (model.Snapshot, error) {
 			targets = append(targets, observe.Target{Key: f.Key, Name: f.Name})
 		}
 	}
-	for try := 1; ; try++ {
+	pending, settled := 0, 0
+	reobserve := false // the observation that first saw READY read the versions before it: read again
+	for {
 		snap, err := x.r.observe(targets)
 		if err != nil {
 			return snap, err
 		}
 		_, cerr := planner.Classify(planner.ClassifyInput{Manifest: x.s.Manifest, Snapshot: snap})
 		switch {
-		case errors.Is(cerr, planner.ErrClassifyPending) && try < stableTries:
+		case errors.Is(cerr, planner.ErrClassifyPending) && pending+1 < stableTries:
+			pending++
+			if err := x.r.clk.Sleep(x.ctx, stableWait); err != nil {
+				return snap, err
+			}
+		case provisionedSettling(snap) && settled < provisionedFinalTries:
+			// Not a failure and not the baseline yet: the RevisionIds change when it is READY.
+			settled++
+			reobserve = true
 			if err := x.r.clk.Sleep(x.ctx, stableWait); err != nil {
 				return snap, err
 			}
 		case errors.Is(cerr, planner.ErrClassifyUnstable):
 			return snap, &FinalStateError{Reason: "a function is not Active with a successful last update"}
+		case reobserve:
+			reobserve = false
 		default:
 			return snap, nil
 		}
