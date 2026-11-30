@@ -114,6 +114,18 @@ persisted: not in S3, not in DynamoDB, not in spans, not in logs. This is a rule
 - **L1** fills `Env` (memory), `EnvKeys` (sorted) and `RevisionID`, and decides which other observable fields explain a RevisionId
   change. If the RevisionId changed and no observable field explains it, that is drift with the reason
   `revision changed: unobservable change (env values?)`.
+- **Version-number rule (L3).** If the alias serves the SAME version number as the baseline (the key of `FunctionSnapshot.AliasRouting`;
+  the baseline has no other field with it), a changed `Published.RevisionID` is NEVER drift. A published version is immutable (code
+  and env cannot change); AWS moves its RevisionId on metadata only (provisioned concurrency on the alias, qualified permissions;
+  measured against AWS dev). An env VALUE change can only come from a DIFFERENT version, and that already shows as `alias.routing`
+  drift; a change of `EnvKeys` stays `env.<NAME>` drift. When the version number cannot be compared (no routing in the baseline or
+  the observation) the old rule applies: an unexplained RevisionId change is `env.values` drift.
+- **Concurrency is info, not drift (L3).** `reservedConcurrency` and `provisionedConcurrency` are NOT drift fields (autoscaling and
+  operators change them by design). `DetectDrift` returns the differences in `DriftReport.Info` (field name and the numeric values of
+  the baseline and of AWS, or `(unset)`); they never change `Status`, never block, and never appear in drift output. `run` reports them
+  as `info: ...` entries of `Result.Warnings` (so `Report.Warnings`), next to the `$LATEST` warnings; no telemetry entry is added.
+  Resume, adopt and rollback use the same `DetectDrift`, so they behave the same. Known limitation: if the service configuration
+  declares a value, the plan still applies it over the autoscaled one (see `runbook-emergency.md`).
 - **S4** persists only `EnvKeys` and `RevisionID` (it gets that for free from the type; its tests must stop expecting values).
 - **L3** compares keys and RevisionId (not values). A baseline without `EnvKeys`/`RevisionID` is not comparable in them (see the L3
   obligation above): no drift is reported from their absence.

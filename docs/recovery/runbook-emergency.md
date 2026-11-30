@@ -491,6 +491,14 @@ closing, the service ends **BLOCKED** with `AWS_ERROR`; it does not close by its
 `resume` (one click: re-run the failed job from the operation's commit once S3 answers). `resume` writes the same content-addressed
 baseline (section 11) and closes. `rollback` and `adopt` also remain available.
 
+### 12.3 Autoscaling of provisioned or reserved concurrency
+
+Autoscaling (or a person) that changes the provisioned or the reserved concurrency of a function does not block a deploy and is not
+drift. The deploy reports each difference as an `info:` entry in the report warnings, with the field name and the numbers
+(baseline and AWS). Known limitation: if the service configuration declares a value for that field, the deploy sets the declared
+value, which overrides the autoscaled value until autoscaling adjusts it again. Changing the provisioned concurrency also moves the
+RevisionId of the published version; that is not drift either, as long as the alias serves the same version as the baseline.
+
 ## 13. Checklist for the person who follows this
 
 1. `status`: not BUSY, reservation expired or none (section 3).
