@@ -57,6 +57,34 @@ shows it (R6); R1 only refuses with a clear message.
   fields (otherwise L1 filling them produces false drift).
 - **L4 (G1):** see point 3 of "Obligaciones de G1" above.
 - **Guards:** pass `lease.Guard` and the complete configuration `Baseline` to X3, and `lease.Guard` to X5 (`Steps.Guard`).
+- **Steps that make more than one AWS call inside `Spec.Call` (`engine.GuardCall`):** the engine runs `Lease.Guard` once, right
+  before `Call`; rule 5 wants a Guard right before every mutation. A step that waits and then mutates, or resends, calls
+  `engine.Engine.GuardCall()` right before that mutation and returns its error from `Call` as it is: it has the meaning of the
+  engine's own refusal (AWS was not called by this attempt, the step stays INTENT). Users: the UpdateAlias resend (X6) and
+  `runtime.Steps.Guard` (set to `GuardCall` by the run and rollback kits; the plan, built before the Kit, reaches it through the
+  session).
+- **UpdateAlias resend (X6, `alias.updateAlias`):** a 412 (`PreconditionFailedException`) whose cause is only a new alias RevisionId
+  (provisioned concurrency settling after a move changes it without touching the routing) is resent, at most 3 attempts in all,
+  and only when the alias read again has exactly the version and weights `move()` read AND its RevisionId really changed;
+  `Guard` runs before each resend. In every other case (someone else moved the alias, the alias already is where we want it,
+  the RevisionId did not change, the read failed, the attempts ran out) the 412 is returned as it is and goes to Verify.
+- **Close wait for provisioned concurrency (run and rollback):** moving an alias that has provisioned concurrency re-provisions it
+  (IN_PROGRESS, about 3 minutes on AWS, T0 run 272be83e) and the RevisionIds of the alias and of both versions settle only when
+  it is READY. Before the baseline of generation + 1 is written, the close waits for it: up to 90 reads 10 s apart (15 minutes,
+  `runtime.DefaultPollTimeout`) and ONE more observation after it is READY, so the baseline carries the RevisionIds of after it.
+  If it never gets there: a forward close (`run.observeFinal`) returns `FinalStateError` (BLOCKED `CHECK_FAILED`), whether or not
+  the package asks for provisioned concurrency (before, a package without it closed SUCCEEDED with IN_PROGRESS and stale
+  RevisionIds in the baseline); the rollback close (`recover.observeFinal`) fails with `errManual` (a person decides). A
+  rollback close of the run (`closeWith` with direction ROLLBACK) is unchanged: it writes what AWS has. A function without
+  provisioned concurrency never waits.
+- **Wait before the provisioned concurrency Put or Delete (`runtime.Steps.ProvisionedConcurrency`):** the step reads the config of
+  the alias first and, when it EXISTS and is IN_PROGRESS (right after the alias moved), waits until it is not, with the bounded
+  poll of `awaitReady` (`PollTimeout`, default 15 min), and calls `Guard` right before the mutation that follows the wait. If it
+  does not leave IN_PROGRESS in time the step fails with `ErrProvisionedTimeout` (class validation, closed FAILED: it rolls back).
+  A missing or READY config costs one read and no sleep. A Put refused with "Alias with weights" is resent up to 3 times after
+  the same wait and a `Guard` (the legacy deployer's rule, `internal/deployer/provisioned.go`). The legacy deployer does not wait
+  before a Delete; the step does. What AWS answers to a Put or Delete during IN_PROGRESS is NOT measured (see
+  `provisioned_concurrency_put_during_in_progress` in `parity-runbook.md`); the wait is the safe behavior whatever it answers.
 - **X6 baseline:** persist `BlueVersion` and the traffic class of X6's Baseline and NEVER recompute it once the alias moved.
 - **Alias baseline persistence (contract-11):** `FunctionRow` (`OP#<id>#FUNCTION#<fn>`) carries the additive, omitempty fields
   `BlueVersion` (string) and `TrafficClass` (`model.TrafficClass`: `low` | `with_traffic`, same values as

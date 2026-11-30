@@ -93,6 +93,8 @@ Por cada fila `DIFERENTE` (conocida o nueva), una entrada con: escenario y hecho
 
 Despues de corregir, volver a correr la suite: la fila debe pasar a `IGUAL` y se borra la entrada de `KnownFake`. Pegar el reporte en STATUS.md o en el PR.
 
+> **Not measured on AWS yet:** a `PutProvisionedConcurrencyConfig` (or a Delete) with a changed value right after an alias move, while the PC is IN_PROGRESS. The fake accepts it (`SetRejectPutDuringProvisioning` is off by default) and the runtime step avoids the question by waiting for READY before it mutates. Until the scenario `provisioned_concurrency_put_during_in_progress` runs against AWS, every fact of it is `unsure`; when the owner has the answer, correct the fake's default and the `Expect` of the scenario.
+
 ## 8. Limpieza si algo quedo
 
 La suite borra al terminar cada escenario y al final de la corrida. Si se interrumpio (Ctrl-C, corte de red, `go test` mato el proceso por timeout) o el reporte dice `cleanup ... delete it by hand`:
