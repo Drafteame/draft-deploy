@@ -160,6 +160,9 @@ var updateCode = Scenario{
 		cfg := c.Settle(name)
 		c.Rec("settled.lastUpdateStatus", string(cfg.LastUpdateStatus))
 		c.Rec("settled.codeSha256", changed(aws.ToString(before.CodeSha256), aws.ToString(cfg.CodeSha256)))
+		// Does the RevisionId move between the InProgress response and the settled state?
+		c.Rec("settled.revisionId", changed(aws.ToString(before.RevisionId), aws.ToString(cfg.RevisionId)))
+		c.Rec("settled.revisionEqualsResponse", yes(aws.ToString(out.RevisionId) == aws.ToString(cfg.RevisionId)))
 		afterRev := aws.ToString(cfg.RevisionId)
 		// Same bytes again: the hash stays; does the revision move?
 		out2, err := c.Cl.UpdateFunctionCode(c.Ctx, &lambda.UpdateFunctionCodeInput{FunctionName: fnName(name), ZipFile: Code("b")})
@@ -182,9 +185,13 @@ var updateCode = Scenario{
 		"update.lastUpdateStatus":  ex("InProgress"),
 		"settled.lastUpdateStatus": ex("Successful"),
 		"settled.codeSha256":       ex("changed"),
-		"update_same.codeSha256":   ex("same"),
-		"update_same.revisionId":   unsure("changed"),
-		"update_publish.version":   ex("1"),
+		// Open question for the owner's next T0 run: production stores the response
+		// RevisionId and does not re-read it (steps/lambda OnRevision).
+		"settled.revisionId":             unsure("changed"),
+		"settled.revisionEqualsResponse": unsure("yes"),
+		"update_same.codeSha256":         ex("same"),
+		"update_same.revisionId":         unsure("changed"),
+		"update_publish.version":         ex("1"),
 	},
 }
 
@@ -214,6 +221,9 @@ var updateConfig = Scenario{
 		cfg := c.Settle(name)
 		c.Rec("settled.lastUpdateStatus", string(cfg.LastUpdateStatus))
 		c.Rec("settled.memory", num(cfg.MemorySize))
+		// Does the RevisionId move between the InProgress response and the settled state?
+		c.Rec("settled.revisionId", changed(aws.ToString(before.RevisionId), aws.ToString(cfg.RevisionId)))
+		c.Rec("settled.revisionEqualsResponse", yes(aws.ToString(out.RevisionId) == aws.ToString(cfg.RevisionId)))
 		// Empty environment clears it.
 		_, err = c.Cl.UpdateFunctionConfiguration(c.Ctx, &lambda.UpdateFunctionConfigurationInput{FunctionName: fnName(name), Environment: &types.Environment{Variables: map[string]string{}}})
 		c.Err("clear_env", err)
@@ -221,18 +231,20 @@ var updateConfig = Scenario{
 		c.Rec("clear_env.environment", envVars(c.Settle(name)))
 	},
 	Expect: map[string]Expectation{
-		"update.err":               ex("ok"),
-		"update.memory":            ex("256"),
-		"update.timeout":           ex("5"),
-		"update.description":       ex("parity"),
-		"update.environment":       ex("PARITY_A=b"),
-		"update.handlerKept":       ex("yes"),
-		"update.runtimeKept":       ex("yes"),
-		"update.revisionId":        ex("changed"),
-		"update.lastUpdateStatus":  ex("InProgress"),
-		"settled.lastUpdateStatus": ex("Successful"),
-		"settled.memory":           ex("256"),
-		"clear_env.environment":    unsure("<nil>"),
+		"update.err":                     ex("ok"),
+		"update.memory":                  ex("256"),
+		"update.timeout":                 ex("5"),
+		"update.description":             ex("parity"),
+		"update.environment":             ex("PARITY_A=b"),
+		"update.handlerKept":             ex("yes"),
+		"update.runtimeKept":             ex("yes"),
+		"update.revisionId":              ex("changed"),
+		"update.lastUpdateStatus":        ex("InProgress"),
+		"settled.lastUpdateStatus":       ex("Successful"),
+		"settled.memory":                 ex("256"),
+		"settled.revisionId":             unsure("changed"),
+		"settled.revisionEqualsResponse": unsure("yes"),
+		"clear_env.environment":          unsure("<nil>"),
 	},
 }
 

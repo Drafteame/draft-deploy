@@ -117,6 +117,7 @@ type Lambda struct {
 
 	provReadyAfter int
 	settleReads    int // reads of $LATEST an update stays InProgress for
+	revOnSettle    bool
 	handlers       map[handlerKey]InvokeHandler
 	invocations    map[string][]Invocation
 	roller         func() float64
@@ -916,6 +917,10 @@ func (l *Lambda) GetFunction(_ context.Context, in *lambda.GetFunctionInput, _ .
 			} else {
 				f.latest.LastUpdateStatus = types.LastUpdateStatusSuccessful
 				c.LastUpdateStatus = types.LastUpdateStatusSuccessful
+				if l.revOnSettle {
+					f.bumpRevision(l)
+					c.RevisionId = f.latest.RevisionId
+				}
 			}
 		}
 		out := &lambda.GetFunctionOutput{Configuration: c, Tags: copyTags(f.tags)}
@@ -1144,6 +1149,9 @@ func (l *Lambda) SettleUpdate(fnName string) error {
 	}
 	if f.latest.LastUpdateStatus == types.LastUpdateStatusInProgress {
 		f.latest.LastUpdateStatus = types.LastUpdateStatusSuccessful
+		if l.revOnSettle {
+			f.bumpRevision(l)
+		}
 	}
 	f.settleLeft = 0
 	return nil
@@ -1156,4 +1164,18 @@ func firstErr(errs ...error) error {
 		}
 	}
 	return nil
+}
+
+// SetRevisionMovesOnSettle makes the RevisionId of $LATEST change when an
+// update settles (the read that turns InProgress into Successful, or
+// SettleUpdate), so the RevisionId an update call returned is no longer the
+// current one afterwards. Off by default: whether AWS does this is UNCONFIRMED
+// (T0 parity scenarios update_code and update_config record
+// settled.revisionEqualsResponse for the owner's next run). Turn it on only to
+// see what code that stores the revision from the update response does if AWS
+// does move it. Updates made with settle reads of 0 are not affected.
+func (l *Lambda) SetRevisionMovesOnSettle(on bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.revOnSettle = on
 }

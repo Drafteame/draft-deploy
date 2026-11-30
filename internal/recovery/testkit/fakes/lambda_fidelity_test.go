@@ -1116,3 +1116,32 @@ func TestLambdaDeletesOfMissingThingsAreOK(t *testing.T) {
 		t.Fatalf("$LATEST is still not a valid target: %v", err)
 	}
 }
+
+func TestLambdaRevisionMovesOnSettleIsOptIn(t *testing.T) {
+	t.Parallel()
+	for _, on := range []bool{false, true} {
+		l := newLambdaSettling(t)
+		l.SetRevisionMovesOnSettle(on)
+		out, err := setMemory(t, l, 192, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		latest(t, l)            // the InProgress read
+		settled := latest(t, l) // the settled read
+		if settled.LastUpdateStatus != types.LastUpdateStatusSuccessful {
+			t.Fatalf("not settled: %q", settled.LastUpdateStatus)
+		}
+		same := aws.ToString(settled.RevisionId) == aws.ToString(out.RevisionId)
+		if same == on {
+			t.Fatalf("moveOnSettle=%v: response revision equals the settled one = %v", on, same)
+		}
+		if again := latest(t, l); aws.ToString(again.RevisionId) != aws.ToString(settled.RevisionId) {
+			t.Fatal("the revision kept moving after the update settled")
+		}
+		// The response revision is stale exactly when the mode is on.
+		_, err = setMemory(t, l, 256, out.RevisionId)
+		if on != isType[*types.PreconditionFailedException](err) {
+			t.Fatalf("moveOnSettle=%v: update with the response revision: %v", on, err)
+		}
+	}
+}
