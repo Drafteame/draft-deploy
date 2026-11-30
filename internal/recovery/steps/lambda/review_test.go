@@ -84,7 +84,7 @@ func TestPreserveKeepsLayersAndEnvironmentWhenOtherFieldsChange(t *testing.T) {
 	e := newEnv(t)
 	s := e.steps()
 	if _, err := s.UpdateSettings(t.Context(), lambda.SettingsChange{Function: fnName, Settings: lambda.Settings{
-		Layers: []string{"arn:aws:lambda:us-east-1:1:layer:otel:9"}, Env: map[string]string{"A": "1"},
+		Layers: []string{"arn:aws:lambda:us-east-1:1:layer:otel:9"}, Env: map[string]string{"AA": "1"},
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestPreserveKeepsLayersAndEnvironmentWhenOtherFieldsChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := e.latest()
-	if len(c.Layers) != 1 || c.Environment == nil || c.Environment.Variables["A"] != "1" {
+	if len(c.Layers) != 1 || c.Environment == nil || c.Environment.Variables["AA"] != "1" {
 		t.Fatalf("PRESERVE must not remove layers or env: %+v", c)
 	}
 }
@@ -145,7 +145,7 @@ func TestPublishRefusesAManualEditOfAPreservedField(t *testing.T) {
 			in.KMSKeyArn = aws.String("arn:aws:kms:us-east-1:1:key/k")
 		},
 		"environment": func(in *awslambda.UpdateFunctionConfigurationInput) {
-			in.Environment = &lambdatypes.Environment{Variables: map[string]string{"X": "1"}}
+			in.Environment = &lambdatypes.Environment{Variables: map[string]string{"XX": "1"}}
 		},
 		"layers": func(in *awslambda.UpdateFunctionConfigurationInput) {
 			in.Layers = []string{"arn:aws:lambda:us-east-1:1:layer:x:1"}
@@ -321,11 +321,11 @@ func TestReusedVersionIsNotAnotherOneWhenOnlyTheEnvironmentChanged(t *testing.T)
 	if _, err := e.publish(s, 256); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.UpdateSettings(t.Context(), lambda.SettingsChange{Function: fnName, Settings: lambda.Settings{Env: map[string]string{"A": "1"}}}); err != nil {
+	if _, err := s.UpdateSettings(t.Context(), lambda.SettingsChange{Function: fnName, Settings: lambda.Settings{Env: map[string]string{"AA": "1"}}}); err != nil {
 		t.Fatal(err)
 	}
 	p := e.pub(256)
-	p.Want.Settings.Env = map[string]string{"A": "1"}
+	p.Want.Settings.Env = map[string]string{"AA": "1"}
 	if r, err := s.Publish(t.Context(), p); err != nil || r.Reused || r.Version != "2" {
 		t.Fatalf("a changed environment needs a new version: %+v %v", r, err)
 	}
@@ -390,7 +390,7 @@ func TestEnvironmentThatCannotBeReadIsAClearError(t *testing.T) {
 	// After a mutation it is not a verdict: UNKNOWN.
 	e2 := newEnv(t)
 	e2.lam.envErr = true
-	_, err = e2.steps().UpdateSettings(t.Context(), lambda.SettingsChange{Function: fnName, Settings: lambda.Settings{Env: map[string]string{"A": "1"}}})
+	_, err = e2.steps().UpdateSettings(t.Context(), lambda.SettingsChange{Function: fnName, Settings: lambda.Settings{Env: map[string]string{"AA": "1"}}})
 	if !errors.Is(err, engine.ErrResultUnknown) || e2.ledger()[0].Status != model.StepUnknown {
 		t.Fatalf("err = %v, step = %+v", err, e2.ledger()[0])
 	}

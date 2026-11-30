@@ -248,9 +248,9 @@ func TestUpdateSettingsAppliesOnlyTheFieldsThatAreSet(t *testing.T) {
 	if aws.ToInt32(c.MemorySize) != 512 || aws.ToInt32(c.Timeout) != 10 || aws.ToString(c.Handler) != "bootstrap" {
 		t.Fatalf("only memory may change: mem=%d timeout=%d handler=%s", aws.ToInt32(c.MemorySize), aws.ToInt32(c.Timeout), aws.ToString(c.Handler))
 	}
-	set(lambda.Settings{TimeoutSec: 30, Layers: []string{"arn:aws:lambda:us-east-1:1:layer:otel:9"}, Env: map[string]string{"A": "1"}, SnapStart: "PublishedVersions"})
+	set(lambda.Settings{TimeoutSec: 30, Layers: []string{"arn:aws:lambda:us-east-1:1:layer:otel:9"}, Env: map[string]string{"AA": "1"}, SnapStart: "PublishedVersions"})
 	c = e.latest()
-	if aws.ToInt32(c.MemorySize) != 512 || aws.ToInt32(c.Timeout) != 30 || len(c.Layers) != 1 || c.Environment.Variables["A"] != "1" ||
+	if aws.ToInt32(c.MemorySize) != 512 || aws.ToInt32(c.Timeout) != 30 || len(c.Layers) != 1 || c.Environment.Variables["AA"] != "1" ||
 		c.SnapStart == nil || c.SnapStart.ApplyOn != lambdatypes.SnapStartApplyOnPublishedVersions {
 		t.Fatalf("config = %+v", c)
 	}
