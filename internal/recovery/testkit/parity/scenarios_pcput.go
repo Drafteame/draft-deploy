@@ -10,13 +10,13 @@ import (
 var pcPutDuringInProgress = Scenario{
 	Name:       "provisioned_concurrency_put_during_in_progress",
 	Assumption: "PC Put while the alias PC is re-provisioning",
-	Doc: "Risk: a Put of the provisioned concurrency of an alias right after the alias moved (the PC is IN_PROGRESS) may be rejected by AWS, or accepted, " +
+	Doc: "Risk: a Put of the provisioned concurrency of an alias right after the alias moved (the PC is IN_PROGRESS) is rejected by AWS (measured), " +
 		"and the runtime step that does this (steps/runtime ProvisionedConcurrency) must know which. Function with v1 and v2, alias live -> v1 with PC 1 (READY); " +
 		"UpdateAlias live -> v2 (the PC goes IN_PROGRESS); IMMEDIATELY Put with a CHANGED value (2): error code and HTTP status, then the status and the " +
 		"requested and allocated values; then a Put with the SAME value as before the move (1) during IN_PROGRESS: error and HTTP status; then wait for READY " +
 		"(6 minutes at most) and record the final status and requested value, and the RevisionIds of v1, v2, the alias and $LATEST relative to the previous reading. " +
-		"The fake ACCEPTS a Put during IN_PROGRESS (unconfirmed, every fact is 'unsure' until the owner runs this on AWS; fakes.Lambda.SetRejectPutDuringProvisioning " +
-		"switches the fake to a rejection). The PC is deleted inside the scenario (1 or 2 units, minutes, BILLABLE if the cleanup fails).",
+		"MEASURED on AWS: the Put is rejected (400 InvalidParameterValueException, changed or same value) and the fake does the same by default " +
+		"(fakes.Lambda.SetRejectPutDuringProvisioning(\"\") makes it accept again). A Delete during IN_PROGRESS is not measured here. The PC is deleted inside the scenario (1 or 2 units, minutes, BILLABLE if the cleanup fails).",
 	Run: func(c *Ctx) {
 		name := c.Setup("pcput")
 		v1 := c.PublishNew(name, "v1")
@@ -60,6 +60,9 @@ var pcPutDuringInProgress = Scenario{
 			c.Rec(step+".requested", itoa(int(aws.ToInt32(g.RequestedProvisionedConcurrentExecutions))))
 			c.Rec(step+".allocated", itoa(int(aws.ToInt32(g.AllocatedProvisionedConcurrentExecutions))))
 		}
+		if f := c.Tgt.Fake(); f != nil {
+			f.SetProvisionedReadyAfter(5) // AWS stays IN_PROGRESS for minutes: through both Puts and the reads between them
+		}
 		_, err = c.Cl.UpdateAlias(c.Ctx, &lambda.UpdateAliasInput{FunctionName: fnName(name), Name: live, FunctionVersion: aws.String(v2)})
 		c.Err("move", err)
 		if err != nil {
@@ -76,14 +79,29 @@ var pcPutDuringInProgress = Scenario{
 		status("final")
 		rec("final", afterPuts, read())
 	},
-	// Nothing here is measured on AWS yet: the fake ACCEPTS a Put during IN_PROGRESS and every value is the fake's model.
+	// Measured on real AWS (T0 parity run): a Put during IN_PROGRESS is rejected with 400 InvalidParameterValueException, with a CHANGED and
+	// with the SAME value, and the config does not change. While the Puts are rejected only the alias RevisionId moves; when the
+	// re-provisioning finishes v1, v2 and the alias move. A Delete during IN_PROGRESS is NOT in this scenario: it was not measured.
 	Expect: map[string]Expectation{
 		"setup.pcStatus":        ex("READY"),
 		"move.err":              ex("ok"),
-		"put_changed.err":       unsure("ok"),
-		"put_changed.requested": unsure("2"),
-		"put_same.err":          unsure("ok"),
-		"final.pcStatus":        unsure("READY"),
-		"final.requested":       unsure("1"),
+		"put_changed.err":       ex("InvalidParameterValueException"),
+		"put_changed.http":      ex("400"),
+		"put_changed.pcStatus":  ex("IN_PROGRESS"),
+		"put_changed.requested": ex("1"),
+		"put_changed.allocated": ex("0"),
+		"put_same.err":          ex("InvalidParameterValueException"),
+		"put_same.http":         ex("400"),
+		"put_same.pcStatus":     ex("IN_PROGRESS"),
+		"put_same.requested":    ex("1"),
+		"put_same.allocated":    ex("0"),
+		"puts.v2Revision":       ex("same"),
+		"puts.aliasRevision":    ex("changed"),
+		"puts.latestRevision":   ex("same"),
+		"final.pcStatus":        ex("READY"),
+		"final.requested":       ex("1"),
+		"final.v1Revision":      ex("changed"),
+		"final.v2Revision":      ex("changed"),
+		"final.aliasRevision":   ex("changed"),
 	},
 }

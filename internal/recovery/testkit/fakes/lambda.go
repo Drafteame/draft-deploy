@@ -133,7 +133,7 @@ type Lambda struct {
 	reject map[string][]error
 
 	provReadyAfter int
-	rejectPutInPC  error // when set, a Put on a config that is IN_PROGRESS fails with it
+	rejectPutInPC  error // a Put on a config that is IN_PROGRESS fails with it (default: the measured 400); nil accepts it
 	settleReads    int   // reads of $LATEST an update stays InProgress for
 	revOnSettle    bool
 	handlers       map[handlerKey]InvokeHandler
@@ -154,6 +154,8 @@ func NewLambda(clock func() time.Time) *Lambda {
 		calls:       map[string]int{},
 		lose:        map[string]int{},
 		reject:      map[string][]error{},
+
+		rejectPutInPC: putInProgressError(),
 
 		handlers:    map[handlerKey]InvokeHandler{},
 		invocations: map[string][]Invocation{},
@@ -872,6 +874,13 @@ func (l *Lambda) PutProvisionedConcurrencyConfig(_ context.Context, in *lambda.P
 			return nil, err
 		}
 		if old := f.provisioned[q]; old != nil && old.status == types.ProvisionedConcurrencyStatusEnumInProgress && l.rejectPutInPC != nil {
+			// Measured (T0 parity run, scenario provisioned_concurrency_put_during_in_progress): the Put is rejected, changed
+			// value or not, and nothing of the config changes; while the Puts are rejected only the alias's own RevisionId
+			// moves (v2 and $LATEST do not). The cause of that move (the rejected call or the re-provisioning) is unknown;
+			// the fake moves it once per rejected Put.
+			if a, ok := f.aliases[q]; ok {
+				a.revisionID = l.nextRev()
+			}
 			return nil, l.rejectPutInPC
 		}
 		p := &provConfig{requested: aws.ToInt32(in.ProvisionedConcurrentExecutions), status: types.ProvisionedConcurrencyStatusEnumReady}
@@ -1198,29 +1207,47 @@ func (l *Lambda) SetProvisionedReadyAfter(n int) {
 	l.provReadyAfter = n
 }
 
-// SetRejectPutDuringProvisioning makes PutProvisionedConcurrencyConfig fail, and
-// change nothing, while the existing config of the qualifier is IN_PROGRESS (for
-// example right after an alias move). code is the error the fake returns:
-// "ResourceConflictException" or "InvalidParameterValueException"; "" turns it
-// off, which is the default: today the fake ACCEPTS a Put during IN_PROGRESS.
-// Unconfirmed: what AWS answers is measured by the parity scenario
-// provisioned_concurrency_put_during_in_progress, and the owner corrects the
-// default from that measurement. It panics on another code.
+// putInProgressMessage is the message of the fake's rejection. The measurement
+// recorded the code and the HTTP status, not the message text, so this text is the
+// fake's own wording.
+const putInProgressMessage = "The provisioned concurrency of the alias is being updated and cannot be changed until it is READY"
+
+// putInProgressError is what AWS answers to a PutProvisionedConcurrencyConfig on
+// an alias whose config is IN_PROGRESS: HTTP 400 InvalidParameterValueException
+// (measured in a real T0 parity run, with a changed and with the same value).
+func putInProgressError() error {
+	return &types.InvalidParameterValueException{Message: aws.String(putInProgressMessage)}
+}
+
+// SetRejectPutDuringProvisioning sets how PutProvisionedConcurrencyConfig behaves
+// while the existing config of the qualifier is IN_PROGRESS (for example right
+// after an alias move). The DEFAULT is the measured AWS behavior: the Put fails
+// with 400 InvalidParameterValueException, changed or same value, and changes
+// nothing of the config (the alias RevisionId moves, see Put). code selects
+// the error: "InvalidParameterValueException" (the default, the measured one) or
+// "ResourceConflictException" (an alternative for tests); "" turns the rejection
+// off so the Put is ACCEPTED (the pre-measurement behavior, for tests that need it).
+// It panics on another code. DeleteProvisionedConcurrencyConfig is NOT
+// affected: what AWS answers to a Delete during IN_PROGRESS was not measured, and
+// the fake accepts it.
 func (l *Lambda) SetRejectPutDuringProvisioning(code string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	const msg = "The provisioned concurrency of the alias is being updated (unconfirmed message)"
 	switch code {
 	case "":
 		l.rejectPutInPC = nil
 	case "ResourceConflictException":
-		l.rejectPutInPC = &types.ResourceConflictException{Message: aws.String(msg)}
+		l.rejectPutInPC = &types.ResourceConflictException{Message: aws.String(putInProgressMessage)}
 	case "InvalidParameterValueException":
-		l.rejectPutInPC = &types.InvalidParameterValueException{Message: aws.String(msg)}
+		l.rejectPutInPC = putInProgressError()
 	default:
 		panic("fakes: SetRejectPutDuringProvisioning: unsupported code " + code)
 	}
 }
+
+// SetAcceptPutDuringProvisioning makes a Put during IN_PROGRESS succeed again, the
+// way the fake behaved before the measurement. It is SetRejectPutDuringProvisioning("").
+func (l *Lambda) SetAcceptPutDuringProvisioning() { l.SetRejectPutDuringProvisioning("") }
 
 // SetProvisionedStatus forces the status (and reason) of an existing config,
 // for example FAILED with a StatusReason. The status stays until the next Put.

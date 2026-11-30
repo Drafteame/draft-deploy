@@ -231,10 +231,12 @@ Preconditions: section 3 says it is safe (no live reservation) and section 4 gav
    If the alias has **provisioned concurrency**, the update can take longer than usual or fail while Lambda moves it: read
    the error, do not retry blindly, and check 5.3 before the next attempt.
 
-   Not measured against AWS: a `put-provisioned-concurrency-config` with a CHANGED value right after the alias moved (the PC is
-   `IN_PROGRESS`). The recovery steps wait for `READY` before they change it; by hand, do the same
-   (`aws lambda get-provisioned-concurrency-config ... --query Status`) instead of sending it right away. The parity scenario
-   `provisioned_concurrency_put_during_in_progress` (see `parity-runbook.md`) will measure what AWS answers.
+   Measured against AWS: a `put-provisioned-concurrency-config` right after the alias moved (the PC is `IN_PROGRESS`) is
+   rejected with HTTP 400 `InvalidParameterValueException`, with a changed and with the same value, and nothing changes. The
+   recovery steps wait for `READY` before they change it and, if they still get that 400 while the PC is `IN_PROGRESS`, wait
+   and retry; by hand, do the same (`aws lambda get-provisioned-concurrency-config ... --query Status`) instead of sending it
+   right away. What AWS answers to a `delete-provisioned-concurrency-config` during `IN_PROGRESS` was not measured (see
+   `provisioned_concurrency_put_during_in_progress` in `parity-runbook.md`).
 
 4. Repeat 4.1 to 5.3 for every other function of the service, with its own `GOOD_VERSION` and `ALIAS_REVISION_ID`. Triggers (HTTP API, SQS, schedules) bind to the alias, so
    moving the alias is enough; nothing else is touched.
