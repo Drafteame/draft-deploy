@@ -1,6 +1,7 @@
 package run
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -9,6 +10,7 @@ import (
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 )
 
@@ -148,7 +150,19 @@ func TestExecuteCloseDoesNotWaitForAFunctionWithoutProvisionedConcurrency(t *tes
 	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2", config: baseConfig()})
 	reads := e.lam.CallCount("GetProvisionedConcurrencyConfig")
 	before := len(e.clk.slept())
-	_, res, err := execute(t, e, e.execInput(h, "x1"))
+	observations := 0
+	d := e.execDeps()
+	inner := d.Observe
+	d.Observe = func(ctx context.Context, aliasName string, targets []observe.Target) (model.Snapshot, error) {
+		observations++
+		return inner(ctx, aliasName, targets)
+	}
+	s, err := Run(t.Context(), d, e.execInput(h, "x1"))
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	t.Cleanup(func() { s.Finish(nil) })
+	res, err := s.Execute()
 	if err != nil || res.Status != model.OpSucceeded {
 		t.Fatalf("err = %v result %+v", err, res)
 	}
@@ -157,8 +171,20 @@ func TestExecuteCloseDoesNotWaitForAFunctionWithoutProvisionedConcurrency(t *tes
 			t.Fatalf("the close slept %s with no provisioned concurrency anywhere: sleeps = %v", d, e.clk.slept()[before:])
 		}
 	}
-	// every observation reads the config once per function; the wait of the close would read it up to provisionedFinalTries times
-	if n := e.lam.CallCount("GetProvisionedConcurrencyConfig") - reads; n > 10 {
-		t.Fatalf("%d reads of the provisioned concurrency of a function that has none", n)
+	// EXACT: the run observes twice (the plan and the final observation of the close) and the close
+	// does not repeat it. Every observation reads the config once per function, measured here with
+	// one direct observation of the same function (the baseline); a repeated observation or a wait in
+	// the close adds reads and fails.
+	n := e.lam.CallCount("GetProvisionedConcurrencyConfig") - reads
+	r0 := e.lam.CallCount("GetProvisionedConcurrencyConfig")
+	if _, err := observe.Observe(t.Context(), e.lam, "live", []observe.Target{{Key: "a", Name: e.names["a"]}}); err != nil {
+		t.Fatal(err)
+	}
+	perObservation := e.lam.CallCount("GetProvisionedConcurrencyConfig") - r0
+	if perObservation == 0 {
+		t.Fatal("an observation does not read the provisioned concurrency: the baseline is meaningless")
+	}
+	if observations != 2 || n != observations*perObservation {
+		t.Fatalf("observations = %d (want 2), reads = %d (want %d): the close observed again with no provisioned concurrency anywhere", observations, n, 2*perObservation)
 	}
 }

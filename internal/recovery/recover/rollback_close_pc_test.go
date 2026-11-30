@@ -99,7 +99,18 @@ func TestRollbackCloseDoesNotWaitForAFunctionWithoutProvisionedConcurrency(t *te
 		t.Fatalf("rollback: %v", err)
 	}
 	f.requireClosed(t, res)
-	if n := f.lam.CallCount("GetProvisionedConcurrencyConfig") - reads; n > 10 {
-		t.Fatalf("%d reads of the provisioned concurrency of functions that have none: the close is waiting", n)
+	// EXACT: the close makes ONE observation of the functions and does not repeat it. The baseline is
+	// one direct observation of the same functions: every extra observation or wait adds reads.
+	n := f.lam.CallCount("GetProvisionedConcurrencyConfig") - reads
+	r0 := f.lam.CallCount("GetProvisionedConcurrencyConfig")
+	if _, err := observe.Observe(t.Context(), f.lam, "live", []observe.Target{{Key: "a", Name: rbName("a")}, {Key: "b", Name: rbName("b")}}); err != nil {
+		t.Fatal(err)
+	}
+	perObservation := f.lam.CallCount("GetProvisionedConcurrencyConfig") - r0
+	if perObservation == 0 {
+		t.Fatal("an observation does not read the provisioned concurrency: the baseline is meaningless")
+	}
+	if n != perObservation {
+		t.Fatalf("%d reads of the provisioned concurrency, want exactly %d (one observation): the close observed again", n, perObservation)
 	}
 }
