@@ -612,9 +612,6 @@ func TestLambdaRevisionIdUnconfirmedOperationsStayUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := aws.ToString(latest(t, l).RevisionId)
-	if _, err := l.DeleteProvisionedConcurrencyConfig(t.Context(), &lambda.DeleteProvisionedConcurrencyConfigInput{FunctionName: aws.String(fn), Qualifier: aws.String("live")}); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := l.PutFunctionEventInvokeConfig(t.Context(), &lambda.PutFunctionEventInvokeConfigInput{FunctionName: aws.String(fn), MaximumRetryAttempts: aws.Int32(0)}); err != nil {
 		t.Fatal(err)
 	}
@@ -626,6 +623,60 @@ func TestLambdaRevisionIdUnconfirmedOperationsStayUnchanged(t *testing.T) {
 	}
 	if after := aws.ToString(latest(t, l).RevisionId); after != before {
 		t.Fatalf("RevisionId of $LATEST changed %s -> %s", before, after)
+	}
+}
+
+// T0 run d15f566a (revision_id_changing_operations): Put and Delete of the
+// provisioned concurrency of an ALIAS change the RevisionId of the version the
+// alias points to (version, aliasFn), and Delete also the one of $LATEST; the
+// alias's own RevisionId stays. On a version qualifier it is unconfirmed and the
+// version does not move.
+func TestLambdaProvisionedConcurrencyOnAnAliasMovesTheVersionRevision(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	withAlias(t, l)
+	f := aws.String(fn)
+	rev := func(q string) string {
+		out, err := l.GetFunction(t.Context(), &lambda.GetFunctionInput{FunctionName: f, Qualifier: aws.String(q)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return aws.ToString(out.Configuration.RevisionId)
+	}
+	aliasRev := func() string {
+		a, err := l.GetAlias(t.Context(), &lambda.GetAliasInput{FunctionName: f, Name: aws.String("live")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return aws.ToString(a.RevisionId)
+	}
+	snap := func() (lat, ver, viaAlias, alias string) {
+		return aws.ToString(latest(t, l).RevisionId), rev("1"), rev("live"), aliasRev()
+	}
+	l0, v0, a0, al0 := snap()
+	if v0 != a0 {
+		t.Fatalf("GetFunction(alias) %s is not the version's %s", a0, v0)
+	}
+	if _, err := l.PutProvisionedConcurrencyConfig(t.Context(), &lambda.PutProvisionedConcurrencyConfigInput{FunctionName: f, Qualifier: aws.String("live"), ProvisionedConcurrentExecutions: aws.Int32(1)}); err != nil {
+		t.Fatal(err)
+	}
+	l1, v1, a1, al1 := snap()
+	if l1 == l0 || v1 == v0 || a1 == a0 || al1 != al0 || v1 != a1 {
+		t.Fatalf("Put on the alias: latest %s->%s version %s->%s aliasFn %s->%s alias %s->%s", l0, l1, v0, v1, a0, a1, al0, al1)
+	}
+	if _, err := l.DeleteProvisionedConcurrencyConfig(t.Context(), &lambda.DeleteProvisionedConcurrencyConfigInput{FunctionName: f, Qualifier: aws.String("live")}); err != nil {
+		t.Fatal(err)
+	}
+	l2, v2, a2, al2 := snap()
+	if l2 == l1 || v2 == v1 || a2 == a1 || al2 != al1 {
+		t.Fatalf("Delete on the alias: latest %s->%s version %s->%s aliasFn %s->%s alias %s->%s", l1, l2, v1, v2, a1, a2, al1, al2)
+	}
+	// Unconfirmed: a version qualifier does not move the version.
+	if _, err := l.PutProvisionedConcurrencyConfig(t.Context(), &lambda.PutProvisionedConcurrencyConfigInput{FunctionName: f, Qualifier: aws.String("1"), ProvisionedConcurrentExecutions: aws.Int32(1)}); err != nil {
+		t.Fatal(err)
+	}
+	if got := rev("1"); got != v2 {
+		t.Fatalf("Put on a version qualifier moved the version RevisionId %s -> %s", v2, got)
 	}
 }
 

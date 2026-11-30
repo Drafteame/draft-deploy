@@ -229,6 +229,14 @@ var revisionIDOps = Scenario{
 		"put_event_invoke_config.latest":               unsure("same"),
 		"delete_event_invoke_config.latest":            unsure("same"),
 		"put_provisioned_concurrency_alias.latest":     unsure("changed"),
+		// T0 run d15f566a: provisioned concurrency on an alias moves the version the alias points to, not the alias.
+		"put_provisioned_concurrency_alias.version":    ex("changed"),
+		"put_provisioned_concurrency_alias.aliasFn":    ex("changed"),
+		"put_provisioned_concurrency_alias.alias":      ex("same"),
+		"delete_provisioned_concurrency_alias.latest":  ex("changed"),
+		"delete_provisioned_concurrency_alias.version": ex("changed"),
+		"delete_provisioned_concurrency_alias.aliasFn": ex("changed"),
+		"delete_provisioned_concurrency_alias.alias":   ex("same"),
 		"update_alias_routing.alias":                   unsure("changed"),
 		"update_alias_routing.latest":                  unsure("same"),
 		"add_permission.latest":                        unsure("same"), // T0 run 19bf12f0: update_with_pre_permission_revision accepted the old RevisionId
