@@ -98,6 +98,7 @@ func TestConsoleChangeBlocksBeforeAWS(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
 			lam := fakes.NewLambda(nil)
+			lam.SetUpdateSettleReads(0) // fixtures update then publish; not about the InProgress window
 			driftDeploy(t, lam, name)
 			targets := []observe.Target{{Key: "api", Name: name}}
 
@@ -158,6 +159,7 @@ func TestNoConsoleChangeIsClean(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	lam := fakes.NewLambda(nil)
+	lam.SetUpdateSettleReads(0) // fixtures update then publish; not about the InProgress window
 	driftDeploy(t, lam, "svc-dev-api")
 	targets := []observe.Target{{Key: "api", Name: "svc-dev-api"}}
 	good, err := observe.Observe(ctx, lam, "live", targets)
@@ -178,6 +180,7 @@ func TestNoFalseEnvDriftAfterBaselineRoundTrip(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	lam := fakes.NewLambda(nil)
+	lam.SetUpdateSettleReads(0) // fixtures update then publish; not about the InProgress window
 	driftDeploy(t, lam, "svc-dev-api")
 	targets := []observe.Target{{Key: "api", Name: "svc-dev-api"}}
 	good, err := observe.Observe(ctx, lam, "live", targets)
@@ -249,6 +252,7 @@ func TestEnvValueChangeWithSameKeysIsUnobservableDrift(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	lam := fakes.NewLambda(nil)
+	lam.SetUpdateSettleReads(0) // fixtures update then publish; not about the InProgress window
 	driftDeploy(t, lam, "svc-dev-api")
 	rd := &driftBumpReader{Lambda: lam}
 	targets := []observe.Target{{Key: "api", Name: "svc-dev-api"}}
@@ -290,6 +294,7 @@ func TestEnvValueChangeByNewVersionIsExplainedByAlias(t *testing.T) {
 	ctx := t.Context()
 	const name = "svc-dev-api"
 	lam := fakes.NewLambda(nil)
+	lam.SetUpdateSettleReads(0) // fixtures update then publish; not about the InProgress window
 	driftDeploy(t, lam, name)
 	targets := []observe.Target{{Key: "api", Name: name}}
 	good, err := observe.Observe(ctx, lam, "live", targets)
