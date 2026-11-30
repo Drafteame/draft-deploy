@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
@@ -112,24 +113,21 @@ func (e *CancelBusyError) Is(target error) bool { return target == ErrCancelBusy
 // blocked service nobody runs. Release gives the turn back without touching
 // anything else and is called only when cancel gives up after acquiring.
 //
-// Signature note: S2's real lease has its own signatures (it takes and returns
-// its own types, not this triple of strings and a store.Fence). G1/S2 satisfy
-// this interface through a small adapter; when the primitives below exist, the
-// adapter is the only code that changes.
-//
-// KNOWN GAP: S2's lease does NOT satisfy this interface today. S2's Acquire
-// requires availability AVAILABLE, and S2's Release removes activeOperationId
-// and sets AVAILABLE; calling that Release after cancel gives up would free a
-// service that still has an open operation. Cancel therefore keeps refusing to
-// run (the command's newLease is unwired) until S2/G1 offer two primitives:
-// "take the turn without changing availability or activeOperationId" and "give
-// the turn back" that only removes the lease* attributes. For a BUSY or BLOCKED
-// service with an expired lease the turn would come from TakeOver plus
-// Lease.Fence(). The primitive is a contract request, not defined here.
+// StoreCancelLease (cancel_lease.go) is the implementation over *store.Store:
+// Acquire takes the turn with Store.TakeTurn and Release gives it back with
+// Lease.ReturnTurn. Neither changes availability or activeOperationId, so a
+// service that cancel gives up on stays exactly as it was (BUSY, BLOCKED, or
+// AVAILABLE with an open operation), and its previous lease attributes, expired,
+// are put back so a later takeover asks GitHub about the real previous run. S2's
+// Acquire/Release are NOT used here: Acquire needs AVAILABLE and Release frees
+// the service and removes activeOperationId.
 type CancelLease interface {
 	Acquire(ctx context.Context, pk, owner, runID string) (store.Fence, error)
 	Release(ctx context.Context, pk string, fence store.Fence) error
 }
+
+// cancelReleaseTimeout bounds giving the turn back after an error.
+const cancelReleaseTimeout = 15 * time.Second
 
 // cancelStore is what cancel needs from *store.Store.
 type cancelStore interface {
@@ -267,7 +265,12 @@ func (c *Canceller) cancel(ctx context.Context, req CancelRequest) (CancelResult
 	telemetry.UpdateRun(ctx, telemetry.RunInfo{LeaseEpoch: fence.Epoch})
 	res, err := c.cancelHeld(ctx, pk, req, fence)
 	if err != nil {
-		if relErr := c.lease.Release(ctx, pk, fence); relErr != nil && !errors.Is(relErr, store.ErrConditionFailed) {
+		// Give the turn back on every error path, even when ctx is already done
+		// (a cancelled context is the likeliest reason to be here): a lease left
+		// held would block the service for LeaseDuration.
+		rctx, stop := context.WithTimeout(context.WithoutCancel(ctx), cancelReleaseTimeout)
+		defer stop()
+		if relErr := c.lease.Release(rctx, pk, fence); relErr != nil && !errors.Is(relErr, store.ErrConditionFailed) {
 			err = errors.Join(err, fmt.Errorf("releasing the reservation: %w", relErr))
 		}
 		return CancelResult{}, err
