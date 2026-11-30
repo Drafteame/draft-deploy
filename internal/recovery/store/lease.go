@@ -104,6 +104,7 @@ type Lease struct {
 	expiresAt int64 // epoch ms, as last confirmed by DynamoDB
 	lost      bool
 	released  bool
+	prev      *prevLease // set by TakeTurn: the lease that ReturnTurn puts back
 }
 
 func newLease(s *Store, pk string, o Owner, epoch, expiresAt int64) *Lease {

@@ -574,6 +574,8 @@ An interrupted onboarding has no operation to compare with; there `resume` inste
 **`status` shows the SHA.** For the active operation the text output has a `Release SHA:` line and `status --json` has `releaseSha` (omitted when the operation
 has none). It only reads `STATE`/`OP` rows; it does not query AWS. Use it to know which commit to run `resume` from.
 
+**`cancel`: close a deploy that never touched AWS.** `draft-deploy cancel --service-name S --stage T --reason "..."` (needs `--state-table` and `--package-bucket`; no `GITHUB_TOKEN`). It works on a service that is BUSY with an **expired** lease, BLOCKED, or AVAILABLE with an open operation, and only if the operation has no step other than `PREFLIGHT` (any other step, even one left `INTENT`, may have changed AWS). It then marks the operation CANCELLED, frees the service and leaves the generation as it was. It refuses (nothing changes, the lease is left as it was) when: another process holds a live lease (`busy`: wait for it to expire, 5 minutes), a step may have touched AWS (use `resume` or `rollback`), the operation is rolling back, or there is no open operation. It does not ask GitHub whether the previous run ended: it takes a new lease turn first, so the old process can no longer write, and only then reads the steps.
+
 **`rollback`**:
 
 - goes back to the baseline `STATE` references (section 11). The aliases go straight back at 100%, no gradual shift. Each restored function is then
