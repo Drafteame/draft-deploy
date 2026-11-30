@@ -144,6 +144,11 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 	if err != nil {
 		return err
 	}
+	if in.AllowIAMRemoval {
+		// The SPEC gives the reason no storage of its own (the OP row has no field for it):
+		// the CI log is where it is kept. iamRemovalReason made it a single plain line.
+		log.Infof("--allow-iam-removal: this deploy may only remove IAM permissions; actor=%s reason=%q", r.env("GITHUB_ACTOR"), in.IAMReason)
+	}
 	if r.Package == nil {
 		return fmt.Errorf("the recoverable mode needs the package of `prepare`, and none was wired")
 	}
@@ -262,6 +267,13 @@ func (r *Recovery) input(ctx context.Context, rr recoveryRun, owner store.Owner,
 	} else if strings.TrimSpace(rr.opts.ReauthorizeReason) != "" {
 		return run.Input{}, fmt.Errorf("--reauthorize-reason needs --reauthorize")
 	}
+	if rr.opts.AllowIAMRemoval {
+		reason, err := iamRemovalReason(rr.opts)
+		if err != nil {
+			return run.Input{}, err
+		}
+		in.AllowIAMRemoval, in.IAMReason = true, reason
+	}
 	for _, key := range rr.funcs {
 		resolved, err := svc.ResolveFunction(key)
 		if err != nil {
@@ -281,6 +293,11 @@ func (r *Recovery) input(ctx context.Context, rr recoveryRun, owner store.Owner,
 	if svc.Resources != nil && svc.Resources.Role != nil {
 		role := svc.Resources.Role
 		in.IAM = &run.IAMDesired{Service: svc.Name, Stage: svc.Stage, Role: role.Resource, Trust: role.TrustServices, Policies: selectedPolicies(svc)}
+	}
+	if in.AllowIAMRemoval && (in.IAM == nil || in.IAM.Role.Ref != "") {
+		// Without a managed role the IAM rule never runs, and a deploy with the flag would
+		// be an ordinary deploy that is not restricted to removals.
+		return run.Input{}, fmt.Errorf("--allow-iam-removal needs a service with a managed IAM role (a role referenced by ARN is not managed by draft-deploy)")
 	}
 	if svc.HTTPAPI != nil || len(rr.httpAPI.Routes) > 0 {
 		revision, err := gitRevision(ctx, rr.serviceDir)

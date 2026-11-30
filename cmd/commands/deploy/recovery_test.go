@@ -25,3 +25,26 @@ func TestRecoveryHookCarriesTheParsedFlagsAndIsOffByDefault(t *testing.T) {
 		t.Fatalf("hook = %+v", h)
 	}
 }
+
+// --allow-iam-removal and --reason are local flags of deploy that fill the action's
+// Options; they default to off, so the classic invocation is unchanged.
+func TestAllowIAMRemovalFlagFillsTheOptions(t *testing.T) {
+	old := opts
+	t.Cleanup(func() { opts = old })
+
+	f := GetCmd().Flags()
+	for _, name := range []string{"allow-iam-removal", "reason"} {
+		if f.Lookup(name) == nil {
+			t.Fatalf("deploy has no --%s", name)
+		}
+	}
+	if f.Lookup("allow-iam-removal").DefValue != "false" || f.Lookup("reason").DefValue != "" {
+		t.Fatal("the new flags must default to off")
+	}
+	if err := f.Parse([]string{"--allow-iam-removal", "--reason", "drop s3:PutObject"}); err != nil {
+		t.Fatal(err)
+	}
+	if !opts.AllowIAMRemoval || opts.AdoptReason != "drop s3:PutObject" || opts.AdoptDrift {
+		t.Fatalf("options = %+v", opts)
+	}
+}
