@@ -1104,9 +1104,9 @@ func publishMany(t *testing.T, l *fakes.Lambda, n int) {
 	}
 }
 
-func listPage(t *testing.T, l *fakes.Lambda, max *int32, marker *string) *lambda.ListVersionsByFunctionOutput {
+func listPage(t *testing.T, l *fakes.Lambda, maxItems *int32, marker *string) *lambda.ListVersionsByFunctionOutput {
 	t.Helper()
-	out, err := l.ListVersionsByFunction(t.Context(), &lambda.ListVersionsByFunctionInput{FunctionName: aws.String(fn), MaxItems: max, Marker: marker})
+	out, err := l.ListVersionsByFunction(t.Context(), &lambda.ListVersionsByFunctionInput{FunctionName: aws.String(fn), MaxItems: maxItems, Marker: marker})
 	if err != nil {
 		t.Fatalf("ListVersionsByFunction: %v", err)
 	}
