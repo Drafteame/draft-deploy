@@ -222,6 +222,36 @@ func TestProvisionedConcurrencyPutRejectedEveryTimeIsBounded(t *testing.T) {
 	}
 }
 
+// The Guard runs before EVERY resend, not only the first: the Put keeps being rejected, the Guard lets
+// the first resend through and refuses the second. The step returns the guard error and sends no further Put.
+func TestProvisionedConcurrencyGuardRefusingTheSecondResendStopsIt(t *testing.T) {
+	t.Parallel()
+	e, h, move := raceEnv(t, 1)
+	h.afterGet = move
+	h.beforePut = func() {
+		if e.lam.CallCount(putMethod) < 12 { // safety stop; the Guard must stop it first
+			move()
+		}
+	}
+	refused := errors.New("lease lost")
+	guards := 0
+	e.steps.Guard = func() error {
+		guards++
+		if guards == 2 {
+			return refused
+		}
+		return nil
+	}
+	puts := e.lam.CallCount(putMethod)
+	_, err := e.engine().Run(t.Context(), must(e.steps.ProvisionedConcurrency(fnName, aliasName, i32(2))))
+	if !errors.Is(err, refused) {
+		t.Fatalf("err = %v, want the guard error", err)
+	}
+	if got := e.lam.CallCount(putMethod) - puts; got != 2 || guards != 2 {
+		t.Fatalf("Put calls = %d (want 2), guards = %d (want 2): no Put after the refusing Guard", got, guards)
+	}
+}
+
 // Delete is not measured; the same rule applies if AWS answers it with the same 400.
 func TestProvisionedConcurrencyDeleteRejectedByTheRaceWaitsAndResends(t *testing.T) {
 	t.Parallel()

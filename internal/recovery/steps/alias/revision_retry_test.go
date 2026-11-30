@@ -267,6 +267,32 @@ func TestResendIsGuardedByTheLease(t *testing.T) {
 	}
 }
 
+// The Guard runs before EVERY resend: the first one passes, the revision moves again, and the lease
+// is gone before the second resend (the third GuardCall of the move). No third UpdateAlias is sent.
+func TestEveryResendIsGuardedByTheLease(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, false)
+	s := &scriptLambda{Lambda: e.lam}
+	s.before = func(n int) {
+		if n > 2 {
+			return
+		}
+		e.touchAlias() // the revision moves under the call: a 412 follows
+		if n == 2 {
+			e.clock.mu.Lock()
+			e.clock.now = e.clock.now.Add(24 * time.Hour) // the lease is gone before the next resend
+			e.clock.mu.Unlock()
+		}
+	}
+	_, err := e.controllerWith(s, nil).MoveAlias(t.Context(), e.forwardNoGate(100))
+	if !errors.Is(err, store.ErrLeaseExpired) && !errors.Is(err, store.ErrLeaseLost) {
+		t.Fatalf("err = %v, want the lease refusal", err)
+	}
+	if s.count() != 2 {
+		t.Fatalf("UpdateAlias calls = %d, want 2: the first resend passed the guard, the second was refused", s.count())
+	}
+}
+
 func isPrecondition(err error) bool {
 	var pf *lambdatypes.PreconditionFailedException
 	return errors.As(err, &pf)
