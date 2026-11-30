@@ -64,7 +64,9 @@ func init() {
 	f.StringVar(&opts.ReauthorizeReason, "reauthorize-reason", "", "Reason recorded by --reauthorize")
 
 	f.BoolVar(&opts.AdoptDrift, "adopt-drift", false, "Recoverable mode: if AWS differs from the baseline (drift) and the service is free, adopt what AWS holds as the starting point and deploy on top of it (needs --reason)")
-	f.StringVar(&opts.AdoptReason, "reason", "", "Reason recorded by --adopt-drift (who adopts is the CI actor, GITHUB_ACTOR)")
+	f.StringVar(&opts.AdoptReason, "reason", "", "Reason recorded by --adopt-drift or --allow-iam-removal (who acts is the CI actor, GITHUB_ACTOR)")
+
+	f.BoolVar(&opts.AllowIAMRemoval, "allow-iam-removal", false, "Recoverable mode: a separate deploy that may only REMOVE IAM permissions (no code or configuration change; needs --reason)")
 
 	deployCmd.MarkFlagsOneRequired("service-dir", "service-name")
 	deployCmd.MarkFlagsMutuallyExclusive("service-dir", "service-name")

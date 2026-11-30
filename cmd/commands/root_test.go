@@ -61,9 +61,10 @@ func TestDeployWithoutStateTableIsUnchanged(t *testing.T) {
 	// to deploy because they say why THIS package may deploy over a newer generation.
 	// --adopt-drift and --reason (R5) are the other one: they say why what AWS holds
 	// is the starting point of THIS deploy. All of them are refused before any AWS call
-	// unless the recoverable mode is on (internal/actions/deploy tests).
+	// unless the recoverable mode is on (internal/actions/deploy tests). So is
+	// --allow-iam-removal (it shares --reason).
 	wantDeployFlags := []string{
-		"reauthorize", "reauthorize-reason", "adopt-drift", "reason",
+		"reauthorize", "reauthorize-reason", "adopt-drift", "reason", "allow-iam-removal",
 		"dry-run", "function", "keep-versions", "parallel", "profile",
 		"rollout", "rollout-bake-seconds", "rollout-error-threshold",
 		"rollout-evaluation-seconds", "rollout-metrics-delay-seconds",

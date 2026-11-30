@@ -63,6 +63,10 @@ type Options struct {
 	// are recorded (recoverable mode only).
 	AdoptDrift  bool
 	AdoptReason string
+	// AllowIAMRemoval (--allow-iam-removal) makes this deploy the separate one that may
+	// only REMOVE IAM permissions (recoverable mode only). It shares --reason with
+	// --adopt-drift (AdoptReason) and needs it; it cannot be combined with --adopt-drift.
+	AllowIAMRemoval bool
 }
 
 // Deps is everything Exec reaches for that lives outside the process: the AWS
@@ -132,6 +136,10 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 	// before any AWS call (evaluated only when one of them is set).
 	if (opts.Reauthorize || opts.ReauthorizeReason != "") && !rec.Enabled() {
 		return fmt.Errorf("--reauthorize needs --state-table and --package-bucket (the recoverable mode)")
+	}
+	// Same for --allow-iam-removal: refused before any AWS call.
+	if opts.AllowIAMRemoval && !rec.Enabled() {
+		return fmt.Errorf("--allow-iam-removal needs --state-table and --package-bucket (the recoverable mode)")
 	}
 	// Same for --adopt-drift and its reason: refused before any AWS call.
 	if (opts.AdoptDrift || opts.AdoptReason != "") && !rec.Enabled() {

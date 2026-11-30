@@ -371,6 +371,26 @@ command). Costs, from the SPEC and the code:
 - A BLOCKED service is not adopted by this flag: it exits 2 (`blocked`); close that operation first (section 7).
 - A BUSY service exits 5.
 
+## 8b. Removing IAM permissions: `deploy --allow-iam-removal --reason`
+
+A normal deploy only **adds** IAM permissions: if the plan removes one, it is refused before anything is written (exit 2,
+`UNSUPPORTED_CHANGE`), because a rollback returns to old code that shares the role. To remove, first deploy the code that no
+longer uses the permission, then run a **separate** deploy that only removes:
+
+```bash
+draft-deploy deploy --service-name "$SERVICE" --stage "$STAGE" --profile "$AWS_PROFILE" \
+  --state-table "$STATE_TABLE" --package-bucket "$PKG_BUCKET" \
+  --request-id "<new-request-id>" --allow-iam-removal --reason "s3:PutObject unused since v12"
+```
+
+- Only in the recoverable mode (it needs `--state-table` and `--package-bucket`, like every flag of this family); outside it the
+  command refuses before any AWS call.
+- `--reason` is required (one plain line, at most 512 bytes). It is written to the CI log with the actor; the ledger does not
+  store it. It cannot be combined with `--adopt-drift`.
+- The deploy may not change code or configuration, nor add permissions: it is refused (exit 2) if it does. The service needs a
+  managed role.
+- If it goes wrong, fix it with a normal deploy that adds the permission back.
+
 ## 9. What `adopt` does and does not do
 
 Does:
