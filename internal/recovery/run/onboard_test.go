@@ -54,6 +54,7 @@ type onbEnv struct {
 func newOnbEnv(t *testing.T, fns ...string) *onbEnv {
 	t.Helper()
 	e := &onbEnv{ddb: fakeddb.NewDynamoDB(onbTable), lam: fakes.NewLambda(func() time.Time { return onbNow }), cfn: fakes.NewCloudFormation(), s3: fakes.NewS3(func() time.Time { return onbNow }), fnames: fns}
+	e.lam.SetUpdateSettleReads(0) // seeders update and publish back to back; not about the InProgress window
 	st, err := store.New(e.ddb, onbTable, store.WithClock(func() time.Time { return onbNow }))
 	if err != nil {
 		t.Fatal(err)

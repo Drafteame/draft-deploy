@@ -102,7 +102,7 @@ func TestLatestConfigSeveralFieldsChanged(t *testing.T) {
 // manifest's.
 func TestLatestConfigEnvDifferenceNeverLeaksValues(t *testing.T) {
 	t.Parallel()
-	const consoleSecret = "C0NS0LE-secret-value"
+	const consoleSecret = "C0NS0LE_secret_value"
 	cfg := baseConfig()
 	cfg["environment"] = set(map[string]string{"API_KEY": rSecret})
 	edit := &lambdaUpdate{Environment: &lambdatypes.Environment{Variables: map[string]string{"API_KEY": consoleSecret, consoleSecret: consoleSecret}}}
