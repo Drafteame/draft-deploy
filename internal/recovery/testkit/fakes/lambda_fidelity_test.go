@@ -1370,8 +1370,7 @@ func TestLambdaMovingAnAliasWithProvisionedConcurrencyReprovisions(t *testing.T)
 		publishMany(t, l, 1) // version 2
 		l.SetProvisionedReadyAfter(ready)
 		putProv(t, l, 3)
-		for provStatus(t, l, "live").Status != types.ProvisionedConcurrencyStatusEnumReady {
-		}
+		waitProvReady(t, l)
 		rev := func(q string) string {
 			out, err := l.GetFunction(t.Context(), &lambda.GetFunctionInput{FunctionName: f, Qualifier: aws.String(q)})
 			if err != nil {
@@ -1478,8 +1477,7 @@ func TestLambdaPutProvisionedConcurrencyDuringInProgressIsRejectedByDefault(t *t
 		publishMany(t, l, 1) // version 2
 		l.SetProvisionedReadyAfter(3)
 		putProv(t, l, 1)
-		for provStatus(t, l, "live").Status != types.ProvisionedConcurrencyStatusEnumReady {
-		}
+		waitProvReady(t, l)
 		if override {
 			l.SetRejectPutDuringProvisioning(code)
 		}
@@ -1559,8 +1557,7 @@ func TestLambdaPutProvisionedConcurrencyDuringInProgressIsRejectedByDefault(t *t
 			if got := aws.ToInt32(provStatus(t, l, "live").RequestedProvisionedConcurrentExecutions); got != 1 {
 				t.Fatalf("a rejected Put changed the config: requested = %d", got)
 			}
-			for provStatus(t, l, "live").Status != types.ProvisionedConcurrencyStatusEnumReady {
-			}
+			waitProvReady(t, l)
 			if _, err := l.PutProvisionedConcurrencyConfig(t.Context(), in); err != nil {
 				t.Fatalf("Put once READY: %v", err)
 			}
@@ -1575,4 +1572,15 @@ func TestLambdaPutProvisionedConcurrencyDuringInProgressIsRejectedByDefault(t *t
 		}()
 		newLambda(t).SetRejectPutDuringProvisioning("Nope")
 	})
+}
+
+// waitProvReady reads the provisioned concurrency of the live alias until it is READY: every read
+// moves the fake's countdown (SetProvisionedReadyAfter).
+func waitProvReady(t *testing.T, l *fakes.Lambda) {
+	t.Helper()
+	for {
+		if provStatus(t, l, "live").Status == types.ProvisionedConcurrencyStatusEnumReady {
+			return
+		}
+	}
 }
