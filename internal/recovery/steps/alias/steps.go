@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"regexp"
 	"time"
@@ -224,6 +225,11 @@ func (m Move) fromIsLive(a aliasState) bool {
 	return m.Rollback && a.version == m.Version
 }
 
+// sameRouting: the alias serves the version and the weights a serves, whatever its RevisionId.
+func (a aliasState) sameRouting(b aliasState) bool {
+	return a.version == b.version && maps.Equal(a.weights, b.weights)
+}
+
 func (m Move) matches(a aliasState) bool {
 	if a.version != m.Version {
 		return false
@@ -354,20 +360,7 @@ func (c *Controller) move(ctx context.Context, m Move) (engine.Result, error) {
 				}
 				return moveResult(m), err
 			}
-			telemetry.Annotate(ctx, telemetry.LambdaRevisionBefore(cur.revision))
-			in := &lambda.UpdateAliasInput{
-				FunctionName: aws.String(m.Function), Name: aws.String(m.Alias), FunctionVersion: aws.String(m.Version),
-				RevisionId:    aws.String(cur.revision),
-				RoutingConfig: &lambdatypes.AliasRoutingConfiguration{AdditionalVersionWeights: map[string]float64{}},
-			}
-			if m.GreenPercent < 100 {
-				in.RoutingConfig.AdditionalVersionWeights[m.Blue] = float64(100-m.GreenPercent) / 100
-			}
-			out, err := c.cfg.Lambda.UpdateAlias(ctx, in)
-			if err == nil {
-				telemetry.Annotate(ctx, telemetry.LambdaRevisionAfter(aws.ToString(out.RevisionId)))
-			}
-			return moveResult(m), err
+			return moveResult(m), c.updateAlias(ctx, m, cur)
 		},
 		Verify: func(ctx context.Context) (bool, string, error) {
 			now, ok, err := c.getAlias(ctx, m.Function, m.Alias)
@@ -380,6 +373,52 @@ func (c *Controller) move(ctx context.Context, m Move) (engine.Result, error) {
 			return false, "", nil
 		},
 	})
+}
+
+// maxMoveAttempts bounds the UpdateAlias calls of one move: the first plus the
+// resends after a 412 that left the routing as we read it.
+const maxMoveAttempts = 3
+
+// updateAlias sends the UpdateAlias of a move with the RevisionId of cur. A 412
+// whose cause is only a new alias RevisionId is resent with the new one, at most
+// maxMoveAttempts calls in all, no wait: provisioned concurrency finishing its
+// re-provisioning changes the RevisionId of the alias without touching its routing,
+// and it can do so between our GetAlias and this call. Before each resend the alias
+// is read again and the call goes ahead only when its version and weights are
+// exactly the ones cur had: someone else moved it (or it already is where we want
+// it) and the 412 is returned as it is, for the engine to verify, never resent
+// over a foreign change. The attempts run out with the last 412. The Guard runs
+// right before every attempt after the first (the engine runs it before the first).
+func (c *Controller) updateAlias(ctx context.Context, m Move, cur aliasState) error {
+	state := cur
+	for attempt := 1; ; attempt++ {
+		telemetry.Annotate(ctx, telemetry.LambdaRevisionBefore(state.revision))
+		in := &lambda.UpdateAliasInput{
+			FunctionName: aws.String(m.Function), Name: aws.String(m.Alias), FunctionVersion: aws.String(m.Version),
+			RevisionId:    aws.String(state.revision),
+			RoutingConfig: &lambdatypes.AliasRoutingConfiguration{AdditionalVersionWeights: map[string]float64{}},
+		}
+		if m.GreenPercent < 100 {
+			in.RoutingConfig.AdditionalVersionWeights[m.Blue] = float64(100-m.GreenPercent) / 100
+		}
+		out, err := c.cfg.Lambda.UpdateAlias(ctx, in)
+		if err == nil {
+			telemetry.Annotate(ctx, telemetry.LambdaRevisionAfter(aws.ToString(out.RevisionId)))
+			return nil
+		}
+		var stale *lambdatypes.PreconditionFailedException
+		if attempt >= maxMoveAttempts || !errors.As(err, &stale) {
+			return err
+		}
+		now, ok, rerr := c.getAlias(ctx, m.Function, m.Alias)
+		if rerr != nil || !ok || !cur.sameRouting(now) || now.revision == state.revision {
+			return err
+		}
+		if gerr := c.cfg.Engine.GuardCall(); gerr != nil {
+			return gerr
+		}
+		state = now
+	}
 }
 
 func moveResult(m Move) string {
