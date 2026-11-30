@@ -491,13 +491,17 @@ closing, the service ends **BLOCKED** with `AWS_ERROR`; it does not close by its
 `resume` (one click: re-run the failed job from the operation's commit once S3 answers). `resume` writes the same content-addressed
 baseline (section 11) and closes. `rollback` and `adopt` also remain available.
 
-### 12.3 Autoscaling of provisioned or reserved concurrency
+### 12.3 Provisioned and reserved concurrency
 
-Autoscaling (or a person) that changes the provisioned or the reserved concurrency of a function does not block a deploy and is not
-drift. The deploy reports each difference as an `info:` entry in the report warnings, with the field name and the numbers
-(baseline and AWS). Known limitation: if the service configuration declares a value for that field, the deploy sets the declared
-value, which overrides the autoscaled value until autoscaling adjusts it again. Changing the provisioned concurrency also moves the
-RevisionId of the published version; that is not drift either, as long as the alias serves the same version as the baseline.
+The deploy is declarative, the same as the non-recoverable deploy: a provisioned or reserved concurrency that the service
+configuration does not declare is REMOVED, and one declared with another value is set to the declared one. Autoscaling of these
+values (Application Auto Scaling) is not compatible with draft-deploy, nor with the non-recoverable deploy.
+
+A difference between the baseline and AWS in these two fields is not drift and does not block. The report warnings carry one line per
+function and field, with the numbers (baseline and AWS): `warning: ... it will be removed because the service configuration does not
+declare it`, `warning: ... it will be set to N`, or `info: ...` when the deploy takes no action on the field. Changing the
+provisioned concurrency also moves the RevisionId of the published version; that is not drift either, as long as the alias serves
+the same numbered version as the baseline.
 
 ## 13. Checklist for the person who follows this
 
