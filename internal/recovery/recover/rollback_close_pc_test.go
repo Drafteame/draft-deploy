@@ -146,9 +146,18 @@ func (c *renewCheckClock) Sleep(ctx context.Context, d time.Duration) error {
 		return nil
 	}
 	if c.Now().Sub(c.lastAt) >= 2*time.Minute {
-		deadline := time.Now().Add(2 * time.Second)
-		for c.updates.Load() == c.seen.Load() && time.Now().Before(deadline) {
-			time.Sleep(time.Millisecond)
+		// The renewal sleeps on the VIRTUAL clock (rbClock.waitFor), which only moves when the work
+		// moves it, and the work is parked here. A renewal goroutine that started its sleep after
+		// part of the idle time had already passed would wait for virtual time nobody advances (it
+		// deadlocks with this check on one CPU). So give it virtual time, one second at a time, up to
+		// a renewal period (store.RenewEvery) plus a margin, yielding in real time after each step:
+		// a live renewal then renews within the budget, a stopped one never does. The lease stays
+		// held: it was last renewed at most 5 minutes - 2 minutes - 90 s ago, far above the margin.
+		for i := 0; i < int((store.RenewEvery+30*time.Second)/time.Second) && c.updates.Load() == c.seen.Load(); i++ {
+			c.Advance(time.Second)
+			for j := 0; j < 20 && c.updates.Load() == c.seen.Load(); j++ {
+				time.Sleep(100 * time.Microsecond)
+			}
 		}
 		if c.updates.Load() == c.seen.Load() {
 			c.t.Error("no lease renewal in the wait of the close: the renewal is not alive")
