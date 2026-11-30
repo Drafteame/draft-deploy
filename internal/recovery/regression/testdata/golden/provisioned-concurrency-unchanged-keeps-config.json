@@ -135,6 +135,22 @@
     },
     {
       "service": "lambda",
+      "operation": "GetAlias",
+      "params": {
+        "FunctionName": "svc-dev-handler",
+        "Name": "live"
+      }
+    },
+    {
+      "service": "lambda",
+      "operation": "GetProvisionedConcurrencyConfig",
+      "params": {
+        "FunctionName": "svc-dev-handler",
+        "Qualifier": "live"
+      }
+    },
+    {
+      "service": "lambda",
       "operation": "Invoke",
       "params": {
         "ClientContext": "eyJjdXN0b20iOnsiaXNIZWFsdGgiOiJ0cnVlIn19",
