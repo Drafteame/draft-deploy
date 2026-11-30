@@ -241,7 +241,7 @@ func functionKeyOf(sk, opID string) string {
 // resumeDrift re-checks, against the baseline (L3), what the operation did not touch. The state before the deploy (pre) equals the
 // baseline in everything the operation changes inside a version, so any difference there is somebody else's change, made between the
 // block and the resume: it is blocked as DRIFT, never adopted by finishing the deploy. What the ledger shows the operation touched is
-// left out: the fields outside the version (concurrency, tags, async invoke) of a function with an UPDATE_UNPUBLISHED_FIELD row, the
+// left out: the fields outside the version (tags, async invoke; concurrency is info, never drift) of a function with an UPDATE_UNPUBLISHED_FIELD row, the
 // alias of a function with an UPDATE_ALIAS row, and the functions the plan creates or deletes. The error names function and field, never a value.
 func resumeDrift(base, pre model.Snapshot, rows map[string]model.FunctionRow, steps []model.Step, m model.Manifest) error {
 	touched := func(key string, kind model.StepKind) bool {
@@ -258,8 +258,7 @@ func resumeDrift(base, pre model.Snapshot, rows map[string]model.FunctionRow, st
 		case model.ClassCreate, model.ClassDelete:
 			continue
 		}
-		outside := strings.HasPrefix(d.Field, "reservedConcurrency") || strings.HasPrefix(d.Field, "provisionedConcurrency") ||
-			strings.HasPrefix(d.Field, "asyncInvoke") || strings.HasPrefix(d.Field, "tags")
+		outside := strings.HasPrefix(d.Field, "asyncInvoke") || strings.HasPrefix(d.Field, "tags")
 		switch {
 		case outside && touched(d.Function, model.StepUpdateUnpublishedField):
 			continue

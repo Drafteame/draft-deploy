@@ -116,8 +116,6 @@ func TestDetectDriftCountsEachField(t *testing.T) {
 		{"alias", func(f *model.FunctionSnapshot) { f.AliasName = "" }},
 		{"alias.routing", func(f *model.FunctionSnapshot) { f.AliasRouting = map[string]float64{"2": 1} }},
 		{"alias.routing", func(f *model.FunctionSnapshot) { f.AliasRouting = map[string]float64{"3": 0.9, "2": 0.1} }},
-		{"reservedConcurrency", func(f *model.FunctionSnapshot) { f.ReservedConcurrency = nil }},
-		{"provisionedConcurrency", func(f *model.FunctionSnapshot) { f.ProvisionedConcurrency = driftInt32(5) }},
 		{"asyncInvoke.maxRetries", func(f *model.FunctionSnapshot) { f.AsyncInvoke["maxRetries"] = "2" }},
 		{"tags.team", func(f *model.FunctionSnapshot) { f.Tags["team"] = "y" }},
 		{"tags.extra", func(f *model.FunctionSnapshot) { f.Tags["extra"] = "1" }},
@@ -448,6 +446,13 @@ func TestEnvDriftByRevisionID(t *testing.T) {
 	if rep := DetectDrift(&b, driftSnap(same)); rep.Status != DriftStatusClean {
 		t.Fatalf("same RevisionId: %+v", rep)
 	}
+	// The alias serves the SAME version: a moved RevisionId is metadata, not
+	// drift (see TestSameVersionRevisionChangeIsNotDrift). Drift needs a version
+	// number that cannot be compared: no routing in the baseline.
+	nb := driftStored(driftBase())
+	nb.AliasRouting = nil
+	b = driftSnap(nb)
+	same.AliasRouting = nil
 	moved := driftClone(same)
 	moved.Published.RevisionID = "pub-rev-2"
 	rep := DetectDrift(&b, driftSnap(moved))

@@ -124,6 +124,7 @@ func (x *executor) execute() (*Result, error) {
 		return x.failBeforeAlias(err)
 	}
 	x.warnLatest()
+	x.warnConcurrency()
 	for _, ps := range x.plan.Steps {
 		if err := x.ctx.Err(); err != nil {
 			return x.fail(err)
@@ -655,6 +656,17 @@ func (x *executor) warnLatest() {
 		} else {
 			x.warn(fmt.Sprintf("the $LATEST configuration of %s differs from the manifest in: %s; this deploy publishes no version of it, so the next deploy that does will overwrite it", f.Key, fields))
 		}
+	}
+}
+
+// warnConcurrency reports, as info, the provisioned and reserved concurrency
+// that differ from the baseline (autoscaling or a manual change). They are not
+// drift and never block. When the plan sets the field, the deploy overwrites the
+// observed value with the declared one. Numbers only.
+func (x *executor) warnConcurrency() {
+	for _, i := range x.plan.Drift.Info {
+		x.warn(fmt.Sprintf("info: %s of %s is %s in AWS and was %s in the baseline; this is not drift; "+
+			"if the service configuration declares a value, this deploy sets it", i.Field, i.Function, i.Observed, i.Baseline))
 	}
 }
 
