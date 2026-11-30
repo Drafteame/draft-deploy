@@ -137,3 +137,28 @@ func TestExecuteDoesNotCloseWhenAPackageWithoutProvisionedConcurrencyLeavesOneIn
 		t.Fatalf("a baseline was written anyway: %+v", st)
 	}
 }
+
+// A function WITHOUT provisioned concurrency never waits in the close: the observation after the
+// steps is read once and nothing sleeps. The wait of the close is only for a PC that is IN_PROGRESS,
+// not for every existing function.
+func TestExecuteCloseDoesNotWaitForAFunctionWithoutProvisionedConcurrency(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.seedService()
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2", config: baseConfig()})
+	reads := e.lam.CallCount("GetProvisionedConcurrencyConfig")
+	before := len(e.clk.slept())
+	_, res, err := execute(t, e, e.execInput(h, "x1"))
+	if err != nil || res.Status != model.OpSucceeded {
+		t.Fatalf("err = %v result %+v", err, res)
+	}
+	for _, d := range e.clk.slept()[before:] {
+		if d == stableWait {
+			t.Fatalf("the close slept %s with no provisioned concurrency anywhere: sleeps = %v", d, e.clk.slept()[before:])
+		}
+	}
+	// every observation reads the config once per function; the wait of the close would read it up to provisionedFinalTries times
+	if n := e.lam.CallCount("GetProvisionedConcurrencyConfig") - reads; n > 10 {
+		t.Fatalf("%d reads of the provisioned concurrency of a function that has none", n)
+	}
+}

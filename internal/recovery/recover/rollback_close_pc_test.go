@@ -85,3 +85,21 @@ func TestRollbackCloseGivesUpWhenTheProvisionedConcurrencyNeverSettles(t *testin
 		t.Fatalf("closed anyway: %+v", st)
 	}
 }
+
+// A function WITHOUT provisioned concurrency never waits in the close of a rollback: nothing sleeps
+// and the observation is not repeated. The wait is only for a PC that is IN_PROGRESS, not for every
+// existing function.
+func TestRollbackCloseDoesNotWaitForAFunctionWithoutProvisionedConcurrency(t *testing.T) {
+	f := blockedDeploy(t)
+	d := f.deps()
+	d.Clock = &noSleepClock{rbClock: f.clk, t: t} // fails the test on any Sleep
+	reads := f.lam.CallCount("GetProvisionedConcurrencyConfig")
+	res, err := Rollback(t.Context(), d, f.input("exec-2"))
+	if err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	f.requireClosed(t, res)
+	if n := f.lam.CallCount("GetProvisionedConcurrencyConfig") - reads; n > 10 {
+		t.Fatalf("%d reads of the provisioned concurrency of functions that have none: the close is waiting", n)
+	}
+}

@@ -271,3 +271,27 @@ func isPrecondition(err error) bool {
 	var pf *lambdatypes.PreconditionFailedException
 	return errors.As(err, &pf)
 }
+
+// A 412 whose re-read shows the SAME RevisionId (and the same routing): nothing about the alias
+// changed, so there is nothing a resend would fix. It is returned as it is (the resend condition is
+// "the RevisionId really changed"): one UpdateAlias call, FAILED and not applied.
+func TestA412WithTheSameAliasRevisionIsNotResent(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, false)
+	s := &scriptLambda{Lambda: e.lam}
+	e.lam.RejectNext("UpdateAlias", &lambdatypes.PreconditionFailedException{Message: aws.String("The Revision Id provided does not match the latest Revision Id.")})
+	_, err := e.controllerWith(s, nil).MoveAlias(t.Context(), e.forwardNoGate(100))
+	var sf *engine.StepFailedError
+	if !errors.As(err, &sf) || !errors.Is(err, engine.ErrNotApplied) || !isPrecondition(err) {
+		t.Fatalf("err = %v, want FAILED, not applied, caused by the 412", err)
+	}
+	if s.count() != 1 {
+		t.Fatalf("UpdateAlias calls = %d, want 1: a 412 with the same RevisionId is not resent", s.count())
+	}
+	if v, _ := e.aliasState(); v == e.green {
+		t.Fatal("the alias moved")
+	}
+	if got := kinds(e.steps()); got != "UPDATE_ALIAS:FAILED" {
+		t.Fatalf("steps = %s", got)
+	}
+}
