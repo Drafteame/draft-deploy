@@ -4,7 +4,7 @@
 #   internal/recovery/regression/regen-golden.sh <main-sha>
 #
 # It checks <main-sha> out in a throwaway detached worktree, copies in ONLY the
-# harness and the Lambda fake (lambda.go, invoke.go, doc.go) as untracked files, runs
+# harness and the Lambda fake (lambda.go, lambda_policy.go, validate.go, invoke.go, doc.go) as untracked files, runs
 # the harness in write mode, copies the JSON back here and records the SHA.
 # Nothing is committed or pushed from the throwaway worktree, which is removed.
 set -euo pipefail
@@ -31,7 +31,8 @@ git -C "$root" worktree add --detach "$wt" "$sha" >/dev/null
 # the golden must be "main's code with main's AWS SDK", so a wire change caused by
 # an SDK bump in the branch shows up as a diff instead of being baked in.
 fakes_src="$root/internal/recovery/testkit/fakes"
-for f in lambda.go invoke.go doc.go; do
+fake_files=(lambda.go lambda_policy.go validate.go invoke.go doc.go)
+for f in "${fake_files[@]}"; do
   if grep -n 'Drafteame/draft-deploy' "$fakes_src/$f" >/dev/null; then
     echo "refusing: fakes/$f imports packages of this repo; it cannot run on a main worktree unchanged" >&2
     exit 1
@@ -39,7 +40,7 @@ for f in lambda.go invoke.go doc.go; do
 done
 mkdir -p "$wt/internal/recovery/regression" "$wt/internal/recovery/testkit/fakes"
 cp "$here"/doc.go "$here"/harness_test.go "$here"/scenarios_test.go "$here"/scenarios_more_test.go "$here"/regression_test.go "$wt/internal/recovery/regression/"
-cp "$fakes_src/lambda.go" "$fakes_src/invoke.go" "$fakes_src/doc.go" "$wt/internal/recovery/testkit/fakes/"
+for f in "${fake_files[@]}"; do cp "$fakes_src/$f" "$wt/internal/recovery/testkit/fakes/"; done
 
 (cd "$wt" && REG1_GOLDEN_OUT="$out" go test -count=1 ./internal/recovery/regression/ -run 'TestNoFlagsDeployMatchesMain')
 
