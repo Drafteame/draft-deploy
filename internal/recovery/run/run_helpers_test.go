@@ -184,6 +184,8 @@ type env struct {
 	s3    *fakes.S3
 	pkgs  *pkgstore.Store
 	bl    *baseline.S3Baseline
+	// logs is the CloudWatch Logs fake; nil unless a test sets it (then the Clients carry it).
+	logs  *fakes.Logs
 	names map[string]string // function key -> AWS name
 	codes map[string]string // function key -> code deployed by the fixture
 	// realSHA makes the observation report the real SHA-256 of the code: the

@@ -9,6 +9,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
+	"github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -38,6 +39,14 @@ type DynamoDBScanner interface {
 // have to implement it; *cloudwatch.Client satisfies it.
 type CloudWatch interface {
 	GetMetricStatistics(ctx context.Context, in *cloudwatch.GetMetricStatisticsInput, opts ...func(*cloudwatch.Options)) (*cloudwatch.GetMetricStatisticsOutput, error)
+}
+
+// CloudWatchLogs is what the log retention needs: PutRetentionPolicy, the one
+// call the non-recoverable deploy makes (deployer.applyLogRetention). Separate
+// from the other interfaces so fakes do not have to implement it;
+// *cloudwatchlogs.Client satisfies it.
+type CloudWatchLogs interface {
+	PutRetentionPolicy(ctx context.Context, in *cloudwatchlogs.PutRetentionPolicyInput, opts ...func(*cloudwatchlogs.Options)) (*cloudwatchlogs.PutRetentionPolicyOutput, error)
 }
 
 // LambdaTriggerLister lists the event source mappings of a function (X5, the

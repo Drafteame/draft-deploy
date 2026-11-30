@@ -806,7 +806,7 @@ var classifyPrepareKeys = []struct {
 	{"role", "compared", "arn:aws:iam::1:role/other"},
 	{"timeout", "compared", 1},
 	{"memorySize", "compared", 1},
-	{"logRetentionDays", "ignored", 1}, // MVP limitation: lives in the log group
+	{"logRetentionDays", "ignored", 1}, // not drift: it lives in the log group; run applies it after the deploy
 	{"environment", "compared", map[string]string{"Z": "1"}},
 	{"layers", "compared", []string{"arn:other"}},
 	{"vpcSubnetIds", "compared", []string{"s-9"}},

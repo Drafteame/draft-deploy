@@ -300,10 +300,9 @@ func Run(ctx context.Context, opts Options, d Deps) (*Result, error) {
 //	timeout, memorySize,    | always sent from resolved config     | SET
 //	role, runtime, arch,    |                                      |
 //	alias                   |                                      |
-//	logRetentionDays        | applied to the log group by deploy   | SET, but NOT applied by
-//	                        |                                      | recoverable mode (MVP
-//	                        |                                      | limitation: it does not
-//	                        |                                      | live on the function)
+//	logRetentionDays        | applied to the log group by deploy   | SET; run applies it to the
+//	                        |                                      | log group after the deploy
+//	                        |                                      | (best effort, warning on error)
 //
 // Tags are exactly the service tags (draft-deploy adds none of its own) minus
 // reserved aws:* keys. Environment values that are SSM references ("ssm:/path")

@@ -43,6 +43,14 @@ func (stubLister) ListEventSourceMappings(context.Context, *lambda.ListEventSour
 
 // allClients gives every client the plans of the tests can need.
 func (e *env) allClients() Clients {
+	c := e.baseClients()
+	if e.logs != nil {
+		c.Logs = e.logs
+	}
+	return c
+}
+
+func (e *env) baseClients() Clients {
 	return Clients{
 		Lambda: e.lam, Invoker: e.lam, Metrics: stubMetrics{}, Aliases: stubAliases{}, Lifecycle: stubLister{},
 		Triggers: stubTrig{}, EventBridge: stubEB{}, Permissions: stubPerm{}, API: stubAPI{}, APIPerms: stubAPIPerm{}, IAM: stubIAM{},
