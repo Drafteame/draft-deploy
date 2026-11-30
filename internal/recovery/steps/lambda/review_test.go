@@ -630,44 +630,69 @@ func TestAWSErrorTextIsHiddenInEveryCall(t *testing.T) {
 
 type revCall struct{ fn, rev string }
 
-// The callback gets the RevisionId of the output of OUR mutation, not what a
-// later read would say after somebody else changed the function.
-func TestOnRevisionReceivesTheRevisionOfOurMutation(t *testing.T) {
+// Contract (changed with the T0 finding settled.revisionEqualsResponse = no):
+// AWS moves the RevisionId of $LATEST between the response of an update and its
+// settled state, so the callback gets the RevisionId of the SETTLED function, never
+// the one in the response of our call (that one is stale by then). A settled
+// configuration that does not match what the step asked for (another actor changed
+// the same field meanwhile) is not ours: the callback is not called at all.
+func TestOnRevisionReceivesTheSettledRevision(t *testing.T) {
 	t.Parallel()
-	e := newEnv(t)
-	var got []revCall
-	s := e.stepsWithRevisions(func(fn, rev string) { got = append(got, revCall{fn, rev}) })
-	var ours string
-	e.lam.afterApply = func() {
-		ours = aws.ToString(e.latest().RevisionId) // what our mutation produced
-		// Another actor changes the function before any later read.
-		if _, err := e.lam.Lambda.UpdateFunctionConfiguration(t.Context(), &awslambda.UpdateFunctionConfigurationInput{FunctionName: aws.String(fnName), Timeout: aws.Int32(77)}); err != nil {
-			t.Error(err)
-		}
+	type tc struct {
+		run     func(e *env, s *lambda.Steps) error
+		foreign func(e *env) // a change of what the step asked for, right after our mutation
 	}
-	for name, run := range map[string]func() error{
-		"code": func() error { _, err := s.UpdateCode(t.Context(), e.code("ver-1")); return err },
-		"settings": func() error {
-			_, err := s.UpdateSettings(t.Context(), lambda.SettingsChange{Function: fnName, Settings: lambda.Settings{MemoryMB: 256}})
-			return err
+	for name, c := range map[string]tc{
+		"code": {
+			run: func(e *env, s *lambda.Steps) error { _, err := s.UpdateCode(t.Context(), e.code("ver-1")); return err },
+			foreign: func(e *env) {
+				if _, err := e.lam.Lambda.UpdateFunctionCode(t.Context(), &awslambda.UpdateFunctionCodeInput{FunctionName: aws.String(fnName), ZipFile: []byte("theirs")}); err != nil {
+					t.Error(err)
+				}
+			},
+		},
+		"settings": {
+			run: func(e *env, s *lambda.Steps) error {
+				_, err := s.UpdateSettings(t.Context(), lambda.SettingsChange{Function: fnName, Settings: lambda.Settings{MemoryMB: 256}})
+				return err
+			},
+			foreign: func(e *env) {
+				if _, err := e.lam.Lambda.UpdateFunctionConfiguration(t.Context(), &awslambda.UpdateFunctionConfigurationInput{FunctionName: aws.String(fnName), MemorySize: aws.Int32(512)}); err != nil {
+					t.Error(err)
+				}
+			},
 		},
 	} {
-		got = nil
-		// The second step finds the first FAILED/changed state fine: only the callback matters here.
-		_ = run()
-		if len(got) != 1 || got[0].fn != fnName || got[0].rev != ours || ours == "" {
-			t.Fatalf("%s: callback = %+v, ours = %q", name, got, ours)
-		}
-		if later := aws.ToString(e.latest().RevisionId); got[0].rev == later {
-			t.Fatalf("%s: the callback got the revision of a later read (%s), not of our mutation", name, later)
-		}
-		e.lam.afterApply = nil // the next step runs undisturbed after its own check
-		e.lam.afterApply = func() {
-			ours = aws.ToString(e.latest().RevisionId)
-			if _, err := e.lam.Lambda.UpdateFunctionConfiguration(t.Context(), &awslambda.UpdateFunctionConfigurationInput{FunctionName: aws.String(fnName), Timeout: aws.Int32(78)}); err != nil {
-				t.Error(err)
+		t.Run(name+"/settled", func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			var got []revCall
+			am := &afterMutation{probe: e.lam, hook: func() {}}
+			s := e.stepsOnWithCallback(am, func(fn, rev string) { got = append(got, revCall{fn, rev}) })
+			if err := c.run(e, s); err != nil {
+				t.Fatal(err)
 			}
-		}
+			settled := aws.ToString(e.latest().RevisionId)
+			if len(got) != 1 || got[0].fn != fnName || got[0].rev != settled || settled == "" {
+				t.Fatalf("callback = %+v, settled revision = %q", got, settled)
+			}
+			if got[0].rev == am.outs[0] {
+				t.Fatalf("the callback got the revision of the response (%s), which is stale once settled", am.outs[0])
+			}
+		})
+		t.Run(name+"/foreign change of the same field is not adopted", func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			var got []revCall
+			am := &afterMutation{probe: e.lam, hook: func() { c.foreign(e) }}
+			s := e.stepsOnWithCallback(am, func(fn, rev string) { got = append(got, revCall{fn, rev}) })
+			if err := c.run(e, s); !errors.Is(err, lambda.ErrLatestMismatch) {
+				t.Fatalf("err = %v, want a latest mismatch", err)
+			}
+			if len(got) != 0 {
+				t.Fatalf("a settled state that is not what we asked for must not be adopted: %+v", got)
+			}
+		})
 	}
 }
 

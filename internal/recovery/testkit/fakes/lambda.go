@@ -73,6 +73,7 @@ type function struct {
 	tags         map[string]string
 	policies     map[string]*policy // by qualifier ("" is $LATEST), see lambda_policy.go
 	settleLeft   int                // reads of $LATEST that still report LastUpdateStatus InProgress
+	movePending  bool               // $LATEST RevisionId has to move when the last update settles, see settleMove
 }
 
 // Lambda is an in-memory fake of awsapi.Lambda. It models RevisionId (changes
@@ -131,6 +132,7 @@ func NewLambda(clock func() time.Time) *Lambda {
 	return &Lambda{
 		clock:       clock,
 		settleReads: defaultSettleReads,
+		revOnSettle: true,
 		funcs:       map[string]*function{},
 		calls:       map[string]int{},
 		lose:        map[string]int{},
@@ -206,6 +208,11 @@ func (l *Lambda) fn(name string) (*function, error) {
 	f, ok := l.funcs[baseName(name)]
 	if !ok {
 		return nil, notFound("Function not found: " + FunctionARN(baseName(name)))
+	}
+	if f.latest.LastUpdateStatus != types.LastUpdateStatusInProgress {
+		// An update that settled at once (settle reads 0) moves the RevisionId
+		// between its response and the first later call, as AWS does.
+		f.settleMove(l)
 	}
 	return f, nil
 }
@@ -284,6 +291,17 @@ func (f *function) bumpRevision(l *Lambda) {
 	f.latest.RevisionId = aws.String(l.nextRev())
 }
 
+// settleMove moves the RevisionId of $LATEST once for the update that is
+// settling: the RevisionId in the response of UpdateFunctionCode and
+// UpdateFunctionConfiguration is not the one of the settled function (T0 run
+// against AWS: settled.revisionEqualsResponse = no).
+func (f *function) settleMove(l *Lambda) {
+	if f.movePending {
+		f.movePending = false
+		f.bumpRevision(l)
+	}
+}
+
 // busy is the 409 AWS answers to a change of a function whose
 // previous update has not finished.
 func (f *function) busy() error {
@@ -297,6 +315,7 @@ func (f *function) busy() error {
 // startUpdate marks the function as updating after a code or configuration
 // change: InProgress until settleReads reads of $LATEST have happened.
 func (f *function) startUpdate(l *Lambda) {
+	f.movePending = l.revOnSettle
 	if l.settleReads <= 0 {
 		f.latest.LastUpdateStatus = types.LastUpdateStatusSuccessful
 		f.settleLeft = 0
@@ -917,10 +936,8 @@ func (l *Lambda) GetFunction(_ context.Context, in *lambda.GetFunctionInput, _ .
 			} else {
 				f.latest.LastUpdateStatus = types.LastUpdateStatusSuccessful
 				c.LastUpdateStatus = types.LastUpdateStatusSuccessful
-				if l.revOnSettle {
-					f.bumpRevision(l)
-					c.RevisionId = f.latest.RevisionId
-				}
+				f.settleMove(l)
+				c.RevisionId = f.latest.RevisionId
 			}
 		}
 		out := &lambda.GetFunctionOutput{Configuration: c, Tags: copyTags(f.tags)}
@@ -1149,9 +1166,7 @@ func (l *Lambda) SettleUpdate(fnName string) error {
 	}
 	if f.latest.LastUpdateStatus == types.LastUpdateStatusInProgress {
 		f.latest.LastUpdateStatus = types.LastUpdateStatusSuccessful
-		if l.revOnSettle {
-			f.bumpRevision(l)
-		}
+		f.settleMove(l)
 	}
 	f.settleLeft = 0
 	return nil
@@ -1166,14 +1181,14 @@ func firstErr(errs ...error) error {
 	return nil
 }
 
-// SetRevisionMovesOnSettle makes the RevisionId of $LATEST change when an
-// update settles (the read that turns InProgress into Successful, or
-// SettleUpdate), so the RevisionId an update call returned is no longer the
-// current one afterwards. Off by default: whether AWS does this is UNCONFIRMED
-// (T0 parity scenarios update_code and update_config record
-// settled.revisionEqualsResponse for the owner's next run). Turn it on only to
-// see what code that stores the revision from the update response does if AWS
-// does move it. Updates made with settle reads of 0 are not affected.
+// SetRevisionMovesOnSettle switches the RevisionId move of an update off (false)
+// or back on. It is ON by default because AWS does it (T0 parity run:
+// settled.revisionEqualsResponse = no for update_code and update_config): the
+// RevisionId that UpdateFunctionCode or UpdateFunctionConfiguration returns (R1)
+// is replaced by another one (R2) when the update settles, so a caller that keeps
+// R1 holds a stale RevisionId. With settle reads of 0 the move happens between
+// the response and the first later call on the function. Turn it off only for
+// tests of the old behavior; it applies to the updates made from now on.
 func (l *Lambda) SetRevisionMovesOnSettle(on bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()

@@ -683,7 +683,10 @@ func TestLambdaUpdateLeavesFunctionInProgressAnd409UntilSettled(t *testing.T) {
 				if after := latest(t, l); after.LastUpdateStatus != types.LastUpdateStatusSuccessful {
 					t.Fatalf("status after the pending read = %q", after.LastUpdateStatus)
 				}
-				if aws.ToString(latest(t, l).RevisionId) != aws.ToString(before.RevisionId) || aws.ToString(latest(t, l).CodeSha256) != aws.ToString(before.CodeSha256) {
+				// Compared with the settled read: the RevisionId moved on settle (it is not a
+				// change made by the rejected call).
+				settled := latest(t, l)
+				if aws.ToString(latest(t, l).RevisionId) != aws.ToString(settled.RevisionId) || aws.ToString(latest(t, l).CodeSha256) != aws.ToString(before.CodeSha256) {
 					t.Fatalf("the rejected %s changed the function", name)
 				}
 				if err := call(l); err != nil {
@@ -1117,32 +1120,49 @@ func TestLambdaDeletesOfMissingThingsAreOK(t *testing.T) {
 	}
 }
 
-func TestLambdaRevisionMovesOnSettleIsOptIn(t *testing.T) {
+// The RevisionId of the response of an update is not the one of the settled
+// function: it moves on settle by default, as AWS does (T0: settled.revisionEqualsResponse
+// = no), also when the update settles at once (settle reads 0: the move happens
+// between the response and the first later read). SetRevisionMovesOnSettle(false)
+// is the old behavior.
+func TestLambdaRevisionMovesOnSettleByDefault(t *testing.T) {
 	t.Parallel()
-	for _, on := range []bool{false, true} {
-		l := newLambdaSettling(t)
-		l.SetRevisionMovesOnSettle(on)
-		out, err := setMemory(t, l, 192, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		latest(t, l)            // the InProgress read
-		settled := latest(t, l) // the settled read
-		if settled.LastUpdateStatus != types.LastUpdateStatusSuccessful {
-			t.Fatalf("not settled: %q", settled.LastUpdateStatus)
-		}
-		same := aws.ToString(settled.RevisionId) == aws.ToString(out.RevisionId)
-		if same == on {
-			t.Fatalf("moveOnSettle=%v: response revision equals the settled one = %v", on, same)
-		}
-		if again := latest(t, l); aws.ToString(again.RevisionId) != aws.ToString(settled.RevisionId) {
-			t.Fatal("the revision kept moving after the update settled")
-		}
-		// The response revision is stale exactly when the mode is on.
-		_, err = setMemory(t, l, 256, out.RevisionId)
-		if on != isType[*types.PreconditionFailedException](err) {
-			t.Fatalf("moveOnSettle=%v: update with the response revision: %v", on, err)
-		}
+	for _, tc := range []struct {
+		name  string
+		reads int
+		off   bool
+	}{{"polling", 1, false}, {"instant", 0, false}, {"polling off", 1, true}, {"instant off", 0, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			l := newLambdaSettling(t)
+			l.SetUpdateSettleReads(tc.reads)
+			if tc.off {
+				l.SetRevisionMovesOnSettle(false)
+			}
+			out, err := setMemory(t, l, 192, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.reads > 0 {
+				latest(t, l) // the InProgress read
+			}
+			settled := latest(t, l)
+			if settled.LastUpdateStatus != types.LastUpdateStatusSuccessful {
+				t.Fatalf("not settled: %q", settled.LastUpdateStatus)
+			}
+			same := aws.ToString(settled.RevisionId) == aws.ToString(out.RevisionId)
+			if same != tc.off {
+				t.Fatalf("response revision equals the settled one = %v, want %v", same, tc.off)
+			}
+			if again := latest(t, l); aws.ToString(again.RevisionId) != aws.ToString(settled.RevisionId) {
+				t.Fatal("the revision kept moving after the update settled")
+			}
+			// The response revision is stale exactly when the move is on.
+			_, err = setMemory(t, l, 256, out.RevisionId)
+			if tc.off == isType[*types.PreconditionFailedException](err) {
+				t.Fatalf("update with the response revision: %v", err)
+			}
+		})
 	}
 }
 
