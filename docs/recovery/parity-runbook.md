@@ -120,6 +120,7 @@ La suite borra al terminar cada escenario y al final de la corrida. Si se interr
 | `version_immutable` | Las versiones publicadas no cambian | |
 | `alias_lifecycle`, `alias_routing`, `alias_errors` | Alias, RoutingConfig, RevisionId del alias, 404/412 | |
 | `reserved_concurrency`, `provisioned_concurrency` | Concurrencia y estado IN_PROGRESS -> READY | |
+| `provisioned_concurrency_alias_move` | UpdateAlias of an alias that has provisioned concurrency (1 unit, deleted inside the scenario, about 95 s): RevisionIds of v1, v2, the alias and $LATEST right after the call, when the PC is READY and 3 s later | L1/L3 drift por RevisionId |
 | `permissions_revision` | Un cambio de permisos mueve el RevisionId de la funcion | X7 |
 | `permissions_qualifier_revision` | De donde sale el RevisionId aceptado con Qualifier (a: GetFunction sin qualifier, b: GetFunction con Qualifier, c: GetPolicy, d: GetAlias, e: viejo) y si un permiso calificado mueve el de $LATEST | X7/X8 |
 | `permissions_duplicate_vs_stale` | AddPermission repetido: 409; con RevisionId viejo, 412 o 409 primero | X7/X8 |
@@ -136,6 +137,17 @@ La suite borra al terminar cada escenario y al final de la corrida. Si se interr
 
 The fake was corrected for what that run confirmed: RevisionId of $LATEST moves with PutFunctionConcurrency, PutProvisionedConcurrencyConfig, TagResource and UntagResource; updates leave the function InProgress (409 on a change until it settles, `SetUpdateSettleReads`); resource policies (AddPermission, RemovePermission, GetPolicy) have their own RevisionId and do not move the function's; ListVersionsByFunction pages (default 50, Marker/NextMarker); DeleteFunction of a missing version and a repeated DeleteProvisionedConcurrencyConfig return OK; invalid inputs return a ValidationException (HTTP 400); environment keys must match `[a-zA-Z]([a-zA-Z0-9_])+`.
 
-Still unconfirmed until the next owner run (the `revision_id_changing_operations` scenario aborted on the environment key): whether DeleteFunctionConcurrency, DeleteProvisionedConcurrencyConfig, the event invoke config calls, UpdateAlias and qualified permissions move the RevisionId of $LATEST, the version, the alias and GetAlias; whether the RevisionId changes between the InProgress response of an update and the settled state (`settled.revisionEqualsResponse` in `update_code` and `update_config`; the fake can model it with `SetRevisionMovesOnSettle`, off by default); the order of the checks when a request is both stale and a duplicate; the exact error code of the validations other than the environment keys.
+Still unconfirmed until the next owner run (the `revision_id_changing_operations` scenario aborted on the environment key): whether DeleteFunctionConcurrency, DeleteProvisionedConcurrencyConfig, the event invoke config calls, UpdateAlias and qualified permissions move the RevisionId of $LATEST, the version, the alias and GetAlias; the order of the checks when a request is both stale and a duplicate; the exact error code of the validations other than the environment keys.
 
 Remaining declared divergences are listed in `KnownFake` of each scenario (defaults of CreateFunction, Pending state, provisioned concurrency READY at once, the states Inactive and Failed).
+
+## 11. Known fake divergences after the second T0 run (run d15f566a, us-east-2)
+
+The fake was corrected for what that run confirmed:
+
+- The settled RevisionId of an update is not the one of its response (`settled.revisionEqualsResponse` = no in `update_code` and `update_config`). The fake models it with `SetRevisionMovesOnSettle`, ON by default, and production chains the settled RevisionId. The open question is whether the settled RevisionId is STABLE afterwards (`settled.stable`, measured by the next run).
+- PutProvisionedConcurrencyConfig on an alias changes the RevisionId of the version the alias points to (and the one of $LATEST); DeleteProvisionedConcurrencyConfig on an alias changes the one of the version, of $LATEST and of GetFunction(alias). The alias RevisionId does not change.
+- For a qualifier that is an alias, the RevisionId of the policy IS the alias RevisionId (`policy.qualifierEqualsAlias` = yes): AddPermission accepts it, and AddPermission and RemovePermission with that Qualifier change it (and not the one of $LATEST). GetFunction(qualifier)'s and $LATEST's RevisionIds are a 412.
+- RemovePermission of a statement that does not exist is a 404 whatever the RevisionId; AddPermission of a duplicate statement id is a 409 even with a stale RevisionId (the duplicate is evaluated first).
+
+Unconfirmed, measured by the third owner run (marked `unconfirmed: measure` in the scenarios): whether the RevisionId read right after settled stays stable (`settled.stable`); what moving an alias that has provisioned concurrency does to the RevisionIds of the versions, the alias and $LATEST, and when (`provisioned_concurrency_alias_move`); PutFunctionEventInvokeConfig with Qualifier=alias (`put_event_invoke_config_alias` in `revision_id_changing_operations`); RemovePermission of an existing statement with GetFunction(qualifier)'s RevisionId (`remove_existing_with_getFunctionQualifier`); provisioned concurrency on a version qualifier; the first AddPermission of an alias carrying a RevisionId. The fake models none of these as an asynchronous or extra RevisionId movement.

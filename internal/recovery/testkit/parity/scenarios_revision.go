@@ -162,6 +162,16 @@ var revisionIDOps = Scenario{
 				c.cleanupPC(name, "live")
 			}
 		}()
+		// unconfirmed: measure. PutFunctionEventInvokeConfig with Qualifier=alias (only the
+		// call without qualifier was measured); the config is deleted right after.
+		op("put_event_invoke_config_alias", func() error {
+			_, err := c.Cl.PutFunctionEventInvokeConfig(c.Ctx, &lambda.PutFunctionEventInvokeConfigInput{FunctionName: fnName(name), Qualifier: live, MaximumRetryAttempts: aws.Int32(0)})
+			return err
+		})
+		op("delete_event_invoke_config_alias", func() error {
+			_, err := c.Cl.DeleteFunctionEventInvokeConfig(c.Ctx, &lambda.DeleteFunctionEventInvokeConfigInput{FunctionName: fnName(name), Qualifier: live})
+			return err
+		})
 		op("put_provisioned_concurrency_alias", func() error {
 			_, err := c.Cl.PutProvisionedConcurrencyConfig(c.Ctx, &lambda.PutProvisionedConcurrencyConfigInput{FunctionName: fnName(name), Qualifier: live, ProvisionedConcurrentExecutions: aws.Int32(1)})
 			provOn = err == nil
@@ -229,8 +239,25 @@ var revisionIDOps = Scenario{
 		"put_event_invoke_config.latest":               unsure("same"),
 		"delete_event_invoke_config.latest":            unsure("same"),
 		"put_provisioned_concurrency_alias.latest":     unsure("changed"),
-		"update_alias_routing.alias":                   unsure("changed"),
-		"update_alias_routing.latest":                  unsure("same"),
-		"add_permission.latest":                        unsure("same"), // T0 run 19bf12f0: update_with_pre_permission_revision accepted the old RevisionId
+		// T0 run d15f566a: provisioned concurrency on an alias moves the version the alias points to, not the alias.
+		"put_provisioned_concurrency_alias.version":    ex("changed"),
+		"put_provisioned_concurrency_alias.aliasFn":    ex("changed"),
+		"put_provisioned_concurrency_alias.alias":      ex("same"),
+		"delete_provisioned_concurrency_alias.latest":  ex("changed"),
+		"delete_provisioned_concurrency_alias.version": ex("changed"),
+		"delete_provisioned_concurrency_alias.aliasFn": ex("changed"),
+		"delete_provisioned_concurrency_alias.alias":   ex("same"),
+		// T0 run d15f566a: a qualified permission moves the alias, nothing else.
+		"add_permission_qualified_alias.latest":    ex("same"),
+		"add_permission_qualified_alias.alias":     ex("changed"),
+		"remove_permission_qualified_alias.latest": ex("same"),
+		"remove_permission_qualified_alias.alias":  ex("changed"),
+		"update_alias_routing.alias":               unsure("changed"),
+		"put_event_invoke_config_alias.latest":     unsure("same"),
+		"put_event_invoke_config_alias.version":    unsure("same"),
+		"put_event_invoke_config_alias.aliasFn":    unsure("same"),
+		"put_event_invoke_config_alias.alias":      unsure("same"),
+		"update_alias_routing.latest":              unsure("same"),
+		"add_permission.latest":                    unsure("same"), // T0 run 19bf12f0: update_with_pre_permission_revision accepted the old RevisionId
 	},
 }

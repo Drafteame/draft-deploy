@@ -88,9 +88,14 @@ type function struct {
 // and (confirmed by the T0 parity run against AWS, run 19bf12f0) with
 // PutFunctionConcurrency, PutProvisionedConcurrencyConfig, TagResource and
 // UntagResource. DeleteFunctionConcurrency does the same on the owner's word and
-// by symmetry; the log does not show it. It is not known whether
-// DeleteProvisionedConcurrencyConfig, the asynchronous invocation config calls and
-// UpdateAlias move it, so they do not. An alias has its own RevisionId.
+// by symmetry; the log does not show it. DeleteProvisionedConcurrencyConfig on an
+// alias moves it (T0 run d15f566a). It is not known whether the asynchronous
+// invocation config calls and UpdateAlias move it, so they do not. An alias has its own RevisionId.
+//
+// Provisioned concurrency on an ALIAS also moves the RevisionId of the published
+// version the alias points to (T0 run d15f566a): Put and Delete; Delete also moves
+// the one of $LATEST. The alias's own RevisionId does not move. On a version
+// qualifier it is unconfirmed and nothing but the Put's $LATEST moves.
 //
 // UpdateFunctionCode and UpdateFunctionConfiguration leave the function with
 // LastUpdateStatus InProgress, as AWS does (T0 run 19bf12f0: a PublishVersion or
@@ -299,6 +304,24 @@ func (f *function) settleMove(l *Lambda) {
 	if f.movePending {
 		f.movePending = false
 		f.bumpRevision(l)
+	}
+}
+
+// bumpAliasTarget moves the RevisionId of the published version an alias points
+// to, when q is an alias: provisioned concurrency on an alias changes that
+// version (T0 run d15f566a, put/delete_provisioned_concurrency_alias: version and
+// aliasFn changed), not the alias's own RevisionId. A weighted second version is
+// not touched (unconfirmed). Nothing happens when q is a version number or the
+// alias points to $LATEST.
+func (f *function) bumpAliasTarget(l *Lambda, q string) {
+	a, ok := f.aliases[q]
+	if !ok {
+		return
+	}
+	for _, v := range f.versions {
+		if aws.ToString(v.cfg.Version) == a.version {
+			v.cfg.RevisionId = aws.String(l.nextRev())
+		}
 	}
 }
 
@@ -809,6 +832,7 @@ func (l *Lambda) PutProvisionedConcurrencyConfig(_ context.Context, in *lambda.P
 		}
 		f.provisioned[q] = p
 		f.bumpRevision(l)
+		f.bumpAliasTarget(l, q)
 		out := p.view()
 		return &lambda.PutProvisionedConcurrencyConfigOutput{
 			RequestedProvisionedConcurrentExecutions: out.RequestedProvisionedConcurrentExecutions,
@@ -834,7 +858,14 @@ func (l *Lambda) DeleteProvisionedConcurrencyConfig(_ context.Context, in *lambd
 		}
 		// Deleting a config that is not there is OK on AWS (T0 run 19bf12f0,
 		// provisioned_concurrency delete_again: fake=404 aws=ok).
-		delete(f.provisioned, q)
+		if f.provisioned[q] != nil {
+			delete(f.provisioned, q)
+			// Unconfirmed when the qualifier is a version, and when there was nothing to delete.
+			if _, isAlias := f.aliases[q]; isAlias {
+				f.bumpRevision(l)
+				f.bumpAliasTarget(l, q)
+			}
+		}
 		return &lambda.DeleteProvisionedConcurrencyConfigOutput{}, nil
 	})
 }

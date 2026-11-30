@@ -39,15 +39,49 @@ func policyKey(q *string) string {
 	return ""
 }
 
-func (f *function) checkPolicyRevision(p *policy, want *string) error {
+// currentRevision is the RevisionId a guarded call must carry for the policy of
+// the qualifier key. For an alias it is the RevisionId of the ALIAS (T0 run
+// d15f566a: GetPolicy(fn, alias).RevisionId equals GetAlias's, and AddPermission
+// accepted it), so there is a single source of truth; for $LATEST and a version
+// it is the policy's own.
+func (f *function) currentRevision(key string, p *policy) string {
+	if a, ok := f.aliases[key]; ok && key != "" {
+		return a.revisionID
+	}
+	if p != nil {
+		return p.revision
+	}
+	return ""
+}
+
+// moveRevision changes the policy revision after a statement was added or
+// removed: the alias RevisionId when the qualifier is an alias (also when the last
+// statement went away), the policy's own otherwise.
+func (f *function) moveRevision(l *Lambda, key string, p *policy) {
+	if a, ok := f.aliases[key]; ok && key != "" {
+		a.revisionID = l.nextRev()
+		return
+	}
+	p.revision = l.nextRev()
+}
+
+// moveRevisionOnRemove is moveRevision for RemovePermission: a policy that lost its
+// last statement no longer exists, so only an alias has a revision left to move.
+func (f *function) moveRevisionOnRemove(l *Lambda, key string, p *policy) {
+	if len(p.statements) == 0 {
+		if a, ok := f.aliases[key]; ok && key != "" {
+			a.revisionID = l.nextRev()
+		}
+		return
+	}
+	f.moveRevision(l, key, p)
+}
+
+func (f *function) checkPolicyRevision(key string, p *policy, want *string) error {
 	if want == nil {
 		return nil
 	}
-	have := ""
-	if p != nil {
-		have = p.revision
-	}
-	if *want != have {
+	if *want != f.currentRevision(key, p) {
 		return &types.PreconditionFailedException{Message: aws.String(policyRevisionMsg)}
 	}
 	return nil
@@ -80,8 +114,10 @@ func (f *function) policyDoc(p *policy) string {
 // has its own RevisionId: a RevisionId that is not the current policy revision
 // (including any RevisionId on a function with no policy yet) fails with 412
 // PreconditionFailedException, and the function's RevisionId is not moved. The
-// order of the checks (revision before duplicate statement id) is not confirmed
-// by the log.
+// duplicate statement id is evaluated BEFORE the revision precondition (T0 run
+// d15f566a, permissions_duplicate_vs_stale: a duplicate Sid with a stale RevisionId
+// got 409 ResourceConflictException, not 412). For a qualifier that is an alias the
+// valid RevisionId is the alias's, and a successful call moves it.
 func (l *Lambda) AddPermission(_ context.Context, in *lambda.AddPermissionInput, _ ...func(*lambda.Options)) (*lambda.AddPermissionOutput, error) {
 	return mutate(l, "AddPermission", func() (*lambda.AddPermissionOutput, error) {
 		if aws.ToString(in.StatementId) == "" || aws.ToString(in.Action) == "" || aws.ToString(in.Principal) == "" {
@@ -96,9 +132,6 @@ func (l *Lambda) AddPermission(_ context.Context, in *lambda.AddPermissionInput,
 		}
 		key := policyKey(in.Qualifier)
 		p := f.policies[key]
-		if err := f.checkPolicyRevision(p, in.RevisionId); err != nil {
-			return nil, err
-		}
 		sid := aws.ToString(in.StatementId)
 		if p != nil {
 			for _, s := range p.statements {
@@ -106,7 +139,11 @@ func (l *Lambda) AddPermission(_ context.Context, in *lambda.AddPermissionInput,
 					return nil, &types.ResourceConflictException{Message: aws.String("The statement id (" + sid + ") provided already exists. Please provide a new statement id, or remove the existing statement.")}
 				}
 			}
-		} else {
+		}
+		if err := f.checkPolicyRevision(key, p, in.RevisionId); err != nil {
+			return nil, err
+		}
+		if p == nil {
 			p = &policy{}
 			f.policies[key] = p
 		}
@@ -133,7 +170,7 @@ func (l *Lambda) AddPermission(_ context.Context, in *lambda.AddPermissionInput,
 			body["Condition"] = cond
 		}
 		p.statements = append(p.statements, statement{sid: sid, body: body})
-		p.revision = l.nextRev()
+		f.moveRevision(l, key, p)
 		b, _ := json.Marshal(body)
 		return &lambda.AddPermissionOutput{Statement: aws.String(string(b))}, nil
 	})
@@ -155,20 +192,22 @@ func (l *Lambda) RemovePermission(_ context.Context, in *lambda.RemovePermission
 		if p == nil {
 			return nil, policyNotFound()
 		}
-		if err := f.checkPolicyRevision(p, in.RevisionId); err != nil {
-			return nil, err
-		}
+		// A statement that is not there is a 404 whatever the RevisionId is (T0 run
+		// d15f566a, remove_with_getFunctionQualifier: the statement had never been
+		// added and AWS answered 404, not 412); the precondition comes after.
 		sid := aws.ToString(in.StatementId)
 		for i, s := range p.statements {
 			if s.sid != sid {
 				continue
 			}
+			if err := f.checkPolicyRevision(key, p, in.RevisionId); err != nil {
+				return nil, err
+			}
 			p.statements = append(p.statements[:i], p.statements[i+1:]...)
 			if len(p.statements) == 0 {
 				delete(f.policies, key)
-			} else {
-				p.revision = l.nextRev()
 			}
+			f.moveRevisionOnRemove(l, key, p)
 			return &lambda.RemovePermissionOutput{}, nil
 		}
 		return nil, notFound("No policy is associated with the given resource.")
@@ -191,6 +230,6 @@ func (l *Lambda) GetPolicy(_ context.Context, in *lambda.GetPolicyInput, _ ...fu
 		if p == nil {
 			return nil, policyNotFound()
 		}
-		return &lambda.GetPolicyOutput{Policy: aws.String(f.policyDoc(p)), RevisionId: aws.String(p.revision)}, nil
+		return &lambda.GetPolicyOutput{Policy: aws.String(f.policyDoc(p)), RevisionId: aws.String(f.currentRevision(policyKey(in.Qualifier), p))}, nil
 	})
 }

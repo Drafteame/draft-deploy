@@ -24,7 +24,7 @@ func Scenarios() []Scenario {
 		updateCode, updateConfig, updateInProgressConflict,
 		publishVersion, publishStale, versionImmutable,
 		aliasLifecycle, aliasRouting, aliasErrors,
-		reservedConcurrency, provisionedConcurrency,
+		reservedConcurrency, provisionedConcurrency, pcMove,
 		permissionsRevision, permissionsQualifier, permissionsDuplicate, revisionIDOps,
 		tags, deleteFunction, listVersionsPaging,
 		notFoundErrors, staleRevision412, validationErrors,
@@ -163,6 +163,8 @@ var updateCode = Scenario{
 		// Does the RevisionId move between the InProgress response and the settled state?
 		c.Rec("settled.revisionId", changed(aws.ToString(before.RevisionId), aws.ToString(cfg.RevisionId)))
 		c.Rec("settled.revisionEqualsResponse", yes(aws.ToString(out.RevisionId) == aws.ToString(cfg.RevisionId)))
+		// unconfirmed: measure. Two more reads (3 s apart on AWS): does the settled RevisionId stay?
+		c.Rec("settled.stable", c.StableAfterSettle(name, cfg))
 		afterRev := aws.ToString(cfg.RevisionId)
 		// Same bytes again: the hash stays; does the revision move?
 		out2, err := c.Cl.UpdateFunctionCode(c.Ctx, &lambda.UpdateFunctionCodeInput{FunctionName: fnName(name), ZipFile: Code("b")})
@@ -185,10 +187,11 @@ var updateCode = Scenario{
 		"update.lastUpdateStatus":  ex("InProgress"),
 		"settled.lastUpdateStatus": ex("Successful"),
 		"settled.codeSha256":       ex("changed"),
-		// Open question for the owner's next T0 run: production stores the response
-		// RevisionId and does not re-read it (steps/lambda OnRevision).
-		"settled.revisionId":             unsure("changed"),
-		"settled.revisionEqualsResponse": unsure("yes"),
+		// Measured in T0 run d15f566a: the settled RevisionId differs from the one of
+		// the response, so production chains the settled one (steps/lambda).
+		"settled.revisionId":             ex("changed"),
+		"settled.revisionEqualsResponse": ex("no"),      // T0 run d15f566a: fake=yes aws=no (the settled RevisionId is not the one of the response)
+		"settled.stable":                 unsure("yes"), // unconfirmed: measure
 		"update_same.codeSha256":         ex("same"),
 		"update_same.revisionId":         unsure("changed"),
 		"update_publish.version":         ex("1"),
@@ -224,6 +227,8 @@ var updateConfig = Scenario{
 		// Does the RevisionId move between the InProgress response and the settled state?
 		c.Rec("settled.revisionId", changed(aws.ToString(before.RevisionId), aws.ToString(cfg.RevisionId)))
 		c.Rec("settled.revisionEqualsResponse", yes(aws.ToString(out.RevisionId) == aws.ToString(cfg.RevisionId)))
+		// unconfirmed: measure. Two more reads (3 s apart on AWS): does the settled RevisionId stay?
+		c.Rec("settled.stable", c.StableAfterSettle(name, cfg))
 		// Empty environment clears it.
 		_, err = c.Cl.UpdateFunctionConfiguration(c.Ctx, &lambda.UpdateFunctionConfigurationInput{FunctionName: fnName(name), Environment: &types.Environment{Variables: map[string]string{}}})
 		c.Err("clear_env", err)
@@ -242,8 +247,9 @@ var updateConfig = Scenario{
 		"update.lastUpdateStatus":        ex("InProgress"),
 		"settled.lastUpdateStatus":       ex("Successful"),
 		"settled.memory":                 ex("256"),
-		"settled.revisionId":             unsure("changed"),
-		"settled.revisionEqualsResponse": unsure("yes"),
+		"settled.revisionId":             ex("changed"),
+		"settled.revisionEqualsResponse": ex("no"),      // T0 run d15f566a: fake=yes aws=no (the settled RevisionId is not the one of the response)
+		"settled.stable":                 unsure("yes"), // unconfirmed: measure
 		"clear_env.environment":          unsure("<nil>"),
 	},
 }
@@ -753,16 +759,32 @@ var permissionsQualifier = Scenario{
 		c.Err("remove_with_policy_revision", err)
 		_, err = c.Cl.RemovePermission(c.Ctx, &lambda.RemovePermissionInput{FunctionName: fnName(name), StatementId: aws.String("q1"), Qualifier: live, RevisionId: aws.String(getQ())})
 		c.Err("remove_with_getFunctionQualifier", err)
+		// The step above removes a statement that was never added. Same call for one
+		// that exists (q4, added with the alias RevisionId): which RevisionId does
+		// RemovePermission take, the alias's (policy's) or GetFunction(qualifier)'s?
+		// The fake says the alias's, so GetFunction(qualifier)'s is a 412 (unconfirmed: measure).
+		_, err = c.Cl.RemovePermission(c.Ctx, &lambda.RemovePermissionInput{FunctionName: fnName(name), StatementId: aws.String("q4"), Qualifier: live, RevisionId: aws.String(getQ())})
+		c.Err("remove_existing_with_getFunctionQualifier", err)
 	},
 	Expect: map[string]Expectation{
 		"add_first.err":                          ex("ok"),
 		"add_first.latestRevision":               unsure("same"),
-		"add_with_a_latest.err":                  unsure("PreconditionFailedException"), // the function RevisionId is not the policy's
-		"add_with_b_getFunctionQualifier.err":    unsure("PreconditionFailedException"),
-		"add_with_c_getPolicyQualifier.err":      unsure("ok"),
-		"add_with_d_alias.err":                   unsure("PreconditionFailedException"),
-		"add_with_e_stale_before_first_add.err":  unsure("PreconditionFailedException"),
-		"add_with_e_stale_before_first_add.http": unsure("412"),
+		"add_first.aliasRevision":                ex("changed"), // T0 run d15f566a: fake=same aws=changed
+		"policy.qualifierEqualsAlias":            ex("yes"),     // T0 run d15f566a: the policy revision of an alias IS the alias revision
+		"add_with_a_latest.err":                  ex("PreconditionFailedException"),
+		"add_with_b_getFunctionQualifier.err":    ex("PreconditionFailedException"),
+		"add_with_c_getPolicyQualifier.err":      ex("ok"),
+		"add_with_d_alias.err":                   ex("ok"), // T0 run d15f566a: fake=412 aws=ok
+		"add_with_d_alias.latestRevision":        ex("same"),
+		"add_with_e_stale_before_first_add.err":  ex("PreconditionFailedException"),
+		"add_with_e_stale_before_first_add.http": ex("412"),
+		// T0 run d15f566a: AWS answered 404 (fake=412). The statement q1 had never been added (its AddPermission was
+		// the 412 of add_with_a_latest), so the 404 says a missing statement wins over the revision check.
+		"remove_with_getFunctionQualifier.err":  ex("ResourceNotFoundException"),
+		"remove_with_getFunctionQualifier.http": ex("404"),
+		// unconfirmed: measure
+		"remove_existing_with_getFunctionQualifier.err":  unsure("PreconditionFailedException"),
+		"remove_existing_with_getFunctionQualifier.http": unsure("412"),
 	},
 }
 
@@ -798,14 +820,17 @@ var permissionsDuplicate = Scenario{
 		c.Rec("function.revisionAfterRejections", changed(afterFirst, c.Rev(name)))
 	},
 	Expect: map[string]Expectation{
-		"first.err":                        ex("ok"),
-		"dup_no_revision.err":              ex("ResourceConflictException"),
-		"dup_no_revision.http":             ex("409"),
-		"dup_current_revision.err":         ex("ResourceConflictException"),
-		"dup_stale_revision.err":           unsure("PreconditionFailedException"),
+		"first.err":                ex("ok"),
+		"dup_no_revision.err":      ex("ResourceConflictException"),
+		"dup_no_revision.http":     ex("409"),
+		"dup_current_revision.err": ex("ResourceConflictException"),
+		// T0 run d15f566a: fake=412 aws=409: the duplicate statement id is evaluated before the revision.
+		"dup_stale_revision.err":           ex("ResourceConflictException"),
+		"dup_stale_revision.http":          ex("409"),
 		"new_sid_stale_revision.err":       ex("PreconditionFailedException"),
 		"new_sid_stale_revision.http":      ex("412"),
-		"retry_same_call.err":              unsure("PreconditionFailedException"),
+		"retry_same_call.err":              ex("ResourceConflictException"), // T0 run d15f566a: fake=412 aws=409
+		"retry_same_call.http":             ex("409"),
 		"function.revisionAfterRejections": unsure("same"),
 	},
 }

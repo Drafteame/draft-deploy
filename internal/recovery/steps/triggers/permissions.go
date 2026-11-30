@@ -38,10 +38,11 @@ type revisionPermissions struct {
 //   - Without a Qualifier it is X7's lambda.Revisions: Observe (the RevisionId of
 //     $LATEST) and the guarded call.
 //
-// SUPPOSITION NOT VERIFIED AGAINST REAL AWS: that Lambda checks the RevisionId of
-// AddPermission/RemovePermission against the policy of the qualified resource (the
-// one GetPolicy returns for the same qualifier), not against $LATEST. It must be
-// added to the parity suite T0 that runs against AWS.
+// VERIFIED AGAINST REAL AWS (T0) for a Qualifier that is an alias: the
+// RevisionId of GetPolicy(function, alias) equals the RevisionId of the alias;
+// AddPermission with it succeeds, and with the RevisionId of $LATEST, of
+// GetFunction(qualifier) or a stale one it gets a 412. STILL UNMEASURED for a
+// qualifier that is a version number.
 //
 // Weaker than X7's own use: the revision is READ again before every call, so it
 // only catches a change made between that read and the call, not one made earlier

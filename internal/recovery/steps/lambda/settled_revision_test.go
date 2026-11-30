@@ -99,3 +99,31 @@ func TestUnrelatedForeignChangeIsNotDetectableAndIsAdopted(t *testing.T) {
 		t.Fatalf("saved %q, want the settled %q", got, aws.ToString(e.latest().RevisionId))
 	}
 }
+
+// Revisions.after falls back to an Observe (an extra GetFunction) when the settled
+// revision was not delivered through OnRevision. After UpdateCode the tracker must
+// have the revision handed by adoptSettledRevision, so UpdateCode through the
+// tracker makes exactly the GetFunction calls of the bare step, with no fallback
+// read. (Kills the mutation "remove the s.onRevision call in adoptSettledRevision".)
+func TestUpdateCodeAdoptsTheSettledRevisionWithoutAnExtraRead(t *testing.T) {
+	t.Parallel()
+	bare := newEnv(t)
+	if _, err := bare.steps().UpdateCode(t.Context(), bare.code("ver-1")); err != nil {
+		t.Fatal(err)
+	}
+	want := bare.lam.Lambda.CallCount("GetFunction")
+
+	e := newEnv(t)
+	r, _ := e.revisions()
+	r.Seed(fnName, aws.ToString(e.latest().RevisionId))
+	base := e.lam.Lambda.CallCount("GetFunction") // the read of the test itself
+	if _, err := r.UpdateCode(t.Context(), e.code("ver-1")); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.lam.Lambda.CallCount("GetFunction") - base; got != want {
+		t.Fatalf("UpdateCode through the tracker made %d GetFunction calls, the bare step %d: the settled revision was not adopted and Revisions.after re-read it", got, want)
+	}
+	if got := r.Current(fnName); got != aws.ToString(e.latest().RevisionId) {
+		t.Fatalf("saved %q, want the settled %q", got, aws.ToString(e.latest().RevisionId))
+	}
+}
