@@ -55,7 +55,6 @@ import (
 	deployaction "github.com/Drafteame/draft-deploy/internal/actions/deploy"
 	"github.com/Drafteame/draft-deploy/internal/config"
 	"github.com/Drafteame/draft-deploy/internal/deployer"
-	"github.com/Drafteame/draft-deploy/internal/recovery/testkit/fakes"
 )
 
 const execAccount = "123456789012"
@@ -310,7 +309,7 @@ func captureOutput(t *testing.T, fn func()) (stdout, stderr string) {
 // params; the caller has checked the scenario is reachable.
 func runExecScenario(t *testing.T, sc scenario, mutate func(*deployaction.Deps)) (execRun, deployer.DeployParams, string) {
 	t.Helper()
-	l := fakes.NewLambda(func() time.Time { return fixedNow })
+	l := newFakeLambda()
 	e := newEndpoint(l)
 	l.SetProvisionedReadyAfter(0)
 	if sc.seed != nil {

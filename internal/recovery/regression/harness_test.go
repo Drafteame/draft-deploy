@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -734,4 +735,14 @@ func (e *awsEndpoint) seedRule(fn, qual, rule, ruleARN string) {
 	e.policy[key] = append(e.policy[key], string(stmt))
 	e.policyAR[key+"/"+sid] = ruleARN
 	e.targets[rule] = append(e.targets[rule], rule+"-target")
+}
+
+// newFakeLambda returns the fake the golden harness runs on. Its GetFunction
+// handler reports LastUpdateStatus Successful on the wire (the legacy deployer
+// waits for it), so the fake itself must settle updates at once: otherwise the
+// next update would hit the 409 of a function the fake still thinks InProgress.
+func newFakeLambda() *fakes.Lambda {
+	l := fakes.NewLambda(func() time.Time { return fixedNow })
+	l.SetUpdateSettleReads(0)
+	return l
 }
