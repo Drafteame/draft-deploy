@@ -41,7 +41,7 @@ func create(t *testing.T, l *fakes.Lambda, name string) {
 		MemorySize:   aws.Int32(128),
 		Timeout:      aws.Int32(10),
 		Layers:       []string{"arn:aws:lambda:us-east-1:1:layer:b:2", "arn:aws:lambda:us-east-1:1:layer:a:1"},
-		Environment:  &types.Environment{Variables: map[string]string{"A": "1"}},
+		Environment:  &types.Environment{Variables: map[string]string{"AA": "1"}},
 		Code:         &types.FunctionCode{ZipFile: []byte("code-" + name)},
 		Tags:         map[string]string{"service": "svc"},
 	})
@@ -138,7 +138,7 @@ func TestObserveFullyConfiguredFunction(t *testing.T) {
 	if !reflect.DeepEqual(p.Layers, []string{"arn:aws:lambda:us-east-1:1:layer:b:2", "arn:aws:lambda:us-east-1:1:layer:a:1"}) {
 		t.Errorf("layers must keep AWS order: %v", p.Layers)
 	}
-	if !reflect.DeepEqual(p.Env, map[string]string{"A": "1"}) {
+	if !reflect.DeepEqual(p.Env, map[string]string{"AA": "1"}) {
 		t.Errorf("env: %v", p.Env)
 	}
 	if fs.ReservedConcurrency == nil || *fs.ReservedConcurrency != 5 {
