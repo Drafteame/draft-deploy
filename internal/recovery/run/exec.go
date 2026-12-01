@@ -98,6 +98,8 @@ type executor struct {
 	// parallel is set while the phases run in a worker pool: a failing function does not restore its own
 	// alias in the step (the restore of every moved alias is one pooled pass after the join).
 	parallel bool
+	// resuming: the staged release runs for a resumed operation (resume_staged.go): a move already done is not repeated.
+	resuming bool
 	// rplan is the strategy.Plan of this run (nil without Input.Resolved); forceDirect: the plan degraded a canary or
 	// gradual to direct, so every function flips at once whatever its Params.Strategy says.
 	rplan       *strategy.Plan

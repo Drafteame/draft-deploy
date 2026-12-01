@@ -98,6 +98,6 @@ The executor (`run.executeParallel`, `Input.Concurrency > 1`) builds the `strate
 
 Any function failing its ping or its judgment, or a window that cannot be read, takes the atomic path: stop, restore every moved alias,
 close by the six rules of CONTRACTS.md. B2 is not a ledger step: a cut in the hold leaves no open step and every alias at the stage
-percentage. `resume` re-derives from the ledger and AWS and finishes the rollout (it is the sequential executor: it holds per function, not shared, and does not poll).
+percentage. `resume` of a canary/gradual operation re-derives the stage from AWS (aliases at the stage percentage; the highest stage any alias is at, `100` meaning every stage was passed), moves the stragglers to it in the pool (a move already done is not repeated), runs the SAME `stageHold` again (cap, polling, early decision, pings by qualifier) and continues to 100% and the tail as the uncut run. A plan degraded to direct, and direct, resume as before (sequential).
 A `Metrics` client that is not a `BatchMetrics` (no `GetMetricData`) is read function by function.
 The baseline classification still reads one function at a time at the start (not batched yet).

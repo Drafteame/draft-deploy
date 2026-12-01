@@ -12,6 +12,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
 	cwtypes "github.com/aws/aws-sdk-go-v2/service/cloudwatch/types"
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 
 	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
@@ -280,10 +282,10 @@ func TestPollErrorRateAboveThresholdRestoresAll(t *testing.T) {
 	}
 }
 
-// A process that dies during the hold, after a poll that saw no data, leaves nothing open and the alias at 10 percent, and
-// resume (the sequential executor, which does not poll) brings the service to the end.
-func TestPollResumeAfterACutDuringTheHoldFinishes(t *testing.T) {
-	e, in, cw, d := pollService(t, 2, "dev", healthy(30*time.Second))
+// cutAtPoll starts the deploy and kills the process at the nth 15 s sleep of the hold (the poll that would follow never
+// happens); the lease is released as if it had expired. It returns the dead session.
+func cutAtPoll(t *testing.T, e *env, in Input, d Deps, cw *cwTimed, nth int) *Session {
+	t.Helper()
 	type cut struct{}
 	var sleeps int
 	sleep := d.Sleep
@@ -291,7 +293,7 @@ func TestPollResumeAfterACutDuringTheHoldFinishes(t *testing.T) {
 		if dur == 15*time.Second {
 			sleeps++
 			cw.sleeping(dur)
-			if sleeps == 2 {
+			if sleeps == nth {
 				panic(cut{})
 			}
 		}
@@ -318,20 +320,119 @@ func TestPollResumeAfterACutDuringTheHoldFinishes(t *testing.T) {
 	}
 	e.die(s)
 	requireQuiet(t, e.steps(t, s.r.opID))
+	return s
+}
+
+// resumeAfterCut resumes the operation with the sleeping of the test restored; a new hold starts, so the fake's series restarts.
+func resumeAfterCut(t *testing.T, e *env, in Input, d Deps, cw *cwTimed, sleep func(context.Context, time.Duration) error) (Report, error) {
+	t.Helper()
 	d.Sleep = sleep
+	cw.moved()
 	rin, _ := e.resumeInput(t, in.PackageHash)
 	rin.Input.Strategy, rin.Input.Rollout, rin.Input.Resolved, rin.Input.Concurrency = in.Strategy, in.Rollout, in.Resolved, in.Concurrency
-	rep, rerr := Resume(t.Context(), d, rin)
+	return Resume(t.Context(), d, rin)
+}
+
+// A process that dies during the hold, after a poll that saw no data: resume derives the stage from AWS (aliases at 10
+// percent), holds again with the SAME judge and decides early when the data arrives (the second poll of the new hold), then
+// goes to 100 percent. Nothing is left open.
+func TestPollResumeAfterACutDuringTheHoldDecidesEarly(t *testing.T) {
+	e, in, cw, d := pollService(t, 2, "dev", healthy(30*time.Second))
+	sleep := d.Sleep
+	s := cutAtPoll(t, e, in, d, cw, 2)
+	before := cw.polls()
+	rep, err := resumeAfterCut(t, e, in, d, cw, sleep)
+	if err != nil || rep.Result != string(model.OpSucceeded) {
+		t.Fatalf("Resume: %v %+v", err, rep)
+	}
+	e.requireAliasesOn(t, 2, "2")
+	requireQuiet(t, e.steps(t, s.r.opID))
+	if got := cw.polls() - before; got != 2 {
+		t.Fatalf("the resumed hold polled %d times, want 2 (data at 30 s, decided early)", got)
+	}
+	if len(rep.Measurements) != 2 || len(inconclusiveWarnings(rep)) != 0 {
+		t.Fatalf("measurements %v warnings %v", rep.Measurements, rep.Warnings)
+	}
+	stages := 0
+	for _, r := range e.steps(t, s.r.opID) {
+		if r.Kind == model.StepValidateStage {
+			stages++
+		}
+	}
+	if stages != 2 {
+		t.Fatalf("%d VALIDATE_STAGE rows, want 2", stages)
+	}
+}
+
+// Cut right after the move to the stage, before any poll: the aliases are at 10 percent and no VALIDATE_STAGE row exists.
+func TestPollResumeAfterTheStageMoveBeforeTheFirstPoll(t *testing.T) {
+	e, in, cw, d := pollService(t, 2, "dev", healthy(15*time.Second))
+	sleep := d.Sleep
+	s := cutAtPoll(t, e, in, d, cw, 1)
+	if cw.polls() != 0 {
+		t.Fatalf("%d polls before the cut", cw.polls())
+	}
+	rep, err := resumeAfterCut(t, e, in, d, cw, sleep)
+	if err != nil || rep.Result != string(model.OpSucceeded) {
+		t.Fatalf("Resume: %v %+v", err, rep)
+	}
+	e.requireAliasesOn(t, 2, "2")
+	requireQuiet(t, e.steps(t, s.r.opID))
+	if cw.polls() != 1 || len(rep.Measurements) != 2 {
+		t.Fatalf("polls %v measurements %v", cw.perPoll, rep.Measurements)
+	}
+}
+
+// Cut in the middle of the stage: one alias is at 10 percent and the other never moved. Resume moves the straggler to the
+// stage in the pool, holds once for both and finishes.
+func TestPollResumeMovesTheStraggler(t *testing.T) {
+	e, in, cw, d := pollService(t, 2, "dev", healthy(15*time.Second))
+	sleep := d.Sleep
+	s := cutAtPoll(t, e, in, d, cw, 1)
+	// f01 had not been moved yet: its alias is back on the baseline version.
+	_, err := e.lam.UpdateAlias(t.Context(), &lambda.UpdateAliasInput{FunctionName: aws.String(e.names["f01"]), Name: aws.String("live"),
+		FunctionVersion: aws.String("1"), RoutingConfig: &lambdatypes.AliasRoutingConfiguration{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, rerr := resumeAfterCut(t, e, in, d, cw, sleep)
 	if rerr != nil || rep.Result != string(model.OpSucceeded) {
 		t.Fatalf("Resume: %v %+v", rerr, rep)
 	}
 	e.requireAliasesOn(t, 2, "2")
 	requireQuiet(t, e.steps(t, s.r.opID))
-	// Resume is the sequential executor (executeResume): it continues the alias from where it is and validates per function;
-	// it does not run the shared polling hold again. Only the one poll of the dead process is on record.
-	if cw.polls() != 1 {
-		t.Fatalf("%d polls in total, want the one of the dead process", cw.polls())
+	if cw.polls() != 1 || cw.perPoll[0] != 4 {
+		t.Fatalf("polls %v, want one with both functions", cw.perPoll)
 	}
+}
+
+// The cap through resume: the data never arrives. Dev is inconclusive (warning, continues); prod fails closed and reverts.
+func TestPollResumeCapWithoutData(t *testing.T) {
+	t.Run("dev", func(t *testing.T) {
+		e, in, cw, d := pollService(t, 2, "dev", healthy(-1))
+		sleep := d.Sleep
+		s := cutAtPoll(t, e, in, d, cw, 2)
+		rep, err := resumeAfterCut(t, e, in, d, cw, sleep)
+		if err != nil || rep.Result != string(model.OpSucceeded) {
+			t.Fatalf("Resume: %v %+v", err, rep)
+		}
+		e.requireAliasesOn(t, 2, "2")
+		requireQuiet(t, e.steps(t, s.r.opID))
+		if w := inconclusiveWarnings(rep); len(w) != 2 {
+			t.Fatalf("warnings = %v", rep.Warnings)
+		}
+	})
+	t.Run("prod", func(t *testing.T) {
+		e, in, cw, d := pollService(t, 2, "prod", healthy(-1))
+		sleep := d.Sleep
+		s := cutAtPoll(t, e, in, d, cw, 2)
+		rep, err := resumeAfterCut(t, e, in, d, cw, sleep)
+		if err == nil || rep.Result != string(model.OpRolledBack) {
+			t.Fatalf("Resume: %v %+v", err, rep)
+		}
+		e.requireAliasesOn(t, 2, "1")
+		requireQuiet(t, e.steps(t, s.r.opID))
+	})
 }
 
 // 25 functions (the most the pool takes) are still ONE hold and ONE GetMetricData per poll.

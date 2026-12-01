@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 
+	"github.com/Drafteame/draft-deploy/internal/config"
 	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
@@ -80,6 +81,17 @@ func (x *executor) executeResume() (*Result, error) {
 			return x.block(model.BlockManualIntervention, restored.Step, err) // rollback or adopt, never forward
 		}
 		return x.fail(err)
+	}
+	if !validating && x.r.in.Resolved != nil && x.r.in.Resolved.Strategy != config.StrategyDirect {
+		pre, lanes, tail := x.splitPlan()
+		rp, err := x.rolloutPlan(lanes)
+		if err != nil {
+			return x.fail(err)
+		}
+		if rp != nil && rp.Strategy != config.StrategyDirect {
+			return x.resumeStaged(pre, lanes, tail, rp)
+		}
+		// Degraded to direct (every function is low traffic): the sequential path below, as before.
 	}
 	skip := validating
 	for _, ps := range x.plan.Steps {

@@ -77,6 +77,11 @@ func (x *executor) moveTo(key string, percent int) error {
 	if percent < 100 && !splits {
 		return nil
 	}
+	if x.resuming {
+		if done, err := x.alreadyMoved(key, p, b, percent); done || err != nil {
+			return err
+		}
+	}
 	if x.kit.Alias == nil {
 		return &MissingClientError{Kind: model.StepUpdateAlias, Client: "Lambda invoker and CloudWatch"}
 	}
@@ -106,7 +111,14 @@ func (x *executor) moveAll(keys []string, percent int) []laneFailure {
 // releaseStaged runs the stages of the plan, the 100 percent and the bake.
 func (x *executor) releaseStaged(lanes []*laneSteps, rp *strategy.Plan) []laneFailure {
 	keys := x.stagedKeys(lanes)
-	for _, st := range rp.Stages {
+	start := 0
+	if x.resuming {
+		var err error
+		if start, err = x.resumeStageStart(rp, keys); err != nil {
+			return []laneFailure{{key: "", err: err}}
+		}
+	}
+	for _, st := range rp.Stages[min(start, len(rp.Stages)):] {
 		if f := x.moveAll(keys, st.Percent); len(f) > 0 {
 			return f
 		}
@@ -119,7 +131,7 @@ func (x *executor) releaseStaged(lanes []*laneSteps, rp *strategy.Plan) []laneFa
 		return f
 	}
 	// What follows the move in each lane (fields on the alias): the planned VALIDATE_STAGE is the shared window's.
-	if f := x.runLanes(lanes, func(l *laneSteps) []PlanStep {
+	if f := x.runRest(lanes, func(l *laneSteps) []PlanStep {
 		var out []PlanStep
 		seen := false
 		for _, ps := range l.release {
@@ -199,7 +211,7 @@ func (x *executor) sharedWindow(lanes []*laneSteps, rp *strategy.Plan, hold time
 			r := reads[p.Function]
 			w = &r
 		}
-		if err := x.rollbackIfMoved(part[i], p, b, x.kit.Alias.ValidateStageFromWindow(x.ctx, p, b, w)); err != nil {
+		if err := x.rollbackIfMoved(part[i], p, b, x.kit.Alias.ValidateStageFromWindow(x.stageCtx(part[i]), p, b, w)); err != nil {
 			x.noteFailedOf(part[i])
 			return err
 		}
@@ -383,7 +395,7 @@ func (x *executor) stageHold(lanes []*laneSteps, rp *strategy.Plan, st strategy.
 			}
 			w = &r
 		}
-		if err := x.rollbackIfMoved(part[i], p, b, x.kit.Alias.ValidateStageFromWindow(x.ctx, p, b, w)); err != nil {
+		if err := x.rollbackIfMoved(part[i], p, b, x.kit.Alias.ValidateStageFromWindow(x.stageCtx(part[i]), p, b, w)); err != nil {
 			x.noteFailedOf(part[i])
 			return err
 		}
