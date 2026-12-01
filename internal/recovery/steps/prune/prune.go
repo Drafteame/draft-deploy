@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
@@ -223,16 +224,80 @@ func (r Result) Summary() string {
 // ends with the first failure (in function order), so error.class says why and
 // Datadog shows the run in its Errors tab. Function names do not go to the span.
 func Prune(ctx context.Context, l Lister, d Deleter, fns []Function) []Result {
+	return PruneN(ctx, l, d, fns, 1)
+}
+
+// PruneN is Prune with up to workers calls in flight (workers <= 1 is exactly Prune: one function after the other, one
+// delete after the other). The workers are one pool for the whole pass, never more than workers calls at once: first
+// the decision of every function (the versions listed, the aliases, the baseline), then every delete of every function
+// whatever its function. The decision of a function is made before any of its deletes starts, so what is deleted is
+// what the serial pass deletes; the order of the DeleteFunction calls is not defined, and the results keep the order
+// of fns and, inside a function, the ascending order of the versions. The Lister and the Deleter must be safe for
+// concurrent use (the production ones go through the limiter, which is).
+func PruneN(ctx context.Context, l Lister, d Deleter, fns []Function, workers int) []Result {
 	var spanErr error
 	ctx, end := telemetry.Start(ctx, telemetry.SpanPrune)
 	defer telemetry.EndWith(end, &spanErr)()
-	results := make([]Result, 0, len(fns))
-	for _, fn := range fns {
-		results = append(results, pruneOne(ctx, l, d, fn))
+	var results []Result
+	if workers <= 1 {
+		results = make([]Result, 0, len(fns))
+		for _, fn := range fns {
+			results = append(results, pruneOne(ctx, l, d, fn))
+		}
+	} else {
+		results = pruneParallel(ctx, l, d, fns, workers)
 	}
 	telemetry.Annotate(ctx, traceInfo(results))
 	spanErr = firstFailure(results)
 	return results
+}
+
+// pruneParallel is PruneN with a pool: the decisions first, then the deletes.
+func pruneParallel(ctx context.Context, l Lister, d Deleter, fns []Function, workers int) []Result {
+	results := make([]Result, len(fns))
+	todo := make([][]string, len(fns))
+	pool(len(fns), workers, func(i int) { results[i], todo[i] = decide(ctx, l, fns[i]) })
+	type job struct {
+		fn int
+		v  string
+	}
+	var jobs []job
+	for i, vs := range todo {
+		for _, v := range vs {
+			jobs = append(jobs, job{i, v})
+		}
+	}
+	// outcome[j] is the answer of jobs[j]: only its own slot is written.
+	deleted := make([]bool, len(jobs))
+	failed := make([]*DeleteFailure, len(jobs))
+	pool(len(jobs), workers, func(j int) {
+		deleted[j], failed[j] = deleteVersion(ctx, d, fns[jobs[j].fn].Name, jobs[j].v)
+	})
+	for j, jb := range jobs { // jobs are in function order and ascending versions: the results come out as the serial pass
+		switch {
+		case failed[j] != nil:
+			results[jb.fn].Failed = append(results[jb.fn].Failed, *failed[j])
+		case deleted[j]:
+			results[jb.fn].Deleted = append(results[jb.fn].Deleted, jb.v)
+		}
+	}
+	return results
+}
+
+// pool runs fn(0..n-1) with at most workers running at once and waits for all of them.
+func pool(n, workers int, fn func(i int)) {
+	sem := make(chan struct{}, max(workers, 1))
+	var wg sync.WaitGroup
+	for i := range n {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			fn(i)
+		}()
+	}
+	wg.Wait()
 }
 
 // traceInfo sums the results of every function into PruneInfo.
@@ -268,6 +333,21 @@ func firstFailure(results []Result) error {
 }
 
 func pruneOne(ctx context.Context, l Lister, d Deleter, fn Function) Result {
+	res, todo := decide(ctx, l, fn)
+	for _, v := range todo {
+		switch ok, f := deleteVersion(ctx, d, fn.Name, v); {
+		case f != nil:
+			res.Failed = append(res.Failed, *f)
+		case ok:
+			res.Deleted = append(res.Deleted, v)
+		}
+	}
+	return res
+}
+
+// decide reads what the decision needs and returns the result so far and the versions to delete (none when anything
+// is missing or invalid: fail closed).
+func decide(ctx context.Context, l Lister, fn Function) (Result, []string) {
 	res := Result{Function: fn.Name}
 	var missing []string
 	if !fn.AliasesObserved && fn.LoadAliases == nil {
@@ -281,22 +361,22 @@ func pruneOne(ctx context.Context, l Lister, d Deleter, fn Function) Result {
 	}
 	if len(missing) > 0 {
 		res.InputErr = fmt.Errorf("%w: %s", ErrInputsNotObserved, strings.Join(missing, ", "))
-		return res
+		return res, nil
 	}
 	versions, err := listAll(ctx, l, fn.Name)
 	if err != nil {
 		res.ListErr = err
-		return res
+		return res, nil
 	}
 	if !fn.AliasesObserved {
 		if d0 := Decide(Input{Versions: versions, Baseline: fn.Baseline, OpenVersions: fn.OpenVersions, Keep: fn.Keep}); d0.Err == nil && len(d0.Delete) == 0 {
 			res.Protected = d0.Protected
-			return res // nothing to delete: the aliases could only protect more
+			return res, nil // nothing to delete: the aliases could only protect more
 		}
 		aliases, aerr := fn.LoadAliases()
 		if aerr != nil {
 			res.InputErr = fmt.Errorf("%w: aliases: %v", ErrInputsNotObserved, aerr)
-			return res
+			return res, nil
 		}
 		fn.Aliases = aliases
 	}
@@ -306,28 +386,27 @@ func pruneOne(ctx context.Context, l Lister, d Deleter, fn Function) Result {
 	})
 	if dec.Err != nil {
 		res.InputErr = dec.Err
-		return res
+		return res, nil
 	}
 	res.Protected = dec.Protected
-	for _, v := range dec.Delete {
-		if err := ctx.Err(); err != nil {
-			res.Failed = append(res.Failed, DeleteFailure{Version: v, Err: err})
-			continue
-		}
-		_, err := d.DeleteFunction(ctx, &lambda.DeleteFunctionInput{
-			FunctionName: aws.String(fn.Name), Qualifier: aws.String(v),
-		})
-		var nf *lambdatypes.ResourceNotFoundException
-		if errors.As(err, &nf) {
-			continue // already gone (retry): success
-		}
-		if err != nil {
-			res.Failed = append(res.Failed, DeleteFailure{Version: v, Err: err})
-			continue
-		}
-		res.Deleted = append(res.Deleted, v)
+	return res, dec.Delete
+}
+
+// deleteVersion deletes one version: deleted says AWS deleted it now; a NotFound is neither deleted nor a failure
+// (already gone: a retry).
+func deleteVersion(ctx context.Context, d Deleter, name, v string) (deleted bool, failed *DeleteFailure) {
+	if err := ctx.Err(); err != nil {
+		return false, &DeleteFailure{Version: v, Err: err}
 	}
-	return res
+	_, err := d.DeleteFunction(ctx, &lambda.DeleteFunctionInput{FunctionName: aws.String(name), Qualifier: aws.String(v)})
+	var nf *lambdatypes.ResourceNotFoundException
+	switch {
+	case errors.As(err, &nf):
+		return false, nil
+	case err != nil:
+		return false, &DeleteFailure{Version: v, Err: err}
+	}
+	return true, nil
 }
 
 func listAll(ctx context.Context, l Lister, name string) ([]string, error) {

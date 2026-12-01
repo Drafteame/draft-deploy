@@ -83,7 +83,17 @@ type Target struct {
 // and one recovery.observe.function per target under it (function.name and, for
 // a function that exists, lambda.code_sha256, lambda.memory_mb and
 // lambda.timeout_s as read from AWS).
-func Observe(ctx context.Context, r awsapi.LambdaReader, aliasName string, targets []Target) (_ model.Snapshot, err error) {
+func Observe(ctx context.Context, r awsapi.LambdaReader, aliasName string, targets []Target) (model.Snapshot, error) {
+	return ObserveWith(ctx, r, aliasName, targets, maxParallel)
+}
+
+// ObserveWith is Observe reading at most workers functions at once (workers < 1 is the default of Observe, 4). Every
+// function is read through r, so the limiter and the read cache of the deploy see each call whatever the number of
+// workers.
+func ObserveWith(ctx context.Context, r awsapi.LambdaReader, aliasName string, targets []Target, workers int) (_ model.Snapshot, err error) {
+	if workers < 1 {
+		workers = maxParallel
+	}
 	ctx, end := telemetry.Start(ctx, telemetry.SpanObserve, telemetry.ObservedFunctions(int64(len(targets))))
 	defer telemetry.EndWith(end, &err)()
 	if err := validate(aliasName, targets); err != nil {
@@ -97,7 +107,7 @@ func Observe(ctx context.Context, r awsapi.LambdaReader, aliasName string, targe
 		wg       sync.WaitGroup
 		mu       sync.Mutex
 		firstErr error
-		sem      = make(chan struct{}, maxParallel)
+		sem      = make(chan struct{}, workers)
 	)
 	fail := func(err error) {
 		mu.Lock()
