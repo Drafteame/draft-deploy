@@ -67,6 +67,10 @@ type Options struct {
 	// only REMOVE IAM permissions (recoverable mode only). It shares --reason with
 	// --adopt-drift (AdoptReason) and needs it; it cannot be combined with --adopt-drift.
 	AllowIAMRemoval bool
+	// ParallelDeploys (--parallel-deploys) is the size of the CI matrix of the release: how many
+	// deploys share the Lambda API quota of the account, so each process starts at its fair share
+	// of it (recoverable mode only; 0: not given, see Recovery.parallelDeploys).
+	ParallelDeploys int
 }
 
 // Deps is everything Exec reaches for that lives outside the process: the AWS
@@ -141,6 +145,10 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 	if opts.AllowIAMRemoval && !rec.Enabled() {
 		return fmt.Errorf("--allow-iam-removal needs --state-table and --package-bucket (the recoverable mode)")
 	}
+	// Same for --parallel-deploys: the classic deploy has no limiter to size.
+	if opts.ParallelDeploys != 0 && !rec.Enabled() {
+		return fmt.Errorf("--parallel-deploys needs --state-table and --package-bucket (the recoverable mode)")
+	}
 	// Same for --adopt-drift and its reason: refused before any AWS call.
 	if (opts.AdoptDrift || opts.AdoptReason != "") && !rec.Enabled() {
 		return fmt.Errorf("--adopt-drift needs --state-table and --package-bucket (the recoverable mode)")
@@ -166,6 +174,11 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 	svcCfg, err := deps.LoadServiceConfig(ctx, serviceDir, opts.Stage, accountID, cfg.Region)
 	if err != nil {
 		return err
+	}
+
+	// rollout.parallelDeploys only means something in recoverable mode (it sizes the Lambda API limiter).
+	if svcCfg.Rollout != nil && svcCfg.Rollout.ParallelDeploys != 0 && !rec.Enabled() {
+		return fmt.Errorf("rollout.parallelDeploys needs --state-table and --package-bucket (the recoverable mode)")
 	}
 
 	log.Infof("Service: %s (%d functions)", svcCfg.Name, len(svcCfg.Functions))

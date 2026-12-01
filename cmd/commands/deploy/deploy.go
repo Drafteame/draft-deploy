@@ -68,6 +68,8 @@ func init() {
 
 	f.BoolVar(&opts.AllowIAMRemoval, "allow-iam-removal", false, "Recoverable mode: a separate deploy that may only REMOVE IAM permissions (no code or configuration change; needs --reason)")
 
+	f.IntVar(&opts.ParallelDeploys, "parallel-deploys", 0, "Recoverable mode: how many deploys of the release (the CI matrix size) share the Lambda API quota of the account; sets the request rate of this process (default 1, or DRAFT_DEPLOY_PARALLEL_DEPLOYS, or rollout.parallelDeploys in service.pkl)")
+
 	deployCmd.MarkFlagsOneRequired("service-dir", "service-name")
 	deployCmd.MarkFlagsMutuallyExclusive("service-dir", "service-name")
 }

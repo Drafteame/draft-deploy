@@ -562,3 +562,56 @@ func TestNoGoroutineLeak(t *testing.T) {
 		}
 	})
 }
+
+// stubRead answers GetAlias with the queued errors, then with success.
+type stubRead struct {
+	ReadAPI
+	errs  []error
+	calls int
+}
+
+func (s *stubRead) GetAlias(context.Context, *lambda.GetAliasInput, ...func(*lambda.Options)) (*lambda.GetAliasOutput, error) {
+	s.calls++
+	if len(s.errs) > 0 {
+		err := s.errs[0]
+		s.errs = s.errs[1:]
+		return nil, err
+	}
+	return &lambda.GetAliasOutput{AliasArn: aws.String("ok")}, nil
+}
+
+// A throttled read is sent again THROUGH the limiter: every attempt is a call the limiter counts
+// and learns from, the wait is at least the Retry-After, and an error that is not a throttle is not retried.
+func TestReadClientRetriesAThrottleThroughTheGate(t *testing.T) {
+	l, clk := newLimiter(t, nil)
+	inner := &stubRead{errs: []error{throttleAfter("3"), throttle()}}
+	rc := WrapReads(l, inner, ReadPolicy{Clock: clk, Rand: func() float64 { return 0 }})
+	out, err := rc.GetAlias(t.Context(), &lambda.GetAliasInput{})
+	if err != nil || aws.ToString(out.AliasArn) != "ok" || inner.calls != 3 {
+		t.Fatalf("out %v err %v calls %d, want success on the third attempt", out, err, inner.calls)
+	}
+	if st := l.Stats().Control; st.Calls != 3 || st.Throttles != 2 {
+		t.Fatalf("limiter saw %+v, want 3 calls and 2 throttles: the retries must go through the gate", st)
+	}
+	if clk.slept < 3*time.Second {
+		t.Fatalf("slept %s, want at least the 3 s of Retry-After", clk.slept)
+	}
+
+	conflict := &stubRead{errs: []error{&types.ResourceConflictException{}}}
+	if _, err := WrapReads(l, conflict, ReadPolicy{Clock: clk}).GetAlias(t.Context(), &lambda.GetAliasInput{}); err == nil || conflict.calls != 1 {
+		t.Fatalf("a conflict is not retried: err %v calls %d", err, conflict.calls)
+	}
+}
+
+// After the attempts the last throttle comes back, for the caller to fail on.
+func TestReadClientGivesUpAfterItsAttempts(t *testing.T) {
+	l, clk := newLimiter(t, nil)
+	inner := &stubRead{}
+	for range 20 {
+		inner.errs = append(inner.errs, throttle())
+	}
+	_, err := WrapReads(l, inner, ReadPolicy{Clock: clk, Attempts: 4}).GetAlias(t.Context(), &lambda.GetAliasInput{})
+	if !IsThrottle(err) || inner.calls != 4 {
+		t.Fatalf("err %v calls %d, want the throttle after 4 attempts", err, inner.calls)
+	}
+}
