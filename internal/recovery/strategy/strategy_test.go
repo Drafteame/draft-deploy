@@ -254,3 +254,60 @@ func TestPollIntervalCapAndInconclusiveRule(t *testing.T) {
 		t.Errorf("a poll above the dev wait limit: %v", err)
 	}
 }
+
+// The traffic lookback is its own setting, independent of the canary window flags and not a wait: default 300 s, minimum 180 s,
+// canary and gradual only, and the dev limits of the waits do not apply to it.
+func TestTrafficLookback(t *testing.T) {
+	r, err := Resolve("dev", nil, Flags{Strategy: "canary"})
+	if err != nil || r.TrafficLookback != sec(300) || r.Policy().TrafficLookback != sec(300) {
+		t.Fatalf("default: %v %+v", err, r)
+	}
+	// The window flags do not change it.
+	r, err = Resolve("dev", nil, Flags{Strategy: "canary", EvaluationSeconds: ip(30), MetricsDelaySeconds: ip(30)})
+	if err != nil || r.TrafficLookback != sec(300) {
+		t.Fatalf("window flags: %v %+v", err, r)
+	}
+	// A lookback above the dev wait limit (60 s) and the total (120 s) is fine: it is a read.
+	r, err = Resolve("dev", &config.RolloutSettings{TrafficLookbackSeconds: ip(600)}, Flags{Strategy: "canary"})
+	if err != nil || r.TrafficLookback != sec(600) {
+		t.Fatalf("600 s: %v %+v", err, r)
+	}
+	r, err = Resolve("prod", nil, Flags{Strategy: "gradual", TrafficLookbackSeconds: ip(180)})
+	if err != nil || r.TrafficLookback != sec(180) {
+		t.Fatalf("flag 180: %v %+v", err, r)
+	}
+	for _, f := range []Flags{{Strategy: "canary", TrafficLookbackSeconds: ip(179)}, {Strategy: "direct", TrafficLookbackSeconds: ip(300)}} {
+		if _, err := Resolve("dev", nil, f); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%+v: %v", f, err)
+		}
+	}
+	// Direct has none.
+	if r, _ := Resolve("dev", nil, Flags{Strategy: "direct"}); r.TrafficLookback != 0 || r.Policy().TrafficLookback != 0 {
+		t.Errorf("direct: %+v", r)
+	}
+}
+
+// KNOWN LIMITATION (STRATEGIES.md, "Early decision"): minInvocations applies to the NEW version, which at the stage percentage
+// receives only that share of the traffic. A function with 100 invocations per minute in total gets about 10 per minute at
+// 10 percent, so with minInvocations 50 the new version can NEVER reach the minimum within the cap (60 s in dev, 120 s in
+// prod): dev ends inconclusive, prod fails closed. The owner decides whether to scale minInvocations by the percentage.
+func TestKnownLimitationMinInvocationsNeverReachedAtTenPercent(t *testing.T) {
+	const perMinute = 100.0
+	for _, stage := range []string{"dev", "prod"} {
+		r, err := Resolve(stage, nil, Flags{Strategy: "canary"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, _ := Build(r, map[string]model.TrafficClass{"a": model.TrafficWithTraffic})
+		st := p.Stages[0]
+		onNew := perMinute * float64(st.Percent) / 100 * st.Hold.Minutes()
+		if onNew >= p.MinInvocations {
+			t.Errorf("%s: %.0f invocations of the new version within the %s cap reach %.0f: the limitation no longer holds", stage, onNew, st.Hold, p.MinInvocations)
+		}
+		// What it takes to reach it: the total traffic per minute the function must have.
+		need := p.MinInvocations / (float64(st.Percent) / 100 * st.Hold.Minutes())
+		if need <= perMinute {
+			t.Errorf("%s: needs %.0f per minute", stage, need)
+		}
+	}
+}

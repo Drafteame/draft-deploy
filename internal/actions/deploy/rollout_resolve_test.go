@@ -57,7 +57,7 @@ func TestStrategyFlagsWithoutRecoveryFailBeforeAnyCall(t *testing.T) {
 		t.Fatal("a dependency was called before the refusal")
 		return awssdk.Config{}, nil
 	}}
-	for _, o := range []Options{{ConcurrencySet: true, Concurrency: 2}, {WatchSecondsSet: true}} {
+	for _, o := range []Options{{ConcurrencySet: true, Concurrency: 2}, {WatchSecondsSet: true}, {TrafficLookbackSecondsSet: true, TrafficLookbackSeconds: 300}} {
 		err := ExecWith(t.Context(), o, deps)
 		if err == nil || !strings.Contains(err.Error(), "need --state-table and --package-bucket") {
 			t.Fatalf("%+v: err = %v", o, err)

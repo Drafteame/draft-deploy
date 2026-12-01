@@ -73,7 +73,7 @@ func (c *Controller) Baseline(ctx context.Context, p Params) (b Baseline, err er
 	if p.Strategy == deployer.RolloutStrategyDirect {
 		return b, nil
 	}
-	m, err := c.metrics(ctx, p.Function, p.Alias, cur.version)
+	m, window, err := c.baselineMetrics(ctx, p.Function, p.Alias, cur.version)
 	if err != nil {
 		info.CloudWatchError = true
 		return b, fmt.Errorf("%w: %w", ErrBaselineUnavailable, err)
@@ -81,7 +81,7 @@ func (c *Controller) Baseline(ctx context.Context, p Params) (b Baseline, err er
 	cfg := c.cfg.Rollout
 	b.Traffic = telemetry.TrafficClass(strategy.ClassifyTraffic(m.Datapoints, m.Invocations, cfg.MinInvocations))
 	b.Invocations = int64(m.Invocations)
-	b.WindowS = int64(cfg.EvaluationWindow / time.Second)
+	b.WindowS = int64(window / time.Second)
 	info = c.trafficInfo(b)
 	if b.Traffic == telemetry.TrafficLow && !p.Health.Enabled {
 		return b, ErrHealthcheckRequired

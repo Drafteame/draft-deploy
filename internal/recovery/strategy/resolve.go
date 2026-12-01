@@ -35,18 +35,26 @@ const (
 // DefaultPoll is how often a stage hold reads CloudWatch (pollSeconds).
 const DefaultPoll = 15 * time.Second
 
+// Lookback of the traffic classification of the blue version (canary and gradual): a CloudWatch read, never a wait, so
+// it does not count toward the limits of the waits of dev and feature.
+const (
+	DefaultTrafficLookback = 300 * time.Second
+	MinTrafficLookback     = 180 * time.Second
+)
+
 // Flags are the rollout flags of `deploy` already parsed. nil / empty means "not given".
 type Flags struct {
-	Strategy            string
-	Steps               []int
-	StepSeconds         *int
-	BakeSeconds         *int
-	WatchSeconds        *int
-	EvaluationSeconds   *int
-	MetricsDelaySeconds *int
-	Concurrency         *int
-	ErrorThreshold      *float64
-	MinInvocations      *float64
+	Strategy               string
+	Steps                  []int
+	StepSeconds            *int
+	BakeSeconds            *int
+	WatchSeconds           *int
+	EvaluationSeconds      *int
+	MetricsDelaySeconds    *int
+	TrafficLookbackSeconds *int
+	Concurrency            *int
+	ErrorThreshold         *float64
+	MinInvocations         *float64
 }
 
 // Rollout is the effective, validated configuration of a deploy.
@@ -65,10 +73,12 @@ type Rollout struct {
 	// PingInterval spaces the pings of a hold or a watch; PingSpacing the final pings of a direct release.
 	PingInterval, PingSpacing time.Duration
 	// PollInterval is how often the hold of a stage reads CloudWatch to decide early; the hold is the cap.
-	PollInterval   time.Duration
-	ErrorThreshold float64
-	MinInvocations float64
-	Concurrency    int
+	PollInterval time.Duration
+	// TrafficLookback is the lookback of the traffic classification of the blue version (0 for direct).
+	TrafficLookback time.Duration
+	ErrorThreshold  float64
+	MinInvocations  float64
+	Concurrency     int
 }
 
 // IsStrict tells the stages with the strict minimums: everything but dev and feature.
@@ -97,6 +107,9 @@ func defaults(st config.Strategy, strict bool) Rollout {
 	}
 	if !strict {
 		r.MetricsDelay, r.EvaluationWindow = secs(30), secs(30)
+	}
+	if st != config.StrategyDirect {
+		r.TrafficLookback = DefaultTrafficLookback
 	}
 	switch st {
 	case config.StrategyCanary:
@@ -165,6 +178,7 @@ func Resolve(stage string, svc *config.RolloutSettings, f Flags) (Rollout, error
 		{"pingIntervalSeconds", general.PingIntervalSeconds, nil, &r.PingInterval, true},
 		{"pingSpacingSeconds", p.PingSpacingSeconds, nil, &r.PingSpacing, st == config.StrategyDirect},
 		{"pollSeconds", p.PollSeconds, nil, &r.PollInterval, st != config.StrategyDirect},
+		{"trafficLookbackSeconds", p.TrafficLookbackSeconds, f.TrafficLookbackSeconds, &r.TrafficLookback, st != config.StrategyDirect},
 	}
 	stepFromSetting := false
 	for _, s := range settings {
@@ -243,6 +257,9 @@ func (r Rollout) validate() error {
 	if r.PingInterval < time.Second || r.PingSpacing < time.Second {
 		return invalid("ping interval and ping spacing must be at least 1 s")
 	}
+	if r.Strategy != config.StrategyDirect && r.TrafficLookback < MinTrafficLookback {
+		return invalid("the traffic lookback must be at least %s, got %s", MinTrafficLookback, r.TrafficLookback)
+	}
 	if r.PollInterval < time.Second {
 		return invalid("the poll interval must be at least 1 s")
 	}
@@ -299,10 +316,15 @@ func (r Rollout) Policy() deployer.RolloutConfig {
 	if r.Strategy == config.StrategyDirect {
 		bake = r.Watch
 	}
+	lookback := r.TrafficLookback
+	if r.Strategy == config.StrategyDirect {
+		lookback = 0
+	}
 	return deployer.RolloutConfig{
 		Steps: append(append([]int(nil), r.Steps...), 100), Interval: step, Bake: bake,
 		EvaluationWindow: r.EvaluationWindow, MetricsDelay: r.MetricsDelay,
 		ErrorRateThreshold: r.ErrorThreshold, MinInvocations: r.MinInvocations,
+		TrafficLookback: lookback,
 	}
 }
 

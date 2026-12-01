@@ -27,6 +27,7 @@ An unknown strategy (flag or pkl) is an ERROR (it used to run `gradual` silently
 | `watchSeconds` | `--rollout-watch-seconds` | direct only (`direct + watch`) |
 | `evaluationSeconds`, `metricsDelaySeconds` | `--rollout-evaluation-seconds`, `--rollout-metrics-delay-seconds` | |
 | `pingIntervalSeconds`, `pingSpacingSeconds` | | hold/watch pings (30 s); direct final pings (3 s) |
+| `trafficLookbackSeconds` | `--rollout-traffic-lookback-seconds` | canary/gradual only: lookback of the baseline traffic classification (default 300 s, minimum 180 s); a read, not a wait, so the dev limits of the waits do not count it. Recoverable mode only (F15) |
 | `pollSeconds` | | canary/gradual: how often a stage hold reads CloudWatch (default 15 s, >= 1 s) |
 | `errorThreshold`, `minInvocations` | `--rollout-error-threshold`, `--rollout-min-invocations` | |
 | `concurrency` | `--concurrency` | 1..25, default 10 |
@@ -59,6 +60,7 @@ decides each function with traffic as soon as its new version has accumulated `m
 - Caution: `minInvocations` now applies to the NEW version, which at 10% gets a tenth of the traffic. A function with, say, 100 invocations per
   minute in the baseline reaches 50 on the new version only after several minutes, so a strict stage with a 120 s cap would fail closed. Review
   `minInvocations` and the cap together with the measured data.
+- KNOWN LIMITATION: `minInvocations` is compared with the invocations of the NEW version, which at the stage percentage gets only that share of the traffic. A function with 100 invocations per minute in total gets about 10 per minute at 10%, so with `minInvocations` 50 it can NEVER reach the minimum within the cap (dev 60 s, prod 120 s): dev ends inconclusive, prod fails closed. To reach 50 within a 120 s cap at 10% a function needs about 250 invocations per minute. Pinned by `TestKnownLimitationMinInvocationsNeverReachedAtTenPercent`. Whether to scale `minInvocations` by the stage percentage is an open owner decision; it is NOT implemented.
 - Polling covers the stages. The bake after 100% and the `direct` watch keep the fixed evaluation window.
 
 Measurement (feeds the CloudWatch ingestion latency study, p50/p95): one line per function with traffic and stage, in `Report.Measurements`
@@ -74,6 +76,8 @@ minimum of invocations (so they have the resolution of `pollSeconds`); `none` wh
 `direct` needs none in dev and feature. `canary` and `gradual` need one at any stage. In prod (and any other strict stage) EVERY function needs one, `direct` included. A function without one is an input error raised before `prepare` and before any AWS call. `allowUnsafeDeploy: true` on the function is the exception in all cases.
 
 ## Low traffic
+
+In canary and gradual the baseline is classified over its OWN lookback (`trafficLookbackSeconds`, default 300 s, minimum 180 s), independent of `evaluationSeconds`, `metricsDelaySeconds` and `stepSeconds`: the Invocations Sum (period 60) of the blue version over the last lookback, ending 60 s before now (ingestion), summed over the lookback. Evidence: reading a ~30 s window through 1-minute buckets made the canary-vs-direct decision flaky (the same traffic degraded to direct in 5 of 8 smoke runs). `Baseline.Traffic/Invocations` are persisted as before and `WindowS` is now the lookback. Direct and the classic deploy keep the evaluation window.
 
 A function is LOW when its baseline has no datapoints or fewer invocations than `minInvocations`
 (`strategy.ClassifyTraffic`, the rule `alias.Controller.Baseline` persists in `FunctionRow.TrafficClass`).

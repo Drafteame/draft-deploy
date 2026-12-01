@@ -55,6 +55,9 @@ type Options struct {
 	MinInvocationsSet      bool
 	EvaluationSecondsSet   bool
 	MetricsDelaySecondsSet bool
+	// TrafficLookbackSeconds (--rollout-traffic-lookback-seconds) is recoverable mode only, like WatchSeconds.
+	TrafficLookbackSeconds    int
+	TrafficLookbackSecondsSet bool
 	// Concurrency (--concurrency) and WatchSeconds (--rollout-watch-seconds) are recoverable mode only
 	// (refused otherwise): how many functions of the service run at once, and the observation after
 	// 100% of a direct release. The Set fields tell "0" from "not given".
@@ -154,8 +157,8 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 		return fmt.Errorf("--allow-iam-removal needs --state-table and --package-bucket (the recoverable mode)")
 	}
 	// Same for the strategy flags: the classic deploy has one rollout, the one it always had.
-	if (opts.ConcurrencySet || opts.WatchSecondsSet) && !rec.Enabled() {
-		return fmt.Errorf("--concurrency and --rollout-watch-seconds need --state-table and --package-bucket (the recoverable mode)")
+	if (opts.ConcurrencySet || opts.WatchSecondsSet || opts.TrafficLookbackSecondsSet || opts.TrafficLookbackSeconds != 0) && !rec.Enabled() {
+		return fmt.Errorf("--concurrency, --rollout-watch-seconds and --rollout-traffic-lookback-seconds need --state-table and --package-bucket (the recoverable mode)")
 	}
 	// Same for --parallel-deploys: the classic deploy has no limiter to size.
 	if opts.ParallelDeploys != 0 && !rec.Enabled() {

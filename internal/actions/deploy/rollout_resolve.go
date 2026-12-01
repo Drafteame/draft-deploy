@@ -38,6 +38,7 @@ func rolloutFlags(opts Options) (strategy.Flags, error) {
 	f.BakeSeconds = given(opts.BakeSecondsSet, opts.BakeSeconds)
 	f.EvaluationSeconds = given(opts.EvaluationSecondsSet, opts.EvaluationSeconds)
 	f.MetricsDelaySeconds = given(opts.MetricsDelaySecondsSet, opts.MetricsDelaySeconds)
+	f.TrafficLookbackSeconds = given(opts.TrafficLookbackSecondsSet, opts.TrafficLookbackSeconds)
 	f.WatchSeconds = given(opts.WatchSecondsSet, opts.WatchSeconds)
 	f.Concurrency = given(opts.ConcurrencySet, opts.Concurrency)
 	if opts.ErrorThresholdSet || opts.ErrorThreshold != 0 {

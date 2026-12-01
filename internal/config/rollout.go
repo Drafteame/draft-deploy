@@ -66,6 +66,9 @@ type RolloutSettings struct {
 	// PollSeconds is how often a canary or gradual hold reads CloudWatch (one batched read for the service) to decide
 	// as soon as every function with traffic has minInvocations; the hold is the cap. Default 15.
 	PollSeconds *int `json:"pollSeconds,omitempty"`
+	// TrafficLookbackSeconds is the lookback (default 300, minimum 180) over which the traffic of the blue version is
+	// classified in canary and gradual. It is a CloudWatch read, not a wait.
+	TrafficLookbackSeconds *int `json:"trafficLookbackSeconds,omitempty"`
 	// ErrorThreshold is the maximum error rate of the new version (0..1); MinInvocations the
 	// invocation count below which a function counts as low traffic.
 	ErrorThreshold *float64 `json:"errorThreshold,omitempty"`
@@ -101,6 +104,8 @@ func (r *RolloutSettings) DeclaredField() string {
 		return "pingSpacingSeconds"
 	case r.PollSeconds != nil:
 		return "pollSeconds"
+	case r.TrafficLookbackSeconds != nil:
+		return "trafficLookbackSeconds"
 	case r.ErrorThreshold != nil:
 		return "errorThreshold"
 	case r.MinInvocations != nil:
@@ -136,7 +141,7 @@ func (r *RolloutSettings) Validate() error {
 	for name, v := range map[string]*int{
 		"stepSeconds": r.StepSeconds, "bakeSeconds": r.BakeSeconds, "watchSeconds": r.WatchSeconds,
 		"evaluationSeconds": r.EvaluationSeconds, "metricsDelaySeconds": r.MetricsDelaySeconds,
-		"pingIntervalSeconds": r.PingIntervalSeconds, "pingSpacingSeconds": r.PingSpacingSeconds, "pollSeconds": r.PollSeconds,
+		"pingIntervalSeconds": r.PingIntervalSeconds, "pingSpacingSeconds": r.PingSpacingSeconds, "pollSeconds": r.PollSeconds, "trafficLookbackSeconds": r.TrafficLookbackSeconds,
 	} {
 		if v != nil && *v < 0 {
 			return fmt.Errorf("rollout.%s cannot be negative, got %d", name, *v)
