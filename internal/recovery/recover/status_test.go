@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -401,5 +403,43 @@ func TestStatusShowsReleaseSHAOnlyWhenSet(t *testing.T) {
 	text, js = render("")
 	if strings.Contains(text, "Release SHA") || strings.Contains(js, "releaseSha") {
 		t.Errorf("an empty release SHA must print nothing:\n%s\n%s", text, js)
+	}
+}
+
+func TestStatusFunctionsShowsEveryLaneIndependently(t *testing.T) {
+	t.Parallel()
+	mv := func(n int64, fn string, st model.StepStatus, pct int) StatusStep {
+		return StatusStep{Number: n, Kind: model.StepUpdateAlias, Status: st, Function: fn, Desired: `{"greenPercent":` + strconv.Itoa(pct) + `}`}
+	}
+	steps := []StatusStep{
+		{Number: 1, Kind: model.StepPublishVersion, Status: model.StepConfirmed, Function: "a"},
+		{Number: 2, Kind: model.StepPublishVersion, Status: model.StepIntent, Function: "b"},
+		{Number: 3, Kind: model.StepPreflight, Status: model.StepConfirmed, Function: "a"},
+		{Number: 4, Kind: model.StepEnsureIAM, Status: model.StepConfirmed}, // global: not a lane
+		mv(5, "a", model.StepIntent, 10),
+		{Number: 6, Kind: model.StepPublishVersion, Status: model.StepConfirmed, Function: "c"},
+		{Number: 7, Kind: model.StepPreflight, Status: model.StepConfirmed, Function: "c"},
+		mv(8, "d", model.StepConfirmed, 100),
+		{Number: 9, Kind: model.StepValidateService, Status: model.StepConfirmed, Function: "d"},
+	}
+	got := statusFunctionsOf(steps)
+	want := []StatusFunction{
+		{Function: "a", State: "MOVED", LastStep: 5, Open: 5},
+		{Function: "b", State: "BUILDING", LastStep: 2, Open: 2},
+		{Function: "c", State: "BUILT", LastStep: 7},
+		{Function: "d", State: "SERVICE_VALIDATED", LastStep: 9},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("functions = %+v, want %+v", got, want)
+	}
+	var out bytes.Buffer
+	if err := (ServiceStatus{Registered: true, Functions: got}).WriteText(&out, statusTestNow); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "function a  MOVED  (step 5 open)") || !strings.Contains(out.String(), "function c  BUILT\n") {
+		t.Fatalf("text:\n%s", out.String())
+	}
+	if len(statusFunctionsOf([]StatusStep{{Number: 1, Kind: model.StepEnsureIAM, Status: model.StepConfirmed}})) != 0 {
+		t.Fatal("a ledger with only global steps has no per-function state")
 	}
 }

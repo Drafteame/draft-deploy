@@ -98,7 +98,7 @@ func (x *executor) executeResume() (*Result, error) {
 		if err := x.enterPhase(ps.Kind); err != nil {
 			return x.fail(err)
 		}
-		if err := x.resumeStep(ps); err != nil {
+		if err := x.resumeStep(ps, validating); err != nil {
 			return x.failStep(err)
 		}
 	}
@@ -329,7 +329,7 @@ func validationPassedResult(result string) bool {
 }
 
 // resumeStep runs one planned step of a resumed operation.
-func (x *executor) resumeStep(ps PlanStep) error {
+func (x *executor) resumeStep(ps PlanStep, validating bool) error {
 	k := x.kit
 	switch ps.Kind {
 	case model.StepCreateFunction:
@@ -347,7 +347,11 @@ func (x *executor) resumeStep(ps PlanStep) error {
 	case model.StepPreflight, model.StepValidateStage, model.StepValidateService:
 		// The alias controller (X6) has no retry flag: the engine lets the FIRST step of a resume run again behind its own FAILED
 		// row when it has no effect and is of the same kind (engine.AllowAfterFailed, spent by the first Run).
-		if last, ok := x.kit.Engine.Last(); ok && last.Status == model.StepFailed && last.Kind == ps.Kind {
+		// The permission is per lane. A step of a function names its lane; the aggregate VALIDATE_SERVICE (no function) writes one
+		// row per function, so every lane gets its own permission from the same context. It is given only when the ledger already shows the validation
+		// (the steps before it are skipped, so this is the first step of every lane in this resume: the engine refuses the permission
+		// for a lane that already ran) and it is honored only where that lane's last row is a FAILED step of the same kind.
+		if last, ok := x.kit.Engine.LastOf(ps.Function); (ps.Function == "" && validating) || (ok && last.Status == model.StepFailed && last.Kind == ps.Kind) {
 			old := x.ctx
 			x.ctx = engine.AllowAfterFailed(old)
 			defer func() { x.ctx = old }()

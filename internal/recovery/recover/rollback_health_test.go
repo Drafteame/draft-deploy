@@ -79,7 +79,7 @@ func (f *rbFx) withLog(d *RollbackDeps) *rbLog {
 	return log
 }
 
-func TestRollbackHealthcheckIsInformativeAndComesAfterEveryAlias(t *testing.T) {
+func TestRollbackHealthcheckIsInformativeAndComesAfterItsOwnAlias(t *testing.T) {
 	f := blockedDeploy(t)
 	d := f.deps()
 	log := f.withLog(&d)
@@ -90,9 +90,17 @@ func TestRollbackHealthcheckIsInformativeAndComesAfterEveryAlias(t *testing.T) {
 		t.Fatalf("rollback: %v", err)
 	}
 	f.requireClosed(t, res)
-	want := []string{"move:svc-dev-b", "move:svc-dev-a", "invoke:svc-dev-b", "invoke:svc-dev-a"}
-	if !slices.Equal(log.events, want) {
-		t.Fatalf("order = %v, want every alias moved first and only then the healthchecks: %v", log.events, want)
+	// Restores run in the pool and each worker validates its own function: the order across functions is free,
+	// but a function is invoked only after its own alias is back.
+	got := slices.Clone(log.events)
+	slices.Sort(got)
+	if want := []string{"invoke:svc-dev-a", "invoke:svc-dev-b", "move:svc-dev-a", "move:svc-dev-b"}; !slices.Equal(got, want) {
+		t.Fatalf("events = %v, want %v", log.events, want)
+	}
+	for _, n := range []string{"svc-dev-a", "svc-dev-b"} {
+		if slices.Index(log.events, "move:"+n) > slices.Index(log.events, "invoke:"+n) {
+			t.Fatalf("%s was invoked before its alias came back: %v", n, log.events)
+		}
 	}
 	if len(res.Unhealthy) != 0 || containsAny(res.Warnings, "healthcheck") {
 		t.Fatalf("result = %+v", res)

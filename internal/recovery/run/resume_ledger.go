@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
+	"sync"
+	"sync/atomic"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
@@ -49,37 +52,119 @@ func (r *runner) resolvePending(s *Session) (bool, error) {
 			pending = append(pending, st)
 		}
 	}
-	switch len(pending) {
-	case 0:
+	if len(pending) == 0 {
 		return false, nil
-	case 1:
-	default:
-		return true, r.blockAt(model.BlockManualIntervention, stepSeq(pending[1]), fmt.Errorf("resume: %d steps are pending (INTENT or UNKNOWN): the ledger is not one a cut can leave", len(pending)))
 	}
-	p := pending[0]
+	// contract-15: at most one pending step per lane (a lane is Step.function, "" is the global lane), and a global
+	// one only alone. Two in the same lane, or a global with a lane step open, is a ledger a cut cannot leave.
+	if err := checkPendingLanes(pending); err != nil {
+		return true, r.blockAt(model.BlockManualIntervention, stepSeq(pending[1]), err)
+	}
+	// Each lane is resolved by its own Step.function with the engine of the lanes (LastOf / Open), in a bounded pool:
+	// every X2 alias verify has a settle wait, so resolving C rows one by one would cost minutes.
+	out := make([]*laneBlock, len(pending))
+	died := boundedEach(defaultResolveConcurrency, len(pending), func(i int) { out[i] = r.resolveLane(s, pending[i]) })
+	for i := range pending { // pending is in seq order: the lowest open step names the block, once, after the join
+		switch {
+		case out[i] != nil:
+			return true, r.blockAt(out[i].reason, out[i].seq, out[i].err)
+		case died[i] != nil:
+			return true, r.blockAt(model.BlockManualIntervention, stepSeq(pending[i]), died[i])
+		}
+	}
+	return true, nil
+}
+
+// laneBlock is why a lane could not be resolved.
+type laneBlock struct {
+	reason model.BlockReason
+	seq    int64
+	err    error
+}
+
+// defaultResolveConcurrency bounds the pool that resolves the pending steps (the default concurrency of the design).
+const defaultResolveConcurrency = 10
+
+// checkPendingLanes is the block rule of contract-15 for resume: distinct lanes, and the global lane only alone.
+func checkPendingLanes(pending []model.Step) error {
+	seen := map[string]bool{}
+	for _, p := range pending {
+		if seen[p.Function] {
+			return fmt.Errorf("resume: %d steps are pending (INTENT or UNKNOWN) and two are in the same lane (%q): the ledger is not one a cut can leave", len(pending), p.Function)
+		}
+		seen[p.Function] = true
+	}
+	if len(pending) > 1 && seen[""] {
+		return fmt.Errorf("resume: %d steps are pending and one is global (no function): the ledger is not one a cut can leave", len(pending))
+	}
+	return nil
+}
+
+// resolveLane closes the pending step p of its lane; nil when it is closed (CONFIRMED, or FAILED to run again).
+func (r *runner) resolveLane(s *Session, p model.Step) *laneBlock {
 	seq := stepSeq(p)
 	verify, fn, err := r.verifierFor(s, p)
 	if err != nil {
-		return true, r.blockAt(model.BlockManualIntervention, seq, err)
+		return &laneBlock{model.BlockManualIntervention, seq, err}
 	}
-	// Resolve closes the last step the engine knows: it must be the pending one.
-	if last, ok := s.Kit.Engine.Last(); !ok || last.SK != p.SK {
-		return true, r.blockAt(model.BlockManualIntervention, seq, fmt.Errorf("resume: the pending step %d is not the last step of the ledger", seq))
+	// Resolve closes the last step of the lane: it must be the pending one.
+	if last, ok := s.Kit.Engine.LastOf(p.Function); !ok || last.SK != p.SK {
+		return &laneBlock{model.BlockManualIntervention, seq, fmt.Errorf("resume: the pending step %d is not the last step of its lane", seq)}
 	}
 	_, err = s.Kit.Engine.Resolve(r.ctx, engine.ResolveSpec{Function: fn, Verify: verify})
 	var failed *engine.StepFailedError
 	switch {
 	case err == nil:
-		return true, nil
+		return nil
 	case errors.As(err, &failed) && errors.Is(err, engine.ErrNotApplied):
-		return true, nil // closed FAILED: the step runs again, as a new one
+		return nil // closed FAILED: the step runs again, as a new one
 	}
 	reason := blockReasonOf(err)
 	var un *engine.UnknownError
 	if errors.As(err, &un) || errors.Is(err, engine.ErrIndeterminate) {
 		reason = model.BlockAWSResultUnknown
 	}
-	return true, r.blockAt(reason, seq, err)
+	return &laneBlock{reason, seq, err}
+}
+
+// errWorkerDied: a resolve worker ended without finishing (panic or Goexit): the step is never read as closed.
+var errWorkerDied = errors.New("resume: a resolve worker ended without finishing")
+
+// boundedEach runs fn(0..n-1) with at most `workers` at a time and waits for all. A worker that does not return
+// (panic: recovered into an error; runtime.Goexit, the process-kill of the cut tests: the caller goes with it after
+// the join) is reported at its index.
+func boundedEach(workers, n int, fn func(i int)) []error {
+	if workers < 1 {
+		workers = 1
+	}
+	died := make([]error, n)
+	var exited atomic.Bool
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, workers)
+	for i := range n {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			finished := false
+			defer func() {
+				if rec := recover(); rec != nil {
+					died[i] = fmt.Errorf("%w: %v", errWorkerDied, rec)
+				} else if !finished {
+					died[i] = errWorkerDied
+					exited.Store(true)
+				}
+				<-sem
+				wg.Done()
+			}()
+			fn(i)
+			finished = true
+		}()
+	}
+	wg.Wait()
+	if exited.Load() {
+		runtime.Goexit()
+	}
+	return died
 }
 
 // supersede closes a step FAILED without reading AWS (see resolvePending).

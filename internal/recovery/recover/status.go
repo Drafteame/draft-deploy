@@ -96,6 +96,20 @@ type StatusStep struct {
 	Status  model.StepStatus `json:"status"`
 	Desired string           `json:"desired,omitempty"`
 	Result  string           `json:"result,omitempty"`
+	// Function is the lane of the step (Step.function, contract-14/15). Optional: empty for a global step.
+	Function string `json:"function,omitempty"`
+}
+
+// StatusFunction is the state of ONE function (one lane) of the active operation, derived from its ledger rows
+// only: `status` never calls AWS (design 3.1; resume and rollback read AWS to confirm it).
+//
+// JSON: function, state (BUILDING | BUILT | MOVED | STAGE_VALIDATED | AT_100 | SERVICE_VALIDATED), lastStep
+// (number of the last row of the lane), open (number of the INTENT/UNKNOWN row of the lane, omitted when none).
+type StatusFunction struct {
+	Function string `json:"function"`
+	State    string `json:"state"`
+	LastStep int64  `json:"lastStep"`
+	Open     int64  `json:"open,omitempty"`
 }
 
 // StatusBlock says why a service is blocked, in words, and what to run.
@@ -126,7 +140,8 @@ type StatusBlock struct {
 //	interruptedOnboarding bool  optional, true only for an interrupted first deploy: no OP row and the lease expired or has no owner (then suggestedCommand is set)
 //	onboardingInProgress  bool  optional, true for a first deploy with no OP row yet whose lease is still valid (no suggestedCommand)
 //	suggestedCommand string     optional, only with interruptedOnboarding
-//	steps         array   number, kind, status, desired, result, in order
+//	steps         array   number, kind, status, desired, result, function (optional), in order
+//	functions     array   optional, only with lane steps: function, state, lastStep, open (additive, contract-15)
 //	warnings      array   only present when something looked inconsistent
 type ServiceStatus struct {
 	SchemaVersion int                `json:"schemaVersion"`
@@ -151,7 +166,9 @@ type ServiceStatus struct {
 	OnboardingInProgress bool         `json:"onboardingInProgress,omitempty"`
 	SuggestedCommand     string       `json:"suggestedCommand,omitempty"`
 	Steps                []StatusStep `json:"steps"`
-	Warnings             []string     `json:"warnings,omitempty"`
+	// Functions is the per-function state derived from the ledger (several lanes can be open at once).
+	Functions []StatusFunction `json:"functions,omitempty"`
+	Warnings  []string         `json:"warnings,omitempty"`
 }
 
 // Service reads the state of one service with consistent reads only.
@@ -244,7 +261,80 @@ func statusStepOf(s model.Step) StatusStep {
 	if _, tail, ok := strings.Cut(s.SK, "#STEP#"); ok {
 		n, _ = strconv.ParseInt(tail, 10, 64)
 	}
-	return StatusStep{Number: n, Kind: s.Kind, Status: s.Status, Desired: s.Desired, Result: s.Result}
+	return StatusStep{Number: n, Kind: s.Kind, Status: s.Status, Desired: s.Desired, Result: s.Result, Function: s.Function}
+}
+
+// statusFunctionsOf derives the state of each lane from the rows, in order of first appearance. Only lane steps
+// count (a global step names no function, TAKEOVER is not a step). The state is the furthest point the lane
+// CONFIRMED (design 3.1): a FAILED or open row does not advance it; `open` says there is one.
+func statusFunctionsOf(steps []StatusStep) []StatusFunction {
+	var order []string
+	byFn := map[string]*StatusFunction{}
+	moved, at100, staged, built := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]map[model.StepKind]bool{}
+	validated := map[string]bool{}
+	for _, st := range steps {
+		if st.Function == "" || st.Kind == model.StepTakeover {
+			continue
+		}
+		f := byFn[st.Function]
+		if f == nil {
+			f = &StatusFunction{Function: st.Function}
+			byFn[st.Function] = f
+			order = append(order, st.Function)
+		}
+		f.LastStep = st.Number
+		f.Open = 0
+		if st.Status == model.StepIntent || st.Status == model.StepUnknown {
+			f.Open = st.Number
+		}
+		confirmed := st.Status == model.StepConfirmed
+		switch st.Kind {
+		case model.StepUpdateAlias:
+			moved[st.Function] = true // any row: INTENT may have landed, and resume reads AWS to say
+			staged[st.Function] = false
+			var d struct {
+				GreenPercent int `json:"greenPercent"`
+			}
+			if confirmed && json.Unmarshal([]byte(st.Desired), &d) == nil && d.GreenPercent == 100 {
+				at100[st.Function] = true
+			}
+		case model.StepValidateStage:
+			if confirmed && moved[st.Function] {
+				staged[st.Function] = true
+			}
+		case model.StepValidateService:
+			if confirmed {
+				validated[st.Function] = true
+			}
+		case model.StepPublishVersion, model.StepPreflight:
+			if confirmed {
+				if built[st.Function] == nil {
+					built[st.Function] = map[model.StepKind]bool{}
+				}
+				built[st.Function][st.Kind] = true
+			}
+		}
+	}
+	out := make([]StatusFunction, 0, len(order))
+	for _, name := range order {
+		f := byFn[name]
+		switch b := built[name]; {
+		case validated[name]:
+			f.State = "SERVICE_VALIDATED"
+		case at100[name]:
+			f.State = "AT_100"
+		case staged[name]:
+			f.State = "STAGE_VALIDATED"
+		case moved[name]:
+			f.State = "MOVED"
+		case b[model.StepPublishVersion] && b[model.StepPreflight]:
+			f.State = "BUILT"
+		default:
+			f.State = "BUILDING"
+		}
+		out = append(out, *f)
+	}
+	return out
 }
 
 // statusBlockOf builds the block section, or nil when nothing is blocked.
@@ -326,6 +416,13 @@ func (s ServiceStatus) WriteText(w io.Writer, now time.Time) error {
 	}
 	for _, st := range s.Steps {
 		b.f("  step %d  %s  %s\n", st.Number, st.Kind, st.Status)
+	}
+	for _, fn := range s.Functions {
+		if fn.Open != 0 {
+			b.f("  function %s  %s  (step %d open)\n", fn.Function, fn.State, fn.Open)
+		} else {
+			b.f("  function %s  %s\n", fn.Function, fn.State)
+		}
 	}
 	for _, w := range s.Warnings {
 		b.f("Warning:      %s\n", w)

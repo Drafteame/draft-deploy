@@ -34,7 +34,7 @@ func blockedDeploy(t *testing.T) *rbFx {
 	return f
 }
 
-func TestRollbackRestoresEveryAliasInReverseOrderAndCloses(t *testing.T) {
+func TestRollbackRestoresEveryAliasAndReportsInReverseOrder(t *testing.T) {
 	f := blockedDeploy(t)
 	res, err := f.rollback("exec-2")
 	if err != nil {
@@ -46,7 +46,8 @@ func TestRollbackRestoresEveryAliasInReverseOrderAndCloses(t *testing.T) {
 			t.Fatalf("alias of %s serves %s, want the baseline version 1", k, v)
 		}
 	}
-	// The restore steps are UPDATE_ALIAS moves back to the baseline version, b first (reverse of the movement).
+	// The restore steps are UPDATE_ALIAS moves back to the baseline version. They run in the pool, so their
+	// ledger order is not fixed; the REPORT (res.Restored) keeps the reverse order of the movement.
 	var restored []string
 	for _, s := range f.steps() {
 		var d struct{ Function, Version string }
@@ -54,8 +55,9 @@ func TestRollbackRestoresEveryAliasInReverseOrderAndCloses(t *testing.T) {
 			restored = append(restored, d.Function)
 		}
 	}
-	if !slices.Equal(restored, []string{rbName("b"), rbName("a")}) {
-		t.Fatalf("restore order = %v, want b then a (reverse of the movement)", restored)
+	slices.Sort(restored)
+	if !slices.Equal(restored, []string{rbName("a"), rbName("b")}) {
+		t.Fatalf("restored = %v, want a and b", restored)
 	}
 	if !slices.Equal(res.Restored, []string{"svc-dev-b", "svc-dev-a"}) {
 		t.Fatalf("Restored = %v", res.Restored)
@@ -320,7 +322,9 @@ func TestRollbackWritesAreFencedByTheLease(t *testing.T) {
 	}
 	d.Clients.Lambda = hooked
 	moves := f.lam.CallCount("UpdateAlias")
-	_, err := Rollback(t.Context(), d, f.input("exec-2"))
+	in := f.input("exec-2")
+	in.Concurrency = 1 // the hook fires once and counts calls after it: one worker keeps that order exact
+	_, err := Rollback(t.Context(), d, in)
 	if err == nil {
 		t.Fatal("rollback went on after another process took the turn")
 	}
