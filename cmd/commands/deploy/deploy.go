@@ -49,6 +49,7 @@ func init() {
 	f.StringVar(&opts.Profile, "profile", "", "AWS profile (defaults to AWS_PROFILE / default credentials chain)")
 	f.BoolVar(&opts.DryRun, "dry-run", false, "Print the resolved function config without deploying")
 	f.IntVar(&opts.Parallel, "parallel", 0, "Max parallel function deploys (default: min(numFunctions, numCPU))")
+	f.IntVar(&opts.Concurrency, "concurrency", 0, "Functions deployed in parallel by a recoverable deploy (1-25; default: rollout.concurrency of service.pkl, else 10)")
 	f.IntVar(&opts.KeepVersions, "keep-versions", 5, "Number of recent versions to keep per function (0 to disable pruning)")
 	f.StringVar(&opts.Rollout, "rollout", "", "Override rollout strategy (gradual, canary, or direct)")
 	f.StringVar(&opts.Source, "source", "local", "Deployment source (local or CI)")

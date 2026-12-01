@@ -3,6 +3,7 @@ package alias_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
@@ -212,6 +213,15 @@ func (e *env) failing(version string) {
 		body, _ := json.Marshal(map[string]string{"errorType": "Boom", "errorMessage": secret})
 		return fakes.InvokeResult{FunctionError: "Unhandled", Payload: body}, nil
 	})
+}
+
+// returnsStatus makes every invocation (any version) answer an HTTP response with the status.
+func (e *env) returnsStatus(code int) {
+	h := func(string, []byte) (fakes.InvokeResult, error) {
+		return fakes.InvokeResult{Payload: []byte(fmt.Sprintf(`{"statusCode":%d}`, code))}, nil
+	}
+	e.lam.SetInvokeHandler(fnName, e.blue, h)
+	e.lam.SetInvokeHandler(fnName, live, h)
 }
 
 func (e *env) returns500(version string) {

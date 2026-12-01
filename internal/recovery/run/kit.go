@@ -53,7 +53,10 @@ type Clients struct {
 // Kit holds the steps of ONE operation, wired with the lease Guard. G1-B runs
 // the plan through it. Build it with newKit (Run does).
 type Kit struct {
-	Engine    *engine.Engine
+	Engine *engine.Engine
+	// Stopper is the cooperative stop of the run (contract-15): the parallel executor sets it on the first
+	// failure; the serial path never does.
+	Stopper   *engine.Stopper
 	Revisions *lambdasteps.Revisions
 	// retry is set only for a resumed operation whose ledger ends at a FAILED step (see retryRunner).
 	retry     *retryRunner
@@ -90,7 +93,8 @@ func newKit(ctx context.Context, k kitInput) (*Kit, error) {
 	if k.clients.Lambda == nil {
 		return nil, fmt.Errorf("%w: a Lambda client is required", ErrInvalidInput)
 	}
-	eng, err := engine.New(ctx, engine.Config{PK: k.pk, OpID: k.opID, ExecutionID: k.execID, Lease: k.lease, Steps: k.store, Clock: k.clock, Resume: k.retryFailed})
+	stopper := engine.NewStopper()
+	eng, err := engine.New(ctx, engine.Config{PK: k.pk, OpID: k.opID, ExecutionID: k.execID, Lease: k.lease, Steps: k.store, Clock: k.clock, Resume: k.retryFailed, Stopper: stopper})
 	if err != nil {
 		return nil, err
 	}
@@ -98,7 +102,7 @@ func newKit(ctx context.Context, k kitInput) (*Kit, error) {
 	if k.guard != nil {
 		guard = k.guard
 	}
-	kit := &Kit{Engine: eng, Revisions: lambdasteps.NewRevisions()}
+	kit := &Kit{Engine: eng, Stopper: stopper, Revisions: lambdasteps.NewRevisions()}
 	var runner stepRunner = eng
 	if last, ok := eng.Last(); k.retryFailed && ok && last.Status == model.StepFailed {
 		kit.retry = &retryRunner{eng: eng}
@@ -120,7 +124,7 @@ func newKit(ctx context.Context, k kitInput) (*Kit, error) {
 	}
 	kit.Runtime = &runtime.Steps{Lambda: k.clients.Lambda, Clock: k.clock, Guard: eng.GuardCall}
 	if k.clients.Invoker != nil && k.clients.Metrics != nil {
-		kit.Alias, err = alias.New(alias.Config{Engine: eng, Steps: k.store, PK: k.pk, OpID: k.opID, Lambda: k.clients.Lambda, Invoker: k.clients.Invoker, Metrics: k.clients.Metrics, Clock: k.clock, Rollout: k.rollout})
+		kit.Alias, err = alias.New(alias.Config{Engine: eng, Steps: k.store, PK: k.pk, OpID: k.opID, Lambda: k.clients.Lambda, Invoker: k.clients.Invoker, Metrics: k.clients.Metrics, Clock: k.clock, Rollout: k.rollout, Stopper: stopper})
 		if err != nil {
 			return nil, err
 		}

@@ -63,3 +63,8 @@ func (r *retryRunner) Run(ctx context.Context, spec engine.Spec) (engine.Result,
 }
 
 func (r *retryRunner) Next() int64 { return r.eng.Next() }
+
+// Reserve is the engine's (see engine.Engine.Reserve).
+func (r *retryRunner) Reserve(ctx context.Context) (context.Context, int64, func()) {
+	return r.eng.Reserve(ctx)
+}

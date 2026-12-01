@@ -692,3 +692,72 @@ func TestAllowAfterFailedOfOneContextIsNotSpentByAnotherLane(t *testing.T) {
 		t.Fatalf("the lane that failed must still have its permission: %v", err)
 	}
 }
+
+// Reserve hands out the number the Run of its context will get, whatever the other lanes do meanwhile.
+func TestReserveGivesTheNumberTheRunGets(t *testing.T) {
+	t.Parallel()
+	const lanes = 8
+	e := newEnv(t, nil)
+	en := e.engine()
+	var wg sync.WaitGroup
+	for l := range lanes {
+		wg.Add(2)
+		go func() { // noise: other lanes writing steps at the same time
+			defer wg.Done()
+			for range 5 {
+				_, _ = en.Run(t.Context(), laneSpec(laneFn(100+l), model.StepPreflight, nil))
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			ctx, seq, release := en.Reserve(t.Context())
+			defer release()
+			res, err := en.Run(ctx, laneSpec(laneFn(l), model.StepPublishVersion, nil))
+			if err != nil || res.Seq != seq {
+				t.Errorf("lane %d: reserved %d, run got %d (%v)", l, seq, res.Seq, err)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// A reservation nobody uses is let go by release, and a stopped run does not keep the numbering locked.
+func TestReserveReleaseWithoutRunDoesNotBlockOthers(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, nil)
+	en := e.engine()
+	_, _, release := en.Reserve(t.Context())
+	release()
+	release() // idempotent
+	if _, err := en.Run(t.Context(), laneSpec(laneFn(1), model.StepUpdateCode, nil)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// IgnoreStop lets the undo run after the stop; a wait that gave way to the stop closes FAILED {"aborted":"stop"}.
+func TestIgnoreStopAndAbortedResult(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, nil)
+	stop := engine.NewStopper()
+	en, err := engine.New(t.Context(), engine.Config{PK: pk, OpID: opID, ExecutionID: "exec-a", Lease: e.lease, Steps: e.store, Clock: e.clock, Stopper: stop})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = en.Run(t.Context(), laneSpec(laneFn(1), model.StepValidateStage, func(context.Context) (string, error) {
+		stop.Set(errors.New("other lane failed"))
+		return "", engine.ErrStopped // the wait gave way
+	}))
+	var sf *engine.StepFailedError
+	if !errors.As(err, &sf) || !errors.Is(err, engine.ErrStopped) {
+		t.Fatalf("err = %v", err)
+	}
+	if rows := e.steps(); len(rows) != 1 || rows[0].Status != model.StepFailed || rows[0].Result != engine.AbortedResult {
+		t.Fatalf("rows = %+v, want one FAILED aborted row", rows)
+	}
+	if _, err := en.Run(t.Context(), laneSpec(laneFn(2), model.StepUpdateCode, nil)); !errors.Is(err, engine.ErrStopped) {
+		t.Fatalf("after the stop: %v", err)
+	}
+	if _, err := en.Run(engine.IgnoreStop(t.Context()), laneSpec(laneFn(2), model.StepUpdateCode, nil)); err != nil {
+		t.Fatalf("the undo under IgnoreStop: %v", err)
+	}
+}

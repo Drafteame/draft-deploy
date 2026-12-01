@@ -123,7 +123,11 @@ func (c *Controller) RollbackAfterFailure(ctx context.Context, p Params, b Basel
 // rollbackAfterFailure also says whether a rollback was tried at all (tried), so
 // Rollout can fill RollbackReason without comparing errors.
 func (c *Controller) rollbackAfterFailure(ctx context.Context, p Params, b Baseline, attempted bool, cause error) (tried, rolledBack bool, err error) {
-	last, ok := c.cfg.Engine.Last()
+	last, ok := c.cfg.Engine.LastOf(p.Function) // the lane of the function: other functions may be running
+	if !ok || last.Status != model.StepFailed {
+		// One step at a time (the serial executor) the failing row is the last of the ledger, whatever its lane.
+		last, ok = c.cfg.Engine.Last()
+	}
 	if !attempted || !ok || last.Status != model.StepFailed {
 		return false, false, cause
 	}
@@ -145,7 +149,7 @@ func (c *Controller) restore(ctx context.Context, p Params, b Baseline, cause er
 	if _, err := c.RollbackAlias(ctx, p, b); err != nil {
 		return false, errors.Join(cause, fmt.Errorf("rollback: %w", err))
 	}
-	if err := c.ValidateService(ctx, p, b); err != nil {
+	if err := c.validateRestored(ctx, p, b); err != nil {
 		return true, errors.Join(cause, fmt.Errorf("rollback: %w", err))
 	}
 	return true, cause

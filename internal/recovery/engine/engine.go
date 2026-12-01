@@ -109,6 +109,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -427,12 +428,14 @@ func (e *Engine) Run(ctx context.Context, spec Spec) (res Result, err error) {
 		return Result{}, err
 	}
 	// The cooperative stop is checked before anything is written: no row, no call.
-	if e.cfg.Stopper.Stopped() {
+	if e.cfg.Stopper.Stopped() && !stopIgnored(ctx) {
 		return Result{}, ErrStopped
 	}
 	// Gate, number and INTENT write are one critical section (never the AWS call).
-	e.intentMu.Lock()
 	intentHeld := true
+	if r, _ := ctx.Value(reservedKey{}).(*reservation); r == nil || !r.take() {
+		e.intentMu.Lock()
+	} // else Reserve already holds it and handed it to this Run
 	unlockIntent := func() {
 		if intentHeld {
 			intentHeld = false
@@ -440,7 +443,7 @@ func (e *Engine) Run(ctx context.Context, spec Spec) (res Result, err error) {
 		}
 	}
 	defer unlockIntent()
-	if e.cfg.Stopper.Stopped() { // it may have been set while this Run waited for its turn
+	if e.cfg.Stopper.Stopped() && !stopIgnored(ctx) { // it may have been set while this Run waited for its turn
 		return Result{}, ErrStopped
 	}
 	seq, err := e.admit(ctx, spec)
@@ -501,6 +504,13 @@ func (e *Engine) Run(ctx context.Context, spec Spec) (res Result, err error) {
 		return res, err
 	}
 
+	if callErr != nil && errors.Is(callErr, ErrStopped) {
+		// A non-mutating wait gave way to the cooperative stop: no effect on AWS, the step closes FAILED and says so.
+		if err = e.close(sctx, st, model.StepFailed, AbortedResult); err != nil {
+			return res, err
+		}
+		return res, &StepFailedError{Seq: seq, Err: callErr}
+	}
 	switch outcomeOf(callErr) {
 	case outcomeConfirmed:
 		return res, e.close(sctx, st, model.StepConfirmed, result)
@@ -522,6 +532,41 @@ func (e *Engine) Run(ctx context.Context, spec Spec) (res Result, err error) {
 		return res, &UnknownError{Seq: seq, Err: callErr}
 	}
 	return res, e.verify(sctx, st, spec.Verify, callErr)
+}
+
+// reservation is the hold Reserve takes on the step numbering; the first Run that carries it takes the hold over.
+type reservation struct {
+	mu   sync.Mutex
+	held bool
+}
+
+type reservedKey struct{}
+
+func (r *reservation) take() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	was := r.held
+	r.held = false
+	return was
+}
+
+// Reserve is for a step whose Desired (or call) must carry its own step number before Run, as PUBLISH_VERSION does (the
+// number goes in the description of the version it publishes, so a verify can find it). It holds the numbering of
+// every lane and returns the number the next Run of the returned context will get; that Run (the first one that
+// receives the context) takes the hold over and releases it when its INTENT is written. release must be called
+// (defer) in every case: it only lets go of a hold no Run took. Nothing may wait for another lane between Reserve
+// and Run.
+func (e *Engine) Reserve(ctx context.Context) (rctx context.Context, next int64, release func()) {
+	e.intentMu.Lock()
+	r := &reservation{held: true}
+	e.mu.Lock()
+	next = e.next
+	e.mu.Unlock()
+	return context.WithValue(ctx, reservedKey{}, r), next, func() {
+		if r.take() {
+			e.intentMu.Unlock()
+		}
+	}
 }
 
 // ResolveSpec resolves the pending step of a resumed operation.

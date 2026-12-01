@@ -253,8 +253,13 @@ func (r *Recovery) releaseSHA() (string, error) {
 // the caller once `prepare` ran.
 func (r *Recovery) input(ctx context.Context, rr recoveryRun, owner store.Owner, attempt int64, requestID string) (run.Input, error) {
 	svc := rr.svcCfg
+	conc, err := resolveConcurrency(rr.opts.Concurrency, svc.Rollout)
+	if err != nil {
+		return run.Input{}, err
+	}
 	in := run.Input{
-		Service: svc.Name, Stage: svc.Stage, Account: rr.accountID, Region: rr.cfg.Region,
+		Concurrency: conc,
+		Service:     svc.Name, Stage: svc.Stage, Account: rr.accountID, Region: rr.cfg.Region,
 		StackName: r.env(EnvStackName), RequestID: requestID, Owner: owner, ReleaseID: r.env("GITHUB_SHA"), ReleaseSHA: strings.TrimSpace(r.env("GITHUB_SHA")), RunAttempt: attempt,
 		Strategy: rolloutStrategy(rr.opts.Rollout), Rollout: *rr.policy, KeepVersions: rr.opts.KeepVersions,
 		FunctionHealth: map[string]alias.Health{},
@@ -360,4 +365,23 @@ func productionClients(cfg awssdk.Config, account string) run.Clients {
 		Permissions: lam, EventBridge: eventbridge.NewFromConfig(cfg), IAM: resources.NewAWSIAM(cfg), API: api, APIPerms: api,
 		Logs: cloudwatchlogs.NewFromConfig(cfg),
 	}
+}
+
+// resolveConcurrency is the worker pool size: the flag, else rollout.concurrency of service.pkl, else the default;
+// outside 1..MaxConcurrency is an input error before anything is written.
+func resolveConcurrency(flag int, cfg *config.RolloutConfig) (int, error) {
+	n := flag
+	if n == 0 && cfg != nil && cfg.Concurrency != nil {
+		n = *cfg.Concurrency
+		if n < 1 || n > run.MaxConcurrency {
+			return 0, fmt.Errorf("rollout.concurrency must be between 1 and %d, got %d", run.MaxConcurrency, n)
+		}
+	}
+	if n == 0 {
+		return run.DefaultConcurrency, nil
+	}
+	if n < 1 || n > run.MaxConcurrency {
+		return 0, fmt.Errorf("--concurrency must be between 1 and %d, got %d", run.MaxConcurrency, n)
+	}
+	return n, nil
 }

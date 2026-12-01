@@ -28,6 +28,14 @@ type ServiceConfig struct {
 	HTTPAPI       *HTTPAPIConfig            `json:"httpApi"`
 	Functions     map[string]FunctionConfig `json:"functions"`
 	Resources     *ResourcesConfig          `json:"resources,omitempty"`
+	// Rollout holds the recoverable deploy settings of the service (optional).
+	Rollout *RolloutConfig `json:"rollout,omitempty"`
+}
+
+// RolloutConfig is `rollout` of service.pkl.
+type RolloutConfig struct {
+	// Concurrency is the size of the worker pool of the recoverable deploy (1 to 25; nil: the default, 10).
+	Concurrency *int `json:"concurrency,omitempty"`
 }
 
 const ManagedBy = "draft-deploy"

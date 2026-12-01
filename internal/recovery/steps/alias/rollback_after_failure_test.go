@@ -3,6 +3,7 @@ package alias_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -177,5 +178,42 @@ func TestRestoreAfterResolvedMoveRestoresAfterAConfirmedMove(t *testing.T) {
 	}
 	if v, w := e.aliasState(); v != e.blue || len(w) != 0 {
 		t.Fatalf("alias = %s %v", v, w)
+	}
+}
+
+// After a restore the validation is lenient (owner decision): the OLD version may not support the ping, so a non-2xx HTTP
+// status is "unverifiable" (CONFIRMED, not a passed healthcheck) and the restore stands; a crash still fails.
+func TestRestoreValidationIsLenientAboutTheHTTPStatusOfTheOldVersion(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		setup    func(e *env)
+		wantErr  bool
+		wantPart string
+	}{
+		"404 of the restored version":     {setup: func(e *env) { e.returnsStatus(404) }, wantPart: `"unverifiable"`},
+		"a crash of the restored version": {setup: func(e *env) { e.failing(e.blue) }, wantErr: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, false)
+			p, b := moveToGreen(t, e)
+			p.Health.RequireHTTPStatus = true
+			tc.setup(e)
+			cause := errors.New("the stage failed")
+			rb, err := e.ctl.RestoreAfterResolvedMove(t.Context(), p, b, cause)
+			if !rb {
+				t.Fatalf("the alias was not restored: %v", err)
+			}
+			if tc.wantErr != (!errors.Is(err, nil) && err != cause) {
+				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
+			}
+			rows := e.steps()
+			last := rows[len(rows)-1]
+			if last.Kind != model.StepValidateService {
+				t.Fatalf("last step = %+v", last)
+			}
+			if !tc.wantErr && (last.Status != model.StepConfirmed || !strings.Contains(last.Result, tc.wantPart)) {
+				t.Fatalf("last step = %+v, want CONFIRMED %s", last, tc.wantPart)
+			}
+		})
 	}
 }

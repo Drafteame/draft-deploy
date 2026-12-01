@@ -121,6 +121,9 @@ func (x *executor) failedStep(err error) int64 {
 	case errors.As(err, &pc):
 		return pc.Seq
 	}
+	if open := x.kit.Engine.Open(); len(open) > 0 {
+		return lowestSeq(open) // several lanes may be open: the lowest is the one that blocks
+	}
 	if last, ok := x.kit.Engine.Last(); ok && last.Status != model.StepConfirmed {
 		return stepSeq(last)
 	}
@@ -138,4 +141,15 @@ func stepSeq(s model.Step) int64 {
 		return 0
 	}
 	return n
+}
+
+// lowestSeq is the lowest ledger step number of rows (0 when there are none).
+func lowestSeq(rows []model.Step) int64 {
+	var low int64
+	for _, r := range rows {
+		if n := stepSeq(r); low == 0 || (n > 0 && n < low) {
+			low = n
+		}
+	}
+	return low
 }

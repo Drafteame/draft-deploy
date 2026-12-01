@@ -11,6 +11,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Drafteame/draft-deploy/internal/deployer"
@@ -77,7 +78,7 @@ func newExecutor(s *Session) *executor {
 	x := &executor{
 		s: s, r: s.r, kit: s.Kit, plan: s.Plan, ctx: s.Ctx, opID: s.r.opID,
 		baselines: map[string]alias.Baseline{}, versions: map[string]string{}, attempted: map[string]bool{}, restored: map[string]bool{}, lastMove: map[string]alias.Move{}, unvalidated: map[string]bool{},
-		keyOfName: map[string]string{}, opRev: s.Op.Revision, status: s.Op.Status, phase: s.Op.Phase,
+		keyOfName: map[string]string{}, failedRows: map[string]model.Step{}, opRev: s.Op.Revision, status: s.Op.Status, phase: s.Op.Phase,
 	}
 	for _, f := range s.Plan.Functions {
 		x.keyOfName[f.Name] = f.Key
@@ -85,8 +86,19 @@ func newExecutor(s *Session) *executor {
 	return x
 }
 
-// executor carries the state of one Execute. Steps run one at a time.
+// executor carries the state of one Execute. With concurrency 1 the steps run one at a time; with more
+// (exec_parallel.go) the lane workers share the maps below under mu, and the aggregation after the join
+// reads them quiescent.
 type executor struct {
+	mu sync.Mutex // the per-function maps and warnings; never held across a call to AWS or a sleep
+	// parallel is set while the phases run in a worker pool: a failing function does not restore its own
+	// alias in the step (the restore of every moved alias is one pooled pass after the join).
+	parallel bool
+	// rowFixed: failedRow was chosen by the aggregation of a parallel run (nil is an answer); noteFailed keeps it.
+	rowFixed bool
+	// failedRows are the ledger rows that were failing, by function key (failedRow is the first one).
+	failedRows map[string]model.Step
+
 	s    *Session
 	r    *runner
 	kit  *Kit
@@ -125,6 +137,9 @@ func (x *executor) execute() (*Result, error) {
 	}
 	x.warnLatest()
 	x.warnConcurrency()
+	if x.r.in.concurrency() > 1 {
+		return x.executeParallel()
+	}
 	for _, ps := range x.plan.Steps {
 		if err := x.ctx.Err(); err != nil {
 			return x.fail(err)
@@ -336,7 +351,9 @@ func (x *executor) step(ps PlanStep) error {
 		if res.Version == "" {
 			return fmt.Errorf("%w: the publish of %q did not say which version it made", ErrInvalidPlanOrder, ps.Function)
 		}
+		x.mu.Lock()
 		x.versions[ps.Function] = res.Version
+		x.mu.Unlock()
 		return nil
 	case model.StepPreflight:
 		return x.preflight(ps)
@@ -387,7 +404,7 @@ func (x *executor) runtimeField(ps PlanStep) error {
 // restored (bluegreen.go rolls the alias back when applyProvisionedConcurrency
 // fails). A function whose alias did not move is left as it is.
 func (x *executor) rollbackField(key string, cause error) error {
-	if !x.attempted[key] {
+	if !x.wasAttempted(key) {
 		return cause
 	}
 	for _, ps := range x.plan.Steps {
@@ -416,7 +433,9 @@ func (x *executor) nameOf(key string) string {
 func (x *executor) params(ps PlanStep) (alias.Params, alias.Baseline, error) {
 	p := *ps.Spec.Alias
 	b := x.baselines[ps.Function]
+	x.mu.Lock()
 	p.Version = x.versions[ps.Function]
+	x.mu.Unlock()
 	if p.Version == "" && ps.Kind == model.StepValidateStage {
 		p.Version = b.BlueVersion
 	}
@@ -456,7 +475,9 @@ func (x *executor) updateAlias(ps PlanStep) error {
 	move := func(percent int) error {
 		x.markAttempt(ps.Function)
 		m := forward(percent, b.BlueVersion)
+		x.mu.Lock()
 		x.lastMove[ps.Function] = m
+		x.mu.Unlock()
 		_, merr := x.kit.Alias.MoveAlias(x.ctx, m)
 		return merr
 	}
@@ -512,7 +533,7 @@ func (x *executor) rollbackIfMoved(key string, p alias.Params, b alias.Baseline,
 	if cause == nil {
 		return nil
 	}
-	x.noteFailed()
+	x.noteFailedOf(key)
 	if b.BlueVersion == "" {
 		return cause
 	}
@@ -525,6 +546,9 @@ func (x *executor) rollbackIfMoved(key string, p alias.Params, b alias.Baseline,
 	case moveConfirmed:
 		// A move left INTENT/UNKNOWN that AWS shows applied: it is CONFIRMED now, and
 		// the restore is the same one RollbackAfterFailure does.
+		if x.parallel {
+			return cause // the pooled restore after the join puts it back (judged from AWS)
+		}
 		rolledBack, err = x.kit.Alias.RestoreAfterResolvedMove(x.ctx, p, b, box)
 	case moveNotApplied:
 		// The step is FAILED (verified not applied): nothing moved, nothing to restore.
@@ -542,17 +566,24 @@ func (x *executor) rollbackIfMoved(key string, p alias.Params, b alias.Baseline,
 			// what the OTHER functions moved.
 			return cause
 		}
-		rolledBack, err = x.kit.Alias.RollbackAfterFailure(x.ctx, p, b, x.attempted[key], box)
+		if x.parallel {
+			return cause // see above
+		}
+		rolledBack, err = x.kit.Alias.RollbackAfterFailure(x.ctx, p, b, x.wasAttempted(key), box)
 	}
 	if rolledBack && err == error(box) {
+		x.mu.Lock()
 		x.restored[key], x.justRestored = true, key
+		x.mu.Unlock()
 		return cause
 	}
 	if err == error(box) {
 		return cause
 	}
 	if rolledBack {
+		x.mu.Lock()
 		x.unvalidated[key] = true // the alias is back, the validation after it failed
+		x.mu.Unlock()
 	}
 	return err
 }
@@ -572,8 +603,10 @@ const (
 // (ErrNotApplied), and a read that cannot decide leaves it and says so
 // (engine.ErrIndeterminate, surfaced as AWS_RESULT_UNKNOWN for resume).
 func (x *executor) resolvePendingMove(key string) (moveOutcome, error) {
-	last, ok := x.kit.Engine.Last()
+	x.mu.Lock()
 	m, moved := x.lastMove[key]
+	x.mu.Unlock()
+	last, ok := x.lastFor(m.Function)
 	if !ok || !moved || last.Kind != model.StepUpdateAlias || (last.Status != model.StepIntent && last.Status != model.StepUnknown) {
 		return moveNothingPending, nil
 	}
@@ -585,8 +618,8 @@ func (x *executor) resolvePendingMove(key string) (moveOutcome, error) {
 	v := engine.NewVerifier(x.r.d.Clients.reader(), x.r.in.Alias, engine.WithGuard(x.s.Lease.Guard), engine.WithSettle(engine.DefaultSettle, x.r.clk.Sleep))
 	_, err := x.kit.Engine.Resolve(x.ctx, engine.ResolveSpec{Function: m.Function, Verify: v.UpdateAlias(observe.Target{Key: key, Name: m.Function}, routing)})
 	var failed *engine.StepFailedError
-	if last, ok := x.kit.Engine.Last(); ok && last.Status.IsClosed() {
-		x.failedRow = &last // the step that was pending is closed now: judge it as it is
+	if last, ok := x.lastFor(m.Function); ok && last.Status.IsClosed() {
+		x.setFailedRow(key, last) // the step that was pending is closed now: judge it as it is
 	}
 	switch {
 	case err == nil:
@@ -606,19 +639,32 @@ func (c *causeBox) Unwrap() error { return c.err }
 // validateService is the VALIDATE_SERVICE of L2 (see validationSet).
 func (x *executor) validateService() error {
 	for _, kp := range x.validationSet() {
-		p, b := kp.p, x.baselines[kp.key]
-		if v := x.versions[kp.key]; v != "" {
-			p.Version = v
-		}
-		if x.kit.Alias == nil {
-			return &MissingClientError{Kind: model.StepValidateService, Client: "Lambda invoker and CloudWatch"}
-		}
-		if err := x.rollbackIfMoved(kp.key, p, b, x.kit.Alias.ValidateService(x.ctx, p, b)); err != nil {
+		if err := x.validateOne(kp); err != nil {
 			return err
 		}
-		if p.Health.Enabled {
-			x.validatedPassed = true
-		}
+	}
+	return nil
+}
+
+// validateOne is the VALIDATE_SERVICE of one function of the validation set.
+func (x *executor) validateOne(kp keyedParams) error {
+	p, b := kp.p, x.baselines[kp.key]
+	x.mu.Lock()
+	v := x.versions[kp.key]
+	x.mu.Unlock()
+	if v != "" {
+		p.Version = v
+	}
+	if x.kit.Alias == nil {
+		return &MissingClientError{Kind: model.StepValidateService, Client: "Lambda invoker and CloudWatch"}
+	}
+	if err := x.rollbackIfMoved(kp.key, p, b, x.kit.Alias.ValidateService(x.ctx, p, b)); err != nil {
+		return err
+	}
+	if p.Health.Enabled {
+		x.mu.Lock()
+		x.validatedPassed = true
+		x.mu.Unlock()
 	}
 	return nil
 }
@@ -690,10 +736,23 @@ func (x *executor) concurrencyChange(function, field string) *ConcurrencyChange 
 	return nil
 }
 
-func (x *executor) warn(msg string) { x.warnings = append(x.warnings, msg) }
+func (x *executor) warn(msg string) {
+	x.mu.Lock()
+	x.warnings = append(x.warnings, msg)
+	x.mu.Unlock()
+}
+
+// wasAttempted: the alias of the function was asked to move.
+func (x *executor) wasAttempted(key string) bool {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.attempted[key]
+}
 
 // result builds the Result of this run at its current state.
 func (x *executor) result() *Result {
+	x.mu.Lock()
+	defer x.mu.Unlock()
 	return &Result{OpID: x.opID, Status: x.status, Warnings: slices.Clone(x.warnings)}
 }
 
@@ -749,6 +808,8 @@ func (x *executor) closeFailedAbsent(cause error, absentStep int64) (*Result, er
 
 // markAttempt records that the alias of a function was asked to move (and the order).
 func (x *executor) markAttempt(key string) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
 	if !x.attempted[key] {
 		x.moveOrder = append(x.moveOrder, key)
 	}
@@ -758,12 +819,47 @@ func (x *executor) markAttempt(key string) {
 // noteFailed remembers the ledger step that was failing when the first error arrived,
 // before a rollback adds steps after it.
 func (x *executor) noteFailed() {
-	if x.failedRow != nil {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.failedRow != nil || x.rowFixed {
 		return
 	}
 	if last, ok := x.kit.Engine.Last(); ok {
 		x.failedRow = &last
 	}
+}
+
+// noteFailedOf is noteFailed for the lane of one function: it records the last row of THAT lane.
+func (x *executor) noteFailedOf(key string) {
+	last, ok := x.lastFor(x.nameOf(key))
+	if !ok {
+		return
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if _, noted := x.failedRows[key]; !noted {
+		x.failedRows[key] = last
+	}
+	if x.failedRow == nil {
+		x.failedRow = &last
+	}
+}
+
+// lastFor is the last ledger step the caller should judge for a function: with the pool, the last row of ITS lane
+// (the others keep running); one step at a time, the last row of the ledger, as it always was.
+func (x *executor) lastFor(name string) (model.Step, bool) {
+	if x.parallel {
+		return x.kit.Engine.LastOf(name)
+	}
+	return x.kit.Engine.Last()
+}
+
+// setFailedRow records the row to judge for a function (a resolved pending move), overwriting.
+func (x *executor) setFailedRow(key string, row model.Step) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.failedRows[key] = row
+	x.failedRow = &row
 }
 
 // failBeforeAlias ends a run in which NO alias was moved (and none is pending). When the
@@ -841,7 +937,7 @@ func aliasMayHaveMoved(r model.Step) bool {
 // previous process of a resumed run). Read before this run writes any restore row. A ledger
 // that cannot be read counts as "may have moved" (the restore runs, as it always did).
 func (x *executor) moveNeverApplied(key string, cause error) bool {
-	last, ok := x.kit.Engine.Last()
+	last, ok := x.lastFor(x.nameOf(key))
 	if !ok || last.Kind != model.StepUpdateAlias || last.Status != model.StepFailed || x.ctx.Err() != nil {
 		return false
 	}
@@ -920,7 +1016,7 @@ func (x *executor) failStep(err error) (*Result, error) {
 	if len(x.moveOrder) == 0 || x.ctx.Err() != nil {
 		return x.failBeforeAlias(err)
 	}
-	if last, ok := x.kit.Engine.Last(); ok && (last.Status == model.StepIntent || last.Status == model.StepUnknown) {
+	if len(x.kit.Engine.Open()) > 0 {
 		// A pending UPDATE_ALIAS was resolved by rollbackIfMoved when it was the step of
 		// a function; anything still pending (the engine refuses further steps after it)
 		// cannot be restored from here: resume resolves it.
@@ -1036,59 +1132,93 @@ func (x *executor) confirmedIrreversible() []string {
 }
 
 // restoreAll restores every moved function in reverse order and reports (nil when all
-// of them came back validated).
+// of them came back validated). With a pool (Input.Concurrency above 1) the restores run in parallel:
+// each reads its own alias from AWS, so they are independent; the report keeps the reverse order.
 func (x *executor) restoreAll() (_ *RestoreError, did bool) {
 	res := &RestoreError{NotRestored: map[string]string{}}
+	keys := make([]string, 0, len(x.moveOrder))
 	for i := len(x.moveOrder) - 1; i >= 0; i-- {
-		key := x.moveOrder[i]
+		keys = append(keys, x.moveOrder[i])
+	}
+	outs := make([]restoreOutcome, len(keys))
+	if x.r.in.concurrency() > 1 {
+		// The stop that ended the forward work must not stop the undo.
+		x.forEach(len(keys), false, func(i int) error { outs[i] = x.restoreOne(engine.IgnoreStop(x.ctx), keys[i]); return nil })
+	} else {
+		for i, key := range keys {
+			outs[i] = x.restoreOne(x.ctx, key)
+		}
+	}
+	for i, key := range keys {
+		o := outs[i]
+		did = did || o.did
 		switch {
-		case x.restored[key]:
-			res.Restored, did = append(res.Restored, key), true
-			continue
-		case x.unvalidated[key]:
-			res.NotRestored[key] = "the alias came back but its validation failed"
-			continue
-		}
-		ps, ok := x.aliasStep(key)
-		if !ok {
-			res.NotRestored[key] = "no UPDATE_ALIAS in the plan"
-			continue
-		}
-		p, b, perr := x.params(ps)
-		if perr != nil {
-			res.NotRestored[key] = "no published version"
-			continue
-		}
-		if b.BlueVersion == "" {
-			res.NotRestored[key] = "a new alias has nothing to restore"
-			continue
-		}
-		serves, onBlue, found, rerr := x.aliasState(p, b.BlueVersion)
-		switch {
-		case rerr != nil:
-			res.NotRestored[key] = "the alias could not be read"
-		case !serves && !onBlue:
-			res.NotRestored[key] = fmt.Sprintf("the alias serves version %s, neither the published %s nor the previous %s: someone moved it", found, p.Version, b.BlueVersion)
-		case !serves:
-			res.Restored = append(res.Restored, key) // nothing moved or already back: nothing to restore
+		case o.restored:
+			res.Restored = append(res.Restored, key)
 		default:
-			box := &causeBox{}
-			rolledBack, err := x.kit.Alias.RestoreAfterResolvedMove(x.ctx, p, b, box)
-			switch {
-			case rolledBack && err == error(box):
-				x.restored[key], did = true, true
-				res.Restored = append(res.Restored, key)
-			case rolledBack:
-				res.NotRestored[key], res.Causes = "the alias came back but its validation failed", append(res.Causes, err)
-			default:
-				res.NotRestored[key], res.Causes = "the restore failed", append(res.Causes, err)
-			}
+			res.NotRestored[key] = o.why
+		}
+		if o.cause != nil {
+			res.Causes = append(res.Causes, o.cause)
 		}
 	}
 	if len(res.NotRestored) == 0 {
 		return nil, did
 	}
 	return res, did
+}
+
+// restoreOutcome is what restoring one function came to.
+type restoreOutcome struct {
+	restored bool   // came back (or never left) and, when it had to be put back, validated
+	did      bool   // an alias was really restored (it served the new version)
+	why      string // when not restored
+	cause    error  // what the restore answered
+}
+
+// restoreOne restores one function, reading its alias from AWS first (never from memory).
+func (x *executor) restoreOne(ctx context.Context, key string) restoreOutcome {
+	x.mu.Lock()
+	restored, unvalidated := x.restored[key], x.unvalidated[key]
+	x.mu.Unlock()
+	switch {
+	case restored:
+		return restoreOutcome{restored: true, did: true}
+	case unvalidated:
+		return restoreOutcome{why: "the alias came back but its validation failed"}
+	}
+	ps, ok := x.aliasStep(key)
+	if !ok {
+		return restoreOutcome{why: "no UPDATE_ALIAS in the plan"}
+	}
+	p, b, perr := x.params(ps)
+	if perr != nil {
+		return restoreOutcome{why: "no published version"}
+	}
+	if b.BlueVersion == "" {
+		return restoreOutcome{why: "a new alias has nothing to restore"}
+	}
+	serves, onBlue, found, rerr := x.aliasState(p, b.BlueVersion)
+	switch {
+	case rerr != nil:
+		return restoreOutcome{why: "the alias could not be read"}
+	case !serves && !onBlue:
+		return restoreOutcome{why: fmt.Sprintf("the alias serves version %s, neither the published %s nor the previous %s: someone moved it", found, p.Version, b.BlueVersion)}
+	case !serves:
+		return restoreOutcome{restored: true} // nothing moved or already back: nothing to restore
+	}
+	box := &causeBox{}
+	rolledBack, err := x.kit.Alias.RestoreAfterResolvedMove(ctx, p, b, box)
+	switch {
+	case rolledBack && err == error(box):
+		x.mu.Lock()
+		x.restored[key] = true
+		x.mu.Unlock()
+		return restoreOutcome{restored: true, did: true}
+	case rolledBack:
+		return restoreOutcome{why: "the alias came back but its validation failed", cause: err}
+	}
+	return restoreOutcome{why: "the restore failed", cause: err}
 }
 
 func (x *executor) aliasStep(key string) (PlanStep, bool) {
