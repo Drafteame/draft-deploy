@@ -637,7 +637,7 @@ func (c *Controller) validateRestored(ctx context.Context, p Params, b Baseline)
 				var he *HealthcheckError
 				switch {
 				case herr == nil:
-				case errors.As(herr, &he) && he.httpRule():
+				case errors.As(herr, &he) && he.HTTPRule():
 					return canonical(struct {
 						Healthcheck string `json:"healthcheck"`
 						Status      int    `json:"status"`

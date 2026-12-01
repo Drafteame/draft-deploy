@@ -107,7 +107,7 @@ func (c *Controller) healthcheck(ctx context.Context, p Params, qualifier string
 	}
 	record(int64(resp.StatusCode))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &HealthcheckError{Function: p.Function, Qualifier: qualifier, Reason: "HTTP status " + strconv.Itoa(resp.StatusCode), Status: resp.StatusCode}
+		return &HealthcheckError{Function: p.Function, Qualifier: qualifier, Reason: "HTTP status " + strconv.Itoa(resp.StatusCode), Status: resp.StatusCode, StatusRule: true}
 	}
 	return nil
 }

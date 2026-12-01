@@ -63,7 +63,7 @@ func (r *runner) resolvePending(s *Session) (bool, error) {
 	// Each lane is resolved by its own Step.function with the engine of the lanes (LastOf / Open), in a bounded pool:
 	// every X2 alias verify has a settle wait, so resolving C rows one by one would cost minutes.
 	out := make([]*laneBlock, len(pending))
-	died := boundedEach(defaultResolveConcurrency, len(pending), func(i int) { out[i] = r.resolveLane(s, pending[i]) })
+	died := boundedEach(r.resolveConcurrency(), len(pending), func(i int) { out[i] = r.resolveLane(s, pending[i]) })
 	for i := range pending { // pending is in seq order: the lowest open step names the block, once, after the join
 		switch {
 		case out[i] != nil:
@@ -82,8 +82,14 @@ type laneBlock struct {
 	err    error
 }
 
-// defaultResolveConcurrency bounds the pool that resolves the pending steps (the default concurrency of the design).
-const defaultResolveConcurrency = 10
+// resolveConcurrency bounds the pool that resolves the pending steps: the Input.Concurrency of the run (the same
+// --concurrency / rollout.concurrency the deploy used), DefaultConcurrency when it was not set.
+func (r *runner) resolveConcurrency() int {
+	if n := r.in.Concurrency; n > 0 {
+		return min(n, MaxConcurrency)
+	}
+	return DefaultConcurrency
+}
 
 // checkPendingLanes is the block rule of contract-15 for resume: distinct lanes, and the global lane only alone.
 func checkPendingLanes(pending []model.Step) error {

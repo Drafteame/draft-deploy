@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"runtime"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -153,13 +152,11 @@ func (r *rollbacker) healthcheck(name, aliasName string) (unhealthy string, warn
 }
 
 // unverifiable says whether a failed healthcheck of the restored version is only a non-2xx answer: the
-// invocation worked and no FunctionError was raised, so the function did not crash.
+// invocation worked and no FunctionError was raised, so the function did not crash. It is the same rule the
+// executor applies to its own restores (alias.Controller.validateRestored), kept in one place.
 func unverifiable(err error) bool {
 	var he *alias.HealthcheckError
-	if !errors.As(err, &he) {
-		return false
-	}
-	return strings.HasPrefix(he.Reason, "HTTP status ") || he.Reason == "response is not an HTTP response"
+	return errors.As(err, &he) && he.HTTPRule()
 }
 
 // healthReason says why in words that never carry the body of the answer.

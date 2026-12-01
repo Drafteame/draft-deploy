@@ -48,10 +48,12 @@ type HealthcheckError struct {
 	Status int
 	// NotHTTP: the response was not an HTTP response (the other half of the HTTP rule).
 	NotHTTP bool
+	// StatusRule: the status rule failed (a payload with no statusCode reads as status 0, so Status alone cannot say it).
+	StatusRule bool
 }
 
-// httpRule says that the answer was judged only by the HTTP rule (status or shape): the function ran and answered.
-func (e *HealthcheckError) httpRule() bool { return e.Status != 0 || e.NotHTTP }
+// HTTPRule says that the answer was judged only by the HTTP rule (status or shape): the function ran and answered.
+func (e *HealthcheckError) HTTPRule() bool { return e.StatusRule || e.Status != 0 || e.NotHTTP }
 
 func (e *HealthcheckError) Error() string {
 	s := fmt.Sprintf("%v: %s:%s: %s", ErrHealthcheck, e.Function, e.Qualifier, e.Reason)
