@@ -832,12 +832,7 @@ func TestChaos_CH03_5_dynamodb_throttles_the_writes(t *testing.T) {
 		s := cdbRun(t, e.execDeps(), e.execInput(h, "x1"))
 		// The renewal is retried a few seconds later: after three throttled ones it gets through. The test moves
 		// the virtual clock a second at a time, which is what makes the renewer wake up.
-		for i := 0; rule.hitCount(d) < 3; i++ {
-			if i >= 600 {
-				t.Fatalf("the renewal was throttled %d times, want 3", rule.hitCount(d))
-			}
-			e.clk.Advance(time.Second)
-		}
+		e.clk.advanceUntil(t, time.Second, "the third throttled renewal", func() bool { return rule.hitCount(d) >= 3 })
 		res, err := s.Execute()
 		if err != nil || res.Status != model.OpSucceeded {
 			t.Fatalf("Execute = %+v, %v: the throttled renewal must not stop the work", res, err)
@@ -1160,12 +1155,7 @@ func TestChaos_CH03_6_two_processes_write_at_once(t *testing.T) {
 		s := cdbRun(t, e.execDeps(), e.execInput(h, "x1"))
 		e.cdbTakeOver(t, thief(t))
 		// The next renewal (a virtual minute away) is refused by the fence.
-		for i := 0; s.Ctx.Err() == nil; i++ {
-			if i >= 300 {
-				t.Fatal("the work of the old process was never stopped")
-			}
-			e.clk.Advance(time.Second)
-		}
+		e.clk.advanceUntil(t, time.Second, "the stop of the work of the old process", func() bool { return s.Ctx.Err() != nil })
 		cause := context.Cause(s.Ctx)
 		if !errors.Is(cause, ErrRenewalFailed) || !errors.Is(cause, store.ErrLeaseLost) {
 			t.Fatalf("cause = %v, want the renewal refused by the fence", cause)

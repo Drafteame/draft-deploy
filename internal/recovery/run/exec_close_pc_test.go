@@ -220,6 +220,7 @@ func TestExecuteCloseRenewsTheLeaseWhileItWaitsForTheProvisionedConcurrency(t *t
 			return nil
 		}
 		closeWaits.Add(1)
+		e.clk.waitParked(t) // the renewer that fell due has renewed and is waiting again
 		if n := e.flaky.updates.Load(); n != lastRenewals.Load() {
 			lastRenewals.Store(n)
 			lastAt = e.clk.Now()
