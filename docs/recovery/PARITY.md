@@ -135,6 +135,10 @@ Gaps that are not a main capability but matter for the pilot:
   without taking the lease. `--dry-run` prints config only. Proposal: `status` or `plan`
   option in M1-7, not blocking.
 
+## 2d. Rollout defaults (difference from main)
+
+In recoverable mode, prod no longer defaults to a one-step canary. It rolls out 5, 20, 50, 75 and 100 percent with a 45 s hold per stage, a healthcheck of the new version and a cumulative error judgment. It rolls back on any error until 50 cumulative invocations are in complete buckets, and after that only if the rate exceeds 0.75% and is more than double the old version's rate over the same range. No data is never a failure. Dev and feature default to direct with a 60 s watch and a ping every 20 s. Parity with main's rollout is intentionally not kept for these defaults. The classic path is unchanged.
+
 ## 2c. Throttling that stays BLOCKED (difference from main)
 
 Main has no operation record: a throttled call that exhausts the SDK retries fails the job and leaves AWS as it is. The recoverable mode closes an exhausted throttle as a definite rejection, with three exceptions.
