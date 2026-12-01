@@ -555,12 +555,17 @@ func (c *Controller) waitAndCheck(ctx context.Context, p Params, wait time.Durat
 
 // judge applies the policy of deployer.rolloutFailed to the new version.
 func (c *Controller) judge(ctx context.Context, p Params, b Baseline, info *telemetry.ValidationInfo) (string, error) {
-	cfg := c.cfg.Rollout
 	m, err := c.metrics(ctx, p.Function, p.Alias, p.Version)
 	if err != nil {
 		info.CloudWatchError = true
 		return "", &ValidationError{Function: p.Function, Version: p.Version, Reason: "CloudWatch cannot be read; real traffic is not approved blind", Cause: err}
 	}
+	return c.decide(p, b, m, info)
+}
+
+// decide applies the policy of deployer.rolloutFailed to the measured window of the new version.
+func (c *Controller) decide(p Params, b Baseline, m metrics, info *telemetry.ValidationInfo) (string, error) {
+	cfg := c.cfg.Rollout
 	info.Invocations = int64(m.Invocations)
 	rate := 0.0
 	if m.Invocations > 0 {

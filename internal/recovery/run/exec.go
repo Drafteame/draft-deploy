@@ -23,6 +23,7 @@ import (
 	lambdasteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/lambda"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/lifecycle"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
+	"github.com/Drafteame/draft-deploy/internal/recovery/strategy"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
@@ -94,6 +95,10 @@ type executor struct {
 	// parallel is set while the phases run in a worker pool: a failing function does not restore its own
 	// alias in the step (the restore of every moved alias is one pooled pass after the join).
 	parallel bool
+	// rplan is the strategy.Plan of this run (nil without Input.Resolved); forceDirect: the plan degraded a canary or
+	// gradual to direct, so every function flips at once whatever its Params.Strategy says.
+	rplan       *strategy.Plan
+	forceDirect bool
 	// rowFixed: failedRow was chosen by the aggregation of a parallel run (nil is an answer); noteFailed keeps it.
 	rowFixed bool
 	// failedRows are the ledger rows that were failing, by function key (failedRow is the first one).
@@ -500,7 +505,7 @@ func (x *executor) updateAlias(ps PlanStep) error {
 		x.markAttempt(ps.Function)
 		_, err = x.kit.Alias.MoveAlias(x.ctx, forward(100, ""))
 		return err
-	case p.Strategy == deployer.RolloutStrategyDirect:
+	case p.Strategy == deployer.RolloutStrategyDirect || x.forceDirect:
 		return x.rollbackIfMoved(ps.Function, p, b, move(100))
 	}
 	for _, percent := range cfg.Steps {
@@ -523,7 +528,7 @@ func (x *executor) validateStage(ps PlanStep) error {
 	if err != nil {
 		return err
 	}
-	if p.Strategy == deployer.RolloutStrategyDirect {
+	if p.Strategy == deployer.RolloutStrategyDirect || x.forceDirect {
 		// X6 runs no stage validation for a direct flip (Controller.Rollout does
 		// Preflight, the move and ValidateService): there is no baseline traffic to
 		// compare with. The field that needs a wait (provisioned concurrency) waits in

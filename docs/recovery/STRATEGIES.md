@@ -53,3 +53,20 @@ A function with no recorded class (new alias) counts as low. `strategy.Build(rol
 - direct with watch: the window exists only if some function has traffic.
 
 The executor consumes `strategy.Resolver` (`Default{}`) with `Input{Config, Traffic}`.
+
+## What the parallel executor does with the plan
+
+The executor (`run.executeParallel`, `Input.Concurrency > 1`) builds the `strategy.Plan` after the baselines are persisted
+(`Input.Resolved` is the effective `strategy.Rollout`; without it the per-function `Input.Strategy` applies) and runs:
+
+| Plan | Release |
+|---|---|
+| `direct` | every alias to 100% in the pool, then `FinalPings` rounds spaced `PingSpacing` that ping the NEW version by qualifier, then, if `Watch` is set, one shared hold (pings every `PingInterval`) and, when the plan has a metrics window, one evaluation. |
+| `canary` / `gradual` | barrier B2: every function with an alias moves to the stage percentage together (functions with provisioned concurrency or a new alias flip at 100%); ONE hold of the plan's length for the whole service, pinging the new versions by qualifier every `PingInterval` (a non-mutating wait that gives way to the stop; the renewer keeps running and `GuardCall` runs before each ping); ONE batched `GetMetricData` (2 queries per function, up to 250 functions per call, more are split) read for the functions judged by `metrics`; one VALIDATE_STAGE row per function per stage (functions judged by `healthcheck` only need their pings); then the next percentage, 100%, and the bake (one more shared window when `Bake > 0`). |
+| degraded (`Plan.Degraded`) | runs as `direct` (no stage, no window); the warning `rollout canary degraded to direct: <reason>` is in the result. |
+
+Any function failing its ping or its judgment, or a window that cannot be read, takes the atomic path: stop, restore every moved alias,
+close by the six rules of CONTRACTS.md. B2 is not a ledger step: a cut in the hold leaves no open step and every alias at the stage
+percentage. `resume` re-derives from the ledger and AWS and finishes the rollout (it holds per function, not shared).
+A `Metrics` client that is not a `BatchMetrics` (no `GetMetricData`) is read function by function.
+The baseline classification still reads one function at a time at the start (not batched yet).

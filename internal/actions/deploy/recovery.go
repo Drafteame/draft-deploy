@@ -272,7 +272,7 @@ func (rr recoveryRun) strategy() deployer.RolloutStrategy {
 func (r *Recovery) input(ctx context.Context, rr recoveryRun, owner store.Owner, attempt int64, requestID string) (run.Input, error) {
 	svc := rr.svcCfg
 	in := run.Input{
-		Concurrency: rr.rollout.Concurrency,
+		Concurrency: rr.rollout.Concurrency, Resolved: &rr.rollout,
 		Service:     svc.Name, Stage: svc.Stage, Account: rr.accountID, Region: rr.cfg.Region,
 		StackName: r.env(EnvStackName), RequestID: requestID, Owner: owner, ReleaseID: r.env("GITHUB_SHA"), ReleaseSHA: strings.TrimSpace(r.env("GITHUB_SHA")), RunAttempt: attempt,
 		Strategy: rr.strategy(), Rollout: *rr.policy, KeepVersions: rr.opts.KeepVersions,

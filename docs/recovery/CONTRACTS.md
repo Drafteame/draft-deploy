@@ -1393,3 +1393,19 @@ Exact parity with main (decision D11; main rejects `--function` when the service
 | 10 | Telemetry catalog (`tracing.md`) | attributes `lane`, `concurrency`, `limiter.wait_ms`; the barrier hold needs a span outside a step | Additive (needs O0) |
 | 11 | Config and CLI | `--concurrency`, `--function` in recoverable mode (parity rules above), `service.pkl` `rollout.concurrency` | Additive |
 | 12 | STATE, OP, FUNCTION fields, enums, step kinds, Desired/Result shapes, lease, fence, race rules | none | None |
+
+### Executor details of the parallel run (contract-15, implementation notes)
+- **`Engine.Reserve(ctx)`.** PUBLISH_VERSION writes its own step number in the description of the version it publishes, so the number must be
+  known before `Run`. `Reserve` holds the numbering of every lane and returns the number the next `Run` of the returned context will get;
+  that `Run` takes the hold over and releases it when its INTENT is written (`release` is always deferred). Nothing waits for another lane in
+  between.
+- **`engine.IgnoreStop(ctx)`.** The restore of the aliases after a failure runs under it: the cooperative stop that ended the forward work
+  must not refuse the undo. Forward steps never use it.
+- **Aborted waits.** A non-mutating wait that gave way to the stop (`SleepOrStop` returning `ErrStopped` inside a step's call) closes the step
+  FAILED with result `{"aborted":"stop"}`; the failure chooser ignores such rows.
+- **Lenient validation after a restore.** The VALIDATE_STAGE-free VALIDATE_SERVICE that follows a restore treats a non-2xx HTTP status or a
+  non-HTTP answer of the restored (old) version as `unverifiable`: CONFIRMED with `{"healthcheck":"unverifiable","status":N}`. A function
+  error, a failed invocation or a timeout still fail. An unverifiable row is not a passed healthcheck (X5 and X8 never delete behind it).
+- **Barrier B2 (canary/gradual).** All aliases at the stage percentage, one shared hold, one batched metrics read, one VALIDATE_STAGE row per
+  function and stage (`ValidateStageFromWindow`: pings to the new version by qualifier plus the judgment of the shared window; a function
+  judged by the healthcheck only has no metrics). Not a ledger step; see STRATEGIES.md.

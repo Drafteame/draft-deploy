@@ -7,9 +7,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Drafteame/draft-deploy/internal/config"
 	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/strategy"
 )
 
 // The parallel executor (contract-15, design 5.1 and 3.6). The plan keeps its order; this file derives the phases
@@ -205,11 +207,26 @@ func (x *executor) executeParallel() (*Result, error) {
 			return x.fail(err)
 		}
 	}
-	if f := x.runLanes(lanes, func(l *laneSteps) []PlanStep { return l.release }); len(f) > 0 {
-		return x.failParallel(f)
+	rp, err := x.rolloutPlan(lanes)
+	if err != nil {
+		return x.fail(err)
 	}
-	if f := x.settle(lanes); len(f) > 0 {
-		return x.failParallel(f)
+	if rp != nil && rp.Strategy != config.StrategyDirect {
+		if f := x.releaseStaged(lanes, rp); len(f) > 0 {
+			return x.failParallel(f)
+		}
+	} else {
+		if f := x.runLanes(lanes, func(l *laneSteps) []PlanStep { return l.release }); len(f) > 0 {
+			return x.failParallel(f)
+		}
+		if f := x.settle(lanes, rp); len(f) > 0 {
+			return x.failParallel(f)
+		}
+		if rp != nil && rp.Watch > 0 {
+			if f := x.sharedWindow(lanes, rp, rp.Watch, rp.MetricsWindow, nil); len(f) > 0 {
+				return x.failParallel(f)
+			}
+		}
 	}
 	// P3: tail.
 	for _, ps := range tail {
@@ -265,7 +282,11 @@ func (x *executor) validateServiceParallel() []laneFailure {
 // apart, ping the NEW version of each moved function by qualifier (never the alias: it is the version that must
 // answer). Nothing here writes a step, so the waits give way to the stop; a failed ping is a failure of that
 // function with its alias moved (the restore follows).
-func (x *executor) settle(lanes []*laneSteps) []laneFailure {
+func (x *executor) settle(lanes []*laneSteps, rp *strategy.Plan) []laneFailure {
+	rounds, gap := settleRounds, settleGap
+	if rp != nil {
+		rounds, gap = rp.FinalPings, rp.PingSpacing
+	}
 	type target struct {
 		key string
 		ps  PlanStep
@@ -273,7 +294,7 @@ func (x *executor) settle(lanes []*laneSteps) []laneFailure {
 	var ts []target
 	for _, l := range lanes {
 		ps, ok := x.aliasStep(l.key)
-		if !ok || ps.Spec.Alias == nil || ps.Spec.Alias.Strategy != deployer.RolloutStrategyDirect || !ps.Spec.Alias.Health.Enabled {
+		if !ok || ps.Spec.Alias == nil || (ps.Spec.Alias.Strategy != deployer.RolloutStrategyDirect && !x.forceDirect) || !ps.Spec.Alias.Health.Enabled {
 			continue
 		}
 		ts = append(ts, target{key: l.key, ps: ps})
@@ -285,9 +306,9 @@ func (x *executor) settle(lanes []*laneSteps) []laneFailure {
 	for i, t := range ts {
 		keys[i] = t.key
 	}
-	for round := range settleRounds {
+	for round := range rounds {
 		if round > 0 {
-			if err := engine.SleepOrStop(x.ctx, x.r.clk, x.kit.Stopper, settleGap); err != nil {
+			if err := engine.SleepOrStop(x.ctx, x.r.clk, x.kit.Stopper, gap); err != nil {
 				if errors.Is(err, engine.ErrStopped) {
 					return nil
 				}

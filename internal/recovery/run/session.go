@@ -25,6 +25,7 @@ import (
 	httpapisteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/httpapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/runtime"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
+	"github.com/Drafteame/draft-deploy/internal/recovery/strategy"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
@@ -83,6 +84,10 @@ type Input struct {
 	// Concurrency is the size of the worker pool of the executor (1 to MaxConcurrency). 0 and 1 run the steps
 	// one at a time in plan order (the serial executor); the CLI fills in DefaultConcurrency.
 	Concurrency int
+	// Resolved is the effective rollout (package strategy: flags, service.pkl, defaults of the stage). When set, the
+	// parallel executor builds the strategy.Plan from it and the persisted traffic classes and runs what the plan says
+	// (shared hold and window, ping spacing, degrade to direct); nil keeps the per-function Strategy and Rollout above.
+	Resolved *strategy.Rollout
 }
 
 // Concurrency limits (contract-15): default of the CLI, and the hard maximum.
