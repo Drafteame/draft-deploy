@@ -314,23 +314,29 @@ func (s *Store) DoInfo(ctx context.Context, w Write) (WriteInfo, error) {
 	var err error
 	switch w.kind {
 	case writeCreate:
-		_, err = s.db.PutItem(ctx, &dynamodb.PutItemInput{
-			TableName:                           aws.String(s.table),
-			Item:                                w.item,
-			ConditionExpression:                 aws.String(w.cond),
-			ExpressionAttributeNames:            w.names,
-			ExpressionAttributeValues:           w.vals,
-			ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
+		err = s.gateWrite(ctx, func() error {
+			_, e := s.db.PutItem(ctx, &dynamodb.PutItemInput{
+				TableName:                           aws.String(s.table),
+				Item:                                w.item,
+				ConditionExpression:                 aws.String(w.cond),
+				ExpressionAttributeNames:            w.names,
+				ExpressionAttributeValues:           w.vals,
+				ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
+			})
+			return e
 		})
 	case writeUpdate:
-		_, err = s.db.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-			TableName:                           aws.String(s.table),
-			Key:                                 keyItem(w.key),
-			UpdateExpression:                    aws.String(w.expr),
-			ConditionExpression:                 aws.String(w.cond),
-			ExpressionAttributeNames:            w.names,
-			ExpressionAttributeValues:           w.vals,
-			ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
+		err = s.gateWrite(ctx, func() error {
+			_, e := s.db.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+				TableName:                           aws.String(s.table),
+				Key:                                 keyItem(w.key),
+				UpdateExpression:                    aws.String(w.expr),
+				ConditionExpression:                 aws.String(w.cond),
+				ExpressionAttributeNames:            w.names,
+				ExpressionAttributeValues:           w.vals,
+				ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
+			})
+			return e
 		})
 	case writeCheck:
 		return WriteInfo{}, fmt.Errorf("%w: Check only works inside Transact", ErrInvalidInput)
@@ -415,7 +421,10 @@ func (s *Store) TransactInfo(ctx context.Context, ws ...Write) (WriteInfo, error
 		items[i] = ti
 	}
 	info := WriteInfo{Items: len(ws)}
-	_, err := s.db.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: items})
+	err := s.gateWrite(ctx, func() error {
+		_, e := s.db.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: items})
+		return e
+	})
 	if err == nil {
 		return info, nil
 	}

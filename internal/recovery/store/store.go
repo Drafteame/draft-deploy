@@ -23,6 +23,13 @@ type Store struct {
 	table    string
 	now      func() time.Time
 	pageSize int32 // Query Limit; 0 means DynamoDB's default (tests shrink it)
+	// writeGate is the in-process write gate (contract-15): a semaphore of 1 around every
+	// DynamoDB write of this process (steps, OP, FUNCTION, REQUEST, STATE and the lease renewal).
+	// Concurrent transactions that include the same item (the STATE row every fenced write
+	// checks) cancel each other in DynamoDB, so with several lanes the process serializes its
+	// own writers instead of retrying conflicts it caused. Only the call itself is inside the
+	// gate: a retry wait, a read and the building of the write are not. No schema change.
+	writeGate chan struct{}
 }
 
 // Option configures New.
@@ -44,7 +51,7 @@ func New(db awsapi.DynamoDB, table string, opts ...Option) (*Store, error) {
 	if db == nil || table == "" {
 		return nil, fmt.Errorf("%w: store needs a DynamoDB client and a table name", ErrInvalidInput)
 	}
-	s := &Store{db: db, table: table, now: time.Now}
+	s := &Store{db: db, table: table, now: time.Now, writeGate: make(chan struct{}, 1)}
 	for _, o := range opts {
 		o(s)
 	}
@@ -177,4 +184,19 @@ func queryPrefixFilter[T any](ctx context.Context, s *Store, pk, prefix string, 
 		}
 		in.ExclusiveStartKey = out.LastEvaluatedKey
 	}
+}
+
+// gateWrite runs one DynamoDB write call inside the write gate. It waits for its turn
+// until ctx ends; a context that ends first returns ctx.Err() and the write is not sent.
+func (s *Store) gateWrite(ctx context.Context, call func() error) error {
+	if s.writeGate == nil { // a test that stands for several processes with one Store (race_test.go)
+		return call()
+	}
+	select {
+	case s.writeGate <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-s.writeGate }()
+	return call()
 }

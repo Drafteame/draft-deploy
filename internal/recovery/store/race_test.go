@@ -190,6 +190,9 @@ func newRaceEnv(t *testing.T, retry ...string) *raceEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// One Store stands for several processes here, which hold their writes at the DynamoDB client to make
+	// them collide: the in-process write gate belongs to ONE process, so it is off for this environment.
+	s.writeGate = nil
 	return &raceEnv{t: t, s: s, clock: clock, gate: gdb, guard: guard}
 }
 
