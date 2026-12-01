@@ -40,6 +40,8 @@ branch, before the diet); AFTER is this branch. Calls per function, by quota buc
 | `GetFunction` ($LATEST, published version, settle polls, existence checks) | GetFunction, 100 req/s | 13 | 13 | 14 | 14 |
 | `GetPolicy` | GetPolicy, 15 req/s | 0 | 0 | 0 | 0 |
 
+The 5-stage progressive plan of the strict stages (`sim.Progressive`, 5, 20, 50, 75, 100) adds four moves to `direct`: control plane per function `UpdateAlias` 5, `GetAlias` 3, `ListVersionsByFunction` 2, `UpdateFunctionCode` 1, `PublishVersion` 1, `GetProvisionedConcurrencyConfig` 1, `GetFunctionEventInvokeConfig` 1 = **14** (+1 `ListTags` per deploy), and `GetFunction` 17 (its own 100 req/s quota). It is above the 12.6 cap even without `GetFunction`; the cap was not raised (pinned by `TestProgressiveCallProfile`). Only control plane calls count against the cap and the 15 req/s: `GetFunction`, `GetPolicy` and `Invoke` are classified apart (`ratelimit.ClassOf`).
+
 The owner's budget is at most 12.6 control plane calls per function (the measured figure of main's legacy deployer, about
 12.6 with its extras). Both strategies are inside it (`maxControlCallsPerFunction` in the profile test; a deploy of ONE function pays the whole per-deploy ListTags, 11 and 12, still inside). `ListAliases` is not in the measured table: the fake has no `ListAliases` and the tests use a stub, so neither before nor after counts it. Before the diet the prune called it for every function (real before: 20 and 22); now it is called only when the version list leaves something to delete, so for a function that deletes nothing it is 0.
 

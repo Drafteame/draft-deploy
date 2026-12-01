@@ -119,7 +119,7 @@ func TestResolveErrors(t *testing.T) {
 		{"prod canary hold short", "prod", nil, Flags{Strategy: "canary", StepSeconds: ip(90)}, "must cover the metrics delay plus"},
 		{"prod gradual hold below a poll", "prod", nil, Flags{StepSeconds: ip(10)}, "at least one poll interval"},
 		{"prod bake short", "prod", nil, Flags{Strategy: "gradual", BakeSeconds: ip(60)}, "bake"},
-		{"prod watch short", "prod", &config.RolloutSettings{Strategy: "direct"}, Flags{WatchSeconds: ip(30)}, "watch"},
+		{"dev watch over the wait limit", "dev", nil, Flags{WatchSeconds: ip(61)}, "no wait may exceed"},
 		{"dev wait over 60", "dev", nil, Flags{Strategy: "canary", StepSeconds: ip(90), EvaluationSeconds: ip(30), MetricsDelaySeconds: ip(30)}, "no wait may exceed"},
 		{"dev total over 120", "dev", nil, Flags{Strategy: "gradual", Steps: []int{10, 20, 50}, StepSeconds: ip(60), EvaluationSeconds: ip(30), MetricsDelaySeconds: ip(30)}, "in total"},
 		{"dev window 0", "dev", nil, Flags{Strategy: "canary", EvaluationSeconds: ip(0), StepSeconds: ip(30), MetricsDelaySeconds: ip(30)}, "evaluation window"},
@@ -409,9 +409,49 @@ func TestResolveProgressiveOverrides(t *testing.T) {
 	if r, err = Resolve("dev", nil, Flags{WatchSeconds: ip(0)}); err != nil || r.Watch != 0 {
 		t.Fatalf("--rollout-watch-seconds 0: %+v %v", r, err)
 	}
-	// the pkl strategy direct stays valid on a strict stage (only the flag is refused)
-	if r, err = Resolve("prod", &config.RolloutSettings{Strategy: "direct"}, Flags{}); err != nil || r.Strategy != config.StrategyDirect {
-		t.Fatalf("pkl direct in prod: %+v %v", r, err)
+	// the pkl strategy direct stays valid in dev and feature
+	for _, stage := range []string{"dev", "feature"} {
+		if r, err = Resolve(stage, &config.RolloutSettings{Strategy: "direct"}, Flags{}); err != nil || r.Strategy != config.StrategyDirect {
+			t.Fatalf("pkl direct in %s: %+v %v", stage, r, err)
+		}
+	}
+}
+
+// Direct is refused on a strict stage whatever its origin, and the default prod plan passes.
+func TestResolveDirectOriginProd(t *testing.T) {
+	pklDirect := &config.RolloutSettings{Strategy: "direct"}
+	for _, stage := range []string{"prod", "staging"} {
+		if _, err := Resolve(stage, nil, Flags{Strategy: "direct"}); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "--rollout direct is not allowed") {
+			t.Errorf("%s flag origin: %v", stage, err)
+		}
+		if _, err := Resolve(stage, pklDirect, Flags{}); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "service.pkl rollout.strategy direct is not allowed") {
+			t.Errorf("%s pkl origin: %v", stage, err)
+		}
+	}
+	// the flag overrides a pkl direct: gradual is fine
+	if r, err := Resolve("prod", pklDirect, Flags{Strategy: "gradual"}); err != nil || r.Strategy != config.StrategyGradual {
+		t.Errorf("flag gradual over pkl direct: %+v %v", r, err)
+	}
+	if r, err := Resolve("prod", nil, Flags{}); err != nil || r.Strategy != config.StrategyGradual {
+		t.Errorf("default prod plan: %+v %v", r, err)
+	}
+}
+
+// The direct watch accepts any value >= 0; the bake keeps its delay + window rule.
+func TestResolveDirectWatchAnyValue(t *testing.T) {
+	for _, secsV := range []int{0, 30, 60} {
+		r, err := Resolve("dev", nil, Flags{WatchSeconds: ip(secsV)})
+		if err != nil || r.Watch != sec(secsV) {
+			t.Errorf("dev watch %d: %+v %v", secsV, r, err)
+		}
+	}
+	// direct only exists in relaxed stages, whose limits (60 s per wait) still apply: 60 s is the largest valid watch and
+	// 61 s is refused by THAT rule, not by a watch-vs-window rule.
+	if _, err := Resolve("dev", nil, Flags{WatchSeconds: ip(61)}); err == nil || !strings.Contains(err.Error(), "no wait may exceed") {
+		t.Errorf("dev watch 61: %v", err)
+	}
+	if _, err := Resolve("dev", nil, Flags{Strategy: "gradual", BakeSeconds: ip(30)}); err == nil || !strings.Contains(err.Error(), "bake") {
+		t.Errorf("bake rule: %v", err)
 	}
 }
 

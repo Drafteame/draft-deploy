@@ -25,7 +25,7 @@ func hugeAccount() AccountConfig {
 // by running the real executor (internal/recovery/run TestRateLimitProfile asserts
 // the same numbers against the fake Lambda), so the simulated load is the real load.
 func TestScriptMatchesTheMeasuredProfile(t *testing.T) {
-	for _, s := range []Strategy{Direct, Canary} {
+	for _, s := range []Strategy{Direct, Canary, Progressive} {
 		synctest.Test(t, func(t *testing.T) {
 			acct := NewAccount(hugeAccount())
 			r := RunRecoverable(context.Background(), Service{Path: "x", Functions: 1}, ProcessConfig{
@@ -55,6 +55,13 @@ func TestMeasuredControlPlaneCalls(t *testing.T) {
 	}
 	if got := ControlCalls(MeasuredProfile(Canary)); got != 11 {
 		t.Errorf("canary control plane calls = %d, want 11", got)
+	}
+	if got := ControlCalls(MeasuredProfile(Progressive)); got != 14 {
+		t.Errorf("progressive control plane calls = %d, want 14", got)
+	}
+	// GetFunction (its own 100 req/s quota) never counts against the control plane.
+	if got := MeasuredProfile(Progressive)["GetFunction"]; got != 17 {
+		t.Errorf("progressive GetFunction calls = %d, want 17", got)
 	}
 	// main's legacy deployer makes about half of them.
 	if got := ControlCalls(LegacyProfile(Direct)); got != 9 {

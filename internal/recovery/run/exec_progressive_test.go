@@ -16,6 +16,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/ratelimit"
+	"github.com/Drafteame/draft-deploy/internal/recovery/ratelimit/sim"
 	"github.com/Drafteame/draft-deploy/internal/recovery/strategy"
 	"github.com/Drafteame/draft-deploy/internal/recovery/testkit/fakes"
 )
@@ -281,7 +282,8 @@ func TestProgressiveResumeMidPlanKeepsTheCumulativeRange(t *testing.T) {
 // precondition read); the alias read is cached (no extra GetAlias), the healthchecks are Invoke (not Lambda control calls) and
 // CloudWatch reads are not Lambda calls. So 4 more control calls per function than a direct deploy (3 more than canary [10]):
 // the steady-state code-only profile (10 control calls per function direct, plus ListTags once per deploy) becomes 14, above the
-// 12.6 budget, which is NOT raised here (docs/recovery/STRATEGIES.md).
+// 12.6 budget, which is NOT raised here (docs/recovery/STRATEGIES.md). GetFunction (own 100 req/s quota), GetPolicy (own 15 req/s)
+// and Invoke are not control plane calls and never count against that budget.
 func TestProgressiveCallProfile(t *testing.T) {
 	count := func(e *env) map[string]int {
 		got := map[string]int{}
@@ -313,6 +315,13 @@ func TestProgressiveCallProfile(t *testing.T) {
 	prog := count(pe)
 	if got := control(prog) - control(direct); got != 4*n {
 		t.Fatalf("%d extra control plane calls, want %d (4 per function)", got, 4*n)
+	}
+	// The fixture is not a code-only steady-state deploy, so the absolute numbers differ from the profile; the DIFFERENCE between
+	// the plan and direct is what the rate limiter simulation assumes (sim.MeasuredProfile): control plane per function 10 -> 14
+	// (GetFunction, GetPolicy and Invoke have their own quotas and are excluded), GetFunction 13 -> 17.
+	sd, sp := sim.MeasuredProfile(sim.Direct), sim.MeasuredProfile(sim.Progressive)
+	if sim.ControlCalls(sp)-sim.ControlCalls(sd) != 4 || sp["GetFunction"]-sd["GetFunction"] != 4 || sim.ControlCalls(sp) != 14 {
+		t.Fatalf("sim profiles: direct %v, progressive %v", sd, sp)
 	}
 	t.Logf("direct %v (control %d, %.2f per function)", direct, control(direct), float64(control(direct))/n)
 	t.Logf("progressive %v (control %d, %.2f per function)", prog, control(prog), float64(control(prog))/n)

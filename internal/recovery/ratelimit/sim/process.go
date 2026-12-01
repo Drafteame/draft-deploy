@@ -20,7 +20,20 @@ type Strategy string
 const (
 	Direct Strategy = "direct"
 	Canary Strategy = "canary"
+	// Progressive is the 5-stage plan of the strict stages (5, 20, 50, 75, 100): four stages after the first move.
+	Progressive Strategy = "progressive"
 )
+
+// laterStages is how many stage moves follow the first one (each with its hold, GetFunction and UpdateAlias).
+func (s Strategy) laterStages() int {
+	switch s {
+	case Canary:
+		return 1
+	case Progressive:
+		return 4
+	}
+	return 0
+}
 
 // Gate is what a process puts in front of every Lambda call: ratelimit.Limiter
 // satisfies it. A nil Gate means no client-side limiting.
@@ -175,10 +188,9 @@ func MeasuredProfile(s Strategy) map[string]int {
 		"GetProvisionedConcurrencyConfig": 1, "GetFunctionEventInvokeConfig": 1,
 		"UpdateFunctionCode": 1, "PublishVersion": 1, "UpdateAlias": 1,
 	}
-	if s == Canary {
-		p["GetFunction"]++
-		p["UpdateAlias"]++ // the second move starts from the answer of the first: no GetAlias
-	}
+	// Each later move starts from the answer of the previous one: no GetAlias, one GetFunction and one UpdateAlias.
+	p["GetFunction"] += s.laterStages()
+	p["UpdateAlias"] += s.laterStages()
 	return p
 }
 

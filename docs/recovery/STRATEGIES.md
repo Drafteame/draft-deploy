@@ -8,7 +8,7 @@ recoverable mode off keeps working for a service that declares its strategy.
 
 | Strategy | What runs | Default |
 |---|---|---|
-| `direct` | preflight, alias 100%, final pings (3, 3 s apart), then a WATCH: dev and feature default 60 s with a healthcheck of the new version every 20 s (`pingIntervalSeconds`, default 20 s there). `--rollout-watch-seconds 0` turns it off. Refused with `--rollout direct` in prod (see "Progressive plan"). | dev, feature |
+| `direct` | preflight, alias 100%, final pings (3, 3 s apart), then a WATCH: dev and feature default 60 s with a healthcheck of the new version every 20 s (`pingIntervalSeconds`, default 20 s there). `--rollout-watch-seconds 0` turns it off. Refused in prod and every strict stage whatever its origin (`--rollout direct` or `rollout.strategy = "direct"` in service.pkl), before anything is deployed (see "Progressive plan"). | dev, feature |
 | `canary` | preflight, ONE step (`[10]`), ONE shared stage that ends at the early decision, 100%. Hold = metrics delay + window = 120 s in prod, bake 0. | explicit only (`--rollout canary`) |
 | `gradual` | the PROGRESSIVE plan: preflight, steps `[5, 20, 50, 75]` then 100%, a 45 s hold per stage, healthcheck and cumulative judgment (see "Progressive plan"). No bake by default. Dev default when explicit: steps `[10, 50]`, step 45 s. | prod and every other stage |
 
@@ -39,7 +39,7 @@ A setting that does not apply to the strategy (steps with `direct`, bake with `c
 
 Refused before anything is deployed (the deploy stops with a clear error):
 
-- prod (and any stage that is not `dev` or `feature`), strict: `--rollout direct` is refused (the pkl `strategy = "direct"` keeps working); evaluation window >= 60 s, metrics delay >= 60 s; a `gradual` plan needs at least one step below 100 and a hold of at least 30 s (and one poll interval); a `canary` hold >= delay + window; bake and watch zero or >= delay + window.
+- prod (and any stage that is not `dev` or `feature`), strict: `direct` is refused, from the flag AND from the pkl `strategy` (the check runs on the resolved strategy); evaluation window >= 60 s, metrics delay >= 60 s; a `gradual` plan needs at least one step below 100 and a hold of at least 30 s (and one poll interval); a `canary` hold >= delay + window; bake zero or >= delay + window. The direct watch has no such rule: any value >= 0 is accepted (0 disables it) in every stage; where `direct` exists (dev and feature) the relaxed limits below still apply, so a watch above 60 s is rejected there by the "no wait above 60 s" rule.
 - The rule `hold >= delay + window` now applies to `canary` only. A `gradual` stage is judged from polled, cumulative reads, not from a window of its own, so its hold only has to cover a poll (and the 30 s floor in strict stages); the delay and the window belong to the bake. This is what lets the 45 s hold exist.
 - dev and feature, relaxed: window >= 1 s, no single wait above 60 s and at most 120 s of checks in total (steps x hold + bake + watch). The default `direct` + 60 s watch fits (60 s). `canary` IS allowed there (hold <= 60 s) so its path can be tested. Dev defaults: canary delay 30 s + window 30 s (hold 60 s); gradual step 45 s.
 
@@ -60,7 +60,7 @@ The classification does not follow the plan: the first stage (5%) and the 45 s h
 
 Resume of a hold in this plan: the stage is derived from AWS (the highest percentage an alias is at), the stage hold continues from its CONFIRMED move time, and the cumulative reads start at the earliest CONFIRMED move of the first stage in the ledger (a fresh run starts them before the first move), so the counters are the ones the dead process was reading. Stages already passed are not repeated.
 
-Call budget of the 5-stage plan (code-only change, per function; measured by `TestProgressiveCallProfile`): 4 more `UpdateAlias` (control plane) and 4 more `GetFunction` (its own bucket) than `direct`; `GetAlias` is cached. Control plane per function: direct 10, canary [10] 11, progressive 14 (plus one `ListTags` per deploy), above the 12.6 steady-state cap of `TestRateLimitProfile`, which still pins the old direct and canary paths and was NOT raised. CloudWatch reads and healthchecks are not control plane calls.
+Call budget of the 5-stage plan (code-only change, per function; measured by `TestProgressiveCallProfile`, which also pins it against `sim.MeasuredProfile(sim.Progressive)`): 4 more `UpdateAlias` (control plane) and 4 more `GetFunction` than `direct`; `GetAlias` is cached. Lambda quota classes: the control plane shares 15 req/s across every call EXCEPT `GetFunction` (own 100 req/s quota, not adjustable), `GetPolicy` (own 15 req/s) and `Invoke` (data plane); only control plane calls count against the 12.6 steady-state cap. Control plane per function: direct 10, canary [10] 11, progressive 14 (plus one `ListTags` per deploy). The progressive plan is therefore 1.4 above the 12.6 cap of `TestRateLimitProfile` even without `GetFunction`; the cap was NOT raised (that test still pins the direct and canary paths). `GetFunction` per function: direct 13, canary 14, progressive 17 (against 100 req/s); `GetPolicy` 0. CloudWatch reads and healthchecks are not Lambda control plane calls.
 
 ## Early decision of a stage hold (canary stages)
 

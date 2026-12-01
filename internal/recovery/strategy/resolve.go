@@ -163,12 +163,17 @@ func Resolve(stage string, svc *config.RolloutSettings, f Flags) (Rollout, error
 		if err != nil {
 			return Rollout{}, fmt.Errorf("%w: --rollout: %w", ErrInvalid, err)
 		}
-		if parsed == config.StrategyDirect && IsStrict(stage) {
-			return Rollout{}, invalid("--rollout direct is not allowed on stage %q: it rolls out progressively (gradual)", stage)
-		}
 		st = parsed
 	case pklStrategy != "":
 		st = config.Strategy(pklStrategy) // validated above
+	}
+	// Direct is refused on a strict stage whatever its origin (flag or pkl), before anything is deployed.
+	if st == config.StrategyDirect && IsStrict(stage) {
+		origin := "service.pkl rollout.strategy"
+		if f.Strategy != "" {
+			origin = "--rollout"
+		}
+		return Rollout{}, invalid("%s direct is not allowed on stage %q: it rolls out progressively (gradual)", origin, stage)
 	}
 	r := defaults(st, IsStrict(stage))
 	r.Stage = stage
@@ -320,9 +325,6 @@ func (r Rollout) validate() error {
 	}
 	if r.Bake != 0 && r.Bake < need {
 		return invalid("the bake (%s) must be zero or cover the metrics delay plus the evaluation window (%s)", r.Bake, need)
-	}
-	if r.Watch != 0 && r.Watch < need {
-		return invalid("the watch (%s) must be zero or cover the metrics delay plus the evaluation window (%s)", r.Watch, need)
 	}
 	if !r.Strict {
 		for name, d := range map[string]time.Duration{

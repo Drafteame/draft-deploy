@@ -179,7 +179,10 @@ func RunRecoverable(ctx context.Context, svc Service, cfg ProcessConfig) ProcRes
 	if !p.hasFailed() {
 		p.lanes(ctx, n, func(fn int) error { return p.move(ctx, true) })
 	}
-	if !p.hasFailed() && cfg.Strategy == Canary {
+	for range cfg.Strategy.laterStages() {
+		if p.hasFailed() {
+			break
+		}
 		_ = sleep(ctx, t.Hold) // B2: one hold and one metrics read for the whole service
 		p.lanes(ctx, n, func(fn int) error {
 			if err := p.ledger(ctx); err != nil { // VALIDATE_STAGE
