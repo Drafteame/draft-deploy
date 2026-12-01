@@ -60,6 +60,10 @@ type Recovery struct {
 	Package func(ctx context.Context, opts Options, req PackageRequest) (string, error)
 	// Deploy runs the recoverable deploy (run.Deploy); tests replace it.
 	Deploy func(ctx context.Context, d run.Deps, in run.Input) (run.Report, error)
+	// DeferSplitAlias is set by resume: an alias that splits traffic does not stop it in the preflight when the operation it takes
+	// over split it itself (a canary or gradual stage the dead process left). run.CheckSplitAliases decides with the ledger, and
+	// refuses any other split with the same error the preflight gives.
+	DeferSplitAlias bool
 	// AdoptDrift adopts what AWS holds when it differs from the baseline
 	// (recover.AdoptDrift); tests replace it. It only runs with --adopt-drift.
 	AdoptDrift func(ctx context.Context, d recover.AdoptDeps, req recover.AdoptDriftRequest) (recover.AdoptDriftResult, error)
@@ -123,6 +127,8 @@ type recoveryRun struct {
 	// classic rolloutStrategy(opts.Rollout) applies).
 	rollout strategy.Rollout
 	httpAPI httpapi.Desired
+	// deferredSplits are the split aliases the preflight left for run.CheckSplitAliases (Recovery.DeferSplitAlias).
+	deferredSplits []deployer.RoleCompatibilityError
 }
 
 // exec is the recoverable deploy. The requirements of run.Input come first and in
@@ -208,6 +214,9 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 		ResolveEnv: func(ctx context.Context, env map[string]string) error {
 			return aws.ResolveSSMRefs(ctx, ssm.NewFromConfig(rr.cfg), env)
 		},
+	}
+	if err := run.CheckSplitAliases(ctx, deps, in, rr.deferredSplits); err != nil {
+		return err
 	}
 	deploy := r.Deploy
 	if deploy == nil {

@@ -157,6 +157,10 @@ type Step struct {
 	ExecutionID string `dynamodbav:"executionId,omitempty"`
 	LeaseEpoch  int64  `dynamodbav:"leaseEpoch"` // turn under which the step was written
 	Result      string `dynamodbav:"result,omitempty"`
+	// ConfirmedAt is when the step ended CONFIRMED, in Unix milliseconds of the store's clock. Resume uses it to go on judging the
+	// hold of a rollout stage from the move that started it, instead of starting the window again. Rows written before the field
+	// existed have none (0): the reader falls back to the time it reads them.
+	ConfirmedAt int64 `dynamodbav:"confirmedAt,omitempty"`
 	// TAKEOVER steps.
 	PreviousOwner string `dynamodbav:"previousOwner,omitempty"`
 	ConfirmedBy   string `dynamodbav:"confirmedBy,omitempty"`

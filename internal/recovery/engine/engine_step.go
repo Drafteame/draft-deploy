@@ -190,11 +190,16 @@ func (e *Engine) close(sctx context.Context, st *stepState, status model.StepSta
 	if result != "" {
 		changes = append(changes, store.Set("result", result))
 	}
+	var confirmedAt int64
+	if status == model.StepConfirmed {
+		confirmedAt = e.cfg.Clock.Now().UnixMilli()
+		changes = append(changes, store.Set("confirmedAt", confirmedAt))
+	}
 	w := store.UpdateRow(cur.Key, cur.Revision, changes, store.Eq("status", cur.Status))
 	if err := e.persist(sctx, st, telemetry.PhaseConfirm, w); err != nil {
 		return err
 	}
-	cur.Status, cur.Revision = status, cur.Revision+1
+	cur.Status, cur.Revision, cur.ConfirmedAt = status, cur.Revision+1, confirmedAt
 	if result != "" {
 		cur.Result = result
 	}

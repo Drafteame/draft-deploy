@@ -323,32 +323,41 @@ func cutAtPoll(t *testing.T, e *env, in Input, d Deps, cw *cwTimed, nth int) *Se
 	return s
 }
 
-// resumeAfterCut resumes the operation with the sleeping of the test restored; a new hold starts, so the fake's series restarts.
+// resumeAfterCut resumes the operation with the sleeping of the test restored. The fake's series restarts: the aliases of these
+// cuts were moved by this very test just before, so a hold judged from their CONFIRMED time sees the series from its start.
 func resumeAfterCut(t *testing.T, e *env, in Input, d Deps, cw *cwTimed, sleep func(context.Context, time.Duration) error) (Report, error) {
 	t.Helper()
 	d.Sleep = sleep
 	cw.moved()
+	return resumeKeepingSeries(t, e, in, d, sleep)
+}
+
+// resumeKeepingSeries is resumeAfterCut without restarting the series of the fake: what CloudWatch accumulated while nobody held.
+func resumeKeepingSeries(t *testing.T, e *env, in Input, d Deps, sleep func(context.Context, time.Duration) error) (Report, error) {
+	t.Helper()
+	d.Sleep = sleep
 	rin, _ := e.resumeInput(t, in.PackageHash)
 	rin.Input.Strategy, rin.Input.Rollout, rin.Input.Resolved, rin.Input.Concurrency = in.Strategy, in.Rollout, in.Resolved, in.Concurrency
 	return Resume(t.Context(), d, rin)
 }
 
 // A process that dies during the hold, after a poll that saw no data: resume derives the stage from AWS (aliases at 10
-// percent), holds again with the SAME judge and decides early when the data arrives (the second poll of the new hold), then
-// goes to 100 percent. Nothing is left open.
+// percent) and goes on with the SAME hold, judged from the CONFIRMED time of the move that started it: the takeover waits for
+// the lease, so by then the cap of the stage has passed and ONE poll reads what the new versions accumulated since the move
+// (the data that arrived while nobody held), decides, and goes to 100 percent. Nothing is left open, no new window starts.
 func TestPollResumeAfterACutDuringTheHoldDecidesEarly(t *testing.T) {
 	e, in, cw, d := pollService(t, 2, "dev", healthy(30*time.Second))
 	sleep := d.Sleep
 	s := cutAtPoll(t, e, in, d, cw, 2)
 	before := cw.polls()
-	rep, err := resumeAfterCut(t, e, in, d, cw, sleep)
+	rep, err := resumeKeepingSeries(t, e, in, d, sleep)
 	if err != nil || rep.Result != string(model.OpSucceeded) {
 		t.Fatalf("Resume: %v %+v", err, rep)
 	}
 	e.requireAliasesOn(t, 2, "2")
 	requireQuiet(t, e.steps(t, s.r.opID))
-	if got := cw.polls() - before; got != 2 {
-		t.Fatalf("the resumed hold polled %d times, want 2 (data at 30 s, decided early)", got)
+	if got := cw.polls() - before; got != 1 {
+		t.Fatalf("the resumed hold polled %d times, want 1 (the window is not restarted: one read of what accumulated since the move)", got)
 	}
 	if len(rep.Measurements) != 2 || len(inconclusiveWarnings(rep)) != 0 {
 		t.Fatalf("measurements %v warnings %v", rep.Measurements, rep.Warnings)

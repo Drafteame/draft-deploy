@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -89,6 +90,26 @@ type flakyDDB struct {
 	lose  int
 	// updates counts the UpdateItem calls that reach the fake: the lease renewals.
 	updates atomic.Int64
+	// dead is a killed process: no write reaches the table any more (every write answers store.ErrLeaseLost, which nothing retries).
+	dead atomic.Bool
+	// afterWrite, when set, sees every transaction that was applied (a test that kills the process right after a row changed).
+	afterWrite func(*dynamodb.TransactWriteItemsInput)
+}
+
+var errKilled = fmt.Errorf("the process was killed: %w", store.ErrLeaseLost)
+
+func (f *flakyDDB) PutItem(ctx context.Context, in *dynamodb.PutItemInput, o ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error) {
+	if f.dead.Load() {
+		return nil, errKilled
+	}
+	return f.DynamoDB.PutItem(ctx, in, o...)
+}
+
+func (f *flakyDDB) DeleteItem(ctx context.Context, in *dynamodb.DeleteItemInput, o ...func(*dynamodb.Options)) (*dynamodb.DeleteItemOutput, error) {
+	if f.dead.Load() {
+		return nil, errKilled
+	}
+	return f.DynamoDB.DeleteItem(ctx, in, o...)
 }
 
 func (f *flakyDDB) barrier(n int) {
@@ -106,7 +127,13 @@ func (f *flakyDDB) barrierArrivals() int { f.mu.Lock(); defer f.mu.Unlock(); ret
 func (f *flakyDDB) loseTransactAnswers(n int) { f.mu.Lock(); f.lose = n; f.mu.Unlock() }
 
 func (f *flakyDDB) TransactWriteItems(ctx context.Context, in *dynamodb.TransactWriteItemsInput, o ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+	if f.dead.Load() {
+		return nil, errKilled
+	}
 	out, err := f.DynamoDB.TransactWriteItems(ctx, in, o...)
+	if err == nil && f.afterWrite != nil {
+		f.afterWrite(in)
+	}
 	f.mu.Lock()
 	lose := f.lose > 0 && err == nil
 	if lose {
@@ -168,6 +195,9 @@ func (f *flakyDDB) setFail(err error) { f.mu.Lock(); f.fail = err; f.mu.Unlock()
 func (f *flakyDDB) failure() error    { f.mu.Lock(); defer f.mu.Unlock(); return f.fail }
 func (f *flakyDDB) UpdateItem(ctx context.Context, in *dynamodb.UpdateItemInput, o ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error) {
 	f.updates.Add(1)
+	if f.dead.Load() {
+		return nil, errKilled
+	}
 	if err := f.failure(); err != nil {
 		return nil, err
 	}
@@ -192,6 +222,8 @@ type env struct {
 	// fake Lambda hashes with a toy function, so a function could never be
 	// "unchanged" otherwise.
 	realSHA bool
+	// published counts the extra versions a test made by hand (publish).
+	published int
 	// objMark is the number of objects in the bucket when markObjects was called.
 	objMark int
 }

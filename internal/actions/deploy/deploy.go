@@ -4,6 +4,7 @@ package deploy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -214,6 +215,9 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 			return err
 		}
 	}
+	// deferredSplits are the split aliases a resume does not refuse here: the operation it takes over may have split them itself,
+	// and only its ledger can tell (run.CheckSplitAliases, before anything is taken). Any other preflight error returns as always.
+	var deferredSplits []deployer.RoleCompatibilityError
 	for _, key := range funcs {
 		desired, resolveErr := svcCfg.ResolveFunction(key)
 		if resolveErr != nil {
@@ -224,6 +228,11 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 			return fmt.Errorf("checking execution role compatibility: %w", observeErr)
 		}
 		if compatibilityErr := deployer.CheckRoleCompatibility(desired, observed); compatibilityErr != nil {
+			var split deployer.RoleCompatibilityError
+			if rec.Enabled() && deps.Recovery.DeferSplitAlias && errors.As(compatibilityErr, &split) && split.SplitAlias {
+				deferredSplits = append(deferredSplits, split)
+				continue
+			}
 			return compatibilityErr
 		}
 	}
@@ -250,7 +259,7 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 	}
 	if rec.Enabled() {
 		// Recoverable deploy: from here on the steps are the ledger's, not this function's.
-		return deps.Recovery.exec(ctx, rec, recoveryRun{opts: opts, rollout: rollout, cfg: cfg, accountID: accountID, serviceDir: serviceDir, svcCfg: svcCfg, funcs: funcs, policy: policy, httpAPI: httpDesired})
+		return deps.Recovery.exec(ctx, rec, recoveryRun{opts: opts, rollout: rollout, cfg: cfg, accountID: accountID, serviceDir: serviceDir, svcCfg: svcCfg, funcs: funcs, policy: policy, httpAPI: httpDesired, deferredSplits: deferredSplits})
 	}
 	if httpDesired.Name != "" {
 		client := httpapi.NewAWSClient(cfg, accountID)

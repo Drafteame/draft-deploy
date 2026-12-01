@@ -157,7 +157,8 @@ func execute(ctx context.Context, out io.Writer) error {
 			"it continues an operation recorded there")
 	}
 	hook := &deployaction.Recovery{
-		Flags: recovery.Flags, Getenv: getenv, Package: resumePackage(packageHash),
+		DeferSplitAlias: true,
+		Flags:           recovery.Flags, Getenv: getenv, Package: resumePackage(packageHash),
 		Deploy: func(ctx context.Context, d run.Deps, in run.Input) (run.Report, error) {
 			ri, err := resumeInput(in)
 			if err != nil {

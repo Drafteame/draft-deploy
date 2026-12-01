@@ -282,8 +282,10 @@ type polled struct {
 // only, with a warning). The pings of the new versions keep running by qualifier during the hold. Functions judged by
 // the healthcheck only (low traffic) are never waited for. Then ONE VALIDATE_STAGE row per function.
 func (x *executor) stageHold(lanes []*laneSteps, rp *strategy.Plan, st strategy.Stage, part []string) []laneFailure {
+	began := x.holdStart(part, st.Percent)
+	spent := max(x.r.clk.Now().Sub(began), 0)
 	if !st.Window || x.kit.Alias == nil {
-		return x.sharedWindow(lanes, rp, st.Hold, false, part)
+		return x.sharedWindow(lanes, rp, max(st.Hold-spent, 0), false, part)
 	}
 	var ps []*polled
 	byKey := map[string]*polled{}
@@ -298,7 +300,7 @@ func (x *executor) stageHold(lanes []*laneSteps, rp *strategy.Plan, st strategy.
 		pl := &polled{key: k, function: p.Function, first: -1, min: -1}
 		ps, byKey[k] = append(ps, pl), pl
 	}
-	since := x.r.clk.Now()
+	since := began
 	poll, pingEvery := rp.PollInterval, rp.PingInterval
 	if poll <= 0 {
 		poll = st.Hold
@@ -307,13 +309,17 @@ func (x *executor) stageHold(lanes []*laneSteps, rp *strategy.Plan, st strategy.
 		pingEvery = st.Hold
 	}
 	bad := false
-	for elapsed, lastPing := time.Duration(0), time.Duration(0); elapsed < st.Hold && !bad; {
-		slice := min(poll, st.Hold-elapsed)
-		if err := engine.SleepOrStop(x.ctx, x.r.clk, x.kit.Stopper, slice); err != nil {
-			if errors.Is(err, engine.ErrStopped) {
-				return nil
+	// A resumed hold has already run for `spent`; when the cap passed while nobody was holding, one last poll still reads what the
+	// new versions accumulated before judging.
+	for elapsed, lastPing, last := spent, spent, spent == 0; (elapsed < st.Hold || !last) && !bad; last = true {
+		slice := max(min(poll, st.Hold-elapsed), 0)
+		if slice > 0 {
+			if err := engine.SleepOrStop(x.ctx, x.r.clk, x.kit.Stopper, slice); err != nil {
+				if errors.Is(err, engine.ErrStopped) {
+					return nil
+				}
+				return []laneFailure{{key: "", err: err}}
 			}
-			return []laneFailure{{key: "", err: err}}
 		}
 		elapsed += slice
 		if elapsed < st.Hold && elapsed-lastPing >= pingEvery {

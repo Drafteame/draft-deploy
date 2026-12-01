@@ -1,0 +1,102 @@
+package deploy
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	awssdk "github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+
+	"github.com/Drafteame/draft-deploy/internal/config"
+	"github.com/Drafteame/draft-deploy/internal/deployer"
+	"github.com/Drafteame/draft-deploy/internal/recovery"
+	"github.com/Drafteame/draft-deploy/internal/recovery/run"
+)
+
+// lambdaAlias plays the Lambda API for the preflight: one function whose alias is the one the dev smoke found after a kill.
+type lambdaAlias struct{ split bool }
+
+func (l lambdaAlias) RoundTrip(r *http.Request) (*http.Response, error) {
+	body := `{"Configuration":{"FunctionName":"svc-dev-handler","Role":"arn:aws:iam::123456789012:role/r","Version":"358"}}`
+	if strings.Contains(r.URL.Path, "/aliases/") {
+		body = `{"Name":"live","FunctionVersion":"358"}`
+		if l.split {
+			body = `{"Name":"live","FunctionVersion":"358","RoutingConfig":{"AdditionalVersionWeights":{"357":0.9}}}`
+		}
+	}
+	return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+}
+
+func splitDeps(t *testing.T, split bool, deferral bool, deployed *bool) (Deps, Options) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "service.pkl"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "cmd", "handler"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cmd", "handler", "main.go"), []byte("package main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := adoptHook(&adoptCalls{}, adoptEnv(nil), nil)
+	h.DeferSplitAlias = deferral
+	h.Deploy = func(context.Context, run.Deps, run.Input) (run.Report, error) {
+		*deployed = true
+		return run.Report{Result: "SUCCEEDED"}, nil
+	}
+	h.Flags = recovery.Config{StateTable: "t", PackageBucket: "b"}
+	deps := Deps{
+		LoadAWSConfig: func(context.Context, string) (awssdk.Config, error) {
+			return awssdk.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("a", "b", ""),
+				HTTPClient: &http.Client{Transport: lambdaAlias{split: split}}}, nil
+		},
+		GetAccountID: func(context.Context, awssdk.Config) (string, error) { return "123456789012", nil },
+		LoadServiceConfig: func(context.Context, string, string, string, string) (*config.ServiceConfig, error) {
+			return &config.ServiceConfig{
+				Stage: "dev", Region: "us-east-1", Name: "svc", Role: "arn:aws:iam::123456789012:role/r", Runtime: "provided.al2023", Alias: "live",
+				Functions: map[string]config.FunctionConfig{"handler": {AllowUnsafeDeploy: true}},
+			}, nil
+		},
+		Recovery: h,
+	}
+	return deps, Options{ServiceDir: dir, Stage: "dev"}
+}
+
+// The preflight refuses an alias that splits traffic, as always, unless the command is a resume: then the refusal is deferred to
+// the ledger (run.CheckSplitAliases), which refuses with the same message when no step of the operation explains the split.
+func TestPreflightOfSplitAliasIsDeferredOnlyByResume(t *testing.T) {
+	const msg = "svc-dev-handler: alias live already splits traffic; gradual rollout is blocked"
+	for name, tc := range map[string]struct {
+		split, deferral bool
+		wantErr         bool
+		wantDeploy      bool
+	}{
+		"deploy refuses a split":                   {split: true, wantErr: true},
+		"resume with no ledger still refuses it":   {split: true, deferral: true, wantErr: true},
+		"resume with no split goes on":             {deferral: true, wantDeploy: true},
+		"deploy with no split goes on (unchanged)": {wantDeploy: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var deployed bool
+			deps, opts := splitDeps(t, tc.split, tc.deferral, &deployed)
+			err := ExecWith(t.Context(), opts, deps)
+			if tc.wantErr {
+				var ce deployer.RoleCompatibilityError
+				if !errors.As(err, &ce) || err.Error() != msg {
+					t.Fatalf("err = %v, want %q", err, msg)
+				}
+			} else if err != nil {
+				t.Fatalf("err = %v", err)
+			}
+			if deployed != tc.wantDeploy {
+				t.Fatalf("deployed = %v, want %v", deployed, tc.wantDeploy)
+			}
+		})
+	}
+}
