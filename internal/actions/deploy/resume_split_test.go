@@ -20,10 +20,17 @@ import (
 )
 
 // lambdaAlias plays the Lambda API for the preflight: one function whose alias is the one the dev smoke found after a kill.
-type lambdaAlias struct{ split bool }
+type lambdaAlias struct {
+	split bool
+	role  string // the role of the live version; empty: the one the configuration asks for
+}
 
 func (l lambdaAlias) RoundTrip(r *http.Request) (*http.Response, error) {
-	body := `{"Configuration":{"FunctionName":"svc-dev-handler","Role":"arn:aws:iam::123456789012:role/r","Version":"358"}}`
+	role := l.role
+	if role == "" {
+		role = "arn:aws:iam::123456789012:role/r"
+	}
+	body := `{"Configuration":{"FunctionName":"svc-dev-handler","Role":"` + role + `","Version":"358"}}`
 	if strings.Contains(r.URL.Path, "/aliases/") {
 		body = `{"Name":"live","FunctionVersion":"358"}`
 		if l.split {
@@ -34,6 +41,10 @@ func (l lambdaAlias) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func splitDeps(t *testing.T, split bool, deferral bool, deployed *bool) (Deps, Options) {
+	return splitDepsOf(t, lambdaAlias{split: split}, deferral, deployed)
+}
+
+func splitDepsOf(t *testing.T, lam lambdaAlias, deferral bool, deployed *bool) (Deps, Options) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "service.pkl"), nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -54,7 +65,7 @@ func splitDeps(t *testing.T, split bool, deferral bool, deployed *bool) (Deps, O
 	deps := Deps{
 		LoadAWSConfig: func(context.Context, string) (awssdk.Config, error) {
 			return awssdk.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("a", "b", ""),
-				HTTPClient: &http.Client{Transport: lambdaAlias{split: split}}}, nil
+				HTTPClient: &http.Client{Transport: lam}}, nil
 		},
 		GetAccountID: func(context.Context, awssdk.Config) (string, error) { return "123456789012", nil },
 		LoadServiceConfig: func(context.Context, string, string, string, string) (*config.ServiceConfig, error) {
@@ -98,5 +109,17 @@ func TestPreflightOfSplitAliasIsDeferredOnlyByResume(t *testing.T) {
 				t.Fatalf("deployed = %v, want %v", deployed, tc.wantDeploy)
 			}
 		})
+	}
+}
+
+// Only the split alias is deferred to the ledger: any other refusal of the preflight (here, the role of the live version is not the
+// one the configuration asks for) stops the resume as it stops a deploy, and nothing is deployed.
+func TestResumeDefersOnlyTheSplitAliasRefusal(t *testing.T) {
+	var deployed bool
+	deps, opts := splitDepsOf(t, lambdaAlias{role: "arn:aws:iam::123456789012:role/other"}, true, &deployed)
+	err := ExecWith(t.Context(), opts, deps)
+	var ce deployer.RoleCompatibilityError
+	if !errors.As(err, &ce) || ce.SplitAlias || ce.CurrentRole == "" || deployed {
+		t.Fatalf("err = %v (deployed %v), want the role compatibility refusal of the preflight", err, deployed)
 	}
 }

@@ -45,6 +45,10 @@ func TestResumeWiresItsOwnHooks(t *testing.T) {
 		if h == nil || h.Package == nil || h.Deploy == nil {
 			t.Fatalf("hooks = %+v", h)
 		}
+		// The split alias a canary or gradual rollout leaves is judged by the ledger, not refused by the preflight.
+		if !h.DeferSplitAlias {
+			t.Fatal("resume must defer the split alias preflight to the ledger (run.CheckSplitAliases)")
+		}
 		hash, err := h.Package(ctx, deployaction.Options{}, deployaction.PackageRequest{})
 		if err != nil || hash != "" {
 			t.Fatalf("package hook = %q, %v", hash, err)

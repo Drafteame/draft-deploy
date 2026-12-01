@@ -9,6 +9,7 @@ import (
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/fault"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 	faults "github.com/Drafteame/draft-deploy/internal/recovery/testkit/fault"
 )
 
@@ -139,5 +140,57 @@ func TestResumeRetriesAFieldStepOutsideTheVersionBehindItsOwnFailedRow(t *testin
 	}
 	if !retried {
 		t.Fatalf("the field step was not retried behind its FAILED row: %+v", rows)
+	}
+}
+
+// Every lane has its own retry permission behind a FAILED row: with the field step of a cut at its INTENT (closed FAILED by the
+// resume) and another function whose field step had already ended FAILED, both are retried and the resume finishes.
+func TestResumeRetriesTheFieldStepOfEveryLaneBehindItsOwnFailedRow(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.serverlessFn("b", "code-b")
+	e.seedService()
+	cfg := baseConfig()
+	cfg["concurrency"] = set(5)
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a", config: cfg}, pkgFn{key: "b", code: "code-b", config: cfg})
+	hook, err := faults.NewCutHook("1:"+string(fault.AfterIntent), func(step string, p fault.Phase) error { panic(cutPanic{step, string(p)}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	restore := faults.Install(hook)
+	t.Cleanup(restore)
+	s, died := runUntilCut(t, e, e.execInput(h, "x1"))
+	restore()
+	if !died {
+		t.Fatal("no cut")
+	}
+	opID := s.r.opID
+	e.die(s)
+	first := e.steps(t, opID)[0]
+	if first.Kind != model.StepUpdateUnpublishedField || first.Status != model.StepIntent {
+		t.Fatalf("setup: the cut left %+v", first)
+	}
+	other := e.names["b"]
+	if first.Function == other {
+		other = e.names["a"]
+	}
+	// The other function's field step ended FAILED before the process died (its lane failed on its own).
+	if err := e.store.Do(t.Context(), store.Create(model.Step{Key: model.Key{PK: rPK, SK: model.StepSK(opID, stepSeq(first)+1)}, Kind: model.StepUpdateUnpublishedField,
+		Status: model.StepFailed, Function: other, Desired: first.Desired, ExecutionID: first.ExecutionID, LeaseEpoch: first.LeaseEpoch, Revision: 1})); err != nil {
+		t.Fatal(err)
+	}
+	in, _ := e.resumeInput(t, h)
+	rep, err := Resume(t.Context(), e.shaDeps(), in)
+	if err != nil || rep.Result != "SUCCEEDED" {
+		t.Fatalf("Resume: %v (%+v)", err, rep)
+	}
+	retried := map[string]bool{}
+	for _, row := range e.steps(t, opID) {
+		if row.Kind == model.StepUpdateUnpublishedField && row.Status == model.StepConfirmed {
+			retried[row.Function] = true
+		}
+	}
+	if !retried[first.Function] || !retried[other] {
+		t.Fatalf("CONFIRMED field steps by function = %v, want both retried behind their own FAILED row", retried)
 	}
 }
