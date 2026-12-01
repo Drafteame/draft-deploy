@@ -123,8 +123,8 @@ func TestProgressiveNoDataIsNotAFailure(t *testing.T) {
 		t.Fatalf("Deploy: %v %+v", err, rep)
 	}
 	e.requireAliasesOn(t, 2, "2")
-	if cw.polls() != 12 {
-		t.Fatalf("%d polls", cw.polls())
+	if cw.polls() != 15 {
+		t.Fatalf("%d polls, want 15 (the first stage waits 90 s for a first datapoint that never comes, the others 45 s)", cw.polls())
 	}
 }
 

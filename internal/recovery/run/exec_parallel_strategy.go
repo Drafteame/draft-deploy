@@ -284,7 +284,9 @@ type polled struct {
 // when one is decided bad: no reason to wait), not at the cap. st.Hold is the CAP. At the cap, a function that has not
 // accumulated enough data fails closed in a strict stage and is "inconclusive" in dev and feature (judged by the pings
 // only, with a warning). The pings of the new versions keep running by qualifier during the hold. Functions judged by
-// the healthcheck only (low traffic) are never waited for. Then ONE VALIDATE_STAGE row per function.
+// the healthcheck only (low traffic) are never waited for. In a progressive plan the FIRST stage also outlasts its hold until
+// every function judged by metrics has shown its first datapoint, at most strategy.FirstDatapointMaxWait after its move (the
+// poll that first sees the data is judged before the stage can end). Then ONE VALIDATE_STAGE row per function.
 func (x *executor) stageHold(lanes []*laneSteps, rp *strategy.Plan, st strategy.Stage, part []string) []laneFailure {
 	began := x.holdStart(part, st.Percent)
 	spent := max(x.r.clk.Now().Sub(began), 0)
@@ -319,12 +321,26 @@ func (x *executor) stageHold(lanes []*laneSteps, rp *strategy.Plan, st strategy.
 	if pingEvery <= 0 {
 		pingEvery = st.Hold
 	}
+	// The first stage of a progressive plan does not end at its hold until every function judged by metrics has shown its first
+	// datapoint, at most strategy.FirstDatapointMaxWait after the move (a hold longer than that dominates). Later stages and
+	// functions judged by the healthcheck only never wait.
+	awaitFirst := cumulative && len(rp.Stages) > 0 && st.Percent == rp.Stages[0].Percent
+	end := func() time.Duration {
+		if awaitFirst {
+			for _, pl := range ps {
+				if pl.first < 0 && rp.Judge[pl.key] == strategy.JudgeMetrics {
+					return max(st.Hold, strategy.FirstDatapointMaxWait)
+				}
+			}
+		}
+		return st.Hold
+	}
 	bad := false
 	reads := 0 // polls of this stage that read CloudWatch
 	// A resumed hold has already run for `spent`; when the cap passed while nobody was holding, one last poll still reads what the
 	// new versions accumulated before judging.
-	for elapsed, lastPing, last := spent, spent, spent == 0; (elapsed < st.Hold || !last) && !bad; last = true {
-		slice := max(min(poll, st.Hold-elapsed), 0)
+	for elapsed, lastPing, last := spent, spent, spent == 0; (elapsed < end() || !last) && !bad; last = true {
+		slice := max(min(poll, end()-elapsed), 0)
 		if slice > 0 {
 			if err := engine.SleepOrStop(x.ctx, x.r.clk, x.kit.Stopper, slice); err != nil {
 				if errors.Is(err, engine.ErrStopped) {
@@ -334,7 +350,7 @@ func (x *executor) stageHold(lanes []*laneSteps, rp *strategy.Plan, st strategy.
 			}
 		}
 		elapsed += slice
-		if elapsed < st.Hold && elapsed-lastPing >= pingEvery {
+		if elapsed < end() && elapsed-lastPing >= pingEvery {
 			lastPing = elapsed
 			if f := x.pingAll(part); len(f) > 0 {
 				return f

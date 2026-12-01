@@ -16,6 +16,13 @@ const (
 	IngestionBucketCompleteP95 = 64 * time.Second
 )
 
+// FirstDatapointMaxWait is the longest the FIRST stage of a progressive plan waits, counted from the move of that stage's alias,
+// for the first datapoint of the new version of every function judged by metrics. A new ExecutedVersion series becomes visible
+// later than an existing one (a real dev run saw its first datapoint about 65 s after the move, past the 45 s hold of the 5%
+// stage, so a broken version was not seen until the 20% stage). It is a fixed constant, not configurable; a hold longer than
+// it dominates (a configured hold is never shortened).
+const FirstDatapointMaxWait = 90 * time.Second
+
 // Reference inputs of the classification of strict stages (DEV-930): the first stage percentage and the cap of the canary
 // [10] with the 120 s hold. The classification does NOT follow the stages and holds of the plan that runs (the progressive
 // plan has 5% and 45 s, below the 64 s ingestion latency, which would make the requirement infinite): it uses these fixed
