@@ -376,7 +376,7 @@ after_build_stats() {
   aws cloudtrail lookup-events --region "$REGION" \
     --lookup-attributes AttributeKey=EventSource,AttributeValue=lambda.amazonaws.com \
     --start-time "$1" --end-time "$(( $2 + 30 ))" --output json > "$raw" 2>>"$RUN_DIR/ct-errors.log" || { echo "n/a n/a"; return; }
-  jq -r --arg u "$user" '[.Events[] | select(.Username == $u) | {t: (.EventTime|tonumber? // (.EventTime|fromdateiso8601? // 0)), n: .EventName}] as $e
+  jq -r --arg u "$user" '[.Events[] | select(.Username == $u) | (.CloudTrailEvent|fromjson) as $c | {t: ($c.eventTime|fromdateiso8601), n: .EventName}] as $e
     | ([$e[] | select(.n|test("^UpdateFunctionCode"))|.t] | min) as $first
     | ([$e[]|.t]|max) as $last
     | ([$e[] | select(.n|test("^UpdateAlias"))|.t]|max) as $moved
