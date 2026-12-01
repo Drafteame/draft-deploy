@@ -383,7 +383,7 @@ func TestObserveRepeatedMarkerFailsInsteadOfLooping(t *testing.T) {
 func TestObserveAccessDeniedFailsEverything(t *testing.T) {
 	t.Parallel()
 	denied := &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "not allowed"}
-	for _, method := range []string{"GetFunction", "GetAlias", "ListVersionsByFunction", "GetFunctionConcurrency", "GetProvisionedConcurrencyConfig", "GetFunctionEventInvokeConfig", "ListTags"} {
+	for _, method := range []string{"GetFunction", "GetAlias", "ListVersionsByFunction", "GetProvisionedConcurrencyConfig", "GetFunctionEventInvokeConfig"} {
 		t.Run(method, func(t *testing.T) {
 			t.Parallel()
 			l := newFake()
@@ -715,15 +715,29 @@ func TestObserveVersionedGetFunctionErrorFailsEverything(t *testing.T) {
 	}
 }
 
-func TestObserveListTagsUsesUnqualifiedARN(t *testing.T) {
+// Tags and reserved concurrency come from the GetFunction of $LATEST (its own
+// quota bucket): an observation makes no ListTags and no GetFunctionConcurrency call.
+func TestObserveReadsTagsAndReservedFromGetFunction(t *testing.T) {
 	t.Parallel()
 	l, _ := liveFn(t, "fn")
-	h := &hook{Lambda: l}
-	if _, err := observe.Observe(t.Context(), h, aliasLive, []observe.Target{{Key: "fn", Name: "fn"}}); err != nil {
+	if _, err := l.TagResource(t.Context(), &lambda.TagResourceInput{Resource: aws.String(fakes.FunctionARN("fn")), Tags: map[string]string{"team": "core"}}); err != nil {
 		t.Fatal(err)
 	}
-	if got := aws.ToString(h.tagsResource.Load()); got != fakes.FunctionARN("fn") {
-		t.Errorf("ListTags resource = %q, want %q", got, fakes.FunctionARN("fn"))
+	if _, err := l.PutFunctionConcurrency(t.Context(), &lambda.PutFunctionConcurrencyInput{FunctionName: aws.String("fn"), ReservedConcurrentExecutions: aws.Int32(0)}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := observe.Observe(t.Context(), l, aliasLive, []observe.Target{{Key: "fn", Name: "fn"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs := s.Functions["fn"]
+	if fs.Tags["team"] != "core" || fs.ReservedConcurrency == nil || *fs.ReservedConcurrency != 0 {
+		t.Errorf("tags=%v reserved=%v, want team=core and an explicit 0", fs.Tags, fs.ReservedConcurrency)
+	}
+	for _, m := range []string{"ListTags", "GetFunctionConcurrency"} {
+		if n := l.CallCount(m); n != 0 {
+			t.Errorf("%s was called %d times; GetFunction carries it", m, n)
+		}
 	}
 }
 

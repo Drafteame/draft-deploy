@@ -155,7 +155,9 @@ func (x *executor) start() error {
 		if x.kit.Alias == nil {
 			return &MissingClientError{Kind: ps.Kind, Client: "Lambda invoker and CloudWatch"}
 		}
-		b, err := x.kit.Alias.Baseline(x.ctx, *ps.Spec.Alias)
+		p := *ps.Spec.Alias
+		p.Observed = x.observedAlias(p.Function)
+		b, err := x.kit.Alias.Baseline(x.ctx, p)
 		if err != nil {
 			return err
 		}
@@ -167,6 +169,18 @@ func (x *executor) start() error {
 		return err
 	}
 	return x.writeOp(model.OpRunning, x.firstPhase())
+}
+
+// observedAlias is the alias of the function as the observation of the plan (this process,
+// moments ago) read it, so the Baseline makes no GetAlias of its own. nil when the plan did
+// not observe the function.
+func (x *executor) observedAlias(name string) *alias.ObservedAlias {
+	for _, fs := range x.s.Observed.Functions {
+		if fs.Name == name {
+			return &alias.ObservedAlias{Exists: fs.AliasName != "", Routing: fs.AliasRouting}
+		}
+	}
+	return nil
 }
 
 // checkPlan refuses, before any effect, a plan that X5 or X8 would stop half way.

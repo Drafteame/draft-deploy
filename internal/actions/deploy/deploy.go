@@ -75,6 +75,10 @@ type Options struct {
 	// only REMOVE IAM permissions (recoverable mode only). It shares --reason with
 	// --adopt-drift (AdoptReason) and needs it; it cannot be combined with --adopt-drift.
 	AllowIAMRemoval bool
+	// ParallelDeploys (--parallel-deploys) is the size of the CI matrix of the release: how many
+	// deploys share the Lambda API quota of the account, so each process starts at its fair share
+	// of it (recoverable mode only; 0: not given, see Recovery.parallelDeploys).
+	ParallelDeploys int
 }
 
 // Deps is everything Exec reaches for that lives outside the process: the AWS
@@ -153,6 +157,10 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 	if (opts.ConcurrencySet || opts.WatchSecondsSet) && !rec.Enabled() {
 		return fmt.Errorf("--concurrency and --rollout-watch-seconds need --state-table and --package-bucket (the recoverable mode)")
 	}
+	// Same for --parallel-deploys: the classic deploy has no limiter to size.
+	if opts.ParallelDeploys != 0 && !rec.Enabled() {
+		return fmt.Errorf("--parallel-deploys needs --state-table and --package-bucket (the recoverable mode)")
+	}
 	// Same for --adopt-drift and its reason: refused before any AWS call.
 	if (opts.AdoptDrift || opts.AdoptReason != "") && !rec.Enabled() {
 		return fmt.Errorf("--adopt-drift needs --state-table and --package-bucket (the recoverable mode)")
@@ -180,9 +188,11 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 		return err
 	}
 
-	// The strategy fields of service.pkl only mean something in recoverable mode.
-	if field := svcCfg.Rollout.DeclaredField(); field != "" && !rec.Enabled() {
-		return fmt.Errorf("service.pkl rollout.%s needs --state-table and --package-bucket (the recoverable mode)", field)
+	// The rollout block of service.pkl only means something in recoverable mode. The classic
+	// deploy IGNORES it (one warning line), so turning the recoverable mode off still works.
+	if svcCfg.Rollout != nil && !rec.Enabled() {
+		log.Warnf("service.pkl declares a rollout block: ignored, the classic deploy does not use it (it needs --state-table and --package-bucket)")
+		svcCfg.Rollout = nil
 	}
 
 	log.Infof("Service: %s (%d functions)", svcCfg.Name, len(svcCfg.Functions))

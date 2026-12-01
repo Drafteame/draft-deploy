@@ -1,7 +1,8 @@
 # Rollout strategies (recoverable mode)
 
-Recoverable mode only. The classic path (no `--state-table` / `--package-bucket`) is unchanged and
-refuses every flag and `service.pkl` field below (pattern F15).
+Recoverable mode only. The classic path (no `--state-table` / `--package-bucket`) is unchanged: it refuses the
+rollout FLAGS below (pattern F15) but IGNORES the `rollout` block of `service.pkl` with one warning line, so turning the
+recoverable mode off keeps working for a service that declares its strategy.
 
 ## Strategies
 
@@ -35,7 +36,11 @@ A setting that does not apply to the strategy (steps with `direct`, bake with `c
 ## Minimums per stage
 
 - prod (and any stage that is not `dev` or `feature`), strict: evaluation window >= 60 s, metrics delay >= 60 s, hold >= delay + window, bake and watch zero or >= delay + window.
-- dev and feature, relaxed: window >= 1 s, same hold rule, but no single wait above 60 s and at most 120 s of checks in total (steps x hold + bake + watch). Dev defaults: canary delay 30 s + window 30 s (hold 60 s); gradual step 45 s.
+- dev and feature, relaxed: window >= 1 s, same hold rule, but no single wait above 60 s and at most 120 s of checks in total (steps x hold + bake + watch). `canary` IS allowed there (hold <= 60 s) so its path can be tested. Dev defaults: canary delay 30 s + window 30 s (hold 60 s); gradual step 45 s.
+
+## Healthcheck
+
+`direct` needs none in dev and feature. `canary` and `gradual` need one at any stage. In prod (and any other strict stage) EVERY function needs one, `direct` included. A function without one is an input error raised before `prepare` and before any AWS call. `allowUnsafeDeploy: true` on the function is the exception in all cases.
 
 ## Low traffic
 

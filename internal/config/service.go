@@ -28,7 +28,7 @@ type ServiceConfig struct {
 	HTTPAPI       *HTTPAPIConfig            `json:"httpApi"`
 	Functions     map[string]FunctionConfig `json:"functions"`
 	Resources     *ResourcesConfig          `json:"resources,omitempty"`
-	// Rollout is read by the recoverable mode only (the classic deploy refuses it).
+	// Rollout is read by the recoverable mode only (the classic deploy ignores it with a warning).
 	Rollout *RolloutSettings `json:"rollout,omitempty"`
 }
 

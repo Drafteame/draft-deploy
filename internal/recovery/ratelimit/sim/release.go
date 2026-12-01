@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
@@ -51,8 +52,20 @@ type Scenario struct {
 	// of the first wave starts its deploy at t=0, the worst case for the quota.
 	BuildBase, BuildPerFunction time.Duration
 	BuildSigma                  float64
-	Seed                        uint64
+	// Background is the fraction of the control plane quota that OTHER callers of the
+	// account use during the release (other CI, humans, other tools): 0.2 is 3 req/s of
+	// the 15, sent at random (Poisson arrivals) and never retried. They are not the
+	// release's calls: the counters of the result leave them out, and the quota floor is
+	// computed on what is left of the quota.
+	Background float64
+	Seed       uint64
 }
+
+// unlimitedQuota is the quota above which an account is "no quota": nobody competes for it.
+const unlimitedQuota = 1000
+
+// backgroundOp is the call the other callers of the account make (control plane).
+const backgroundOp = "ListFunctions"
 
 // Result is the outcome of a scenario.
 type Result struct {
@@ -90,6 +103,14 @@ func Run(ctx context.Context, sc Scenario) Result {
 	res.Scenario = sc.Name
 	sem := make(chan struct{}, parallel)
 	var wg sync.WaitGroup
+	stopBG, bgDone, bgThrottled := context.CancelFunc(func() {}), make(chan struct{}), new(atomic.Int64)
+	if sc.Background > 0 && sc.Account.Control <= unlimitedQuota {
+		var bctx context.Context
+		bctx, stopBG = context.WithCancel(ctx)
+		go background(bctx, acct, sc.Background*sc.Account.Control, sc.Seed, bgThrottled, bgDone)
+	} else {
+		close(bgDone)
+	}
 	for i, svc := range sc.Services {
 		wg.Add(1)
 		sem <- struct{}{}
@@ -128,11 +149,17 @@ func Run(ctx context.Context, sc Scenario) Result {
 	}
 	wg.Wait()
 	res.Makespan = time.Since(start)
+	stopBG()
+	<-bgDone
 	res.Services = len(sc.Services)
 	res.Account = acct.Stats()
-	res.Throttles = res.Account.Control.Throttled + res.Account.GetFunction.Throttled + res.Account.GetPolicy.Throttled
-	res.ControlCalls = res.Account.Control.Accepted
-	res.FloorControl = time.Duration(float64(res.ControlCalls) / sc.Account.Control * float64(time.Second))
+	res.Throttles = res.Account.Control.Throttled + res.Account.GetFunction.Throttled + res.Account.GetPolicy.Throttled - bgThrottled.Load()
+	res.ControlCalls = res.Account.Control.Accepted - acct.Ops()[backgroundOp]
+	bg := sc.Background
+	if sc.Account.Control > unlimitedQuota {
+		bg = 0
+	}
+	res.FloorControl = time.Duration(float64(res.ControlCalls) / (sc.Account.Control * (1 - bg)) * float64(time.Second))
 	for _, p := range res.Procs {
 		res.Functions += p.Service.Functions
 		if p.Failed {
@@ -145,6 +172,28 @@ func Run(ctx context.Context, sc Scenario) Result {
 	}
 	sort.Strings(res.Failures)
 	return res
+}
+
+// background sends the calls of the other users of the account at rate req/s with exponential
+// gaps until ctx ends, and closes done when the last of them has finished. A throttled one is
+// counted and dropped (nobody retries it).
+func background(ctx context.Context, acct *Account, rate float64, seed uint64, throttled *atomic.Int64, done chan<- struct{}) {
+	rng := rand.New(rand.NewPCG(seed^0xb5ad4ece, 11))
+	var wg sync.WaitGroup
+	defer func() { wg.Wait(); close(done) }()
+	for {
+		gap := time.Duration(rng.ExpFloat64() / rate * float64(time.Second))
+		if sleep(ctx, gap) != nil {
+			return
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := acct.Call(context.WithoutCancel(ctx), backgroundOp); err != nil {
+				throttled.Add(1)
+			}
+		}()
+	}
 }
 
 // Sample picks n services of all, in a deterministic shuffled order (the order of

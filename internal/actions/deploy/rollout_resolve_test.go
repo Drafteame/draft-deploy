@@ -2,8 +2,6 @@ package deploy
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -64,22 +62,5 @@ func TestStrategyFlagsWithoutRecoveryFailBeforeAnyCall(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "need --state-table and --package-bucket") {
 			t.Fatalf("%+v: err = %v", o, err)
 		}
-	}
-}
-
-func TestStrategyInPklWithoutRecoveryIsRefused(t *testing.T) {
-	deps := DefaultDeps()
-	deps.LoadAWSConfig = func(context.Context, string) (awssdk.Config, error) { return awssdk.Config{Region: "us-east-2"}, nil }
-	deps.GetAccountID = func(context.Context, awssdk.Config) (string, error) { return "111111111111", nil }
-	deps.LoadServiceConfig = func(context.Context, string, string, string, string) (*config.ServiceConfig, error) {
-		return &config.ServiceConfig{Name: "s", Stage: "dev", Rollout: &config.RolloutSettings{Strategy: "direct"}}, nil
-	}
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "service.pkl"), []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	err := ExecWith(t.Context(), Options{ServiceDir: dir, Stage: "dev"}, deps)
-	if err == nil || !strings.Contains(err.Error(), "rollout.strategy needs --state-table") {
-		t.Fatalf("err = %v", err)
 	}
 }

@@ -1,13 +1,42 @@
 package run
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"testing"
 
 	"github.com/Drafteame/draft-deploy/internal/deployer"
+	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
+	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
+	"github.com/Drafteame/draft-deploy/internal/recovery/ratelimit"
 	"github.com/Drafteame/draft-deploy/internal/recovery/ratelimit/sim"
+	"github.com/Drafteame/draft-deploy/internal/recovery/readcache"
 )
+
+// maxControlCallsPerFunction is the owner's budget: parity with the legacy deployer of main
+// (about 12.6 control plane calls per function, docs/recovery/RATE-LIMIT.md).
+const maxControlCallsPerFunction = 12.6
+
+// profileDeps is the deps of a profile run: the observation reads through the SAME client and
+// the same per-deploy read cache as the steps, as in production (the default test deps observe
+// through the raw fake, which would hide the sharing).
+func profileDeps(e *env) Deps { return profileDepsWrapped(e, nil) }
+
+// profileDepsWrapped is profileDeps with wrap around the Lambda client of both the steps and the observation.
+func profileDepsWrapped(e *env, wrap func(awsapi.Lambda) awsapi.Lambda) Deps {
+	d := e.execDeps()
+	if wrap != nil {
+		d.Clients.Lambda = wrap(d.Clients.Lambda)
+	}
+	d.ReadCache = readcache.New()
+	steps := d.Clients.Lambda
+	d.Observe = func(ctx context.Context, aliasName string, targets []observe.Target) (model.Snapshot, error) {
+		return e.observeOn(ctx, d.ReadCache.ReadLambda(steps.(awsapi.LambdaReader)), aliasName, targets)
+	}
+	return d
+}
 
 // profileMethods are the Lambda calls the deploy makes (the fake counts them by name).
 var profileMethods = []string{
@@ -30,6 +59,7 @@ func TestRateLimitProfile(t *testing.T) {
 		for _, n := range []int{1, 3} {
 			t.Run(fmt.Sprintf("%s/%d functions", strat, n), func(t *testing.T) {
 				e := newEnv(t)
+				e.realSHA = true // the observation and the steps see the same code hashes
 				var fns []pkgFn
 				for i := range n {
 					k := fmt.Sprintf("f%d", i)
@@ -50,7 +80,12 @@ func TestRateLimitProfile(t *testing.T) {
 				for _, m := range profileMethods {
 					before[m] = e.lam.CallCount(m)
 				}
-				if _, res, err := execute(t, e, in); err != nil || res.Status != "SUCCEEDED" {
+				s, err := Run(t.Context(), profileDeps(e), in)
+				if err != nil {
+					t.Fatalf("Run: %v", err)
+				}
+				t.Cleanup(func() { s.Finish(nil) })
+				if res, err := s.Execute(); err != nil || res.Status != "SUCCEEDED" {
 					t.Fatalf("deploy: %v %+v", err, res)
 				}
 				got := map[string]int{}
@@ -63,8 +98,22 @@ func TestRateLimitProfile(t *testing.T) {
 				for op, c := range sim.MeasuredProfile(sim.Strategy(strat)) {
 					want[op] = c * n
 				}
+				for op, c := range sim.MeasuredPerDeploy() {
+					want[op] += c // once per deploy, not per function
+				}
 				if !maps.Equal(got, want) {
 					t.Fatalf("calls per deploy = %v, sim.MeasuredProfile x %d = %v", got, n, want)
+				}
+				// The budget: control plane calls per function (GetFunction and GetPolicy have
+				// their own buckets and do not count).
+				control := 0
+				for op, c := range got {
+					if ratelimit.ClassOf(op) == ratelimit.ClassControl {
+						control += c
+					}
+				}
+				if per := float64(control) / float64(n); per > maxControlCallsPerFunction {
+					t.Fatalf("%.1f control plane calls per function, the budget is %.1f", per, maxControlCallsPerFunction)
 				}
 			})
 		}

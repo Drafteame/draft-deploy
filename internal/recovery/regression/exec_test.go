@@ -14,6 +14,7 @@ import (
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 
 	deployaction "github.com/Drafteame/draft-deploy/internal/actions/deploy"
+	"github.com/Drafteame/draft-deploy/internal/config"
 	"github.com/Drafteame/draft-deploy/internal/recovery"
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 	runpkg "github.com/Drafteame/draft-deploy/internal/recovery/run"
@@ -366,5 +367,38 @@ func TestExecPublicSignatureIsUnchanged(t *testing.T) {
 	want := reflect.TypeOf(func(context.Context, deployaction.Options) error { return nil })
 	if got := reflect.TypeOf(deployaction.Exec); got != want {
 		t.Fatalf("Exec has type %v, want %v", got, want)
+	}
+}
+
+// TestClassicExecIgnoresTheRolloutBlockOfServicePkl: a service.pkl WITH a rollout block in the
+// classic mode (no state table, no package bucket) logs one warning and makes EXACTLY the AWS calls
+// of main (the golden of the scenario without the block), so turning the recoverable mode off
+// keeps working for a service that declares its strategy.
+func TestClassicExecIgnoresTheRolloutBlockOfServicePkl(t *testing.T) {
+	five, three := 5, 3
+	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			var c countingFactory
+			run, _, why := runExecScenario(t, sc, func(d *deployaction.Deps) {
+				offHook(&c)(d)
+				load := d.LoadServiceConfig
+				d.LoadServiceConfig = func(ctx context.Context, dir, stage, account, region string) (*config.ServiceConfig, error) {
+					cfg, err := load(ctx, dir, stage, account, region)
+					if cfg != nil {
+						cfg.Rollout = &config.RolloutSettings{Strategy: "canary", Concurrency: &five, PingSpacingSeconds: &three, ParallelDeploys: 4}
+					}
+					return cfg, err
+				}
+			})
+			if why != "" {
+				t.Skip(why)
+			}
+			for _, d := range compareExecWithGolden(sc, loadGolden(t, goldenFor(sc.name)), run) {
+				t.Error(d)
+			}
+			if got := strings.Count(run.stdout+run.stderr, "service.pkl declares a rollout block: ignored"); got != 1 {
+				t.Errorf("warning printed %d times, want 1", got)
+			}
+		})
 	}
 }

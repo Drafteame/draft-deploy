@@ -119,6 +119,7 @@ package alias
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
@@ -155,6 +156,13 @@ type Config struct {
 // Controller runs the alias and validation steps of ONE operation.
 type Controller struct {
 	cfg Config
+	// moved remembers, per function and alias, what the last SUCCESSFUL UpdateAlias of this
+	// process answered (version, routing, RevisionId): the next forward move of the same alias
+	// (the second step of a canary) starts from it instead of a GetAlias. If someone else moved
+	// the alias since, the RevisionId guard of UpdateAlias refuses it (412) and updateAlias never
+	// resends over a foreign change. A move that is not a success forgets it.
+	mu    sync.Mutex
+	moved map[string]aliasState
 }
 
 // New validates the configuration.
@@ -171,7 +179,7 @@ func New(cfg Config) (*Controller, error) {
 	if len(cfg.Rollout.Steps) == 0 {
 		cfg.Rollout = deployer.DefaultRolloutConfig()
 	}
-	return &Controller{cfg: cfg}, nil
+	return &Controller{cfg: cfg, moved: map[string]aliasState{}}, nil
 }
 
 // Health is the healthcheck of the service (the same switches as
@@ -196,6 +204,20 @@ type Params struct {
 	// gradual policy of deployer.RolloutConfig.
 	Strategy deployer.RolloutStrategy
 	Health   Health
+	// Observed, when not nil, is the alias as the observation of the plan read it, in the
+	// same process and moments before: Baseline uses it and makes no GetAlias (the account
+	// quota of control plane calls is shared by every parallel deploy). MoveAlias never
+	// uses it: it reads the alias again right before it writes.
+	Observed *ObservedAlias
+}
+
+// ObservedAlias is the alias of one function as an observation saw it.
+type ObservedAlias struct {
+	// Exists is false when the function has no such alias.
+	Exists bool
+	// Routing is version -> weight (observe.FunctionSnapshot.AliasRouting): one entry
+	// of weight 1 for a settled alias, more for a split one.
+	Routing map[string]float64
 }
 
 // Baseline is what Baseline learned before publishing.

@@ -202,3 +202,19 @@ func TestBuildPlan(t *testing.T) {
 		t.Error("empty rollout accepted")
 	}
 }
+
+// canary is allowed in dev and feature (so the canary path can be tested there) with every wait <= 60 s.
+func TestCanaryIsAllowedInDevWithShortWaits(t *testing.T) {
+	for _, stage := range []string{"dev", "feature"} {
+		r, err := Resolve(stage, nil, Flags{Strategy: "canary"})
+		if err != nil || r.Step != sec(60) || !slices.Equal(r.Steps, []int{10}) {
+			t.Fatalf("%s default canary: %+v %v", stage, r, err)
+		}
+		if _, err = Resolve(stage, &config.RolloutSettings{Strategy: "canary", StepSeconds: ip(60), EvaluationSeconds: ip(30), MetricsDelaySeconds: ip(30)}, Flags{}); err != nil {
+			t.Fatalf("%s pkl canary 60 s: %v", stage, err)
+		}
+		if _, err = Resolve(stage, nil, Flags{Strategy: "canary", StepSeconds: ip(61), EvaluationSeconds: ip(30), MetricsDelaySeconds: ip(30)}); err == nil {
+			t.Fatalf("%s: a 61 s wait was accepted", stage)
+		}
+	}
+}

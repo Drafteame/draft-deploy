@@ -574,3 +574,32 @@ func TestLambdaConcurrentWritersWithSameRevisionOnlyOneWins(t *testing.T) {
 		t.Fatalf("%d writers won with the same RevisionId, want 1", wins)
 	}
 }
+
+// MEASURED on AWS (T0): GetFunction without a qualifier carries the tags and the reserved
+// concurrency; with Qualifier = a version or an alias it carries NEITHER.
+func TestLambdaGetFunctionTagsAndConcurrencyOnlyWithoutQualifier(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	ctx := t.Context()
+	v := publish(t, l)
+	if _, err := l.CreateAlias(ctx, &lambda.CreateAliasInput{FunctionName: aws.String(fn), Name: aws.String("live"), FunctionVersion: aws.String(v)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.TagResource(ctx, &lambda.TagResourceInput{Resource: aws.String(fakes.FunctionARN(fn)), Tags: map[string]string{"k": "v"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.PutFunctionConcurrency(ctx, &lambda.PutFunctionConcurrencyInput{FunctionName: aws.String(fn), ReservedConcurrentExecutions: aws.Int32(3)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{"", v, "live"} {
+		out, err := l.GetFunction(ctx, &lambda.GetFunctionInput{FunctionName: aws.String(fn), Qualifier: aws.String(q)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		has := out.Tags["k"] == "v" && out.Concurrency != nil && aws.ToInt32(out.Concurrency.ReservedConcurrentExecutions) == 3
+		none := len(out.Tags) == 0 && out.Concurrency == nil
+		if (q == "" && !has) || (q != "" && !none) {
+			t.Errorf("qualifier %q: tags %v concurrency %v", q, out.Tags, out.Concurrency)
+		}
+	}
+}

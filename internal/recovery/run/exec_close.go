@@ -328,9 +328,8 @@ func (x *executor) prune() {
 		fn.Baseline = servedVersion(x.s.Baseline.Functions[key])
 		// No other operation is open: this run holds the service (the lease), so the
 		// only open versions are its own, and those are the alias target or newer.
-		if aliases, err := x.listAliases(name); err == nil {
-			fn.Aliases, fn.AliasesObserved = aliases, true
-		}
+		// The aliases are listed only if the version list leaves something to delete (prune.Function.LoadAliases).
+		fn.LoadAliases = func() ([]prune.Alias, error) { return x.listAliases(name) }
 		fns = append(fns, fn)
 	}
 	results := prune.Prune(x.ctx, x.r.d.Clients.reader(), guardedDeleter{del: x.r.d.Clients.Lambda, guard: x.s.Lease.Guard}, fns)

@@ -23,6 +23,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery"
 	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/pkgstore"
+	"github.com/Drafteame/draft-deploy/internal/recovery/ratelimit"
 	"github.com/Drafteame/draft-deploy/internal/recovery/recover"
 	"github.com/Drafteame/draft-deploy/internal/recovery/run"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
@@ -193,10 +194,18 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 	if err != nil {
 		return err
 	}
+	parallel, err := r.parallelDeploys(rr)
+	if err != nil {
+		return err
+	}
+	limiter, err := ratelimit.New(ratelimit.ForParallelDeploys(parallel))
+	if err != nil {
+		return err
+	}
 	deps := run.Deps{
 		Store: st, Packages: pkgstore.New(clients.S3, rcfg.PackageBucket), Bucket: rcfg.PackageBucket,
 		Baseline: baseline.NewS3(clients.S3, rcfg.PackageBucket), CFN: cloudformation.NewFromConfig(rr.cfg),
-		Clients: productionClients(rr.cfg, rr.accountID),
+		Clients: productionClients(rr.cfg, rr.accountID, limiter),
 		// The references of the environment are resolved in memory, with the same
 		// resolver the default deploy uses.
 		ResolveEnv: func(ctx context.Context, env map[string]string) error {
@@ -301,6 +310,12 @@ func (r *Recovery) input(ctx context.Context, rr recoveryRun, owner store.Owner,
 		if err != nil {
 			return run.Input{}, fmt.Errorf("[%s] %w", key, err)
 		}
+		// In prod (and any strict stage) every function needs a healthcheck, even with `direct`
+		// (the final pings are the only judge there). dev and feature keep today's rule: only
+		// canary and gradual need it (validateHealthPolicy). allowUnsafeDeploy is the same exception.
+		if strategy.IsStrict(svc.Stage) && !h.Enabled && !resolved.AllowUnsafeDeploy {
+			return run.Input{}, fmt.Errorf("[%s] stage %q requires a healthcheck for every function; set allowUnsafeDeploy: true to acknowledge an exception", key, svc.Stage)
+		}
 		in.FunctionHealth[key] = h
 	}
 	if svc.Resources != nil && svc.Resources.Role != nil {
@@ -353,23 +368,44 @@ func productionFactory(cfg awssdk.Config, account string) recovery.IdentityClien
 	return identityFactory{ClientFactory: recovery.NewClientFactory(cfg), account: account, region: cfg.Region}
 }
 
-// productionClients are the AWS clients of the steps. The Lambda client that
-// mutates (and invokes the healthchecks) is built with RetryMaxAttempts=1 and no
-// retryer: the engine, X3, X5 and X6 own the retries and read AWS before they
-// declare "not applied"; an SDK retry inside would apply a change behind their back.
-// Reads (the observations, the prune listing, the aliases) use a SECOND client with
-// the SDK's default retryer: a throttled read must not abort a plan. Every client
-// comes from the same aws.Config (shared HTTP client and tracing).
-func productionClients(cfg awssdk.Config, account string) run.Clients {
+// parallelDeploys is how many deploys of the release share the account quota: --parallel-deploys,
+// else DRAFT_DEPLOY_PARALLEL_DEPLOYS, else rollout.parallelDeploys of service.pkl, else 1 (a deploy
+// of one service). A value that is not a positive integer is refused before anything is made.
+func (r *Recovery) parallelDeploys(rr recoveryRun) (int, error) {
+	if rr.opts.ParallelDeploys < 0 {
+		return 0, fmt.Errorf("--parallel-deploys must be a positive integer, got %d", rr.opts.ParallelDeploys)
+	}
+	if rr.opts.ParallelDeploys > 0 {
+		return rr.opts.ParallelDeploys, nil
+	}
+	if r.env(ratelimit.ParallelDeploysEnv) != "" {
+		return ratelimit.ParallelDeploysFromEnv(r.env)
+	}
+	if rr.svcCfg != nil && rr.svcCfg.Rollout != nil && rr.svcCfg.Rollout.ParallelDeploys > 0 {
+		return rr.svcCfg.Rollout.ParallelDeploys, nil
+	}
+	return 1, nil
+}
+
+// productionClients are the AWS clients of the steps. Both Lambda clients are built with
+// RetryMaxAttempts=1 and no retryer: the engine, X3, X5 and X6 own the retries of what mutates and
+// read AWS before they declare "not applied" (an SDK retry inside would apply a change behind their
+// back), and the reads retry through the limiter (ratelimit.WrapReads) so that every retry is
+// paced and learned from, instead of the SDK's own retryer sending them where the limiter cannot see.
+// Every call but the healthchecks (data plane, not limited) goes through the one Limiter of the
+// process, which shares the 15 req/s control plane quota of the account with the other deploys of
+// the release. Every client comes from the same aws.Config (shared HTTP client and tracing).
+func productionClients(cfg awssdk.Config, account string, limiter *ratelimit.Limiter) run.Clients {
 	single := cfg
 	single.RetryMaxAttempts = 1
 	single.Retryer = func() awssdk.Retryer { return awssdk.NopRetryer{} }
 	lam := lambda.NewFromConfig(single)
-	reader := lambda.NewFromConfig(cfg)
+	steps := ratelimit.Wrap(limiter, lam)
+	reader := ratelimit.WrapReads(limiter, lam, ratelimit.ReadPolicy{})
 	api := httpapisteps.NewClient(cfg, account)
 	return run.Clients{
-		Lambda: lam, Reader: reader, Invoker: lam, Metrics: cloudwatch.NewFromConfig(cfg), Aliases: reader, Triggers: lam, Lifecycle: reader,
-		Permissions: lam, EventBridge: eventbridge.NewFromConfig(cfg), IAM: resources.NewAWSIAM(cfg), API: api, APIPerms: api,
+		Lambda: steps, Reader: reader, Invoker: lam, Metrics: cloudwatch.NewFromConfig(cfg), Aliases: reader, Triggers: steps, Lifecycle: reader,
+		Permissions: steps, EventBridge: eventbridge.NewFromConfig(cfg), IAM: resources.NewAWSIAM(cfg), API: api, APIPerms: api,
 		Logs: cloudwatchlogs.NewFromConfig(cfg),
 	}
 }

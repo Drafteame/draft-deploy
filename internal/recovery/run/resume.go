@@ -225,6 +225,7 @@ func resumeOp(ctx context.Context, d Deps, in ResumeInput, state model.State, op
 		OpID: opID, OpKind: op.Kind, Direction: op.Direction, Resolution: telemetry.ResolutionResume,
 	}, op.TraceParent)
 	wctx, cancel := context.WithCancelCause(rctx)
+	d = d.withReadCache() // one read cache per deploy (see readcache)
 	r := &runner{clk: clk, d: d, in: in.Input, pk: pk, expected: d.Packages.URI(pkg.ManifestKey), ctx: wctx, rctx: rctx, cancel: cancel, opID: opID}
 	s := &Session{Ctx: wctx, PK: pk, cancel: cancel, endRun: endRun, r: r, Op: op, State: state, Package: pkg, Manifest: pkg.Manifest}
 	executed := false
