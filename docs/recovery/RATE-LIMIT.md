@@ -426,3 +426,47 @@ Left:
    NOT measured). The deploy guards it (section 2, item 7): one `ListTags` per deploy, a hard failure before any write.
 
 Nothing new to run on AWS: the scenario's expectations are now all measured values. `tags` and `reserved_concurrency` were clean.
+
+## The tail of a parallel deploy (prune, final observation) and the call table of a real-shaped deploy
+
+Measured on a real dev smoke (4 functions, direct, CloudTrail by caller): the tail after the alias moves took about 36 s (HTTP API about 14 s, triggers a few
+seconds, the prune with 6 serial `DeleteFunction` calls about 1 s each, the final observation about 9 s). Two parts of it now use the pool of the run
+(`Input.Concurrency`) and the limiter clients:
+
+- **The prune (X9)** runs in the pool: first the decision of every function (version list, aliases only if there is something to delete, baseline), then every
+  delete of every function, at most `Concurrency` calls in flight (`prune.PruneN`). X9 writes no ledger step, so it is not a lane and no contract-15 rule orders its
+  deletes; the decision of a function is complete before its first delete, so what is deleted is what the serial pass deletes (a refused delete stays, a NotFound is
+  success, a canceled context sends nothing more). `Concurrency` 1 is the serial pass of before. The deletes patch the read cache as before (under its lock).
+- **The observations** (the plan's, the final one and every re-observation of the stability wait) read up to `Concurrency` functions at once (`observe.ObserveWith`;
+  with `Concurrency` 1 the old default of 4), all through the limiter clients. The waits of the final observation (a function still Pending, provisioned
+  concurrency IN_PROGRESS) are unchanged and are not parallel work.
+
+Not parallelized, on purpose: `RECONCILE_HTTP_API` (see the proposal in the review notes: it needs a contract-15 change), `SYNC_TRIGGERS` and `DELETE_FUNCTION` steps
+(lane steps with ledger rows: not asked and not in the evidence).
+
+Calls of the scenario of the real smoke (profile test `TestTailProfile`: 4 functions, code and memory change on each, tags and an SQS trigger on one, an HTTP API with a
+route per function, 6 versions to prune; the fake Lambda counts what reaches AWS after the read cache), by call site:
+
+| Call site | Calls | Class | Why it stays |
+|---|---|---|---|
+| plan observation: `GetAlias` | 4 | control | decides the plan |
+| the move (`alias.moveStart`): `GetAlias` | 4 | control | RevisionId of `UpdateAlias` and the drift check against the alias the plan saw |
+| final observation: `GetAlias` | 4 | control | the final observation must be fresh (never the plan's) |
+| plan observation: `ListVersionsByFunction` | 4 | control | shared with the publish step |
+| prune: `ListVersionsByFunction` | 4 | control | list AFTER the publish; the close reuses it (patched by the deletes); it decides the deletes |
+| plan observation: `GetProvisionedConcurrencyConfig`, `GetFunctionEventInvokeConfig` | 4 + 4 | control | read once per function; main removes them when they exist |
+| prune: `ListAliases` | 3 | control | aliases protect versions; only for the functions with something to delete |
+| triggers: `ListEventSourceMappings` (apply, remove stale) | 1 + 1 | control | the stale list decides a deletion |
+| `ListTags` | 1 | control | the tags permission check, once per deploy |
+| writes: `UpdateFunctionCode`, `UpdateFunctionConfiguration`, `PublishVersion`, `UpdateAlias` | 4 each | control | the deploy |
+| prune `DeleteFunction` | 6 | control | the deploy |
+| `TagResource`, `UpdateEventSourceMapping` | 1 + 1 | control | the deploy |
+| HTTP API permissions: `AddPermission` | 4 | control | first deploy of the routes (0 once the statements exist); not through the limiter in production (`httpapi.NewClient` has its own Lambda client) |
+| `GetPolicy` (HTTP API permissions) | 4 | GetPolicy | read before each add |
+| `GetFunction` | 57 | GetFunction | observations (function, published version, existence checks), settle polls, move, revision reads |
+
+Total 62 control plane calls (15.5 per function; 28 are writes), 57 `GetFunction`, 4 `GetPolicy`: the real smoke made 61, 74 and 2. No call in the table is a
+redundancy that can be removed without changing what the system reads or decides, so the 12.6 budget holds for the code-only profile (`TestRateLimitProfile`) and not for
+this scenario. Candidates that would move the number, each one a decision and not a free cut: the move taking the plan's alias state instead of its own `GetAlias`
+(-1 per function; a foreign move during the build would fail the `UpdateAlias` with a 412 instead of `ErrAliasDrift` before the write), and patching the version list
+with the published version instead of listing after the publish (-1 per function; the prune would decide with a list read before the publish).

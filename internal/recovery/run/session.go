@@ -99,6 +99,16 @@ const (
 // concurrency is the pool size in force (at least 1).
 func (in Input) concurrency() int { return max(in.Concurrency, 1) }
 
+// observeWorkers is how many functions an observation reads at once: the pool of the run when it runs in parallel
+// (Concurrency above 1: the plan's, the close's and the verify observations all read through the limiter clients),
+// else the default of the observer.
+func (in Input) observeWorkers() int {
+	if in.Concurrency > 1 {
+		return in.Concurrency
+	}
+	return 0
+}
+
 // healthFor is the healthcheck of one function key.
 func (in Input) healthFor(key string) alias.Health {
 	if h, ok := in.FunctionHealth[key]; ok {
@@ -687,7 +697,7 @@ func (r *runner) observeRaw(targets []observe.Target) (model.Snapshot, error) {
 	if r.d.Clients.Lambda == nil {
 		return model.Snapshot{}, fmt.Errorf("%w: a Lambda client is required", ErrInvalidInput)
 	}
-	return observe.Observe(r.ctx, r.d.Clients.reader(), r.in.Alias, targets)
+	return observe.ObserveWith(r.ctx, r.d.Clients.reader(), r.in.Alias, targets, r.in.observeWorkers())
 }
 
 // ErrTagsUnreadable: the tags of a function cannot be trusted. The observation reads them from
