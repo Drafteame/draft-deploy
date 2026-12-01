@@ -1,0 +1,147 @@
+package config
+
+import (
+	"fmt"
+	"math"
+)
+
+// Strategy is how a service moves its aliases to the new versions (recoverable mode).
+type Strategy string
+
+const (
+	// StrategyDirect: preflight, alias 100%, final pings a few seconds apart, no metrics window.
+	StrategyDirect Strategy = "direct"
+	// StrategyCanary: preflight, ONE intermediate step, ONE metrics window shared by the whole service, 100%.
+	StrategyCanary Strategy = "canary"
+	// StrategyGradual: preflight, several intermediate steps, a window per step, 100%, optional bake.
+	StrategyGradual Strategy = "gradual"
+)
+
+// Concurrency limits of rollout.concurrency / --concurrency (design section 4.1).
+const (
+	DefaultConcurrency = 10
+	MaxConcurrency     = 25
+)
+
+// ParseStrategy accepts exactly "direct", "canary" or "gradual": anything else (a typo, another
+// case) is an error, never a silent default.
+func ParseStrategy(s string) (Strategy, error) {
+	switch st := Strategy(s); st {
+	case StrategyDirect, StrategyCanary, StrategyGradual:
+		return st, nil
+	}
+	return "", fmt.Errorf("unknown rollout strategy %q: use direct, canary or gradual", s)
+}
+
+// RolloutSettings are the deploy-wide settings of a service that the recoverable mode reads
+// (the `rollout` block of service.pkl). Every field is optional: absent means "the default of the
+// stage". Pointers tell an absent value from an explicit zero. The flags of `deploy` take
+// precedence over these, and these over the defaults (package strategy resolves them).
+type RolloutSettings struct {
+	// ParallelDeploys is how many deploys of the release (the CI matrix size) share the
+	// Lambda API quota of the account at once; it sets the rate each process starts at.
+	// 0 (absent) means 1, the right value for a deploy of one service. The flag
+	// --parallel-deploys and DRAFT_DEPLOY_PARALLEL_DEPLOYS take precedence.
+	ParallelDeploys int `json:"parallelDeploys,omitempty"`
+	// Concurrency is how many functions of the service are built and released at once
+	// (default 10, 1..25).
+	Concurrency *int `json:"concurrency,omitempty"`
+	// Strategy is "direct", "canary" or "gradual". Absent: direct in dev and feature, canary elsewhere.
+	Strategy string `json:"strategy,omitempty"`
+	// Steps are the intermediate percentages (canary: exactly one, gradual: one or more).
+	Steps []int `json:"steps,omitempty"`
+	// StepSeconds is the hold of each intermediate step (canary: the one shared hold).
+	StepSeconds *int `json:"stepSeconds,omitempty"`
+	// BakeSeconds is the observation after 100% (gradual; canary and direct use 0).
+	BakeSeconds *int `json:"bakeSeconds,omitempty"`
+	// WatchSeconds is the observation after 100% of `direct` ("direct + watch").
+	WatchSeconds *int `json:"watchSeconds,omitempty"`
+	// EvaluationSeconds is the CloudWatch evaluation window; MetricsDelaySeconds the delay CloudWatch needs.
+	EvaluationSeconds   *int `json:"evaluationSeconds,omitempty"`
+	MetricsDelaySeconds *int `json:"metricsDelaySeconds,omitempty"`
+	// PingIntervalSeconds spaces the pings of a hold or a watch; PingSpacingSeconds spaces the
+	// final pings of a direct release.
+	PingIntervalSeconds *int `json:"pingIntervalSeconds,omitempty"`
+	PingSpacingSeconds  *int `json:"pingSpacingSeconds,omitempty"`
+	// ErrorThreshold is the maximum error rate of the new version (0..1); MinInvocations the
+	// invocation count below which a function counts as low traffic.
+	ErrorThreshold *float64 `json:"errorThreshold,omitempty"`
+	MinInvocations *float64 `json:"minInvocations,omitempty"`
+}
+
+// DeclaredField names the first recoverable-only rollout field the service sets, or "" if none
+// (parallelDeploys has its own refusal). Used by the F15 refusal in the classic deploy.
+func (r *RolloutSettings) DeclaredField() string {
+	if r == nil {
+		return ""
+	}
+	switch {
+	case r.Concurrency != nil:
+		return "concurrency"
+	case r.Strategy != "":
+		return "strategy"
+	case len(r.Steps) > 0:
+		return "steps"
+	case r.StepSeconds != nil:
+		return "stepSeconds"
+	case r.BakeSeconds != nil:
+		return "bakeSeconds"
+	case r.WatchSeconds != nil:
+		return "watchSeconds"
+	case r.EvaluationSeconds != nil:
+		return "evaluationSeconds"
+	case r.MetricsDelaySeconds != nil:
+		return "metricsDelaySeconds"
+	case r.PingIntervalSeconds != nil:
+		return "pingIntervalSeconds"
+	case r.PingSpacingSeconds != nil:
+		return "pingSpacingSeconds"
+	case r.ErrorThreshold != nil:
+		return "errorThreshold"
+	case r.MinInvocations != nil:
+		return "minInvocations"
+	}
+	return ""
+}
+
+// Validate checks what does not depend on the stage: names, signs and ranges. The minimums per
+// stage are checked when the settings are resolved (package strategy). A nil receiver is valid.
+func (r *RolloutSettings) Validate() error {
+	if r == nil {
+		return nil
+	}
+	if r.ParallelDeploys < 0 {
+		return fmt.Errorf("rollout.parallelDeploys must be a positive integer (or absent), got %d", r.ParallelDeploys)
+	}
+	if r.Concurrency != nil && (*r.Concurrency < 1 || *r.Concurrency > MaxConcurrency) {
+		return fmt.Errorf("rollout.concurrency must be between 1 and %d, got %d", MaxConcurrency, *r.Concurrency)
+	}
+	if r.Strategy != "" {
+		if _, err := ParseStrategy(r.Strategy); err != nil {
+			return fmt.Errorf("rollout.strategy: %w", err)
+		}
+	}
+	prev := 0
+	for _, p := range r.Steps {
+		if p < 1 || p > 100 || p <= prev {
+			return fmt.Errorf("rollout.steps must be strictly increasing percentages from 1 to 100, got %v", r.Steps)
+		}
+		prev = p
+	}
+	for name, v := range map[string]*int{
+		"stepSeconds": r.StepSeconds, "bakeSeconds": r.BakeSeconds, "watchSeconds": r.WatchSeconds,
+		"evaluationSeconds": r.EvaluationSeconds, "metricsDelaySeconds": r.MetricsDelaySeconds,
+		"pingIntervalSeconds": r.PingIntervalSeconds, "pingSpacingSeconds": r.PingSpacingSeconds,
+	} {
+		if v != nil && *v < 0 {
+			return fmt.Errorf("rollout.%s cannot be negative, got %d", name, *v)
+		}
+	}
+	if r.ErrorThreshold != nil && (math.IsNaN(*r.ErrorThreshold) || *r.ErrorThreshold < 0 || *r.ErrorThreshold > 1) {
+		return fmt.Errorf("rollout.errorThreshold must be between 0 and 1")
+	}
+	if r.MinInvocations != nil && (math.IsNaN(*r.MinInvocations) || math.IsInf(*r.MinInvocations, 0) || *r.MinInvocations < 0) {
+		return fmt.Errorf("rollout.minInvocations must be finite and non-negative")
+	}
+	return nil
+}

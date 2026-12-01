@@ -28,6 +28,8 @@ type ServiceConfig struct {
 	HTTPAPI       *HTTPAPIConfig            `json:"httpApi"`
 	Functions     map[string]FunctionConfig `json:"functions"`
 	Resources     *ResourcesConfig          `json:"resources,omitempty"`
+	// Rollout is read by the recoverable mode only (the classic deploy refuses it).
+	Rollout *RolloutSettings `json:"rollout,omitempty"`
 }
 
 const ManagedBy = "draft-deploy"

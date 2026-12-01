@@ -28,6 +28,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
 	httpapisteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/httpapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
+	"github.com/Drafteame/draft-deploy/internal/recovery/strategy"
 	"github.com/Drafteame/draft-deploy/internal/resources"
 )
 
@@ -117,7 +118,10 @@ type recoveryRun struct {
 	svcCfg     *config.ServiceConfig
 	funcs      []string
 	policy     *deployer.RolloutConfig
-	httpAPI    httpapi.Desired
+	// rollout is the resolved strategy (zero in tests that build a recoveryRun by hand: then the
+	// classic rolloutStrategy(opts.Rollout) applies).
+	rollout strategy.Rollout
+	httpAPI httpapi.Desired
 }
 
 // exec is the recoverable deploy. The requirements of run.Input come first and in
@@ -249,6 +253,14 @@ func (r *Recovery) releaseSHA() (string, error) {
 	return sha, nil
 }
 
+// strategy is the rollout strategy of the run: the resolved one, or the classic override.
+func (rr recoveryRun) strategy() deployer.RolloutStrategy {
+	if rr.rollout.Strategy != "" {
+		return deployer.RolloutStrategy(rr.rollout.Strategy)
+	}
+	return rolloutStrategy(rr.opts.Rollout)
+}
+
 // input assembles the run.Input from what Exec resolved. PackageHash is filled by
 // the caller once `prepare` ran.
 func (r *Recovery) input(ctx context.Context, rr recoveryRun, owner store.Owner, attempt int64, requestID string) (run.Input, error) {
@@ -256,7 +268,7 @@ func (r *Recovery) input(ctx context.Context, rr recoveryRun, owner store.Owner,
 	in := run.Input{
 		Service: svc.Name, Stage: svc.Stage, Account: rr.accountID, Region: rr.cfg.Region,
 		StackName: r.env(EnvStackName), RequestID: requestID, Owner: owner, ReleaseID: r.env("GITHUB_SHA"), ReleaseSHA: strings.TrimSpace(r.env("GITHUB_SHA")), RunAttempt: attempt,
-		Strategy: rolloutStrategy(rr.opts.Rollout), Rollout: *rr.policy, KeepVersions: rr.opts.KeepVersions,
+		Strategy: rr.strategy(), Rollout: *rr.policy, KeepVersions: rr.opts.KeepVersions,
 		FunctionHealth: map[string]alias.Health{},
 	}
 	if rr.opts.Reauthorize {
