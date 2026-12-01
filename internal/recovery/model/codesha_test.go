@@ -43,6 +43,8 @@ func TestSameCodeSHA256(t *testing.T) {
 		{"empty vs value", "", lambdaSHA, false},
 		{"malformed vs the same malformed", "not-a-sha", "not-a-sha", true},
 		{"malformed vs base64", "not-a-sha", lambdaSHA, false},
+		{"two different malformed values", "not-a-sha", "also-not-a-sha", false},
+		{"hex longer than a digest, other case", "AB" + h, "ab" + h, false},
 		{"truncated hex vs base64", h[:62], lambdaSHA, false},
 		{"base64 of 31 bytes vs hex", base64.StdEncoding.EncodeToString(make([]byte, 31)), h, false},
 		{"fake toy hash vs hex", "s3:b/k@v", h, false},
