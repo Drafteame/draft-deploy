@@ -210,6 +210,8 @@ type RollbackInput struct {
 	// AcceptIrreversible lets the rollback go on although the deploy deleted
 	// functions (they cannot come back).
 	AcceptIrreversible bool
+	// Concurrency bounds the pool that resolves the pending steps and restores the aliases (0: 10, at most 25).
+	Concurrency int
 }
 
 func (in RollbackInput) validate() error {

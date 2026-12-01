@@ -264,7 +264,7 @@ func perFunctionPending(k model.StepKind) bool {
 
 // refusal says why rollback cannot read the ledger, before it takes the turn: a row it must act
 // on names no function, a pending step is of a kind rollback never closes, a per-function pending
-// step names no function, or more than one step is pending (the engine resolves only the last).
+// step names no function, or two steps are pending in the same lane (contract-15: one per function is allowed).
 // A pending SYNC_TRIGGERS is refused here too, BEFORE the lease and writing nothing: the operation
 // stays FORWARD, so `resume` and `adopt` remain available (taking the turn would make it ROLLBACK for ever).
 func (v ledgerView) refusal(opID string) error {
@@ -285,10 +285,36 @@ func (v ledgerView) refusal(opID string) error {
 				ErrRollbackPending, stepNumber(p), p.Kind, opID, p.Status)
 		}
 	}
-	if len(v.pending) > 1 {
-		return fmt.Errorf("%w: %d steps of %s are left pending; the engine resolves only the last one", ErrRollbackPending, len(v.pending), opID)
+	return v.lanesRefusal(opID)
+}
+
+// lanesRefusal is the rule of contract-15 for several pending steps: at most ONE per lane (a lane is Step.Function;
+// the empty one is the global lane) and each one is the LAST row of its lane. Two pending steps of one lane, or a
+// pending step with a later row in its lane, is a ledger a cut cannot leave: a person decides.
+func (v ledgerView) lanesRefusal(opID string) error {
+	seen := map[string]int64{}
+	for _, p := range v.pending {
+		if first, dup := seen[p.Function]; dup {
+			return fmt.Errorf("%w: steps %d and %d of %s are left pending in the same lane (%s); a cut leaves one pending step per function at most",
+				ErrRollbackPending, first, stepNumber(p), opID, laneLabel(p.Function))
+		}
+		seen[p.Function] = stepNumber(p)
+	}
+	for _, p := range v.pending {
+		for _, s := range v.steps {
+			if s.Kind != model.StepTakeover && s.Function == p.Function && stepNumber(s) > stepNumber(p) {
+				return fmt.Errorf("%w: the pending step %d (%s) of %s is not the last step of its lane (%s)", ErrRollbackPending, stepNumber(p), p.Kind, opID, laneLabel(p.Function))
+			}
+		}
 	}
 	return nil
+}
+
+func laneLabel(fn string) string {
+	if fn == "" {
+		return "global"
+	}
+	return fn
 }
 
 // syncPendingError is the refusal of a SYNC_TRIGGERS left pending: it may have ADDED an event source

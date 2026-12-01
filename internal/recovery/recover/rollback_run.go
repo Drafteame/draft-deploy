@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
@@ -115,6 +116,7 @@ type rollbacker struct {
 	kit     *rollbackKit
 	res     RollbackResult
 	aliasOf map[string]string // function name -> its alias
+	mu      sync.Mutex        // protects res.Warnings while workers run
 }
 
 func (r *rollbacker) run(ctx context.Context) (RollbackResult, error) {
@@ -324,6 +326,8 @@ func (r *rollbacker) failedStep(err error) int64 {
 
 // warn records something rollback does not undo.
 func (r *rollbacker) warn(format string, a ...any) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.res.Warnings = append(r.res.Warnings, fmt.Sprintf(format, a...))
 }
 

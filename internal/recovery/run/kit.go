@@ -105,7 +105,9 @@ func newKit(ctx context.Context, k kitInput) (*Kit, error) {
 	}
 	kit := &Kit{Engine: eng, Stopper: stopper, Revisions: lambdasteps.NewRevisions()}
 	var runner stepRunner = eng
-	if last, ok := eng.Last(); k.retryFailed && ok && last.Status == model.StepFailed {
+	// With lanes any lane may end FAILED (a step closed "not applied"), and the engine does not list lanes: a resume always
+	// wraps, which is harmless (the flag only matters behind a FAILED row, and it is spent by the first step of each lane).
+	if k.retryFailed {
 		kit.retry = &retryRunner{eng: eng}
 		runner = kit.retry
 	}

@@ -47,12 +47,9 @@ func (r *rollbacker) execute() error {
 		}
 		r.view = readLedger(steps)
 	}
-	for _, name := range slices.Backward(r.view.order) {
-		if err := r.restoreAlias(name); err != nil {
-			return err
-		}
-	}
-	if err := r.healthchecks(); err != nil {
+	// Every alias that serves green goes back in the pool (no order is required: each is read from AWS, not from
+	// memory), each one validated by its own worker; the global steps below run after the join.
+	if err := r.restoreAliases(); err != nil {
 		return err
 	}
 	if err := r.restoreFields(); err != nil {
@@ -83,13 +80,40 @@ func (r *rollbacker) execute() error {
 // applied anything (never CONFIRMED by a verify, never a synthesized "passed").
 // Which function a step is about is Step.Function, never the Desired value.
 func (r *rollbacker) resolvePending() error {
-	if len(r.view.pending) == 0 {
+	pending := r.view.pending
+	if len(pending) == 0 {
 		return nil
 	}
-	p := r.view.pending[0]
-	if last, ok := r.kit.eng.Last(); len(r.view.pending) != 1 || !ok || stepNumber(last) != stepNumber(p) || last.Status.IsClosed() {
+	// One open step per lane (contract-15, checked by ledgerView.refusal): each lane is resolved by its own
+	// Step.Function, in the pool (the X2 alias verifier has a settle wait).
+	errs := make([]error, len(pending))
+	died := boundedEach(r.in.concurrency(), len(pending), func(i int) { errs[i] = r.resolveLane(pending[i]) })
+	return joinInOrder(append(errs, died...))
+}
+
+// joinInOrder is the first error when there is one, or all of them joined in order (so errors.As finds the
+// lowest-numbered one first). nil when there is none.
+func joinInOrder(errs []error) error {
+	var got []error
+	for _, err := range errs {
+		if err != nil {
+			got = append(got, err)
+		}
+	}
+	switch len(got) {
+	case 0:
+		return nil
+	case 1:
+		return got[0]
+	}
+	return errors.Join(got...)
+}
+
+// resolveLane closes the pending step p of its lane.
+func (r *rollbacker) resolveLane(p model.Step) error {
+	if last, ok := r.kit.eng.LastOf(p.Function); !ok || stepNumber(last) != stepNumber(p) || last.Status.IsClosed() {
 		// The ledger moved since it was read under the lease: nothing is closed on a guess.
-		return fmt.Errorf("%w: the pending step %d (%s) is not the last step of the ledger", ErrRollbackPending, stepNumber(p), p.Kind)
+		return fmt.Errorf("%w: the pending step %d (%s) is not the last step of its lane", ErrRollbackPending, stepNumber(p), p.Kind)
 	}
 	var verify engine.VerifyFunc
 	var err error
@@ -132,7 +156,7 @@ func (r *rollbacker) resolvePending() error {
 // engine cannot set a result on a FAILED step, so the row is updated under the lease fence,
 // only while it is FAILED (the engine closed it without a result).
 func (r *rollbacker) markSuperseded(p model.Step) error {
-	last, ok := r.kit.eng.Last()
+	last, ok := r.kit.eng.LastOf(p.Function)
 	if !ok || stepNumber(last) != stepNumber(p) || last.Status != model.StepFailed {
 		return fmt.Errorf("%w: step %d (%s) is not the FAILED step rollback just closed", ErrRollbackPending, stepNumber(p), p.Kind)
 	}
@@ -329,51 +353,49 @@ func ReadAliasBaselineOf(ctx context.Context, s *store.Store, pk, opID, function
 
 // restoreAlias puts the alias of one function back on the version it served before
 // the deploy and validates the service, through the same Controller G1 uses.
-func (r *rollbacker) restoreAlias(name string) error {
+func (r *rollbacker) restoreAlias(name string) (restoredAlias string, err error) {
 	moves := r.view.moves[name]
 	if r.isCreated(name) || len(moves) == 0 {
-		return nil // a created function is deleted in step 5: it has no alias to go back to
+		return "", nil // a created function is deleted in step 5: it has no alias to go back to
 	}
 	key, ok := r.keys[name]
 	if !ok {
-		return fmt.Errorf("%w: the alias of %s moved but the function is neither in the baseline nor created by this deploy", errManual, name)
+		return "", fmt.Errorf("%w: the alias of %s moved but the function is neither in the baseline nor created by this deploy", errManual, name)
 	}
 	b, err := r.aliasBaseline(key)
 	if err != nil {
-		return err
+		return "", err
 	}
 	green := greenOf(moves, b.BlueVersion)
 	if green == "" {
-		return nil // it only ever moved to its previous version
+		return "", nil // it only ever moved to its previous version
 	}
 	if b.BlueVersion == "" {
-		return fmt.Errorf("%w: the alias baseline of %s was never recorded, so the version to go back to is unknown", errManual, name)
+		return "", fmt.Errorf("%w: the alias baseline of %s was never recorded, so the version to go back to is unknown", errManual, name)
 	}
 	p := alias.Params{Function: name, Alias: moves[len(moves)-1].Alias, Version: green}
 	serves, onBlue, found, foreign, err := r.aliasState(p, b.BlueVersion)
 	if err != nil {
-		return fmt.Errorf("recover: read the alias of %s: %w", name, err)
+		return "", fmt.Errorf("recover: read the alias of %s: %w", name, err)
 	}
 	switch {
 	case len(foreign) > 0:
 		// A third version takes traffic (someone split the alias): restoring "blind" would
 		// drop it. Only the published and the previous version are known.
-		return fmt.Errorf("%w: the alias of %s also routes traffic to version(s) %s, neither the one the deploy published (%s) nor the previous one (%s): someone moved it", errManual, name, strings.Join(foreign, ", "), green, b.BlueVersion)
+		return "", fmt.Errorf("%w: the alias of %s also routes traffic to version(s) %s, neither the one the deploy published (%s) nor the previous one (%s): someone moved it", errManual, name, strings.Join(foreign, ", "), green, b.BlueVersion)
 	case serves:
 		// Straight to the previous version at 100%: no gradual shift, no wait, no metrics
 		// window and no validation BEFORE the move (those belong to the deploy). The healthcheck
 		// comes after ALL the aliases are back (healthchecks).
 		if _, err := r.kit.alias.RollbackAlias(r.work, p, b); err != nil {
-			return err
+			return "", err
 		}
 	case onBlue:
 		// Already back (a cut, or G1's own restore): nothing to move.
 	default:
-		return fmt.Errorf("%w: the alias of %s serves version %s, neither the one the deploy published (%s) nor the previous one (%s): someone moved it", errManual, name, found, green, b.BlueVersion)
+		return "", fmt.Errorf("%w: the alias of %s serves version %s, neither the one the deploy published (%s) nor the previous one (%s): someone moved it", errManual, name, found, green, b.BlueVersion)
 	}
-	r.res.Restored = append(r.res.Restored, name)
-	r.aliasOf[name] = p.Alias
-	return nil
+	return p.Alias, nil
 }
 
 // aliasState reads the alias: foreign lists the versions it routes to that are neither the

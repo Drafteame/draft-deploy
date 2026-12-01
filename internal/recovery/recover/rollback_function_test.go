@@ -363,18 +363,17 @@ func TestRollbackBlocksManualWhenAPendingStepCannotBeBuiltAfterTheTurn(t *testin
 	}
 }
 
-func TestRollbackRefusesMoreThanOnePendingStepWithoutWriting(t *testing.T) {
-	f := newRBFx(t, "a", "b")
-	f.startDeploy(map[string]model.Classification{"a": model.ClassCodeOnly, "b": model.ClassCodeOnly})
+func TestRollbackRefusesTwoPendingStepsOfTheSameLaneWithoutWriting(t *testing.T) {
+	f := newRBFx(t, "a")
+	f.startDeploy(map[string]model.Classification{"a": model.ClassCodeOnly})
 	f.recordBaseline("a", "1", model.TrafficLow)
-	f.recordBaseline("b", "1", model.TrafficLow)
 	f.stepFn(model.StepUpdateCode, model.StepIntent, map[string]any{"codeSha256": "x"}, rbName("a"))
-	f.stepFn(model.StepUpdateCode, model.StepUnknown, map[string]any{"codeSha256": "x"}, rbName("b"))
+	f.stepFn(model.StepUpdateCode, model.StepUnknown, map[string]any{"codeSha256": "y"}, rbName("a"))
 	f.block()
 	writes := f.db.writes.Load()
 	_, err := f.rollback("exec-2")
-	if !errors.Is(err, ErrRollbackPending) || !strings.Contains(err.Error(), "2 steps") {
-		t.Fatalf("err = %v, want ErrRollbackPending naming the 2 pending steps", err)
+	if !errors.Is(err, ErrRollbackPending) || !strings.Contains(err.Error(), "same lane") {
+		t.Fatalf("err = %v, want ErrRollbackPending naming the lane with 2 pending steps", err)
 	}
 	f.requireUntouched(t, writes)
 }
