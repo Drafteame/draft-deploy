@@ -58,7 +58,7 @@ func (c *Controller) Baseline(ctx context.Context, p Params) (b Baseline, err er
 	defer telemetry.EndWith(end, &err)()
 	defer finish()
 
-	cur, exists, err := c.getAlias(ctx, p.Function, p.Alias)
+	cur, exists, err := c.baselineAlias(ctx, p)
 	if err != nil {
 		return b, fmt.Errorf("reading alias: %w", err)
 	}
@@ -89,6 +89,25 @@ func (c *Controller) Baseline(ctx context.Context, p Params) (b Baseline, err er
 		return b, ErrHealthcheckRequired
 	}
 	return b, nil
+}
+
+// baselineAlias is the alias Baseline starts from: the one the plan observed (Params.Observed)
+// or, without it, a GetAlias.
+func (c *Controller) baselineAlias(ctx context.Context, p Params) (aliasState, bool, error) {
+	if o := p.Observed; o != nil {
+		switch {
+		case !o.Exists:
+			return aliasState{}, false, nil
+		case len(o.Routing) == 1:
+			for v := range o.Routing {
+				return aliasState{version: v}, true, nil
+			}
+		case len(o.Routing) > 1:
+			// Split: Baseline refuses it, whatever the weights are.
+			return aliasState{weights: o.Routing}, true, nil
+		}
+	}
+	return c.getAlias(ctx, p.Function, p.Alias)
 }
 
 type aliasState struct {

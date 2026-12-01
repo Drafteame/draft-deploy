@@ -212,11 +212,16 @@ func (s *Steps) ReservedConcurrency(function string, value *int32) (engine.Spec,
 		return "", err
 	}
 	verify := func(ctx context.Context) (bool, string, error) {
-		out, err := s.Lambda.GetFunctionConcurrency(ctx, &lambda.GetFunctionConcurrencyInput{FunctionName: aws.String(function)})
+		// GetFunction (its own quota bucket) carries the reservation; no Concurrency block means none.
+		out, err := s.Lambda.GetFunction(ctx, &lambda.GetFunctionInput{FunctionName: aws.String(function)})
 		if err != nil {
 			return false, "", err
 		}
-		return equalInt32(out.ReservedConcurrentExecutions, value), "", nil
+		var got *int32
+		if out.Concurrency != nil {
+			got = out.Concurrency.ReservedConcurrentExecutions
+		}
+		return equalInt32(got, value), "", nil
 	}
 	return spec(function, canon(reservedDesired{"reserved_concurrency", function, value}), call, verify), nil
 }
@@ -750,7 +755,8 @@ func (s *Steps) TagsSet(resourceARN string, set map[string]string) (engine.Spec,
 		return "", err
 	}
 	verify := func(ctx context.Context) (bool, string, error) {
-		out, err := s.Lambda.ListTags(ctx, &lambda.ListTagsInput{Resource: aws.String(resourceARN)})
+		// GetFunction (its own quota bucket) carries the tags; the ARN is the function's.
+		out, err := s.Lambda.GetFunction(ctx, &lambda.GetFunctionInput{FunctionName: aws.String(resourceARN)})
 		if err != nil {
 			return false, "", err
 		}
@@ -787,7 +793,8 @@ func (s *Steps) TagsRemove(resourceARN string, remove []string) (engine.Spec, er
 		return "", err
 	}
 	verify := func(ctx context.Context) (bool, string, error) {
-		out, err := s.Lambda.ListTags(ctx, &lambda.ListTagsInput{Resource: aws.String(resourceARN)})
+		// GetFunction (its own quota bucket) carries the tags; the ARN is the function's.
+		out, err := s.Lambda.GetFunction(ctx, &lambda.GetFunctionInput{FunctionName: aws.String(resourceARN)})
 		if err != nil {
 			return false, "", err
 		}

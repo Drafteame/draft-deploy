@@ -9,6 +9,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/readcache"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
 	httpapisteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/httpapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/iam"
@@ -163,4 +164,23 @@ func (c Clients) reader() awsapi.LambdaReader {
 		return c.Reader
 	}
 	return c.Lambda
+}
+
+// withReadCache puts the per-deploy read cache (readcache) in front of the Lambda
+// and Reader clients, so the observation, the publish step and the prune share the
+// version list and the plan's "no async / no provisioned concurrency" answers are
+// not asked again at the close. Everything else in Clients is untouched. The cache
+// is Deps.ReadCache (made here when nil).
+func (d Deps) withReadCache() Deps {
+	if d.Clients.Lambda == nil {
+		return d
+	}
+	if d.ReadCache == nil {
+		d.ReadCache = readcache.New()
+	}
+	d.Clients.Lambda = d.ReadCache.Lambda(d.Clients.Lambda)
+	if d.Clients.Reader != nil {
+		d.Clients.Reader = d.ReadCache.ReadLambda(d.Clients.Reader)
+	}
+	return d
 }

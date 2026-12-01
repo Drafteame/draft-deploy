@@ -167,8 +167,8 @@ func NoExtras() Extras { return Extras{} }
 // they drift). GetFunction is its own quota class; every other call is control plane.
 func MeasuredProfile(s Strategy) map[string]int {
 	p := map[string]int{
-		"GetFunction": 13, "GetAlias": 4, "ListVersionsByFunction": 4, "GetFunctionConcurrency": 2,
-		"GetProvisionedConcurrencyConfig": 2, "GetFunctionEventInvokeConfig": 2, "ListTags": 2,
+		"GetFunction": 13, "GetAlias": 3, "ListVersionsByFunction": 2,
+		"GetProvisionedConcurrencyConfig": 1, "GetFunctionEventInvokeConfig": 1,
 		"UpdateFunctionCode": 1, "PublishVersion": 1, "UpdateAlias": 1,
 	}
 	if s == Canary {

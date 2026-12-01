@@ -232,10 +232,11 @@ func observeFunction(ctx context.Context, r awsapi.LambdaReader, aliasName, name
 	}
 	fs.State = string(latest.Configuration.State)
 	fs.LastUpdateStatus = string(latest.Configuration.LastUpdateStatus)
-	arn := aws.ToString(latest.Configuration.FunctionArn)
-	if arn == "" {
-		arn = name
-	}
+	// GetFunction (its own, larger quota bucket) already carries the tags and
+	// the reserved concurrency: no ListTags / GetFunctionConcurrency (control
+	// plane) per observation.
+	fs.Tags = tagsOf(latest.Tags)
+	fs.ReservedConcurrency = reservedOf(latest.Concurrency)
 
 	// The alias is read first and its version must appear in the version list,
 	// so a publish plus alias move between the two reads cannot leave them
@@ -276,12 +277,6 @@ func observeFunction(ctx context.Context, r awsapi.LambdaReader, aliasName, name
 		if fs.AsyncInvoke, err = asyncInvoke(ctx, r, name, aliasName); err != nil {
 			return model.FunctionSnapshot{}, err
 		}
-	}
-	if fs.ReservedConcurrency, err = reserved(ctx, r, name); err != nil {
-		return model.FunctionSnapshot{}, err
-	}
-	if fs.Tags, err = tags(ctx, r, name, arn); err != nil {
-		return model.FunctionSnapshot{}, err
 	}
 	return fs, nil
 }
@@ -387,29 +382,21 @@ func listVersions(ctx context.Context, r awsapi.LambdaReader, name string) ([]st
 	return slices.Compact(versions), shas, nil
 }
 
-// reserved returns nil when there is no reservation, and a pointer to 0 for an
-// explicit reservation of 0.
-func reserved(ctx context.Context, r awsapi.LambdaReader, name string) (*int32, error) {
-	out, err := call(ctx, name, "GetFunctionConcurrency", func() (*lambda.GetFunctionConcurrencyOutput, error) {
-		return r.GetFunctionConcurrency(ctx, &lambda.GetFunctionConcurrencyInput{FunctionName: aws.String(name)})
-	})
-	if err != nil {
-		return nil, err
+// reservedOf returns nil when there is no reservation, and a pointer to 0 for an
+// explicit reservation of 0 (GetFunction.Concurrency).
+func reservedOf(c *types.Concurrency) *int32 {
+	if c == nil {
+		return nil
 	}
-	return out.ReservedConcurrentExecutions, nil
+	return c.ReservedConcurrentExecutions
 }
 
-func tags(ctx context.Context, r awsapi.LambdaReader, name, arn string) (map[string]string, error) {
-	out, err := call(ctx, name, "ListTags", func() (*lambda.ListTagsOutput, error) {
-		return r.ListTags(ctx, &lambda.ListTagsInput{Resource: aws.String(arn)})
-	})
-	if err != nil {
-		return nil, err
+// tagsOf returns nil for no tags (GetFunction.Tags).
+func tagsOf(t map[string]string) map[string]string {
+	if len(t) == 0 {
+		return nil
 	}
-	if len(out.Tags) == 0 {
-		return nil, nil
-	}
-	return out.Tags, nil
+	return t
 }
 
 // published reads the immutable version the alias points at, so a concurrent

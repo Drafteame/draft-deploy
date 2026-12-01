@@ -24,7 +24,7 @@ func Scenarios() []Scenario {
 		updateCode, updateConfig, updateInProgressConflict,
 		publishVersion, publishStale, versionImmutable,
 		aliasLifecycle, aliasRouting, aliasErrors,
-		reservedConcurrency, provisionedConcurrency, pcMove, pcPutDuringInProgress,
+		reservedConcurrency, provisionedConcurrency, pcMove, pcPutDuringInProgress, getFunctionCarries,
 		permissionsRevision, permissionsQualifier, permissionsDuplicate, revisionIDOps,
 		tags, deleteFunction, listVersionsPaging,
 		notFoundErrors, staleRevision412, validationErrors,

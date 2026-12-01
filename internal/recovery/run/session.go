@@ -16,6 +16,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
 	"github.com/Drafteame/draft-deploy/internal/recovery/pkgstore"
 	"github.com/Drafteame/draft-deploy/internal/recovery/planner"
+	"github.com/Drafteame/draft-deploy/internal/recovery/readcache"
 	"github.com/Drafteame/draft-deploy/internal/recovery/recover"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
 	httpapisteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/httpapi"
@@ -129,6 +130,9 @@ type Deps struct {
 	// with its value (aws.ResolveSSMRefs). Resolved values live in memory only.
 	// nil leaves the references, which Classify then refuses.
 	ResolveEnv func(ctx context.Context, env map[string]string) error
+	// ReadCache is the per-deploy cache of the repeated Lambda reads (readcache). nil
+	// makes one; a test that observes on its own gives it the same one.
+	ReadCache *readcache.Cache
 	// Observe overrides observe.Observe (tests).
 	Observe func(ctx context.Context, aliasName string, targets []observe.Target) (model.Snapshot, error)
 }
@@ -249,6 +253,7 @@ func Run(ctx context.Context, d Deps, in Input) (sess *Session, err error) {
 		RequestHash: hash, Resolution: resolutionOf(res.Class), OpID: res.OperationID, OpKind: model.OpKindDeploy, Direction: model.DirectionForward,
 	}, res.Op.TraceParent)
 	wctx, cancel := context.WithCancelCause(rctx)
+	d = d.withReadCache() // one read cache per deploy (see readcache)
 	r := &runner{clk: clk, d: d, in: in, pk: pk, hash: hash, expected: expected, ctx: wctx, rctx: rctx, cancel: cancel}
 	defer func() {
 		if err != nil {

@@ -196,6 +196,20 @@ type Params struct {
 	// gradual policy of deployer.RolloutConfig.
 	Strategy deployer.RolloutStrategy
 	Health   Health
+	// Observed, when not nil, is the alias as the observation of the plan read it, in the
+	// same process and moments before: Baseline uses it and makes no GetAlias (the account
+	// quota of control plane calls is shared by every parallel deploy). MoveAlias never
+	// uses it: it reads the alias again right before it writes.
+	Observed *ObservedAlias
+}
+
+// ObservedAlias is the alias of one function as an observation saw it.
+type ObservedAlias struct {
+	// Exists is false when the function has no such alias.
+	Exists bool
+	// Routing is version -> weight (observe.FunctionSnapshot.AliasRouting): one entry
+	// of weight 1 for a settled alias, more for a split one.
+	Routing map[string]float64
 }
 
 // Baseline is what Baseline learned before publishing.

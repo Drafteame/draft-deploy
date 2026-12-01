@@ -46,11 +46,11 @@ func TestScriptMatchesTheMeasuredProfile(t *testing.T) {
 }
 
 func TestMeasuredControlPlaneCalls(t *testing.T) {
-	if got := ControlCalls(MeasuredProfile(Direct)); got != 19 {
-		t.Errorf("direct control plane calls = %d, want 19", got)
+	if got := ControlCalls(MeasuredProfile(Direct)); got != 10 {
+		t.Errorf("direct control plane calls = %d, want 10", got)
 	}
-	if got := ControlCalls(MeasuredProfile(Canary)); got != 21 {
-		t.Errorf("canary control plane calls = %d, want 21", got)
+	if got := ControlCalls(MeasuredProfile(Canary)); got != 12 {
+		t.Errorf("canary control plane calls = %d, want 12", got)
 	}
 	// main's legacy deployer makes about half of them.
 	if got := ControlCalls(LegacyProfile(Direct)); got != 9 {
