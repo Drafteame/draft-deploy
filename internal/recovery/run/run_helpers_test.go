@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -44,20 +45,67 @@ var rPK = model.PartitionKey(rAccount, rRegion, rService, rStage)
 
 // vclock is a virtual clock: Sleep advances it and returns at once, so no test
 // waits. The Store uses the same clock.
+//
+// The lease renewer does NOT sleep through Sleep (Deps.RenewSleep is renewSleep):
+// it waits for the virtual time to pass, never moves it, and Advance does not
+// return until every renewer that fell due has renewed (or stopped). A virtual
+// minute therefore always has its renewal, however loaded the machine is, which
+// is what the real renewer guarantees in real time.
 type vclock struct {
-	mu     sync.Mutex
-	t      time.Time
-	sleeps []time.Duration // every Sleep, in order
+	mu      sync.Mutex
+	t       time.Time
+	sleeps  []time.Duration // every Sleep, in order
+	waiters []*renewWait    // renewers waiting for the virtual time to pass
+	rearm   map[context.Context]chan struct{}
 }
+
+// renewWait is one renewer's wait: due is closed when the clock reaches target.
+type renewWait struct {
+	ctx    context.Context
+	target time.Time
+	due    chan struct{}
+}
+
+// renewGateTimeout bounds the wait of Advance for a renewer that is stuck (a test that hangs
+// its renewal on purpose): real time, only paid by such a test.
+const renewGateTimeout = 2 * time.Second
 
 func newVClock() *vclock { return &vclock{t: time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC)} }
 
 func (c *vclock) Now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
+
+// Advance moves the clock and waits for the renewers that fell due to renew.
 func (c *vclock) Advance(d time.Duration) {
 	c.mu.Lock()
 	c.t = c.t.Add(d)
+	var woken []*renewWait
+	var rearmed []chan struct{}
+	kept := c.waiters[:0]
+	for _, w := range c.waiters {
+		if w.target.After(c.t) {
+			kept = append(kept, w)
+			continue
+		}
+		woken = append(woken, w)
+		if c.rearm == nil {
+			c.rearm = map[context.Context]chan struct{}{}
+		}
+		ch := make(chan struct{})
+		c.rearm[w.ctx] = ch
+		rearmed = append(rearmed, ch)
+		close(w.due)
+	}
+	c.waiters = kept
 	c.mu.Unlock()
+	for i, w := range woken {
+		select {
+		case <-rearmed[i]: // it renewed and is waiting again
+		case <-w.ctx.Done(): // it was stopped
+		case <-time.After(renewGateTimeout):
+		}
+	}
 }
+
 func (c *vclock) Sleep(ctx context.Context, d time.Duration) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -67,6 +115,30 @@ func (c *vclock) Sleep(ctx context.Context, d time.Duration) error {
 	c.mu.Unlock()
 	c.Advance(d)
 	return nil
+}
+
+// renewSleep is Deps.RenewSleep in the tests: it returns when the virtual clock has moved d.
+func (c *vclock) renewSleep(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	if ch, ok := c.rearm[ctx]; ok {
+		close(ch)
+		delete(c.rearm, ctx)
+	}
+	w := &renewWait{ctx: ctx, target: c.t.Add(d), due: make(chan struct{})}
+	c.waiters = append(c.waiters, w)
+	c.mu.Unlock()
+	select {
+	case <-w.due:
+		return nil
+	case <-ctx.Done():
+		c.mu.Lock()
+		c.waiters = slices.DeleteFunc(c.waiters, func(x *renewWait) bool { return x == w })
+		c.mu.Unlock()
+		return ctx.Err()
+	}
 }
 
 // slept returns a copy of the durations of every Sleep so far.
@@ -357,7 +429,7 @@ func (e *env) uploadPkg(base *int64, fns ...pkgFn) string {
 func (e *env) deps() Deps {
 	return Deps{
 		Store: e.store, Packages: e.pkgs, Bucket: rBucket, Baseline: e.bl, CFN: fakes.NewCloudFormation(),
-		Clients: e.allClients(), Sleep: e.clk.Sleep, Observe: e.observe,
+		Clients: e.allClients(), Sleep: e.clk.Sleep, RenewSleep: e.clk.renewSleep, Observe: e.observe,
 	}
 }
 

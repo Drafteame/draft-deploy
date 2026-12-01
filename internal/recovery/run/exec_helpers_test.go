@@ -20,7 +20,7 @@ func (e *env) execInput(hash, owner string) Input {
 	in := e.input(hash, owner)
 	in.Health = alias.Health{Enabled: true}
 	in.KeepVersions = 5
-	// Short waits: the virtual clock is shared with the lease, and the waits of the
+	// Short waits: the virtual clock also ages the lease, and the waits of the
 	// default policy (minutes per step and function) would age the lease of a test
 	// that is only a few lines long.
 	in.Rollout = deployer.DefaultRolloutConfig()

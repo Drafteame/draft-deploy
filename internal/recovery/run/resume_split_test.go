@@ -171,10 +171,23 @@ func TestResumeHoldContinuesFromTheConfirmedTimeOfTheMove(t *testing.T) {
 	e, in, cw, d := pollService(t, 2, "dev", healthy(-1))
 	in.Resolved.Step = hold
 	sleep := d.Sleep
-	cutAtPoll(t, e, in, d, cw, 2)
+	s := cutAtPoll(t, e, in, d, cw, 2)
+	var movedAt int64
+	for _, r := range e.steps(t, s.r.opID) {
+		if r.Kind == model.StepUpdateAlias && r.Status == model.StepConfirmed {
+			movedAt = max(movedAt, r.ConfirmedAt)
+		}
+	}
+	if movedAt == 0 {
+		t.Fatal("no confirmed move in the ledger")
+	}
 	var polls int
+	var firstPoll time.Time // the virtual time the resumed hold started sleeping
 	d.Sleep = func(ctx context.Context, dur time.Duration) error {
 		if dur == 15*time.Second {
+			if polls == 0 {
+				firstPoll = e.clk.Now()
+			}
 			polls++
 		}
 		return sleep(ctx, dur)
@@ -183,7 +196,14 @@ func TestResumeHoldContinuesFromTheConfirmedTimeOfTheMove(t *testing.T) {
 	if err != nil || rep.Result != string(model.OpSucceeded) {
 		t.Fatalf("Resume: %v %+v", err, rep)
 	}
-	if most := int((hold - store.LeaseDuration) / (15 * time.Second)); polls > most {
-		t.Fatalf("the resumed hold slept %d polls, at most %d were left of the %s cap after the lease (a restarted window sleeps %d)", polls, most, hold, int(hold/(15*time.Second)))
+	// The takeover waited for the lease, so part of the cap is gone; the hold sleeps exactly what is left of it, counted from the
+	// CONFIRMED time of the move (a restarted window would sleep all of it).
+	gone := firstPoll.Sub(time.UnixMilli(movedAt))
+	if gone < store.LeaseDuration-store.RenewEvery {
+		t.Fatalf("%s passed between the move and the resumed hold, want about the lease (%s): the scenario proves nothing", gone, store.LeaseDuration)
+	}
+	want := int((hold - gone) / (15 * time.Second))
+	if polls < want || polls > want+2 {
+		t.Fatalf("the resumed hold slept %d polls, want %d (%s of the %s cap were left; a restarted window sleeps %d)", polls, want, hold-gone, hold, int(hold/(15*time.Second)))
 	}
 }
