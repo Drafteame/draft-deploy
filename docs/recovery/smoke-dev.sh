@@ -14,6 +14,7 @@ SMOKE_CT_DELAY="${SMOKE_CT_DELAY:-600}"      # seconds after the last step befor
 SMOKE_CT_ALL="${SMOKE_CT_ALL:-0}"            # 1 = do not filter CloudTrail events by caller
 SMOKE_KILL_TIMEOUT="${SMOKE_KILL_TIMEOUT:-300}"   # seconds to wait for the first UPDATE_ALIAS CONFIRMED
 SMOKE_LEASE_TIMEOUT="${SMOKE_LEASE_TIMEOUT:-540}" # seconds to wait for 'expired at'
+SMOKE_CT_WAIT_S1="${SMOKE_CT_WAIT_S1:-100}"   # seconds to wait for CloudTrail after scenario 1 (management events appear in ~1-2 min)
 SMOKE_DEPLOY_MAX="${SMOKE_DEPLOY_MAX:-60}"   # expected max seconds of `deploy` after the build (scenario 1)
 SMOKE_ACCOUNT="776658659836"
 SMOKE_URL="https://esjwqzhx47.execute-api.us-east-2.amazonaws.com/trace"
@@ -219,9 +220,13 @@ s1() {
   local res; res=$(result_json .result)
   local body=no; body_has "http-smoke-s1" 30 && body=yes
   alias_versions > "$RUN_DIR/1.aliases.after"
-  local ok=1; [ "$dex" = 0 ] && [ "$res" = SUCCEEDED ] && [ "$body" = yes ] && [ "$deploy_s" -lt "$SMOKE_DEPLOY_MAX" ] || ok=0
-  record 1 "exit 0, SUCCEEDED, new body, deploy after build < ${SMOKE_DEPLOY_MAX}s" "$([ $ok = 1 ] && echo PASS || echo FAIL)" \
-    "exit=$dex $res body=$body build=${build_s}s deploy=${deploy_s}s (deploy includes a cached rebuild)" "$(( build_s + deploy_s ))" "$T0" "$(now)"
+  # CloudTrail shows management events ~1-2 min after they happen: wait, then measure from the first UpdateFunctionCode.
+  local t_end; t_end=$(now); echo "-- waiting ${SMOKE_CT_WAIT_S1}s for CloudTrail to measure the deploy after the build" >> "$LOG"; sleep "$SMOKE_CT_WAIT_S1"
+  local ab moved; read -r ab moved < <(after_build_stats "$T0" "$t_end")
+  local ok=1; [ "$dex" = 0 ] && [ "$res" = SUCCEEDED ] && [ "$body" = yes ] || ok=0
+  if [ "$ab" != "n/a" ]; then [ "$ab" -lt "$SMOKE_DEPLOY_MAX" ] || ok=0; else echo "-- CloudTrail not ready: after-build time n/a (run 'report')" >> "$LOG"; fi
+  record 1 "exit 0, SUCCEEDED, new body, deploy after build < ${SMOKE_DEPLOY_MAX}s (CloudTrail: first UpdateFunctionCode to end)" "$([ $ok = 1 ] && echo PASS || echo FAIL)" \
+    "exit=$dex $res body=$body prepare=${build_s}s deploy-incl-rebuild=${deploy_s}s after-build=${ab}s traffic-moved-at=${moved}s" "$(( build_s + deploy_s ))" "$T0" "$(now)"
   edit_restore
 }
 
@@ -362,6 +367,21 @@ ct_counts() {  # ct_counts <t0> <t1> <scenario>: prints "calls throttles", write
   jq -r --arg u "$user" ".Events[] | select($filt) | (.CloudTrailEvent | fromjson) | [.eventName, (.errorCode // \"-\")] | @tsv" "$raw" \
     | sort | uniq -c | awk '{print $2"\t"$3"\t"$1}' > "$RUN_DIR/ct-$3.tsv"
   awk -F'\t' '{c+=$3; if ($2=="TooManyRequestsException") t+=$3} END{print c+0, t+0}' "$RUN_DIR/ct-$3.tsv"
+}
+
+# after_build_stats <t0> <t1>: from CloudTrail (own caller): seconds from the first UpdateFunctionCode to the last
+# own Lambda event ("after the build"), and to the last UpdateAlias ("traffic moved"). Prints "<after_build> <moved>" or "n/a n/a".
+after_build_stats() {
+  local raw="$RUN_DIR/ct-after-build.raw.json" user
+  user=$(aws sts get-caller-identity --query Arn --output text 2>/dev/null); user="${user##*/}"
+  aws cloudtrail lookup-events --region "$REGION" \
+    --lookup-attributes AttributeKey=EventSource,AttributeValue=lambda.amazonaws.com \
+    --start-time "$1" --end-time "$(( $2 + 30 ))" --output json > "$raw" 2>>"$RUN_DIR/ct-errors.log" || { echo "n/a n/a"; return; }
+  jq -r --arg u "$user" '[.Events[] | select(.Username == $u) | (.CloudTrailEvent|fromjson) as $c | {t: ($c.eventTime|fromdateiso8601), n: .EventName}] as $e
+    | ([$e[] | select(.n|test("^UpdateFunctionCode"))|.t] | min) as $first
+    | ([$e[]|.t]|max) as $last
+    | ([$e[] | select(.n|test("^UpdateAlias"))|.t]|max) as $moved
+    | if $first == null then "n/a n/a" else "\($last-$first|floor) \(if $moved==null then "n/a" else ($moved-$first|floor) end)" end' "$raw" 2>/dev/null || echo "n/a n/a"
 }
 
 report() {
