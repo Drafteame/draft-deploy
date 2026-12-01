@@ -1,0 +1,95 @@
+# Real-dev smoke (`smoke-dev.sh`)
+
+Purpose: exercise the recoverable deploy of the current integration branch against the real `platform-test` service in DEV
+(account 776658659836, `us-east-2`, profile `draftea-dev`): direct deploy and its timing, a broken version, `kill -9` then
+`resume` and `rollback`, the `--function` rejection, a canary with synthetic traffic, and a count of Lambda control-plane calls
+and throttles. It complements `runbook-pilot-laptop.md` (same env, helpers, request-id and run-id conventions) but is scripted.
+
+The script refuses to run if `aws sts get-caller-identity` is not 776658659836. It only runs the `draft-deploy` CLI, read-only
+`aws` commands (sts, lambda get-alias, dynamodb query, cloudtrail lookup-events), `curl`, and `kill` of its OWN deploy process.
+It locally edits (never commits) `services/platform-test/cmd/http/tracehttp/handler/bootstrap.go` in the api checkout and
+restores it on exit, also on failure or Ctrl-C (`trap`). It deletes nothing outside `$PILOT_DIR/smoke/`.
+
+## Prerequisites
+
+- An env file like `~/pilot-platform-test/env.sh` (`SMOKE_ENV`, that is the default): `PILOT_DIR`, `API_REPO`, `AWS_PROFILE=draftea-dev`,
+  `AWS_REGION=REGION=us-east-2`, `DRAFT_DEPLOY_STATE_TABLE`, `DRAFT_DEPLOY_PACKAGE_BUCKET`, `DRAFT_DEPLOY_RESULT_FILE`, `PK`,
+  `GITHUB_REPOSITORY`, `GITHUB_ACTOR`, `GITHUB_TOKEN` (from `gh auth token`, so run `gh auth login` first) and
+  `$PILOT_DIR/run-ids.txt` (real completed run ids; the script uses `next_run` before each command that takes the lease, one id each).
+  A shell with `aws`, `go`, `pkl`, `git`, `jq`, `curl`, `perl` (the repo's `devenv shell`).
+- The api checkout (`API_REPO`) clean, on the branch that has `services/platform-test/service.pkl` (`rollout { strategy = "direct" }`)
+  and the #10714 health check commit. Do not commit in it while the script runs (`GITHUB_SHA` must stay the same for `resume`).
+- `DD_REPO` is the checkout that contains the script (override with `SMOKE_DD_REPO`). Scenario 0 builds `$PILOT_DIR/draft-deploy`
+  from it; nothing is built inside a repo.
+- Nobody else deploys `platform-test` meanwhile (see the CI freeze warning in the pilot runbook).
+
+## Running
+
+```bash
+cd docs/recovery
+./smoke-dev.sh 0          # preflight (also builds the binary; run it first)
+./smoke-dev.sh 1          # any scenario alone: 1 2 3 4 5 6 7
+./smoke-dev.sh all        # order 0 1 2 5 6 4 3 7, then the table
+./smoke-dev.sh report <RUN_DIR>   # rebuild the table from a previous run (CloudTrail has caught up by then)
+```
+
+Each scenario prints one line `[PASS|FAIL|SKIP] <n> expected: ... | result: ... | Ns` and keeps `$PILOT_DIR/smoke/<timestamp>/<n>.log`
+(plus `<n>.result.json`, `results.tsv`, `ct-<n>.tsv`). Scenarios need only the preflight binary; `all` takes about 25-30 minutes
+(two lease waits of 5 minutes, a 3-minute traffic warm-up, and `SMOKE_CT_DELAY`).
+
+Variables: `SMOKE_ENV`, `SMOKE_RPS` (default 4), `SMOKE_WARMUP` (180 s), `SMOKE_CT_DELAY` (600 s), `SMOKE_CT_ALL` (1 = no caller filter),
+`SMOKE_KILL_TIMEOUT` (300 s), `SMOKE_LEASE_TIMEOUT` (540 s), `SMOKE_DEPLOY_MAX` (60 s), `SMOKE_RUN_DIR`, `SMOKE_DD_REPO`.
+
+## Scenarios, expected results, what each proves
+
+| # | What it does | Expected | Proves |
+|---|---|---|---|
+| 0 | account check, `st` AVAILABLE, `go build` of the CLI, api clean with #10714, the 4 `live` aliases exist | all true | the environment is the right one |
+| 1 | `--rollout direct` with a body edit of `tracehttp`; `prepare` timed as the build, then `deploy` timed; `status`; GET `/trace` shows `http-smoke-s1` | exit 0, SUCCEEDED, deploy < 60 s (the real number is printed) | the normal path and its speed with 4 functions |
+| 2 | the edit makes the health ping fail (`CheckHealthRequest` returns an error) | exit 1, FAILED, AVAILABLE, same generation, aliases unchanged | a bad version never takes traffic and the service stays free |
+| 3 | (3b) a kill round (see 4), wait for the lease, `rollback` | exit 0 or 6 (informative healthcheck), aliases back to the previous versions, AVAILABLE | rollback of an open operation |
+| 4 | canary deploy in the background; poll `status` and the ledger until the first `UPDATE_ALIAS` is CONFIRMED; `kill -9` the process; `status`; wait for `expired at` (5 min lease); `resume` with the same `GITHUB_SHA` and flags | state BUSY or BLOCKED after the kill, resume exit 0, AVAILABLE | a hard kill is recoverable |
+| 5 | `deploy --function tracehttp` | exit 1 and `--function cannot be combined with HTTP API routes`, aliases untouched (see below) | main's parity check |
+| 6 | traffic loop (~`SMOKE_RPS` req/s on GET `/trace`) for `SMOKE_WARMUP` s, then `--rollout canary --rollout-steps 10 --rollout-step-seconds 60 --rollout-metrics-delay-seconds 30 --rollout-evaluation-seconds 30` | exit 0, SUCCEEDED, no `degraded to direct` warning, one hold of about 60 s | the canary really evaluates metrics |
+| 7 | prints `parallel10: not implemented, needs owner approval` | SKIP | design stub, below |
+
+Notes:
+
+- Scenario 3 does its own kill round, so it runs alone; in `all` it follows 4 (it is "the rollback of an operation left by a kill -9", not of the
+  exact operation of 4, which 4 already resumed). `kill -9` leaves the service BUSY (operation RUNNING) until the lease expires, not BLOCKED
+  (BLOCKED comes from Ctrl-C, see S7 of the pilot runbook); the script accepts both and prints what it saw. `resume` has no `--request-id`
+  flag: it finds the operation by itself; it needs the same `GITHUB_SHA` and rollout flags.
+- Scenarios 3 and 4 use the canary with the traffic loop so the hold (60 s with the alias at 10%) is a wide kill window. `direct` finishes in
+  seconds. The kill is sent when the ledger shows the first `UPDATE_ALIAS CONFIRMED` (only `tracehttp` changes, so it is the only one).
+- Scenario 5: `platform-test` has HTTP API routes, and the code (`checkFunctionScope` in `internal/actions/deploy/deploy.go`) rejects
+  `--function` for any service with routes, before anything is written. The scenario checks the rejection, not a one-function deploy.
+  A one-function deploy needs a service without HTTP API routes (not part of this smoke).
+- Scenario 6 minimum traffic: the default `minInvocations` is 50 (`internal/deployer/bluegreen.go`; `strategy.ClassifyTraffic` calls a function LOW
+  below it) and the window is the evaluation window (30 s here). 4 req/s gives about 120 per window with margin; the loop is sequential curl, so
+  the real rate is a bit lower. If the result says `degraded to direct`, raise `SMOKE_RPS` or `SMOKE_WARMUP`. The traffic loop is stopped by the exit trap.
+- Build vs deploy time: the CLI does not print them separately. "build" is a `prepare` run (compile + upload); "deploy" is the `deploy` that follows,
+  which prepares again with a warm Go build cache (so its number slightly overstates pure deploy time).
+- Scenario 1 uses `--rollout direct` explicitly even though `service.pkl` already says it.
+
+## Reading the final table
+
+`scenario | expected | result | time | control-plane calls | throttles`. Time is wall clock of the scenario steps (scenario 1: build + deploy; 3 and 4
+include the 5-minute lease wait; the per-step times are in the result text and in the log). Calls and throttles come from CloudTrail
+`lookup-events` (EventSource `lambda.amazonaws.com`, window = start..end of the scenario, only events of the caller session name; `SMOKE_CT_ALL=1` removes
+that filter), grouped by `eventName` and `errorCode` in `ct-<n>.tsv`; throttle = `TooManyRequestsException`. The throttle column also shows
+`log hits`: lines in the CLI log matching TooManyRequests/Throttl. The CLI does NOT print limiter statistics (`ratelimit.Limiter.Stats` is only used by the
+simulator), so there is no other source for the call count.
+
+Known limits: CloudTrail `LookupEvents` allows 2 requests per second (the script sleeps 1 s between scenarios) and some events appear only 5-15 minutes
+late, so `all` waits `SMOKE_CT_DELAY` (600 s) after the last step; if counts look low run `./smoke-dev.sh report <RUN_DIR>` later. Lookup only sees
+management events, and the window includes any other Lambda API call made by the same session (other tools, the console). Throttles retried by the SDK
+inside the CLI still appear as events with an error code. The traffic loop is approximate. A failed run can leave the service BUSY/BLOCKED:
+use `status`, `resume`, `rollback` as in the runbook.
+
+## Scenario 7 (`parallel10`): design stub, not implemented
+
+Goal: measure throttles of the Lambda API when 10 deploys run in parallel (`--parallel-deploys 10`). It needs 10 disposable copies of a minimal service
+(one small Go Lambda each, `service.pkl` with the prefix `smoke-`, for example `smoke-01` .. `smoke-10`, stage `dev`), created and deleted by the script
+only with the owner's explicit yes, because creating them needs the first deploy (onboarding) of each and deleting them needs AWS delete calls, which this
+script does not make today. The 10 deploys would start together, each with its own request id and run id, and the table would show calls and throttles
+of the whole window. For now the script prints `parallel10: not implemented, needs owner approval`.
