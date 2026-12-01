@@ -180,3 +180,11 @@ Tip of `rd/integration-pilot`: `09ef82c` (merges of the fix branches since `4cb1
 
 </details>
 
+## Known gaps of the MVP 1 mutation review (DEV-918)
+
+The independent mutation review of the MVP 1 delta (parallel executor, resume and rollback, strategies, throttling) ran several hundred mutations and every survivor that was a missing test got a test. Three mutants were left alive on purpose:
+
+- `rollback_health.go`: a `lease.Guard()` before the healthcheck `Invoke` of a rollback has no test. A deterministic test needs the lease lost between the alias write and the invoke, which is racy against the renewer; the exposure is one invoke of the old version after a lost lease.
+- `resume_staged.go` (`stageCtx`): a FAILED `VALIDATE_STAGE` row followed by a resumable split is hard to build in the fakes, so its retry permission is not pinned.
+- `resume_staged.go`: the `len(weights) == 1` shape check without the blue check has no test; it only matters for a function with no baseline.
+
