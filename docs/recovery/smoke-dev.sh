@@ -170,7 +170,16 @@ account_check() {
   local acct; acct=$(aws sts get-caller-identity --query Account --output text 2>/dev/null) || return 1
   [ "$acct" = "$SMOKE_ACCOUNT" ]
 }
-need_bin() { [ -x "$BIN" ] || die "binary $BIN missing: run './smoke-dev.sh 0' first"; }
+# need_bin: the CLI must be built from THIS checkout's HEAD: a stale binary silently tests old code (it happened: a canary study
+# ran with a binary built before the polling judge). Rebuild when the recorded commit differs.
+need_bin() {
+  local head; head=$(git -C "$DD_REPO" rev-parse HEAD)
+  if [ ! -x "$BIN" ] || [ "$(cat "$BIN.sha" 2>/dev/null)" != "$head" ]; then
+    echo "-- building the CLI from $DD_REPO @ ${head:0:10}"
+    ( cd "$DD_REPO" && go build -o "$BIN" . ) || die "go build failed"
+    echo "$head" > "$BIN.sha"
+  fi
+}
 need_ready() {
   account_check || die "REFUSING: account is not $SMOKE_ACCOUNT"
   need_bin
@@ -195,7 +204,7 @@ s0() {
   begin 0; local ok=1 d=""
   account_check && d="$d account-ok" || { ok=0; d="$d ACCOUNT-WRONG"; }
   local a; a=$(st_field Availability); [ "$a" = "AVAILABLE" ] && d="$d state=AVAILABLE" || { ok=0; d="$d state=${a:-unknown}"; }
-  ( cd "$DD_REPO" && go build -o "$BIN" . ) >> "$LOG" 2>&1 && d="$d build-ok" || { ok=0; d="$d BUILD-FAILED"; }
+  ( cd "$DD_REPO" && go build -o "$BIN" . ) >> "$LOG" 2>&1 && { git -C "$DD_REPO" rev-parse HEAD > "$BIN.sha"; d="$d build-ok"; } || { ok=0; d="$d BUILD-FAILED"; }
   [ -z "$(git -C "$API_REPO" status --porcelain)" ] && d="$d api-clean" || { ok=0; d="$d API-DIRTY"; }
   git -C "$API_REPO" log --grep='#10714' --oneline -1 | grep -q . && d="$d has-10714" || { ok=0; d="$d NO-10714"; }
   [ "$(git -C "$DD_REPO" rev-parse --abbrev-ref HEAD)" ] && echo "dd repo: $DD_REPO @ $(git -C "$DD_REPO" rev-parse --short HEAD)" >> "$LOG"
