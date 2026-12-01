@@ -715,6 +715,10 @@ Full procedures, conditions and the production gate are in `runbook-exit.md`. Fo
 
 Always: do not edit the state table by hand, do not move an alias while `status` shows a live reservation, write every command in `$PILOT_DIR/log.md`.
 
+### 4.1 Throttling that stays BLOCKED: three multi-call steps
+
+Most throttling is harmless. A call that AWS keeps refusing with 429 after the retries and the 3 minute waiting cap ran out is treated as a definite rejection: nothing was applied, so the operation closes FAILED when no alias moved, or ROLLED_BACK when some did. Three steps are the exception: ENSURE_IAM (the execution role and its policies), RECONCILE_HTTP_API (the API definition, permissions and the stage promotion) and SYNC_TRIGGERS (event source mappings, EventBridge rules and targets). Each makes several calls in a row, so a throttle that exhausts the retries in the middle can leave part of the step applied (for example the role created with one of its policies, the API definition reimported but the stage not promoted, or the queue mapping created but the schedule target missing). That is a real partial state, not a clean rejection, so the operation ends BLOCKED with reason AWS_ERROR and the service stays reserved. `status` shows the cause: for ENSURE_IAM and RECONCILE_HTTP_API a line "step N failure: throttle: ..." under the failed step, and for SYNC_TRIGGERS a "lane failure <function>: throttle: ..." line (also `failureCause` and `laneFailures` in `status --json`). The way out depends on how far the release got. ENSURE_IAM runs before any function is touched, so `resume` runs it again (every call is idempotent) and finishes the release as SUCCEEDED with the same AWS state as an uninterrupted deploy. RECONCILE_HTTP_API and SYNC_TRIGGERS run after the aliases moved; the run already restored them to the previous version, and `resume` refuses that state on purpose (it would otherwise read the restore as a finished rollout), so run `rollback` (or `adopt` if the current state is the one to keep).
+
 ## Leftovers to clean at the end of the pilot (do not touch them before)
 
 Each deletion needs the owner's explicit yes.
