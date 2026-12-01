@@ -1,0 +1,390 @@
+#!/usr/bin/env bash
+# smoke-dev.sh: real-dev smoke of the recoverable deploys on `platform-test` (dev, us-east-2).
+# Usage: ./smoke-dev.sh <0|1|2|3|4|5|6|7|all|report [RUN_DIR]>
+# Read docs/recovery/smoke-dev.md first. Account 776658659836 ONLY. This script only runs the draft-deploy
+# CLI, read-only aws commands, curl, and kill of its OWN deploy process. It never calls a destructive AWS API.
+# It does edit (never commit) one api file, tracehttp's bootstrap.go, and restores it on exit.
+
+set -uo pipefail
+
+SMOKE_ENV="${SMOKE_ENV:-$HOME/pilot-platform-test/env.sh}"
+SMOKE_RPS="${SMOKE_RPS:-4}"                  # synthetic requests per second (default minInvocations is 50 per window)
+SMOKE_WARMUP="${SMOKE_WARMUP:-180}"          # seconds of traffic before a canary deploy (CloudWatch baseline)
+SMOKE_CT_DELAY="${SMOKE_CT_DELAY:-600}"      # seconds after the last step before CloudTrail is queried (0 = skip the wait)
+SMOKE_CT_ALL="${SMOKE_CT_ALL:-0}"            # 1 = do not filter CloudTrail events by caller
+SMOKE_KILL_TIMEOUT="${SMOKE_KILL_TIMEOUT:-300}"   # seconds to wait for the first UPDATE_ALIAS CONFIRMED
+SMOKE_LEASE_TIMEOUT="${SMOKE_LEASE_TIMEOUT:-540}" # seconds to wait for 'expired at'
+SMOKE_DEPLOY_MAX="${SMOKE_DEPLOY_MAX:-60}"   # expected max seconds of `deploy` after the build (scenario 1)
+SMOKE_ACCOUNT="776658659836"
+SMOKE_URL="https://esjwqzhx47.execute-api.us-east-2.amazonaws.com/trace"
+SMOKE_FUNCS="tracehttp traceconsumer valkeyload eventtracktest"
+SMOKE_HANDLER_REL="services/platform-test/cmd/http/tracehttp/handler/bootstrap.go"
+
+# Canary with dev limits (each wait <= 60 s; hold = metrics delay + window = 60 s; one step).
+CANARY=(--rollout canary --rollout-steps 10 --rollout-step-seconds 60 --rollout-metrics-delay-seconds 30 --rollout-evaluation-seconds 30)
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CMD="${1:-}"
+[ -n "$CMD" ] || { sed -n 2,3p "${BASH_SOURCE[0]}"; exit 64; }
+
+die() { echo "smoke-dev: $*" >&2; exit 1; }
+
+# ---------------------------------------------------------------- environment
+[ -r "$SMOKE_ENV" ] || die "env file not readable: $SMOKE_ENV (set SMOKE_ENV)"
+set +u
+# shellcheck disable=SC1090
+. "$SMOKE_ENV" || die "sourcing $SMOKE_ENV failed (wrong account?)"
+set -u
+# The CLI is built from the checkout that holds this script, unless SMOKE_DD_REPO says otherwise.
+DD_REPO="${SMOKE_DD_REPO:-$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)}"
+for v in PILOT_DIR DD_REPO API_REPO AWS_PROFILE REGION SERVICE STAGE DRAFT_DEPLOY_STATE_TABLE \
+         DRAFT_DEPLOY_PACKAGE_BUCKET DRAFT_DEPLOY_RESULT_FILE PK GITHUB_REPOSITORY GITHUB_TOKEN GITHUB_ACTOR; do
+  [ -n "${!v:-}" ] || die "variable $v is empty (fix $SMOKE_ENV)"
+done
+[ "$AWS_PROFILE" = "draftea-dev" ] || die "AWS_PROFILE must be draftea-dev, got $AWS_PROFILE"
+[ "$REGION" = "us-east-2" ] && [ "${AWS_REGION:-}" = "us-east-2" ] || die "REGION and AWS_REGION must be us-east-2"
+[ -d "$API_REPO/.git" ] || [ -f "$API_REPO/.git" ] || die "API_REPO is not a git checkout: $API_REPO"
+[ -s "$PILOT_DIR/run-ids.txt" ] || die "$PILOT_DIR/run-ids.txt is empty (the env file fills it)"
+
+RUN_DIR="${SMOKE_RUN_DIR:-}"
+if [ "$CMD" = "report" ] && [ -n "${2:-}" ]; then RUN_DIR="$2"; fi
+[ -n "$RUN_DIR" ] || RUN_DIR="$PILOT_DIR/smoke/$(date +%Y%m%d-%H%M%S)"
+case "$RUN_DIR" in "$PILOT_DIR"/smoke/*) ;; *) die "run dir must be under $PILOT_DIR/smoke/: $RUN_DIR" ;; esac
+mkdir -p "$RUN_DIR" || die "cannot create $RUN_DIR"
+RESULTS="$RUN_DIR/results.tsv"; touch "$RESULTS"
+BIN="$PILOT_DIR/draft-deploy"
+HANDLER="$API_REPO/$SMOKE_HANDLER_REL"
+HANDLER_BAK="$RUN_DIR/bootstrap.go.orig"
+TRAFFIC_PID_FILE="$RUN_DIR/traffic.pid"
+BG_PID=""
+export AWS_PAGER=""
+
+# ---------------------------------------------------------------- helpers (the runbook's, plus timing)
+dd() { "$BIN" "$@"; }
+next_run() {
+  GITHUB_RUN_ID=$(head -n 1 "$PILOT_DIR/run-ids.txt") GITHUB_RUN_ATTEMPT=1
+  export GITHUB_RUN_ID GITHUB_RUN_ATTEMPT
+  tail -n +2 "$PILOT_DIR/run-ids.txt" > "$PILOT_DIR/run-ids.tmp" && mv "$PILOT_DIR/run-ids.tmp" "$PILOT_DIR/run-ids.txt"
+  [ -n "$GITHUB_RUN_ID" ] || die "run-ids.txt exhausted: refill it (see the runbook)"
+  echo "run id $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT" >> "$LOG"
+}
+rid() { echo "smoke-$1-$(date +%Y%m%d%H%M%S)"; }
+ledger() {
+  aws dynamodb query --region "$REGION" --table-name "$DRAFT_DEPLOY_STATE_TABLE" \
+    --key-condition-expression 'PK = :pk AND begins_with(SK, :sk)' \
+    --expression-attribute-values "{\":pk\":{\"S\":\"$PK\"},\":sk\":{\"S\":\"OP#$1\"}}" \
+    --output json | jq -r '.Items[] | [.SK.S, (.kind.S // ""), (.status.S // ""), (.function.S // "")] | @tsv'
+}
+st() { dd status --service-name "$SERVICE" --stage "$STAGE" --region "$REGION" --profile "$AWS_PROFILE"; }
+st_field() { st 2>/dev/null | awk -v k="$1:" '$1==k {print $2; exit}'; }   # Availability, Generation
+op_id() { st 2>/dev/null | awk '$1=="Operation:" && $2 ~ /^op-/ {print $2; exit}'; }
+fn_name() { echo "$SERVICE-$STAGE-$1"; }
+now() { date +%s; }
+api_head() { git -C "$API_REPO" rev-parse HEAD; }
+
+alias_versions() {  # one line per function: key=version[+routing]
+  local k
+  for k in $SMOKE_FUNCS; do
+    printf '%s=%s\n' "$k" "$(aws lambda get-alias --region "$REGION" --function-name "$(fn_name "$k")" --name live \
+      --query '[FunctionVersion,RoutingConfig.AdditionalVersionWeights]' --output text 2>&1 | tr '\t\n' '  ')"
+  done
+}
+
+result_json() { jq -r "$1" "$DRAFT_DEPLOY_RESULT_FILE" 2>/dev/null || true; }
+save_result() { [ -f "$DRAFT_DEPLOY_RESULT_FILE" ] && cp "$DRAFT_DEPLOY_RESULT_FILE" "$RUN_DIR/$1.result.json"; : ; }
+
+# record <scenario> <expected> <PASS|FAIL> <detail> <secs> <t0> <t1>
+record() {
+  printf '%s\t%s\t%s %s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$7" >> "$RESULTS"
+  printf '[%s] %-4s expected: %s | result: %s %s | %ss\n' "$3" "$1" "$2" "$3" "$4" "$5"
+}
+
+begin() {  # begin <name>: sets LOG, T0, GITHUB_SHA
+  NAME="$1"; LOG="$RUN_DIR/$1.log"; : > "$LOG"; T0=$(now)
+  GITHUB_SHA=$(api_head); export GITHUB_SHA
+  echo "== $NAME start $(date -u +%FT%TZ) sha=$GITHUB_SHA" >> "$LOG"
+  echo "-- $NAME: starting (log $LOG)"
+}
+
+# timed_dd <label> args...: runs the CLI, appends to LOG, sets EXIT and SECS
+timed_dd() {
+  local label="$1"; shift
+  local s; s=$(now)
+  { echo "-- $label: draft-deploy $*"; } >> "$LOG"
+  dd "$@" >> "$LOG" 2>&1; EXIT=$?
+  SECS=$(( $(now) - s ))
+  echo "-- $label: exit=$EXIT secs=$SECS" >> "$LOG"
+}
+
+# ---------------------------------------------------------------- local code edits (never committed)
+edit_backup() { [ -f "$HANDLER_BAK" ] || cp "$HANDLER" "$HANDLER_BAK"; }
+edit_restore() {
+  [ -f "$HANDLER_BAK" ] || return 0
+  cp "$HANDLER_BAK" "$HANDLER" && rm -f "$HANDLER_BAK"
+}
+edit_ok() {  # new body of GET /trace: "type": "http" -> "http-smoke-<tag>"
+  edit_restore; edit_backup
+  perl -0pi -e "s/\"type\": \"http\",/\"type\": \"http-smoke-$1\",/" "$HANDLER"
+  grep -q "http-smoke-$1" "$HANDLER" || { echo "edit_ok did not apply" >> "$LOG"; return 1; }
+}
+edit_broken() {  # the health ping (CheckHealthRequest) now returns an error: the preflight fails
+  edit_restore; edit_backup
+  perl -0pi -e 's/(health\.CheckHealthRequest\(ctx\) \{\s*return events\.APIGatewayV2HTTPResponse\{\}, )nil/$1echo.NewHTTPError(500, "smoke-broken-health")/' "$HANDLER"
+  grep -q 'smoke-broken-health' "$HANDLER" || { echo "edit_broken did not apply" >> "$LOG"; return 1; }
+}
+
+# ---------------------------------------------------------------- synthetic traffic
+traffic_start() {
+  if [ -s "$TRAFFIC_PID_FILE" ] && kill -0 "$(cat "$TRAFFIC_PID_FILE")" 2>/dev/null; then return 0; fi
+  local iv; iv=$(awk "BEGIN{printf \"%.3f\", 1/$SMOKE_RPS}")
+  ( while :; do curl -s -o /dev/null -m 5 "$SMOKE_URL"; sleep "$iv"; done ) >/dev/null 2>&1 &
+  echo $! > "$TRAFFIC_PID_FILE"
+  echo "traffic loop started pid $(cat "$TRAFFIC_PID_FILE") at ~${SMOKE_RPS} rps" >> "$LOG"
+  echo "-- traffic: ~${SMOKE_RPS} rps, warm-up ${SMOKE_WARMUP}s (CloudWatch baseline)"
+  sleep "$SMOKE_WARMUP"
+}
+traffic_stop() {
+  [ -s "$TRAFFIC_PID_FILE" ] || return 0
+  kill "$(cat "$TRAFFIC_PID_FILE")" 2>/dev/null; rm -f "$TRAFFIC_PID_FILE"; return 0
+}
+
+cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM
+  traffic_stop
+  if [ -n "$BG_PID" ] && kill -0 "$BG_PID" 2>/dev/null; then kill -INT "$BG_PID" 2>/dev/null; sleep 5; fi
+  edit_restore
+  if git -C "$API_REPO" status --porcelain 2>/dev/null | grep -q .; then
+    echo "WARNING: the api checkout is not clean after the run:" >&2
+    git -C "$API_REPO" status --short >&2
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# ---------------------------------------------------------------- shared checks
+account_check() {
+  local acct; acct=$(aws sts get-caller-identity --query Account --output text 2>/dev/null) || return 1
+  [ "$acct" = "$SMOKE_ACCOUNT" ]
+}
+need_bin() { [ -x "$BIN" ] || die "binary $BIN missing: run './smoke-dev.sh 0' first"; }
+need_ready() {
+  account_check || die "REFUSING: account is not $SMOKE_ACCOUNT"
+  need_bin
+  [ -z "$(git -C "$API_REPO" status --porcelain)" ] || die "api checkout is not clean before the scenario"
+}
+ensure_available() {
+  local a; a=$(st_field Availability)
+  [ "$a" = "AVAILABLE" ]
+}
+body_has() {  # body_has <needle> [seconds]: poll GET /trace
+  local i=0 max="${2:-30}"
+  while [ "$i" -lt "$max" ]; do
+    curl -s -m 5 "$SMOKE_URL" | grep -q "$1" && return 0
+    sleep 2; i=$((i + 2))
+  done
+  return 1
+}
+reason() { local o; o=$(result_json '.result + " " + (.reason // "") + " " + (.failReason // "")'); echo "${o:-no-result-file}"; }
+
+# ---------------------------------------------------------------- scenario 0: preflight
+s0() {
+  begin 0; local ok=1 d=""
+  account_check && d="$d account-ok" || { ok=0; d="$d ACCOUNT-WRONG"; }
+  local a; a=$(st_field Availability); [ "$a" = "AVAILABLE" ] && d="$d state=AVAILABLE" || { ok=0; d="$d state=${a:-unknown}"; }
+  ( cd "$DD_REPO" && go build -o "$BIN" . ) >> "$LOG" 2>&1 && d="$d build-ok" || { ok=0; d="$d BUILD-FAILED"; }
+  [ -z "$(git -C "$API_REPO" status --porcelain)" ] && d="$d api-clean" || { ok=0; d="$d API-DIRTY"; }
+  git -C "$API_REPO" log --grep='#10714' --oneline -1 | grep -q . && d="$d has-10714" || { ok=0; d="$d NO-10714"; }
+  [ "$(git -C "$DD_REPO" rev-parse --abbrev-ref HEAD)" ] && echo "dd repo: $DD_REPO @ $(git -C "$DD_REPO" rev-parse --short HEAD)" >> "$LOG"
+  local k; for k in $SMOKE_FUNCS; do
+    aws lambda get-alias --region "$REGION" --function-name "$(fn_name "$k")" --name live >/dev/null 2>&1 || { ok=0; d="$d no-alias-$k"; }
+  done
+  record 0 "account $SMOKE_ACCOUNT, AVAILABLE, build, api clean with #10714" "$([ $ok = 1 ] && echo PASS || echo FAIL)" "$d" "$(( $(now) - T0 ))" "$T0" "$(now)"
+}
+
+# ---------------------------------------------------------------- scenario 1: direct deploy with timing
+s1() {
+  need_ready; begin 1
+  ensure_available || { record 1 "service AVAILABLE" FAIL "service is not AVAILABLE" 0 "$T0" "$(now)"; return; }
+  local before; before=$(alias_versions); echo "$before" > "$RUN_DIR/1.aliases.before"
+  edit_ok s1 || { record 1 "edit applies" FAIL "edit failed" 0 "$T0" "$(now)"; return; }
+  # build = `prepare` (compile + upload, content addressed). The deploy below prepares again with a warm go cache.
+  timed_dd build prepare --service-name "$SERVICE" --stage "$STAGE" --profile "$AWS_PROFILE"
+  local build_s=$SECS
+  next_run; REQ=$(rid direct)
+  timed_dd deploy deploy --service-name "$SERVICE" --stage "$STAGE" --profile "$AWS_PROFILE" --request-id "$REQ" --rollout direct
+  local deploy_s=$SECS dex=$EXIT; save_result 1
+  st >> "$LOG" 2>&1
+  local res; res=$(result_json .result)
+  local body=no; body_has "http-smoke-s1" 30 && body=yes
+  alias_versions > "$RUN_DIR/1.aliases.after"
+  local ok=1; [ "$dex" = 0 ] && [ "$res" = SUCCEEDED ] && [ "$body" = yes ] && [ "$deploy_s" -lt "$SMOKE_DEPLOY_MAX" ] || ok=0
+  record 1 "exit 0, SUCCEEDED, new body, deploy after build < ${SMOKE_DEPLOY_MAX}s" "$([ $ok = 1 ] && echo PASS || echo FAIL)" \
+    "exit=$dex $res body=$body build=${build_s}s deploy=${deploy_s}s (deploy includes a cached rebuild)" "$(( build_s + deploy_s ))" "$T0" "$(now)"
+  edit_restore
+}
+
+# ---------------------------------------------------------------- scenario 2: broken version
+s2() {
+  need_ready; begin 2
+  ensure_available || { record 2 "service AVAILABLE" FAIL "service is not AVAILABLE" 0 "$T0" "$(now)"; return; }
+  local before gen0; before=$(alias_versions); gen0=$(st_field Generation)
+  edit_broken || { record 2 "edit applies" FAIL "edit failed" 0 "$T0" "$(now)"; return; }
+  next_run; REQ=$(rid broken)
+  timed_dd deploy deploy --service-name "$SERVICE" --stage "$STAGE" --profile "$AWS_PROFILE" --request-id "$REQ" --rollout direct
+  local dex=$EXIT s=$SECS; save_result 2
+  edit_restore
+  local res av gen1 after; res=$(result_json .result); av=$(st_field Availability); gen1=$(st_field Generation); after=$(alias_versions)
+  st >> "$LOG" 2>&1
+  local ok=1; [ "$dex" = 1 ] && [ "$res" = FAILED ] && [ "$av" = AVAILABLE ] && [ "$gen0" = "$gen1" ] && [ "$before" = "$after" ] || ok=0
+  record 2 "exit 1, FAILED, AVAILABLE, same generation, aliases unchanged" "$([ $ok = 1 ] && echo PASS || echo FAIL)" \
+    "exit=$dex $(reason) state=$av gen=$gen0->$gen1 aliases-same=$([ "$before" = "$after" ] && echo yes || echo NO)" "$s" "$T0" "$(now)"
+}
+
+# ---------------------------------------------------------------- kill -9 round (used by 3 and 4)
+# kill_round <tag>: deploys a canary of tracehttp in the background, kills it after the first UPDATE_ALIAS
+# CONFIRMED, waits for the lease to expire. Sets KR_OK, KR_DETAIL, KR_REQ, KR_STATE. Leaves the service open.
+kill_round() {
+  local tag="$1"; KR_OK=0; KR_DETAIL=""
+  edit_ok "$tag" || { KR_DETAIL="edit failed"; return; }
+  traffic_start
+  next_run; KR_REQ=$(rid "kill$tag")
+  echo "-- deploy in background (request id $KR_REQ)" >> "$LOG"
+  "$BIN" deploy --service-name "$SERVICE" --stage "$STAGE" --profile "$AWS_PROFILE" --request-id "$KR_REQ" "${CANARY[@]}" >> "$LOG" 2>&1 &
+  BG_PID=$!
+  local t=0 op="" n=0
+  while [ "$t" -lt "$SMOKE_KILL_TIMEOUT" ]; do
+    kill -0 "$BG_PID" 2>/dev/null || { KR_DETAIL="deploy ended before the kill (too fast?)"; wait "$BG_PID"; BG_PID=""; return; }
+    [ -n "$op" ] || op=$(op_id)
+    if [ -n "$op" ]; then
+      n=$(ledger "$op" 2>/dev/null | grep -c 'UPDATE_ALIAS.*CONFIRMED')
+      [ "${n:-0}" -ge 1 ] && break
+    fi
+    sleep 3; t=$((t + 3))
+  done
+  [ "${n:-0}" -ge 1 ] || { KR_DETAIL="no UPDATE_ALIAS CONFIRMED in ${SMOKE_KILL_TIMEOUT}s"; return; }
+  kill -9 "$BG_PID" 2>/dev/null; wait "$BG_PID" 2>/dev/null; BG_PID=""
+  echo "-- kill -9 sent after UPDATE_ALIAS CONFIRMED (op $op) at $(date -u +%FT%TZ)" >> "$LOG"
+  sleep 5
+  KR_STATE=$(st_field Availability); st >> "$LOG" 2>&1
+  echo "-- state right after kill: $KR_STATE" >> "$LOG"
+  case "$KR_STATE" in BUSY|BLOCKED) ;; *) KR_DETAIL="state after kill is $KR_STATE (expected BUSY or BLOCKED)"; return ;; esac
+  t=0
+  while [ "$t" -lt "$SMOKE_LEASE_TIMEOUT" ]; do
+    st 2>/dev/null | grep -q 'expired at' && break
+    sleep 15; t=$((t + 15))
+  done
+  [ "$t" -lt "$SMOKE_LEASE_TIMEOUT" ] || { KR_DETAIL="lease did not expire in ${SMOKE_LEASE_TIMEOUT}s"; return; }
+  KR_DETAIL="killed in the hold, state=$KR_STATE, lease expired after ${t}s"
+  KR_OK=1
+}
+
+# ---------------------------------------------------------------- scenario 4: kill -9 then resume
+s4() {
+  need_ready; begin 4
+  ensure_available || { record 4 "service AVAILABLE" FAIL "service is not AVAILABLE" 0 "$T0" "$(now)"; return; }
+  kill_round r1
+  if [ "$KR_OK" != 1 ]; then record 4 "kill -9, BUSY/BLOCKED, lease expiry, resume SUCCEEDED" FAIL "$KR_DETAIL" "$(( $(now) - T0 ))" "$T0" "$(now)"; edit_restore; return; fi
+  # resume: same GITHUB_SHA (edit is uncommitted, HEAD is unchanged), same rollout flags. resume has no --request-id.
+  next_run
+  timed_dd resume resume --service-name "$SERVICE" --stage "$STAGE" --profile "$AWS_PROFILE" "${CANARY[@]}"
+  local rex=$EXIT rs=$SECS; save_result 4
+  local av res; av=$(st_field Availability); res=$(result_json .result)
+  edit_restore
+  local ok=1; [ "$rex" = 0 ] && [ "$av" = AVAILABLE ] || ok=0
+  record 4 "kill -9 -> BUSY/BLOCKED -> lease expiry -> resume exit 0, AVAILABLE" "$([ $ok = 1 ] && echo PASS || echo FAIL)" \
+    "$KR_DETAIL; resume exit=$rex ${res} state=$av resume=${rs}s" "$(( $(now) - T0 ))" "$T0" "$(now)"
+}
+
+# ---------------------------------------------------------------- scenario 3: kill -9 then rollback (3b)
+s3() {
+  need_ready; begin 3
+  ensure_available || { record 3 "service AVAILABLE" FAIL "service is not AVAILABLE" 0 "$T0" "$(now)"; return; }
+  local before; before=$(alias_versions)
+  kill_round r2
+  if [ "$KR_OK" != 1 ]; then record 3 "kill -9, lease expiry, rollback exit 0 or 6" FAIL "$KR_DETAIL" "$(( $(now) - T0 ))" "$T0" "$(now)"; edit_restore; return; fi
+  next_run
+  timed_dd rollback rollback --service-name "$SERVICE" --stage "$STAGE" --region "$REGION" --profile "$AWS_PROFILE"
+  local rex=$EXIT rs=$SECS
+  edit_restore
+  local av after; av=$(st_field Availability); after=$(alias_versions); st >> "$LOG" 2>&1
+  local ok=1; { [ "$rex" = 0 ] || [ "$rex" = 6 ]; } && [ "$av" = AVAILABLE ] && [ "$before" = "$after" ] || ok=0
+  record 3 "rollback exit 0 (or 6, informative healthcheck), aliases back, AVAILABLE" "$([ $ok = 1 ] && echo PASS || echo FAIL)" \
+    "$KR_DETAIL; rollback exit=$rex state=$av aliases-back=$([ "$before" = "$after" ] && echo yes || echo NO) rollback=${rs}s" "$(( $(now) - T0 ))" "$T0" "$(now)"
+}
+
+# ---------------------------------------------------------------- scenario 5: --function is rejected with HTTP API routes
+s5() {
+  need_ready; begin 5
+  ensure_available || { record 5 "service AVAILABLE" FAIL "service is not AVAILABLE" 0 "$T0" "$(now)"; return; }
+  local before after; before=$(alias_versions)
+  next_run; REQ=$(rid function)
+  timed_dd deploy deploy --service-name "$SERVICE" --stage "$STAGE" --profile "$AWS_PROFILE" --request-id "$REQ" --function tracehttp --rollout direct
+  local dex=$EXIT s=$SECS; after=$(alias_versions)
+  local ok=1
+  [ "$dex" = 1 ] && grep -q -- '--function cannot be combined with HTTP API routes' "$LOG" && [ "$before" = "$after" ] || ok=0
+  record 5 "exit 1, '--function cannot be combined with HTTP API routes', aliases untouched" "$([ $ok = 1 ] && echo PASS || echo FAIL)" \
+    "exit=$dex rejected=$(grep -q -- 'cannot be combined with HTTP API routes' "$LOG" && echo yes || echo NO) aliases-same=$([ "$before" = "$after" ] && echo yes || echo NO)" "$s" "$T0" "$(now)"
+}
+
+# ---------------------------------------------------------------- scenario 6: canary with synthetic traffic
+s6() {
+  need_ready; begin 6
+  ensure_available || { record 6 "service AVAILABLE" FAIL "service is not AVAILABLE" 0 "$T0" "$(now)"; return; }
+  edit_ok s6 || { record 6 "edit applies" FAIL "edit failed" 0 "$T0" "$(now)"; return; }
+  traffic_start
+  next_run; REQ=$(rid canary)
+  timed_dd deploy deploy --service-name "$SERVICE" --stage "$STAGE" --profile "$AWS_PROFILE" --request-id "$REQ" "${CANARY[@]}"
+  local dex=$EXIT s=$SECS; save_result 6
+  edit_restore
+  local res degraded holds; res=$(result_json .result)
+  degraded=$( { grep -i 'degraded to direct' "$LOG"; grep -i 'degraded to direct' "$RUN_DIR/6.result.json" 2>/dev/null; } | wc -l | tr -d ' ')
+  holds=$(grep -ic 'hold' "$LOG")
+  body_has "http-smoke-s6" 30 && local body=yes || local body=no
+  local ok=1; [ "$dex" = 0 ] && [ "$res" = SUCCEEDED ] && [ "$degraded" = 0 ] && [ "$body" = yes ] || ok=0
+  record 6 "exit 0, SUCCEEDED, NOT degraded to direct, one hold (about 60 s)" "$([ $ok = 1 ] && echo PASS || echo FAIL)" \
+    "exit=$dex $res degraded-warnings=$degraded hold-lines-in-log=$holds body=$body deploy=${s}s rps=$SMOKE_RPS" "$s" "$T0" "$(now)"
+}
+
+# ---------------------------------------------------------------- scenario 7: not implemented
+s7() { begin 7; echo "parallel10: not implemented, needs owner approval"; record 7 "needs owner approval" SKIP "not implemented" 0 "$T0" "$(now)"; }
+
+# ---------------------------------------------------------------- CloudTrail table
+ct_counts() {  # ct_counts <t0> <t1> <scenario>: prints "calls throttles", writes ct-<scenario>.tsv
+  local raw="$RUN_DIR/ct-$3.raw.json" user filt
+  user=$(aws sts get-caller-identity --query Arn --output text 2>/dev/null); user="${user##*/}"
+  if [ "$SMOKE_CT_ALL" = 1 ]; then filt='true'; else filt='.Username == $u'; fi
+  aws cloudtrail lookup-events --region "$REGION" \
+    --lookup-attributes AttributeKey=EventSource,AttributeValue=lambda.amazonaws.com \
+    --start-time "$1" --end-time "$(( $2 + 30 ))" --output json > "$raw" 2>>"$RUN_DIR/ct-errors.log" || { echo "n/a n/a"; return; }
+  jq -r --arg u "$user" ".Events[] | select($filt) | (.CloudTrailEvent | fromjson) | [.eventName, (.errorCode // \"-\")] | @tsv" "$raw" \
+    | sort | uniq -c | awk '{print $2"\t"$3"\t"$1}' > "$RUN_DIR/ct-$3.tsv"
+  awk -F'\t' '{c+=$3; if ($2=="TooManyRequestsException") t+=$3} END{print c+0, t+0}' "$RUN_DIR/ct-$3.tsv"
+}
+
+report() {
+  [ -s "$RESULTS" ] || { echo "no results in $RESULTS"; return; }
+  local last=0 t1
+  while IFS=$'\t' read -r _ _ _ _ _ t1; do [ "$t1" -gt "$last" ] && last=$t1; done < "$RESULTS"
+  local wait=$(( last + SMOKE_CT_DELAY - $(now) ))
+  if [ "$wait" -gt 0 ]; then echo "-- waiting ${wait}s for CloudTrail (SMOKE_CT_DELAY=$SMOKE_CT_DELAY; use ./smoke-dev.sh report $RUN_DIR later)"; sleep "$wait"; fi
+  printf '\n%-5s | %-44s | %-40s | %6s | %9s | %s\n' scenario expected result time calls throttles
+  local sc ex rs secs t0 t1 c line n lg
+  while IFS=$'\t' read -r sc ex rs secs t0 t1; do
+    line=$(ct_counts "$t0" "$t1" "$sc"); c=${line% *}; n=${line#* }
+    lg=$(grep -ciE 'TooManyRequests|Throttl' "$RUN_DIR/$sc.log" 2>/dev/null || true)
+    printf '%-5s | %-44.44s | %-40.40s | %5ss | %9s | %s (log hits %s)\n' "$sc" "$ex" "$rs" "$secs" "$c" "$n" "${lg:-0}"
+    sleep 1   # CloudTrail LookupEvents: 2 requests per second per account
+  done < "$RESULTS"
+  echo; echo "per eventName/errorCode: $RUN_DIR/ct-<scenario>.tsv ; CloudTrail can lag 5-15 min: re-run 'report' if counts look low"
+}
+
+# ---------------------------------------------------------------- main
+case "$CMD" in
+  0|1|2|3|4|5|6|7) "s$CMD" ;;
+  all) for n in 0 1 2 5 6 4 3 7; do "s$n"; done; report ;;
+  report) report ;;
+  *) die "unknown scenario: $CMD (0..7|all|report)" ;;
+esac
+[ "$CMD" = all ] || [ "$CMD" = report ] || echo "run dir: $RUN_DIR (./smoke-dev.sh report $RUN_DIR for the table)"
