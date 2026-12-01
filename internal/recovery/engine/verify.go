@@ -239,14 +239,14 @@ func applied(kv ...string) decision {
 
 // CreateFunction (CREATE_FUNCTION): the function exists. A function that exists
 // but is in State=Failed was created and is broken: a person decides. When
-// wantCodeSHA256 is not empty, a function with another $LATEST code is not ours:
+// wantCodeSHA256 (hex or Lambda's base64) is not empty, a function with another $LATEST code is not ours:
 // indeterminate, never "applied" on a function somebody else made.
 func (v *Verifier) CreateFunction(t observe.Target, wantCodeSHA256 string) VerifyFunc {
 	return v.check(t, func(fs model.FunctionSnapshot) decision {
 		switch {
 		case !fs.Exists:
 			return decision{}
-		case wantCodeSHA256 != "" && fs.CodeSHA256 != wantCodeSHA256:
+		case wantCodeSHA256 != "" && !model.SameCodeSHA256(fs.CodeSHA256, wantCodeSHA256):
 			return decision{err: fmt.Errorf("%w: function %s exists with other code", ErrIndeterminate, t.Name)}
 		case fs.State == "Failed":
 			return decision{err: fmt.Errorf("%w: function %s exists in State=Failed", ErrIndeterminate, t.Name)}

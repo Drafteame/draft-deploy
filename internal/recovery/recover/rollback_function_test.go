@@ -1,6 +1,9 @@
 package recover
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"testing"
@@ -203,6 +206,46 @@ func TestRollbackResolvesAPendingCreateFunctionByStepFunction(t *testing.T) {
 		}
 		if f.exists("n") {
 			t.Fatal("the function the deploy created is still there")
+		}
+	})
+	t.Run("recorded hex of the ZIP, Lambda reports base64: CONFIRMED, then deleted by the rollback", func(t *testing.T) {
+		f := newRBFx(t, "a")
+		f.startDeploy(map[string]model.Classification{"a": model.ClassCodeOnly})
+		f.recordBaseline("a", "1", model.TrafficLow)
+		f.createFn("n")
+		sum := sha256.Sum256([]byte("code-n"))
+		if got := f.latestSHA("n"); got != base64.StdEncoding.EncodeToString(sum[:]) {
+			t.Fatalf("the fake reports %q, want the base64 of the ZIP digest", got)
+		}
+		seq := f.stepFn(model.StepCreateFunction, model.StepIntent, map[string]any{"function": rbName("n"), "codeSha256": hex.EncodeToString(sum[:]), "runtime": "provided.al2023"}, rbName("n"))
+		f.block()
+		res, err := f.rollback("exec-2")
+		if err != nil {
+			t.Fatalf("rollback: %v", err)
+		}
+		f.requireClosed(t, res)
+		if got := f.stepRow(seq); got.Status != model.StepConfirmed {
+			t.Fatalf("create = %s, want CONFIRMED by the verify", got.Status)
+		}
+		if f.exists("n") {
+			t.Fatal("the function the deploy created is still there")
+		}
+	})
+	t.Run("recorded hex of other bytes: undecidable, nothing is deleted", func(t *testing.T) {
+		f := newRBFx(t, "a")
+		f.startDeploy(map[string]model.Classification{"a": model.ClassCodeOnly})
+		f.recordBaseline("a", "1", model.TrafficLow)
+		f.createFn("n")
+		sum := sha256.Sum256([]byte("somebody else's code"))
+		seq := f.stepFn(model.StepCreateFunction, model.StepIntent, map[string]any{"function": rbName("n"), "codeSha256": hex.EncodeToString(sum[:]), "runtime": "provided.al2023"}, rbName("n"))
+		f.block()
+		_, err := f.rollback("exec-2")
+		var blocked *RollbackBlockedError
+		if !errors.As(err, &blocked) || blocked.Reason != model.BlockAWSResultUnknown || blocked.Step != seq {
+			t.Fatalf("err = %v, want blocked AWS_RESULT_UNKNOWN on step %d", err, seq)
+		}
+		if !f.exists("n") {
+			t.Fatal("a function nobody could prove the deploy created was deleted")
 		}
 	})
 	t.Run("does not exist: FAILED, nothing to delete", func(t *testing.T) {

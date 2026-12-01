@@ -1,10 +1,7 @@
 package lifecycle
 
 import (
-	"bytes"
 	"context"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -259,7 +256,7 @@ func (s *Steps) VerifyCreate(in CreateInput) engine.VerifyFunc {
 }
 
 func (in CreateInput) matches(c *lambdatypes.FunctionConfiguration) bool {
-	if in.CodeSHA256 != "" && !sameSHA(in.CodeSHA256, aws.ToString(c.CodeSha256)) {
+	if in.CodeSHA256 != "" && !model.SameCodeSHA256(in.CodeSHA256, aws.ToString(c.CodeSha256)) {
 		return false
 	}
 	arch := "arm64"
@@ -287,27 +284,6 @@ func (in CreateInput) matches(c *lambdatypes.FunctionConfiguration) bool {
 // sameRole: the desired role may be a name or a path instead of an ARN.
 func sameRole(want, got string) bool {
 	return want == got || strings.HasSuffix(got, "/"+want)
-}
-
-// sameSHA compares two SHA-256 values that may be hex (prepare) or base64 (Lambda).
-func sameSHA(a, b string) bool {
-	x, y := decodeSHA(a), decodeSHA(b)
-	if x == nil || y == nil {
-		return a == b && a != ""
-	}
-	return bytes.Equal(x, y)
-}
-
-func decodeSHA(s string) []byte {
-	if len(s) == 64 {
-		if b, err := hex.DecodeString(s); err == nil {
-			return b
-		}
-	}
-	if b, err := base64.StdEncoding.DecodeString(s); err == nil && len(b) == 32 {
-		return b
-	}
-	return nil
 }
 
 // CreateFromManifest builds the input of a CREATE function from its manifest

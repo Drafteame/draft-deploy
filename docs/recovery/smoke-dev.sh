@@ -112,6 +112,7 @@ timed_dd() {
   local label="$1"; shift
   local s; s=$(now)
   { echo "-- $label: draft-deploy $*"; } >> "$LOG"
+  rm -f "$DRAFT_DEPLOY_RESULT_FILE"   # a command that fails before writing a result must not read the previous one
   dd "$@" >> "$LOG" 2>&1; EXIT=$?
   SECS=$(( $(now) - s ))
   echo "-- $label: exit=$EXIT secs=$SECS" >> "$LOG"

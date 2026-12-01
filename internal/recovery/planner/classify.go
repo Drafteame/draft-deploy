@@ -1,9 +1,6 @@
 package planner
 
 import (
-	"bytes"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -305,7 +302,7 @@ func classifyExisting(key string, d model.ManifestFunction, o model.FunctionSnap
 	f := ClassifyFunction{Key: key, Name: o.Name}
 	// An empty published hash (no alias yet) cannot prove the code is current:
 	// it counts as a change, so a version is published and the alias created.
-	f.CodeChanged = o.PublishedCodeSHA256 == "" || !classifySameSHA(d.ZipSHA256, o.PublishedCodeSHA256)
+	f.CodeChanged = o.PublishedCodeSHA256 == "" || !model.SameCodeSHA256(d.ZipSHA256, o.PublishedCodeSHA256)
 	var err error
 	if f.ConfigFields, err = classifyPublished(d, o.Published); err != nil {
 		return f, err
@@ -456,28 +453,6 @@ func classifyPlan(fns []ClassifyFunction) []ClassifyStep {
 		}
 	}
 	return steps
-}
-
-// classifySameSHA compares two SHA-256 values that may be hex (prepare) or
-// base64 (Lambda CodeSha256).
-func classifySameSHA(a, b string) bool {
-	x, y := classifyDecodeSHA(a), classifyDecodeSHA(b)
-	if x == nil || y == nil {
-		return a == b && a != ""
-	}
-	return bytes.Equal(x, y)
-}
-
-func classifyDecodeSHA(s string) []byte {
-	if len(s) == 64 {
-		if b, err := hex.DecodeString(s); err == nil {
-			return b
-		}
-	}
-	if b, err := base64.StdEncoding.DecodeString(s); err == nil && len(b) == 32 {
-		return b
-	}
-	return nil
 }
 
 // classifyValue returns the desired value of a field: present is false for an

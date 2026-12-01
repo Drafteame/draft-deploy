@@ -71,6 +71,18 @@ Measurement (feeds the CloudWatch ingestion latency study, p50/p95): one line pe
 `firstDatapointAfterSec` and `minInvocationsAfterSec` are the seconds from the end of the alias moves to the poll that FIRST saw a datapoint and the
 minimum of invocations (so they have the resolution of `pollSeconds`); `none` when it never happened; `invocations`/`errors` are the last read.
 
+## Resume of a stage hold (prod and dev)
+
+When `resume` finds a canary/gradual stage whose hold was cut, it judges the stage immediately from the data accumulated since the moment the
+step was CONFIRMED (`Step.ConfirmedAt`, the UPDATE_ALIAS step of that stage), not from the resume time and not by waiting a new hold.
+
+- Enough data (every function with traffic has `minInvocations` on the new version, or one is above `errorThreshold`): decided as in the
+  early decision above.
+- Not enough data:
+  - prod and every stage that is not dev/feature (strict): FAIL CLOSED, the deploy reverts (`ROLLED_BACK`).
+  - dev and feature: INCONCLUSIVE; the result carries the warning and the deploy continues, judged by the healthcheck pings only.
+- A ledger written before `ConfirmedAt` existed has no confirmation time: the window restarts at the resume time.
+
 ## Healthcheck
 
 `direct` needs none in dev and feature. `canary` and `gradual` need one at any stage. In prod (and any other strict stage) EVERY function needs one, `direct` included. A function without one is an input error raised before `prepare` and before any AWS call. `allowUnsafeDeploy: true` on the function is the exception in all cases.

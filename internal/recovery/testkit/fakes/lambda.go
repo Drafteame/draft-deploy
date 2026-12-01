@@ -2,6 +2,8 @@ package fakes
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"github.com/aws/smithy-go"
@@ -448,22 +450,15 @@ func (f *function) publish(l *Lambda, desc *string) *types.FunctionConfiguration
 func codeSha(zip []byte, bucket, key, ver *string, image *string) string {
 	switch {
 	case zip != nil:
-		return fmt.Sprintf("zip:%x", sumString(string(zip)))
+		// Lambda reports the base64 of the SHA-256 digest of the ZIP.
+		sum := sha256.Sum256(zip)
+		return base64.StdEncoding.EncodeToString(sum[:])
 	case bucket != nil:
 		return fmt.Sprintf("s3:%s/%s@%s", aws.ToString(bucket), aws.ToString(key), aws.ToString(ver))
 	case image != nil:
 		return "image:" + *image
 	}
 	return ""
-}
-
-func sumString(s string) uint64 {
-	var h uint64 = 14695981039346656037
-	for i := 0; i < len(s); i++ {
-		h ^= uint64(s[i])
-		h *= 1099511628211
-	}
-	return h
 }
 
 // CreateFunction implements awsapi.LambdaWriter.

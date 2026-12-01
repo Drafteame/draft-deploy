@@ -20,6 +20,13 @@ import (
 
 const alias = "live"
 
+// A Lambda-style CodeSha256 (base64 of the digest) and the manifest's hex of the same bytes.
+const (
+	realLambdaSHA = "VlPoljA0bGPELQKC365lLIWxvZzA5gAUqiKnDpFPqxs="
+	realHexSHA    = "5653e89630346c63c42d0282dfae652c85b1bd9cc0e60014aa22a70e914fab1b"
+	otherHexSHA   = "0000000000000000000000000000000000000000000000000000000000000000"
+)
+
 var target = observe.Target{Key: "handler", Name: fnName}
 
 // The verifier only needs the read-only surface: this does not compile if it
@@ -261,6 +268,10 @@ func TestVerifiersAgainstASnapshot(t *testing.T) {
 		{"publish: two new versions, one may be foreign", active(func(f *model.FunctionSnapshot) { f.Versions = []string{"1", "2", "3"} }), func(v *engine.Verifier) engine.VerifyFunc { return v.PublishVersion(target, []string{"1"}) }, false, "", engine.ErrIndeterminate},
 		{"create: same code", active(nil), func(v *engine.Verifier) engine.VerifyFunc { return v.CreateFunction(target, "sha-old") }, true, "", nil},
 		{"create: preexisting function with other code", active(nil), func(v *engine.Verifier) engine.VerifyFunc { return v.CreateFunction(target, "sha-mine") }, false, "", engine.ErrIndeterminate},
+		{"create: recorded hex, Lambda reports base64 of the same bytes", active(func(f *model.FunctionSnapshot) { f.CodeSHA256 = realLambdaSHA }), func(v *engine.Verifier) engine.VerifyFunc { return v.CreateFunction(target, realHexSHA) }, true, "", nil},
+		{"create: recorded base64 equal to Lambda's", active(func(f *model.FunctionSnapshot) { f.CodeSHA256 = realLambdaSHA }), func(v *engine.Verifier) engine.VerifyFunc { return v.CreateFunction(target, realLambdaSHA) }, true, "", nil},
+		{"create: recorded hex of other bytes", active(func(f *model.FunctionSnapshot) { f.CodeSHA256 = realLambdaSHA }), func(v *engine.Verifier) engine.VerifyFunc { return v.CreateFunction(target, otherHexSHA) }, false, "", engine.ErrIndeterminate},
+		{"create: recorded hash malformed", active(func(f *model.FunctionSnapshot) { f.CodeSHA256 = realLambdaSHA }), func(v *engine.Verifier) engine.VerifyFunc { return v.CreateFunction(target, "zz-not-a-sha") }, false, "", engine.ErrIndeterminate},
 		{"provisioned: other amount", active(func(f *model.FunctionSnapshot) { f.ProvisionedConcurrency, f.ProvisionedStatus = i32(2), "READY" }), func(v *engine.Verifier) engine.VerifyFunc { return v.ProvisionedConcurrency(target, i32(3)) }, false, "", nil},
 		{"provisioned: set when removing", active(func(f *model.FunctionSnapshot) { f.ProvisionedConcurrency, f.ProvisionedStatus = i32(2), "READY" }), func(v *engine.Verifier) engine.VerifyFunc { return v.ProvisionedConcurrency(target, nil) }, false, "", nil},
 		{"async: empty want, observed not empty", active(func(f *model.FunctionSnapshot) { f.AsyncInvoke = map[string]string{observe.AsyncMaxRetryAttempts: "1"} }), func(v *engine.Verifier) engine.VerifyFunc { return v.AsyncInvoke(target, nil) }, false, "", nil},

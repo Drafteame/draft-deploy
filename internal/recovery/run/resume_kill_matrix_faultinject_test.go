@@ -274,19 +274,6 @@ func TestKillMatrixResume(t *testing.T) {
 	}
 }
 
-// blockedOnCreate: the rollback ended BLOCKED (AWS_RESULT_UNKNOWN) on a pending CREATE_FUNCTION step.
-func blockedOnCreate(e *env, t *testing.T, opID string, res rcv.RollbackResult, err error) bool {
-	if err == nil || res.BlockReason != model.BlockAWSResultUnknown {
-		return false
-	}
-	for _, r := range e.steps(t, opID) {
-		if strings.HasSuffix(r.SK, fmt.Sprintf("#STEP#%012d", res.BlockStep)) {
-			return r.Kind == model.StepCreateFunction
-		}
-	}
-	return false
-}
-
 // Rollback after the same kills: ROLLED_BACK, every function that existed back on its previous version, nothing pending.
 func TestKillMatrixRollback(t *testing.T) {
 	for _, strat := range []string{"direct", "canary"} {
@@ -311,14 +298,6 @@ func TestKillMatrixRollback(t *testing.T) {
 							Store: m.e.store, Baseline: m.e.bl, GitHub: gh, Clock: m.e.clk, Sleep: m.e.clk.Sleep,
 							Clients: rcv.RollbackClients{Lambda: m.d.Clients.Lambda, Reader: m.d.Clients.Lambda, Invoker: m.e.lam, Metrics: stubMetrics{}, Aliases: stubAliases{}, Lifecycle: stubLister{}},
 						}, rcv.RollbackInput{Service: rService, Stage: rStage, Account: rAccount, Region: rRegion, Repo: resumeRepo, Owner: resumeOwner(t), SkipHealthcheck: true})
-						if blockedOnCreate(m.e, t, opID, res, err) {
-							// KNOWN FINDING (not decided here): CREATE_FUNCTION records the code hash as hex (the manifest's) and the rollback
-							// verifier compares it with Lambda's base64, so a created function it must verify is "other code": BLOCKED.
-							if st := m.e.state(t); st.Availability != model.AvailabilityBlocked || st.ActiveOperationID != opID {
-								t.Fatalf("STATE = %+v after the block", st)
-							}
-							return
-						}
 						if err != nil || res.Status != model.OpRolledBack || res.OpID != opID {
 							t.Fatalf("rollback after a kill at %s of step %d: %v (%+v)", ph, n, err, res)
 						}
