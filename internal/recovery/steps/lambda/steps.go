@@ -576,6 +576,14 @@ func (s *Steps) Publish(ctx context.Context, p Publish) (PublishResult, error) {
 		return PublishResult{}, err
 	}
 	seq := s.run.Next()
+	if rv, ok := s.run.(interface {
+		Reserve(context.Context) (context.Context, int64, func())
+	}); ok {
+		// Lanes run in parallel: the number must not move between here and the INTENT.
+		var release func()
+		ctx, seq, release = rv.Reserve(ctx)
+		defer release()
+	}
 	exp := p.Expected()
 	dl := s.deadline()
 	reused, orphan := false, ""

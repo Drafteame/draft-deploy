@@ -43,7 +43,15 @@ type HealthcheckError struct {
 	Qualifier string
 	Reason    string // "function error Unhandled", "HTTP status 500", ...
 	Cause     error  // the invocation error, when there was no response
+	// Status is the HTTP status that failed the HTTP rule (RequireHTTPStatus); 0 when the failure is not that
+	// rule (a function error, an invocation that failed, a response that is not an HTTP response).
+	Status int
+	// NotHTTP: the response was not an HTTP response (the other half of the HTTP rule).
+	NotHTTP bool
 }
+
+// httpRule says that the answer was judged only by the HTTP rule (status or shape): the function ran and answered.
+func (e *HealthcheckError) httpRule() bool { return e.Status != 0 || e.NotHTTP }
 
 func (e *HealthcheckError) Error() string {
 	s := fmt.Sprintf("%v: %s:%s: %s", ErrHealthcheck, e.Function, e.Qualifier, e.Reason)

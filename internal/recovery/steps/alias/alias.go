@@ -151,6 +151,9 @@ type Config struct {
 	// Rollout is the blue/green policy; the zero value is
 	// deployer.DefaultRolloutConfig().
 	Rollout deployer.RolloutConfig
+	// Stopper is the cooperative stop of the run (optional, contract-15): the waits that do not mutate (the
+	// sleeps of a stage validation) give way to it and the step closes FAILED {"aborted":"stop"}.
+	Stopper *engine.Stopper
 }
 
 // Controller runs the alias and validation steps of ONE operation.

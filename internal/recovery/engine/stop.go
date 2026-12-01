@@ -117,3 +117,17 @@ func SleepOrStop(ctx context.Context, clk Clock, stop *Stopper, d time.Duration)
 	}
 	return err
 }
+
+// AbortedResult is the result of a step whose non-mutating wait was aborted by the cooperative stop (closed FAILED,
+// no effect on AWS). The failure chooser of the run ignores such rows (contract-15).
+const AbortedResult = `{"aborted":"stop"}`
+
+type ignoreStopKey struct{}
+
+// IgnoreStop returns a context whose Engine.Run does not refuse for the cooperative stop. The restore of the aliases
+// after a failure runs under it: the stop that ended the forward work must not stop the undo.
+func IgnoreStop(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ignoreStopKey{}, true)
+}
+
+func stopIgnored(ctx context.Context) bool { v, _ := ctx.Value(ignoreStopKey{}).(bool); return v }

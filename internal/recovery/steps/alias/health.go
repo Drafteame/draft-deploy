@@ -103,11 +103,11 @@ func (c *Controller) healthcheck(ctx context.Context, p Params, qualifier string
 	}
 	if jerr := json.Unmarshal(out.Payload, &resp); jerr != nil {
 		record(statusBadResponse)
-		return &HealthcheckError{Function: p.Function, Qualifier: qualifier, Reason: "response is not an HTTP response"}
+		return &HealthcheckError{Function: p.Function, Qualifier: qualifier, Reason: "response is not an HTTP response", NotHTTP: true}
 	}
 	record(int64(resp.StatusCode))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &HealthcheckError{Function: p.Function, Qualifier: qualifier, Reason: "HTTP status " + strconv.Itoa(resp.StatusCode)}
+		return &HealthcheckError{Function: p.Function, Qualifier: qualifier, Reason: "HTTP status " + strconv.Itoa(resp.StatusCode), Status: resp.StatusCode}
 	}
 	return nil
 }

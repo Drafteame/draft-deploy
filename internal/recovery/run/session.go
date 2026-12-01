@@ -80,7 +80,19 @@ type Input struct {
 	// KeepVersions is how many recent versions X9 keeps per function; 0 or less
 	// turns pruning off (the CLI default is 5).
 	KeepVersions int
+	// Concurrency is the size of the worker pool of the executor (1 to MaxConcurrency). 0 and 1 run the steps
+	// one at a time in plan order (the serial executor); the CLI fills in DefaultConcurrency.
+	Concurrency int
 }
+
+// Concurrency limits (contract-15): default of the CLI, and the hard maximum.
+const (
+	DefaultConcurrency = 10
+	MaxConcurrency     = 25
+)
+
+// concurrency is the pool size in force (at least 1).
+func (in Input) concurrency() int { return max(in.Concurrency, 1) }
 
 // healthFor is the healthcheck of one function key.
 func (in Input) healthFor(key string) alias.Health {
@@ -108,6 +120,8 @@ func (in Input) validate() error {
 		return fmt.Errorf("%w: a lease owner is required (store.NewOwner)", ErrInvalidInput)
 	case store.ValidateReleaseSHA(in.ReleaseSHA) != nil:
 		return fmt.Errorf("%w: a release SHA is required (GITHUB_SHA: 40 or 64 lowercase hex characters)", ErrInvalidInput)
+	case in.Concurrency < 0 || in.Concurrency > MaxConcurrency:
+		return fmt.Errorf("%w: concurrency must be between 1 and %d, got %d", ErrInvalidInput, MaxConcurrency, in.Concurrency)
 	case in.Reauthorize != nil && (strings.TrimSpace(in.Reauthorize.Actor) == "" || strings.TrimSpace(in.Reauthorize.Reason) == ""):
 		return fmt.Errorf("%w: --reauthorize needs an actor and a reason", ErrInvalidInput)
 	}

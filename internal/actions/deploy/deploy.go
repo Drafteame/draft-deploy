@@ -31,13 +31,16 @@ import (
 // Options holds the deploy command inputs. Exactly one of ServiceDir or
 // ServiceName must be set.
 type Options struct {
-	ServiceDir             string
-	ServiceName            string
-	Function               string
-	Stage                  string
-	Profile                string
-	DryRun                 bool
-	Parallel               int
+	ServiceDir  string
+	ServiceName string
+	Function    string
+	Stage       string
+	Profile     string
+	DryRun      bool
+	Parallel    int
+	// Concurrency (--concurrency, 1 to 25) is the worker pool of the recoverable deploy; 0 reads
+	// service.pkl rollout.concurrency and then the default (10).
+	Concurrency            int
 	KeepVersions           int
 	Rollout                string
 	Source                 string
@@ -148,6 +151,10 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 	// Same for --parallel-deploys: the classic deploy has no limiter to size.
 	if opts.ParallelDeploys != 0 && !rec.Enabled() {
 		return fmt.Errorf("--parallel-deploys needs --state-table and --package-bucket (the recoverable mode)")
+	}
+	// Same for --concurrency (the worker pool of the recoverable deploy).
+	if opts.Concurrency != 0 && !rec.Enabled() {
+		return fmt.Errorf("--concurrency needs --state-table and --package-bucket (the recoverable mode)")
 	}
 	// Same for --adopt-drift and its reason: refused before any AWS call.
 	if (opts.AdoptDrift || opts.AdoptReason != "") && !rec.Enabled() {

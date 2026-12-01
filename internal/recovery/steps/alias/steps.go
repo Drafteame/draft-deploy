@@ -541,7 +541,7 @@ func (c *Controller) waitAndCheck(ctx context.Context, p Params, wait time.Durat
 	}
 	for elapsed := time.Duration(0); elapsed < wait; {
 		slice := min(healthCheckInterval, wait-elapsed)
-		if err = c.cfg.Clock.Sleep(wctx, slice); err != nil {
+		if err = engine.SleepOrStop(wctx, c.cfg.Clock, c.cfg.Stopper, slice); err != nil {
 			return err
 		}
 		polls++
@@ -606,6 +606,44 @@ func (c *Controller) ValidateService(ctx context.Context, p Params, b Baseline) 
 			for range aliasHealthPings {
 				if err := c.healthcheck(ctx, p, p.Alias, &info, true); err != nil {
 					return "", err
+				}
+			}
+			return `{"healthcheck":"passed"}`, nil
+		},
+	})
+	return err
+}
+
+// validateRestored is the VALIDATE_SERVICE that follows a restore (owner decision, lenient after a rollback): the
+// restored version is the OLD one, whose code may not support the ping (an HTTP handler that answers 404 to it). A
+// non-2xx status or a response that is not an HTTP response is "unverifiable": the step is CONFIRMED with
+// {"healthcheck":"unverifiable","status":N} and the restore stands. A function error, an invocation that fails or a
+// timeout still fail. The forward VALIDATE_SERVICE stays strict, and an unverifiable row is not a passed one (X5
+// and X8 never delete behind it).
+func (c *Controller) validateRestored(ctx context.Context, p Params, b Baseline) (err error) {
+	info := c.trafficInfo(b)
+	end, finish := startValidation(ctx, &info, &err, true)
+	defer telemetry.EndWith(end, &err)()
+	defer finish()
+	_, err = c.cfg.Engine.Run(ctx, engine.Spec{
+		Kind: kindService, Function: p.Function,
+		Desired: canonical(stageDesired{Alias: p.Alias, Function: p.Function, Kind: "service"}),
+		Call: func(ctx context.Context) (string, error) {
+			if !p.Health.Enabled {
+				return `{"healthcheck":"skipped"}`, nil
+			}
+			for range aliasHealthPings {
+				herr := c.healthcheck(ctx, p, p.Alias, &info, true)
+				var he *HealthcheckError
+				switch {
+				case herr == nil:
+				case errors.As(herr, &he) && he.httpRule():
+					return canonical(struct {
+						Healthcheck string `json:"healthcheck"`
+						Status      int    `json:"status"`
+					}{"unverifiable", he.Status}), nil
+				default:
+					return "", herr
 				}
 			}
 			return `{"healthcheck":"passed"}`, nil

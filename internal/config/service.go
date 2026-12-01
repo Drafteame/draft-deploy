@@ -39,6 +39,8 @@ type RolloutSettings struct {
 	// 0 (absent) means 1, the right value for a deploy of one service. The flag
 	// --parallel-deploys and DRAFT_DEPLOY_PARALLEL_DEPLOYS take precedence.
 	ParallelDeploys int `json:"parallelDeploys,omitempty"`
+	// Concurrency is the size of the worker pool of the recoverable deploy (1 to 25; nil: the default, 10).
+	Concurrency *int `json:"concurrency,omitempty"`
 }
 
 const ManagedBy = "draft-deploy"
