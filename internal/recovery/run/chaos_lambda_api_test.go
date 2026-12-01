@@ -856,7 +856,7 @@ func TestChaos_CH05_4_LambdaApiDownBlocksTheServiceAndAReRunFinishesWhenItIsBack
 				t.Fatalf("the API was never down for %s (%d refused calls)", tc.armOn, n)
 			}
 			if tc.throttled {
-				// The policy retried with waits until its attempts ran out (6 attempts, 5 waits), and the
+				// The policy retried with waits until its attempts ran out (12 attempts for a throttle, 11 waits), and the
 				// step is left open (not FAILED): the client may have applied an earlier attempt.
 				retries := 0
 				for _, sp := range rec.Named(telemetry.SpanStep) {
@@ -867,8 +867,8 @@ func TestChaos_CH05_4_LambdaApiDownBlocksTheServiceAndAReRunFinishesWhenItIsBack
 						}
 					}
 				}
-				if retries != engine.DefaultMaxAttempts-1 {
-					t.Fatalf("%d retries, want %d (the attempts of the policy minus the first)", retries, engine.DefaultMaxAttempts-1)
+				if retries != engine.DefaultThrottleAttempts-1 {
+					t.Fatalf("%d retries, want %d (the attempts of the policy for a throttle minus the first)", retries, engine.DefaultThrottleAttempts-1)
 				}
 				// The wait itself is the backoff_ms of every retry event, asserted above (a clock comparison
 				// would only prove that the virtual clock moved).

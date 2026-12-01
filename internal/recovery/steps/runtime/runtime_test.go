@@ -643,7 +643,7 @@ func TestFailedStepsEndWithTheErrorClass(t *testing.T) {
 		{"provisioned timeout", func(e *env, _ *spy) { e.lam.SetProvisionedReadyAfter(1000) },
 			func(e *env) (engine.Spec, error) { return e.steps.ProvisionedConcurrency(fnName, aliasName, i32(5)) }, telemetry.ClassValidation},
 		{"throttle exhausted", func(e *env, _ *spy) {
-			for range 6 {
+			for range engine.DefaultThrottleAttempts { // every attempt of the policy is throttled
 				e.lam.RejectNext("PutFunctionEventInvokeConfig", &lambdatypes.TooManyRequestsException{})
 			}
 		}, func(e *env) (engine.Spec, error) {

@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"time"
+
+	"github.com/Drafteame/draft-deploy/internal/recovery/ratelimit"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
 // Clock is the time the engine depends on: the wait between retries and the
@@ -50,7 +53,8 @@ type Policy struct {
 	// Max caps every wait (default 20 s).
 	Max time.Duration
 	// MaxAttempts is the total number of attempts, the first one included
-	// (default 6). 1 means no retry.
+	// (default 6; 12 for an AWS call that is throttled, see DefaultThrottleAttempts).
+	// 1 means no retry. A value set here applies to every kind of failure.
 	MaxAttempts int
 	// Rand returns a number in [0, 1) (default math/rand/v2). Injected by tests.
 	Rand func() float64
@@ -61,6 +65,12 @@ const (
 	DefaultBase        = 200 * time.Millisecond
 	DefaultMax         = 20 * time.Second
 	DefaultMaxAttempts = 6
+	// DefaultThrottleAttempts is the attempts of an AWS call that keeps being throttled when
+	// MaxAttempts is not set: the Lambda quota is shared by every deploy of the account, so a
+	// throttle is worth waiting out (about a minute with the 20 s cap).
+	DefaultThrottleAttempts = 12
+	// maxRetryAfter bounds the wait that a Retry-After can add.
+	maxRetryAfter = time.Minute
 )
 
 func (p Policy) base() time.Duration {
@@ -138,21 +148,41 @@ func (e *exhaustedError) Error() string {
 }
 func (e *exhaustedError) Unwrap() []error { return []error{e.kind, e.err} }
 
+// attemptsFor is the attempts allowed after err: an AWS call that was throttled gets
+// DefaultThrottleAttempts unless MaxAttempts says otherwise; everything else, and every
+// DynamoDB write, DefaultMaxAttempts.
+func (p Policy) attemptsFor(kind, err error) int {
+	if p.MaxAttempts == 0 && kind == ErrRetriesExhausted && telemetry.ClassifyError(err) == telemetry.ClassThrottle {
+		return DefaultThrottleAttempts
+	}
+	return p.attempts()
+}
+
+// delayAfter is Delay, and for an AWS call at least the Retry-After that AWS gave.
+func (p Policy) delayAfter(kind error, failed int, err error) time.Duration {
+	d := p.Delay(failed)
+	if kind == ErrRetriesExhausted {
+		if ra, ok := ratelimit.RetryAfter(err); ok {
+			d = max(d, min(ra, maxRetryAfter))
+		}
+	}
+	return d
+}
+
 // run calls op until it succeeds, fails with an error retryable does not accept,
 // or the attempts run out (then *exhaustedError wrapping kind). onRetry is told, before each
 // wait, which attempt failed, how long the wait is and why. A canceled context
 // ends the wait with its error.
 func (p Policy) run(ctx context.Context, clk Clock, op func() error, kind error, retryable func(error) bool, onRetry func(failed int, wait time.Duration, err error)) error {
-	limit := p.attempts()
 	for attempt := 1; ; attempt++ {
 		err := op()
 		if err == nil || !retryable(err) {
 			return err
 		}
-		if attempt >= limit {
+		if attempt >= p.attemptsFor(kind, err) {
 			return &exhaustedError{kind: kind, attempts: attempt, err: err}
 		}
-		d := p.Delay(attempt)
+		d := p.delayAfter(kind, attempt, err)
 		onRetry(attempt, d, err)
 		if serr := clk.Sleep(ctx, d); serr != nil {
 			return serr
