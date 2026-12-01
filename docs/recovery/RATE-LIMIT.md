@@ -470,3 +470,9 @@ redundancy that can be removed without changing what the system reads or decides
 this scenario. Candidates that would move the number, each one a decision and not a free cut: the move taking the plan's alias state instead of its own `GetAlias`
 (-1 per function; a foreign move during the build would fail the `UpdateAlias` with a 412 instead of `ErrAliasDrift` before the write), and patching the version list
 with the published version instead of listing after the publish (-1 per function; the prune would decide with a list read before the publish).
+
+## Budgets of control-plane calls per function (owner's decision)
+
+- **Steady state:** at most 12.6 per function (parity with `main`). Pinned by `TestRateLimitProfile` (code-only profile: 10 in `direct`, 11 in `canary`, plus one `ListTags` per deploy) and 12.5 in the tail scenario without the `AddPermission` of the HTTP API.
+- **First deploy of a service** (permissions of the HTTP API, tags, trigger mappings, versions to prune): at most 15.5 per function (62 calls for 4 functions in the real smoke: 61 measured, 0 throttles). Pinned by `TestTailProfile`.
+- Declined, because they change decisions: reading the alias of the plan in the move (a foreign move would fail as a 412 instead of `ErrAliasDrift`) and patching the cached version list at publish (the prune would decide with a list older than the publish). Reading again what decides a deletion is not negotiable.

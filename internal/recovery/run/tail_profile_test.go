@@ -440,6 +440,13 @@ func controlCalls(totals map[string]int) (control, getFunction, getPolicy int) {
 	return
 }
 
+// maxControlCallsPerFunctionFirstDeploy is the documented budget of the FIRST deploy of a service (permissions of the HTTP API,
+// tags, trigger mappings, versions to prune): 62 calls for 4 functions = 15.5 per function, accepted by the owner. The budget of
+// a steady-state deploy stays maxControlCallsPerFunction (12.6, parity with main; pinned by TestRateLimitProfile on the code-only
+// profile, 12.5 in the tail scenario without the AddPermission of the HTTP API). The two rules that would cut more (the move
+// reading the plan's alias, patching the cached version list at publish) change decisions and were declined.
+const maxControlCallsPerFunctionFirstDeploy = 15.5
+
 // tailProfile is what the scenario makes, per operation: 62 control plane calls (15.5 per function, 28 of them the writes of the
 // deploy), 57 GetFunction and 4 GetPolicy. Every read in it is justified (see docs/recovery/RATE-LIMIT.md, "The tail"): the
 // plan's and the final observation of each function (GetAlias x2, the plan's ListVersionsByFunction, PC and async), the alias
@@ -463,6 +470,9 @@ func TestTailProfile(t *testing.T) {
 			control, gf, gp := controlCalls(totals)
 			t.Logf("calls per site:\n%s", te.rec.report())
 			t.Logf("control plane %d (%.2f per function), GetFunction %d, GetPolicy %d", control, float64(control)/4, gf, gp)
+			if per := float64(control) / 4; per > maxControlCallsPerFunctionFirstDeploy {
+				t.Errorf("%.2f control plane calls per function in the first deploy, the documented budget is %.1f", per, maxControlCallsPerFunctionFirstDeploy)
+			}
 			if !maps.Equal(totals, tailProfile) {
 				t.Errorf("calls per operation %v, want %v", totals, tailProfile)
 			}
