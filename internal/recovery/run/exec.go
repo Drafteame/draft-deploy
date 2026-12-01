@@ -1487,7 +1487,7 @@ func (x *executor) recordLaneCauses(err error) {
 			}
 		}
 	}
-	if !x.parallel && x.failedRow != nil && x.failedRow.Function == "" && x.failedRow.Status == model.StepFailed {
+	if x.failedRow != nil && x.failedRow.Function == "" && x.failedRow.Status == model.StepFailed {
 		// A global step (SYNC_TRIGGERS, RECONCILE_HTTP_API, ENSURE_IAM) belongs to no lane: its cause goes in its own row.
 		x.recordStepCause(*x.failedRow, err)
 	}
