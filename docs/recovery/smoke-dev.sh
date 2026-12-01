@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # smoke-dev.sh: real-dev smoke of the recoverable deploys on `platform-test` (dev, us-east-2).
-# Usage: ./smoke-dev.sh <0|1|2|3|4|5|6|7|all|report [RUN_DIR]>
+# Usage: ./smoke-dev.sh <0|1|2|3|4|5|6|7|8|9|all|report [RUN_DIR]>   (8 and 9 run only when asked, never in `all`)
 # Read docs/recovery/smoke-dev.md first. Account 776658659836 ONLY. This script only runs the draft-deploy
 # CLI, read-only aws commands, curl, and kill of its OWN deploy process. It never calls a destructive AWS API.
 # It does edit (never commit) one api file, tracehttp's bootstrap.go, and restores it on exit.
@@ -16,6 +16,8 @@ SMOKE_KILL_TIMEOUT="${SMOKE_KILL_TIMEOUT:-300}"   # seconds to wait for the firs
 SMOKE_LEASE_TIMEOUT="${SMOKE_LEASE_TIMEOUT:-540}" # seconds to wait for 'expired at'
 SMOKE_CT_WAIT_S1="${SMOKE_CT_WAIT_S1:-100}"   # seconds to wait for CloudTrail after scenario 1 (management events appear in ~1-2 min)
 SMOKE_DEPLOY_MAX="${SMOKE_DEPLOY_MAX:-60}"   # expected max seconds of `deploy` after the build (scenario 1)
+SMOKE_WARMUP_PROG="${SMOKE_WARMUP_PROG:-330}" # seconds of traffic before a progressive deploy (scenarios 8, 9): > the 300 s traffic lookback
+SMOKE_SAMPLE_MAX="${SMOKE_SAMPLE_MAX:-180}"   # max alias samples (one per 5 s) of the alias sampler (scenarios 8, 9)
 SMOKE_ACCOUNT="776658659836"
 SMOKE_URL="https://esjwqzhx47.execute-api.us-east-2.amazonaws.com/trace"
 SMOKE_FUNCS="tracehttp traceconsumer valkeyload eventtracktest"
@@ -23,6 +25,10 @@ SMOKE_HANDLER_REL="services/platform-test/cmd/http/tracehttp/handler/bootstrap.g
 
 # Canary with dev limits (each wait <= 60 s; hold = metrics delay + window = 60 s; one step).
 CANARY=(--rollout canary --rollout-steps 10 --rollout-step-seconds 60 --rollout-metrics-delay-seconds 30 --rollout-evaluation-seconds 30)
+
+# Progressive rollout of scenarios 8 and 9: four stages, each held up to 45 s (an early decision may end a hold sooner).
+# Run them with SMOKE_RPS=20 so tracehttp is classified as high traffic over the 300 s lookback.
+PROGRESSIVE=(--rollout gradual --rollout-steps 5,20,50,75 --rollout-step-seconds 45)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CMD="${1:-}"
@@ -58,6 +64,7 @@ HANDLER="$API_REPO/$SMOKE_HANDLER_REL"
 HANDLER_BAK="$RUN_DIR/bootstrap.go.orig"
 TRAFFIC_PID_FILE="$RUN_DIR/traffic.pid"
 BG_PID=""
+SAMPLER_PID=""
 export AWS_PAGER=""
 
 # ---------------------------------------------------------------- helpers (the runbook's, plus timing)
@@ -136,27 +143,50 @@ edit_broken() {  # the health ping (CheckHealthRequest) now returns an error: th
   grep -q 'smoke-broken-health' "$HANDLER" || { echo "edit_broken did not apply" >> "$LOG"; return 1; }
 }
 
+# Scenario 9 edit: the health ping still returns early (the preflight passes) and about 10% of the real requests return a Go error
+# from the Lambda handler. The Lambda runtime reports a returned error as an invocation error (CloudWatch `Errors`), unlike an
+# echo HTTP 500 that is a well formed response. The decorators (datadog, health, deadline) pass the error through. Adds "math/rand"
+# to the import block (sorted: after "log/slog") and the check right after the health branch; the marker is unique per run.
+edit_prog_broken() {
+  edit_restore; edit_backup
+  SMOKE_MARK="smoke-prog-broken-$(date +%s)" perl -0pi -e '
+    s/(\t"log\/slog"\n)(?!\t"math\/rand")/$1\t"math\/rand"\n/ or die "import anchor not found\n";
+    s/(health\.CheckHealthRequest\(ctx\) \{\s*return events\.APIGatewayV2HTTPResponse\{\}, nil\s*\}\n)/$1\n\t\t\tif rand.Intn(10) == 0 {\n\t\t\t\treturn events.APIGatewayV2HTTPResponse{}, echo.NewHTTPError(http.StatusInternalServerError, "$ENV{SMOKE_MARK}")\n\t\t\t}\n/ or die "health branch anchor not found\n";
+  ' "$HANDLER" 2>>"$LOG" || { echo "edit_prog_broken: perl failed" >> "$LOG"; return 1; }
+  grep -q 'smoke-prog-broken-' "$HANDLER" && grep -q '"math/rand"' "$HANDLER" || { echo "edit_prog_broken did not apply" >> "$LOG"; return 1; }
+}
+
 # ---------------------------------------------------------------- synthetic traffic
-traffic_start() {
+traffic_start() {  # traffic_start [warmup seconds, default SMOKE_WARMUP]
   if [ -s "$TRAFFIC_PID_FILE" ] && kill -0 "$(cat "$TRAFFIC_PID_FILE")" 2>/dev/null; then return 0; fi
   # SMOKE_PAR parallel loops: ONE sequential curl loop only reaches ~1.6 req/s (each call takes ~0.6 s), which never gives the
   # canary its minimum of invocations. Each loop sleeps so that the total is about SMOKE_RPS (the tracehttp reserved concurrency is 10).
+  local wu="${1:-$SMOKE_WARMUP}"
   local par="${SMOKE_PAR:-16}" iv; iv=$(awk "BEGIN{v=$par/$SMOKE_RPS-0.45; if (v<0) v=0; printf \"%.3f\", v}")
   ( for _ in $(seq 1 "$par"); do ( while :; do curl -s -o /dev/null -m 5 "$SMOKE_URL"; sleep "$iv"; done ) & done; wait ) >/dev/null 2>&1 &
-  echo $! > "$TRAFFIC_PID_FILE"
+  echo $! > "$TRAFFIC_PID_FILE"; now > "$TRAFFIC_PID_FILE.t0"
   echo "traffic loop started pid $(cat "$TRAFFIC_PID_FILE") at ~${SMOKE_RPS} rps" >> "$LOG"
-  echo "-- traffic: ~${SMOKE_RPS} rps, warm-up ${SMOKE_WARMUP}s (CloudWatch baseline)"
-  sleep "$SMOKE_WARMUP"
+  echo "-- traffic: ~${SMOKE_RPS} rps, warm-up ${wu}s (CloudWatch baseline)"
+  sleep "$wu"
+}
+# traffic_warm <secs>: traffic must have been running for at least <secs> seconds (starts it when it is not running).
+traffic_warm() {
+  traffic_start 0
+  local t0 left; t0=$(cat "$TRAFFIC_PID_FILE.t0" 2>/dev/null); [ -n "$t0" ] || t0=$(now)
+  left=$(( t0 + $1 - $(now) ))
+  if [ "$left" -gt 0 ]; then echo "-- traffic warm-up: ${left}s more (total $1s at ~${SMOKE_RPS} rps)"; sleep "$left"; fi
+  echo "traffic warm for >= $1s at ~${SMOKE_RPS} rps" >> "$LOG"
 }
 traffic_stop() {
   [ -s "$TRAFFIC_PID_FILE" ] || return 0
-  local p; p=$(cat "$TRAFFIC_PID_FILE"); pkill -P "$p" 2>/dev/null; kill "$p" 2>/dev/null; rm -f "$TRAFFIC_PID_FILE"; return 0
+  local p; p=$(cat "$TRAFFIC_PID_FILE"); pkill -P "$p" 2>/dev/null; kill "$p" 2>/dev/null; rm -f "$TRAFFIC_PID_FILE" "$TRAFFIC_PID_FILE.t0"; return 0
 }
 
 cleanup() {
   local rc=$?
   trap - EXIT INT TERM
   traffic_stop
+  alias_sampler_stop
   if [ -n "$BG_PID" ] && kill -0 "$BG_PID" 2>/dev/null; then kill -INT "$BG_PID" 2>/dev/null; sleep 5; fi
   edit_restore
   if git -C "$API_REPO" status --porcelain 2>/dev/null | grep -q .; then
@@ -201,6 +231,89 @@ body_has() {  # body_has <needle> [seconds]: poll GET /trace
   return 1
 }
 reason() { local o; o=$(result_json '.result + " " + (.reason // "") + " " + (.failReason // "")'); echo "${o:-no-result-file}"; }
+
+# ---------------------------------------------------------------- progressive helpers (scenarios 8 and 9)
+# alias_sampler_start <function> <file>: every 5 s, one JSON line {"v":<FunctionVersion>,"w":<AdditionalVersionWeights|null>,"t":<epoch>}
+# of the live alias (get-alias, live). It stops at alias_sampler_stop or after SMOKE_SAMPLE_MAX samples.
+alias_sampler_start() {
+  local fn="$1" out="$2"; rm -f "$out" "$out.stop"
+  (
+    i=0
+    while [ ! -e "$out.stop" ] && [ "$i" -lt "$SMOKE_SAMPLE_MAX" ]; do
+      aws lambda get-alias --region "$REGION" --function-name "$fn" --name live \
+        --query '{v:FunctionVersion,w:RoutingConfig.AdditionalVersionWeights}' --output json 2>/dev/null \
+        | jq -c --arg t "$(date +%s)" '. + {t: ($t|tonumber)}' >> "$out" 2>/dev/null
+      sleep 5; i=$((i + 1))
+    done
+  ) &
+  SAMPLER_PID=$!
+  SAMPLER_OUT="$out"
+}
+alias_sampler_stop() {
+  [ -n "$SAMPLER_PID" ] || return 0
+  [ -z "${SAMPLER_OUT:-}" ] || touch "$SAMPLER_OUT.stop"
+  pkill -P "$SAMPLER_PID" 2>/dev/null; kill "$SAMPLER_PID" 2>/dev/null; wait "$SAMPLER_PID" 2>/dev/null
+  SAMPLER_PID=""; return 0
+}
+# split_summary <samples file>: "samples=N split-samples=M max-green-weight=W last-split=<version>:<weights>@<epoch>"
+split_summary() {
+  local f="$1" n m mx last
+  n=$(wc -l < "$f" 2>/dev/null | tr -d ' '); n=${n:-0}
+  m=$(jq -r 'select(.w != null) | .t' "$f" 2>/dev/null | wc -l | tr -d ' ')
+  mx=$(jq -r 'select(.w != null) | (.w | to_entries[0].value)' "$f" 2>/dev/null | sort -g | tail -n 1)
+  last=$(jq -r 'select(.w != null) | "\(.v):\(.w|tostring)@\(.t)"' "$f" 2>/dev/null | tail -n 1)
+  echo "samples=${n} split-samples=${m:-0} max-green-weight=${mx:-none} last-split=${last:-none}"
+}
+# sampled_final_clean <samples file>: the last sample has no routing split (alias on one version)
+sampled_final_clean() { [ "$(tail -n 1 "$1" 2>/dev/null | jq -r '.w == null' 2>/dev/null)" = true ]; }
+
+ledger_json() {  # ledger_json <sort key prefix>: raw ledger rows
+  aws dynamodb query --region "$REGION" --table-name "$DRAFT_DEPLOY_STATE_TABLE" \
+    --key-condition-expression 'PK = :pk AND begins_with(SK, :sk)' \
+    --expression-attribute-values "{\":pk\":{\"S\":\"$PK\"},\":sk\":{\"S\":\"$1\"}}" --output json
+}
+# moves <op> <function suffix>: the CONFIRMED UPDATE_ALIAS steps of one function, in ledger order: "<confirmedAt ms>\t<greenPercent>\t<version>".
+# confirmedAt is Step.ConfirmedAt (Unix ms of the store clock); 0 means the row has none.
+moves() {
+  local j; j=$(ledger_json "OP#$1#STEP#") || return 1
+  printf '%s' "$j" | jq -r --arg f "$2" '.Items[]
+    | select(.kind.S == "UPDATE_ALIAS" and .status.S == "CONFIRMED" and ((.function.S // "") | endswith($f)))
+    | [(.confirmedAt.N // "0"), (.desired.S | fromjson | (.greenPercent | tostring), .version)] | @tsv'
+}
+# stage_durations <moves file>: forward moves only (same version as the first move). For each stage, the time from its move to the next
+# move, and whether the hold ended early (< 45 s, the early decision) or dwelt the full hold. Prints "n/a" without confirmedAt.
+stage_durations() {
+  awk -F'\t' '
+    NR == 1 { v = $3 }
+    $3 == v { n++; t[n] = $1; p[n] = $2 }
+    END {
+      if (n < 2) { print "n/a"; exit }
+      for (i = 1; i < n; i++) {
+        if (t[i] + 0 == 0 || t[i+1] + 0 == 0) { printf "%s%%->%s%%:n/a ", p[i], p[i+1]; continue }
+        d = (t[i+1] - t[i]) / 1000
+        printf "%s%%->%s%%:%.1fs(%s) ", p[i], p[i+1], d, (d < 45 ? "early" : "full-hold")
+      }
+      printf "\n"
+    }' "$1"
+}
+# traffic_class <op>: trafficClass of the tracehttp FUNCTION row of the ledger ("" when absent)
+traffic_class() {
+  local j; j=$(ledger_json "OP#$1#FUNCTION#") || return 1
+  printf '%s' "$j" | jq -r '.Items[] | select(.SK.S | endswith("tracehttp")) | (.trafficClass.S // empty)' | head -n 1
+}
+# prog_class <op>: sets CLS and CLS_SRC (ledger FUNCTION row, else the deploy log); returns 1 when it is not with_traffic.
+prog_class() {
+  CLS=$(traffic_class "$1" 2>>"$LOG"); CLS_SRC=ledger
+  if [ -z "$CLS" ]; then CLS=$(grep -oE 'with_traffic|traffic[_ ]class[=: ]+[a-z_]+' "$LOG" | head -n 1); CLS_SRC=log; fi
+  if [ -z "$CLS" ]; then CLS="not-found"; CLS_SRC="neither the ledger FUNCTION row nor the deploy log show the traffic class"; return 1; fi
+  case "$CLS" in *with_traffic*) return 0 ;; esac
+  return 1
+}
+# judgment_lines: the canary-metrics and judgment lines of the deploy log, saved and printed
+judgment_lines() {
+  grep -iE 'canary-metrics|inconclusive|degraded|judg|exceeded policy|errors before|errors with low traffic|rolled back' "$LOG" > "$RUN_DIR/$NAME.judgment.txt"
+  sed 's/^/   | /' "$RUN_DIR/$NAME.judgment.txt"
+}
 
 # ---------------------------------------------------------------- scenario 0: preflight
 s0() {
@@ -369,6 +482,99 @@ s6() {
 # ---------------------------------------------------------------- scenario 7: not implemented
 s7() { begin 7; echo "parallel10: not implemented, needs owner approval"; record 7 "needs owner approval" SKIP "not implemented" 0 "$T0" "$(now)"; }
 
+# ---------------------------------------------------------------- scenario 8: progressive ok
+s8() {
+  need_ready; begin 8
+  ensure_available || { record 8 "service AVAILABLE" FAIL "service is not AVAILABLE" 0 "$T0" "$(now)"; return; }
+  [ "$SMOKE_RPS" -ge 20 ] 2>/dev/null || echo "-- WARNING: SMOKE_RPS=$SMOKE_RPS < 20: tracehttp may not be classified as high traffic (run with SMOKE_RPS=20)" | tee -a "$LOG"
+  local before; before=$(alias_versions); echo "$before" > "$RUN_DIR/8.aliases.before"
+  edit_ok s8 || { edit_restore; record 8 "edit applies" FAIL "edit failed" 0 "$T0" "$(now)"; return; }
+  traffic_warm "$SMOKE_WARMUP_PROG"
+  next_run; REQ=$(rid progok)
+  alias_sampler_start "$(fn_name tracehttp)" "$RUN_DIR/8.alias-samples.jsonl"
+  timed_dd deploy deploy --service-name "$SERVICE" --stage "$STAGE" --profile "$AWS_PROFILE" --request-id "$REQ" "${PROGRESSIVE[@]}"
+  local dex=$EXIT s=$SECS; alias_sampler_stop; save_result 8
+  edit_restore
+  local res op after av; res=$(result_json .result); op=$(result_json .operationId); after=$(alias_versions); av=$(st_field Availability)
+  st >> "$LOG" 2>&1
+  local ok=1 why=""
+  [ "$dex" = 0 ] && [ "$res" = SUCCEEDED ] || { ok=0; why="$why exit-or-result;"; }
+  # final alias: the new version, no routing split (text output of get-alias: "<version> None")
+  local b_ver a_ver; b_ver=$(printf '%s\n' "$before" | sed -n 's/^tracehttp=\([^ ]*\).*/\1/p'); a_ver=$(printf '%s\n' "$after" | sed -n 's/^tracehttp=\([^ ]*\).*/\1/p')
+  printf '%s\n' "$after" | grep '^tracehttp=' | grep -q 'None *$' && [ -n "$a_ver" ] && [ "$a_ver" != "$b_ver" ] || { ok=0; why="$why alias-not-on-new-version-without-split;"; }
+  local body=no; body_has "http-smoke-s8" 30 && body=yes; [ "$body" = yes ] || { ok=0; why="$why body;"; }
+  [ "$av" = AVAILABLE ] || { ok=0; why="$why not-AVAILABLE;"; }
+  local cls_txt
+  if prog_class "$op"; then cls_txt="trafficClass=$CLS($CLS_SRC)"; else ok=0; cls_txt="TRAFFIC-CLASS=$CLS($CLS_SRC) expected with_traffic"; why="$why traffic-class;"; fi
+  # per-stage durations from the ledger (Step.ConfirmedAt)
+  moves "$op" tracehttp > "$RUN_DIR/8.moves.tsv" 2>>"$LOG"
+  local nm dur src=ledger; nm=$(wc -l < "$RUN_DIR/8.moves.tsv" | tr -d ' '); dur=$(stage_durations "$RUN_DIR/8.moves.tsv")
+  if [ "$dur" = "n/a" ] || [ "${nm:-0}" -lt 2 ] || awk -F'\t' '$1 + 0 == 0 {f = 1} END {exit !f}' "$RUN_DIR/8.moves.tsv"; then
+    src="ledger-unavailable: the deploy log has no per-move timestamps this script can read; see $LOG and $RUN_DIR/8.alias-samples.jsonl (5 s samples)"
+    dur="n/a"
+  fi
+  [ "${nm:-0}" = 5 ] || why="$why moves=$nm(expected 5: 5,20,50,75,100);"
+  echo "-- stage durations (source $src): $dur" | tee -a "$LOG"
+  echo "-- judgment lines of the deploy log:"; judgment_lines
+  record 8 "exit 0, SUCCEEDED, live alias on the new version, no split, new body, trafficClass with_traffic" "$([ $ok = 1 ] && echo PASS || echo FAIL)" \
+    "exit=$dex $res body=$body state=$av a-moves=$nm $cls_txt stages[$dur] $(split_summary "$RUN_DIR/8.alias-samples.jsonl") $why deploy=${s}s rps=$SMOKE_RPS" "$s" "$T0" "$(now)"
+}
+
+# ---------------------------------------------------------------- scenario 9: progressive broken (runtime errors in ~10% of the real requests)
+s9() {
+  need_ready; begin 9
+  ensure_available || { record 9 "service AVAILABLE" FAIL "service is not AVAILABLE" 0 "$T0" "$(now)"; return; }
+  [ "$SMOKE_RPS" -ge 20 ] 2>/dev/null || echo "-- WARNING: SMOKE_RPS=$SMOKE_RPS < 20: tracehttp may not be classified as high traffic (run with SMOKE_RPS=20)" | tee -a "$LOG"
+  local before gen0; before=$(alias_versions); gen0=$(st_field Generation); echo "$before" > "$RUN_DIR/9.aliases.before"
+  edit_prog_broken || { edit_restore; record 9 "edit applies" FAIL "edit failed" 0 "$T0" "$(now)"; return; }
+  cp "$HANDLER" "$RUN_DIR/9.bootstrap.go.edited"
+  traffic_warm "$SMOKE_WARMUP_PROG"
+  next_run; REQ=$(rid progbroken)
+  alias_sampler_start "$(fn_name tracehttp)" "$RUN_DIR/9.alias-samples.jsonl"
+  timed_dd deploy deploy --service-name "$SERVICE" --stage "$STAGE" --profile "$AWS_PROFILE" --request-id "$REQ" "${PROGRESSIVE[@]}"
+  local dex=$EXIT s=$SECS; save_result 9
+  edit_restore
+  sleep 6   # one more sample after the deploy ended
+  alias_sampler_stop
+  local res op av gen1 after; res=$(result_json .result); op=$(result_json .operationId); av=$(st_field Availability); gen1=$(st_field Generation); after=$(alias_versions)
+  st >> "$LOG" 2>&1
+  local ok=1 why=""
+  [ "$dex" = 3 ] && [ "$res" = ROLLED_BACK ] || { ok=0; why="$why exit-or-result;"; }
+  [ "$before" = "$after" ] || { ok=0; why="$why aliases-differ;"; }
+  [ "$av" = AVAILABLE ] || { ok=0; why="$why not-AVAILABLE;"; }
+  sampled_final_clean "$RUN_DIR/9.alias-samples.jsonl" || { ok=0; why="$why last-sample-still-split-or-missing;"; }
+  local cls_txt
+  if prog_class "$op"; then cls_txt="trafficClass=$CLS($CLS_SRC)"; else ok=0; cls_txt="TRAFFIC-CLASS=$CLS($CLS_SRC) expected with_traffic"; why="$why traffic-class;"; fi
+  # when and at which stage it reverted: forward moves are the ones that put the new version (the first move's version) on the alias,
+  # the rollback move puts the previous version back.
+  moves "$op" tracehttp > "$RUN_DIR/9.moves.tsv" 2>>"$LOG"
+  local rev; rev=$(awk -F'\t' '
+    NR == 1 { v = $3; t1 = $1 }
+    $3 == v { stage = $2; tl = $1; nf++ }
+    $3 != v && !rb { rb = 1; trb = $1 }
+    END {
+      if (NR == 0) { print "n/a (no UPDATE_ALIAS rows)"; exit }
+      if (!rb) { printf "forward-moves=%d last-stage=%s%% no-rollback-move-in-ledger", nf, stage; exit }
+      if (t1 + 0 == 0 || trb + 0 == 0) { printf "reverted-at-stage=%s%% (confirmedAt missing: no timing)", stage; exit }
+      printf "reverted-at-stage=%s%% after-first-alias-move=%.1fs after-last-stage-move=%.1fs forward-moves=%d", stage, (trb - t1) / 1000, (trb - tl) / 1000, nf
+    }' "$RUN_DIR/9.moves.tsv")
+  # why: the cause printed by the CLI on the rolled back error (steps/alias decideCumulative)
+  local rb kind; rb=$(grep -m1 'rolled back:' "$LOG" | sed 's/^.*rolled back: //' | cut -c1-300)
+  case "$rb" in
+    *"errors before its error rate could be judged"*) kind="any-error-before-min-invocations" ;;
+    *"exceeded policy"*) kind="rate-above-threshold-and-more-than-double-blue" ;;
+    *"errors with low traffic"*) kind="low-traffic-any-error" ;;
+    "") kind="unknown (no 'rolled back:' line in the log)" ;;
+    *) kind="other" ;;
+  esac
+  echo "-- reverted: $rev" | tee -a "$LOG"
+  echo "-- reason [$kind]: ${rb:-n/a}" | tee -a "$LOG"
+  echo "-- alias samples: $(split_summary "$RUN_DIR/9.alias-samples.jsonl")" | tee -a "$LOG"
+  echo "-- judgment lines of the deploy log:"; judgment_lines
+  record 9 "exit 3, ROLLED_BACK, aliases back and not split, AVAILABLE, trafficClass with_traffic" "$([ $ok = 1 ] && echo PASS || echo FAIL)" \
+    "exit=$dex $res state=$av gen=$gen0->$gen1 aliases-same=$([ "$before" = "$after" ] && echo yes || echo NO) $cls_txt $rev reason=$kind $(split_summary "$RUN_DIR/9.alias-samples.jsonl") $why deploy=${s}s rps=$SMOKE_RPS" "$s" "$T0" "$(now)"
+}
+
 # ---------------------------------------------------------------- CloudTrail table
 ct_counts() {  # ct_counts <t0> <t1> <scenario>: prints "calls throttles", writes ct-<scenario>.tsv
   local raw="$RUN_DIR/ct-$3.raw.json" user filt
@@ -416,9 +622,9 @@ report() {
 
 # ---------------------------------------------------------------- main
 case "$CMD" in
-  0|1|2|3|4|5|6|7) "s$CMD" ;;
+  0|1|2|3|4|5|6|7|8|9) "s$CMD" ;;
   all) for n in 0 1 2 5 6 4 3 7; do "s$n"; done; report ;;
   report) report ;;
-  *) die "unknown scenario: $CMD (0..7|all|report)" ;;
+  *) die "unknown scenario: $CMD (0..9|all|report; 8 and 9 only run when asked)" ;;
 esac
 [ "$CMD" = all ] || [ "$CMD" = report ] || echo "run dir: $RUN_DIR (./smoke-dev.sh report $RUN_DIR for the table)"
