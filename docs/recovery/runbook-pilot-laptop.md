@@ -715,6 +715,10 @@ Full procedures, conditions and the production gate are in `runbook-exit.md`. Fo
 
 Always: do not edit the state table by hand, do not move an alias while `status` shows a live reservation, write every command in `$PILOT_DIR/log.md`.
 
+### 4.00 REG-1 runs in the merge queue
+
+REG-1 (`internal/recovery/regression`, the guard that a deploy without the recoverable flags makes the same AWS calls as `main`) takes about 7 minutes, so its slow golden tests carry the build tag `regression` and do not run with `go test ./...`. The fast rules of that package (for example `TestRecoveryImportersAreAllowlisted`) still run with `go test ./...` in every pull request. The `REG-1` workflow (`.github/workflows/reg1.yml`) runs `go test -tags=regression -timeout 20m ./internal/recovery/regression/` on `merge_group` and on `workflow_dispatch` (Actions > REG-1 > Run workflow). Without a merge queue, run it by hand before asking for a merge: `go test -tags=regression -timeout 20m ./internal/recovery/regression/`. `regen-golden.sh` and `exec-mutations.sh` already pass the tag.
+
 ### 4.0 Rollout defaults per stage
 
 To roll out a service in prod, pass no rollout flags. The deploy goes through five stages (5, 20, 50, 75 and 100 percent) of about 45 s each, so expect roughly 3 to 4 minutes of exposure. A rollback means the new version had an error before the rate could be judged, or a rate above the threshold (0.75%) and more than double the old version's rate. A function without enough traffic is judged by the healthcheck and any error rolls it back; having no data is never a failure. `--rollout direct` is refused in prod and in every strict stage, whether it comes from the flag or from `rollout.strategy` in `service.pkl`, before anything is deployed. A killed deploy resumes from the stage found in AWS and keeps counting from the first move. In dev and feature, a deploy waits 60 s after 100% while it pings the new version every 20 s; `--rollout-watch-seconds 0` skips the wait; the watch of `direct` accepts any value of 0 or more, within the dev limits (each wait up to 60 s, 240 s of checks in total).

@@ -42,7 +42,7 @@ mkdir -p "$wt/internal/recovery/regression" "$wt/internal/recovery/testkit/fakes
 cp "$here"/doc.go "$here"/harness_test.go "$here"/scenarios_test.go "$here"/scenarios_more_test.go "$here"/regression_test.go "$wt/internal/recovery/regression/"
 for f in "${fake_files[@]}"; do cp "$fakes_src/$f" "$wt/internal/recovery/testkit/fakes/"; done
 
-(cd "$wt" && REG1_GOLDEN_OUT="$out" go test -count=1 ./internal/recovery/regression/ -run 'TestNoFlagsDeployMatchesMain')
+(cd "$wt" && REG1_GOLDEN_OUT="$out" go test -tags=regression -count=1 ./internal/recovery/regression/ -run 'TestNoFlagsDeployMatchesMain')
 
 dest="$here/testdata/golden"
 rm -rf "$dest"; mkdir -p "$dest"

@@ -194,3 +194,7 @@ The independent mutation review of the MVP 1 delta (parallel executor, resume an
 - `exec_parallel_strategy.go` (`sharedWindow`): no lease guard before the CloudWatch read of a window-judged hold (a canary stage without the window or a gradual bake); the read does not mutate anything; accepted.
 - Design note, not fixed: `store.gateWrite` waits for the write gate without honoring the context, so a lease renewal queued behind a write that hangs is not bounded by `RenewTimeout`. The local `Guard` still protects every AWS call, so the exposure is a late renewal, not a late mutation.
 
+## How REG-1 runs
+
+The slow golden tests of `internal/recovery/regression` (about 7 minutes: `TestNoFlagsDeployMatchesMain`, the EXEC-SEAM tests and `TestGoldenIsFromMain`) have the build tag `regression`; the fast rules of the package (`TestRecoveryImportersAreAllowlisted`, `TestDefaultDeployPathDoesNotDependOnRecovery`, `TestResolveWithoutRecoveryConfigIsDisabled`) run with `go test ./...`. The pull request job runs `go test -timeout 20m ./...`; the `REG-1` workflow runs `go test -tags=regression -timeout 20m ./internal/recovery/regression/` only on `merge_group` and `workflow_dispatch`. While the merge queue is not enabled it is run by hand before the merge.
+

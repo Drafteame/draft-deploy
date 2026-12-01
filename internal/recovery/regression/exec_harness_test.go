@@ -1,3 +1,5 @@
+//go:build regression
+
 package regression
 
 // EXEC-SEAM (DEV-893): the same REG-1 scenarios, driven through

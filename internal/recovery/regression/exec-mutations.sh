@@ -36,7 +36,7 @@ check() { # check <name> <file> <expr>   (EXEC_MUTATION_FILTER=text runs only ma
   [[ -n "${EXEC_MUTATION_FILTER:-}" && "$1" != *"$EXEC_MUTATION_FILTER"* ]] && return
   restore
   if ! mutate "$2" "$3"; then echo "ERROR  $1: could not apply"; failed=1; return; fi
-  if (cd "$root" && go test -count=1 ./internal/recovery/regression/ ./internal/actions/deploy -run 'TestNoFlagsExecMatchesMain|TestNoFlagsExecCreatesNoRecoveryClients|TestDefaultDepsAreTheProductionFunctions' >/dev/null 2>&1); then
+  if (cd "$root" && go test -tags=regression -count=1 ./internal/recovery/regression/ ./internal/actions/deploy -run 'TestNoFlagsExecMatchesMain|TestNoFlagsExecCreatesNoRecoveryClients|TestDefaultDepsAreTheProductionFunctions' >/dev/null 2>&1); then
     echo "SURVIVED  $1"; failed=1
   else
     echo "caught    $1"

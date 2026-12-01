@@ -46,7 +46,7 @@ jobs:
 
       - name: Test
         if: steps.changed-files.outputs.any_modified == 'true'
-        run: nix develop ./_backend-ci#ci-deploy --command go test ./...
+        run: nix develop ./_backend-ci#ci-deploy --command go test -timeout 20m ./...
 
       - name: No Go changes
         if: steps.changed-files.outputs.any_modified == 'false'
