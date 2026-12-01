@@ -311,3 +311,31 @@ func TestKnownLimitationMinInvocationsNeverReachedAtTenPercent(t *testing.T) {
 		}
 	}
 }
+
+// Documents the gap between the classification and the feasibility condition (no decision changes): the classification
+// only asks the blue version for minInvocations over the whole lookback (50 in 300 s is 0.17 rps), while a prod canary at
+// 10% with a 120 s cap needs about 8.9 rps for the NEW version to reach minInvocations (bucket-complete ingestion, 64 s).
+func TestKnownLimitationClassificationAcceptsRatesThatCannotBeFeasible(t *testing.T) {
+	r, err := Resolve("prod", nil, Flags{Strategy: "canary"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _ := Build(r, map[string]model.TrafficClass{"a": model.TrafficWithTraffic})
+	st := p.Stages[0]
+	needed := minFeasibleRPS(st.Percent, st.Hold, IngestionBucketCompleteP95, p.MinInvocations)
+
+	// The lowest blue rate the classification accepts: minInvocations over the lookback, in 1-minute buckets.
+	lowest := p.MinInvocations / r.TrafficLookback.Seconds()
+	for _, rps := range []float64{lowest, 1, 5, 8} {
+		got := ClassifyTraffic(int(r.TrafficLookback/time.Minute), rps*r.TrafficLookback.Seconds(), p.MinInvocations)
+		if got != model.TrafficWithTraffic {
+			t.Fatalf("%.2f rps: classified %s, the gap no longer exists", rps, got)
+		}
+		if rps >= needed {
+			t.Errorf("%.2f rps is feasible (needs %.2f): not a gap", rps, needed)
+		}
+	}
+	if needed < 8.9 || needed > 9 {
+		t.Errorf("needs %.2f rps, want about 8.93", needed)
+	}
+}
