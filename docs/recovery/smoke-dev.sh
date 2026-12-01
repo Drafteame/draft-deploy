@@ -338,13 +338,14 @@ s6() {
   timed_dd deploy deploy --service-name "$SERVICE" --stage "$STAGE" --profile "$AWS_PROFILE" --request-id "$REQ" "${CANARY[@]}"
   local dex=$EXIT s=$SECS; save_result 6
   edit_restore
-  local res degraded holds; res=$(result_json .result)
+  local res degraded holds metrics; res=$(result_json .result)
   degraded=$( { grep -i 'degraded to direct' "$LOG"; grep -i 'degraded to direct' "$RUN_DIR/6.result.json" 2>/dev/null; } | wc -l | tr -d ' ')
   holds=$(grep -ic 'hold' "$LOG")
+  local incon; incon=$(grep -ic 'inconclusive' "$LOG" || true); metrics=$(grep 'canary-metrics' "$LOG" | tr '\n' ';')
   body_has "http-smoke-s6" 30 && local body=yes || local body=no
   local ok=1; [ "$dex" = 0 ] && [ "$res" = SUCCEEDED ] && [ "$degraded" = 0 ] && [ "$body" = yes ] || ok=0
   record 6 "exit 0, SUCCEEDED, NOT degraded to direct, one hold (about 60 s)" "$([ $ok = 1 ] && echo PASS || echo FAIL)" \
-    "exit=$dex $res degraded-warnings=$degraded hold-lines-in-log=$holds body=$body deploy=${s}s rps=$SMOKE_RPS" "$s" "$T0" "$(now)"
+    "exit=$dex $res degraded-warnings=$degraded hold-lines-in-log=$holds inconclusive=$incon ${metrics} body=$body deploy=${s}s rps=$SMOKE_RPS" "$s" "$T0" "$(now)"
 }
 
 # ---------------------------------------------------------------- scenario 7: not implemented

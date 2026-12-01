@@ -79,6 +79,8 @@ type Report struct {
 	TraceID          string   `json:"traceId,omitempty"`
 	ClosedGeneration int64    `json:"closedGeneration,omitempty"`
 	Warnings         []string `json:"warnings,omitempty"`
+	// Measurements are the canary-metrics lines (CloudWatch ingestion latency study), see Result.Measurements.
+	Measurements []string `json:"measurements,omitempty"`
 	// ExitCode is what the process should exit with. Not part of the file.
 	ExitCode int `json:"-"`
 }
@@ -213,7 +215,7 @@ func reportOfStatus(status model.OpStatus, reason model.BlockReason, sk, traceID
 func reportOfError(err error, res *Result, traceID string) Report {
 	rep := Report{SchemaVersion: 1, TraceID: traceID}
 	if res != nil {
-		rep.OperationID, rep.Warnings, rep.ClosedGeneration = res.OpID, res.Warnings, res.ClosedGeneration
+		rep.OperationID, rep.Warnings, rep.ClosedGeneration, rep.Measurements = res.OpID, res.Warnings, res.ClosedGeneration, res.Measurements
 	}
 	var blocked *BlockedError
 	var rolled *RolledBackError
@@ -226,7 +228,7 @@ func reportOfError(err error, res *Result, traceID string) Report {
 	case errors.As(err, &failed):
 		rep.Result, rep.FailReason, rep.FailedStep, rep.OperationID, rep.ExitCode = string(model.OpFailed), string(failed.Reason), failed.Step, failed.OpID, ExitFailed
 		if res != nil {
-			rep.Warnings = res.Warnings
+			rep.Warnings, rep.Measurements = res.Warnings, res.Measurements
 		}
 	case errors.As(err, &rolled):
 		rep.Result, rep.OperationID, rep.ExitCode = string(model.OpRolledBack), rolled.OpID, ExitNotDeployed

@@ -71,8 +71,8 @@ func (m *cwBatch) GetMetricData(_ context.Context, in *cloudwatch.GetMetricDataI
 	return out, nil
 }
 
-// stratService is parService with the canary of package strategy on a dev stage: hold 60 s (delay 30 + window 30) pinged
-// every 20 s, and a CloudWatch with the given traffic.
+// stratService is parService with the canary of package strategy on a dev stage: cap 60 s (delay 30 + window 30), polled
+// every 15 s and pinged every 20 s, and a CloudWatch with the given traffic (its new version has data from the first poll).
 func stratService(t *testing.T, n, c int, strat string, cw *cwBatch) (*env, Input, *pLambda, Deps) {
 	t.Helper()
 	e, in, pl, d := parService(t, n, c)
@@ -96,8 +96,8 @@ func countSleeps(e *env, d time.Duration) int {
 	return n
 }
 
-// Canary, 4 functions: every alias moves to 10 percent together (B2), then ONE hold of the plan's length (60 s as three
-// pings of 20 s) and ONE GetMetricData for the whole service, then the VALIDATE_STAGE rows, then everybody to 100.
+// Canary, 4 functions: every alias moves to 10 percent together (B2), then ONE hold that ends at the first poll (15 s: every
+// function already has the minimum of invocations, the cap of 60 s is not waited) with ONE GetMetricData for the whole service, then the VALIDATE_STAGE rows, then everybody to 100.
 func TestParallelCanaryHoldsOnceAndReadsMetricsOnce(t *testing.T) {
 	cw := &cwBatch{traffic: func(string) bool { return true }, green: func(string) float64 { return 0 }}
 	e, in, _, d := stratService(t, 4, 4, "canary", cw)
@@ -109,8 +109,8 @@ func TestParallelCanaryHoldsOnceAndReadsMetricsOnce(t *testing.T) {
 	if cw.dataCalls != 1 || cw.dataQuerys[0] != 8 {
 		t.Fatalf("GetMetricData calls = %d %v, want ONE with 8 queries", cw.dataCalls, cw.dataQuerys)
 	}
-	if n := countSleeps(e, 20*time.Second); n != 3 {
-		t.Fatalf("%d sleeps of the hold slice, want 3 (one hold of 60 s)", n)
+	if n := countSleeps(e, 15*time.Second); n != 1 {
+		t.Fatalf("%d sleeps of the poll, want 1 (decided at the first poll, not at the cap)", n)
 	}
 	rows := e.steps(t, rep.OperationID)
 	requireAllConfirmed(t, rows)
@@ -165,8 +165,8 @@ func TestParallelCanaryLowTrafficDegradesOrRidesAlong(t *testing.T) {
 			t.Fatalf("Deploy: %v %+v", err, rep)
 		}
 		e.requireAliasesOn(t, 3, "2")
-		if cw.dataCalls != 0 || countSleeps(e, 20*time.Second) != 0 {
-			t.Fatalf("a degraded plan held or read a window: %d reads, %d hold sleeps", cw.dataCalls, countSleeps(e, 20*time.Second))
+		if cw.dataCalls != 0 || countSleeps(e, 15*time.Second) != 0 {
+			t.Fatalf("a degraded plan held or read a window: %d reads, %d hold sleeps", cw.dataCalls, countSleeps(e, 15*time.Second))
 		}
 		if !strings.Contains(strings.Join(rep.Warnings, "|"), "degraded to direct") {
 			t.Fatalf("warnings = %v", rep.Warnings)
@@ -220,8 +220,8 @@ func TestParallelCanary50FunctionsStillOneHold(t *testing.T) {
 	if cw.dataCalls != 1 || cw.dataQuerys[0] != 100 {
 		t.Fatalf("GetMetricData = %d %v", cw.dataCalls, cw.dataQuerys)
 	}
-	if n := countSleeps(e, 20*time.Second); n != 3 {
-		t.Fatalf("%d hold sleeps with 50 functions, want 3", n)
+	if n := countSleeps(e, 15*time.Second); n != 1 {
+		t.Fatalf("%d hold sleeps with 50 functions, want 1", n)
 	}
 	if p := pl.peak.Load(); p > 10 {
 		t.Fatalf("peak %d", p)
@@ -237,7 +237,7 @@ func TestParallelCanaryCutDuringTheHoldLeavesAQuietLedger(t *testing.T) {
 	var once sync.Once
 	sleep := d.Sleep
 	d.Sleep = func(ctx context.Context, dur time.Duration) error {
-		if dur == 20*time.Second {
+		if dur == 15*time.Second {
 			once.Do(func() { panic(cut{}) })
 		}
 		return sleep(ctx, dur)

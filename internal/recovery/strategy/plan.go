@@ -23,7 +23,9 @@ const (
 // for the whole service (not one per function).
 type Stage struct {
 	Percent int
-	Hold    time.Duration
+	// Hold is the CAP of the wait. The hold polls CloudWatch every Plan.PollInterval and ends as soon as every
+	// function with traffic is decided (the new version has Plan.MinInvocations invocations), or at the cap.
+	Hold time.Duration
 	// Window is true when a CloudWatch window is read at the end of the hold (one GetMetricData
 	// for the service); false when only pings judge it.
 	Window bool
@@ -46,14 +48,25 @@ type Plan struct {
 	EvaluationWindow          time.Duration
 	MetricsDelay              time.Duration
 	PingInterval, PingSpacing time.Duration
-	FinalPings                int
-	ErrorThreshold            float64
-	Concurrency               int
+	// PollInterval and MinInvocations drive the early decision of a stage hold. Strict is the stage rule for the cap:
+	// when it expires and a function with traffic has fewer than MinInvocations invocations (or none), a strict stage
+	// (prod, any stage but dev/feature) fails closed and reverts; dev/feature call it inconclusive (see Inconclusive).
+	PollInterval   time.Duration
+	MinInvocations float64
+	Strict         bool
+	FinalPings     int
+	ErrorThreshold float64
+	Concurrency    int
 	// Judge says how each function is judged (every function of Input.Traffic).
 	Judge map[string]Judge
 	// LowTraffic lists, sorted, the functions judged by the healthcheck only.
 	LowTraffic []string
 }
+
+// Inconclusive says what the cap of a stage hold does to a function with traffic that has not accumulated MinInvocations
+// of the new version: false in strict stages (fail closed, revert), true in dev and feature (the function is judged by the
+// healthcheck pings only and the deploy goes on with a warning).
+func (p Plan) Inconclusive() bool { return !p.Strict }
 
 // Input is what the resolver needs: the effective Rollout (Config) and the persisted traffic class of
 // every function of the service. A function whose class is empty (new alias, not measured) is
@@ -88,6 +101,7 @@ func Build(cfg Rollout, traffic map[string]model.TrafficClass) (Plan, error) {
 		EvaluationWindow: cfg.EvaluationWindow, MetricsDelay: cfg.MetricsDelay,
 		PingInterval: cfg.PingInterval, PingSpacing: cfg.PingSpacing, FinalPings: FinalPings,
 		ErrorThreshold: cfg.ErrorThreshold, Concurrency: cfg.Concurrency,
+		PollInterval: cfg.PollInterval, MinInvocations: cfg.MinInvocations, Strict: cfg.Strict,
 		Judge: make(map[string]Judge, len(traffic)),
 	}
 	withTraffic := 0

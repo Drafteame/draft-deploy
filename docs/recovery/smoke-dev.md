@@ -50,7 +50,7 @@ Variables: `SMOKE_ENV`, `SMOKE_RPS` (default 4), `SMOKE_WARMUP` (180 s), `SMOKE_
 | 3 | (3b) a kill round (see 4), wait for the lease, `rollback` | exit 0 or 6 (informative healthcheck), aliases back to the previous versions, AVAILABLE | rollback of an open operation |
 | 4 | canary deploy in the background; poll `status` and the ledger until the first `UPDATE_ALIAS` is CONFIRMED; `kill -9` the process; `status`; wait for `expired at` (5 min lease); `resume` with the same `GITHUB_SHA` and flags | state BUSY or BLOCKED after the kill, resume exit 0, AVAILABLE | a hard kill is recoverable |
 | 5 | `deploy --function tracehttp` | exit 1 and `--function cannot be combined with HTTP API routes`, aliases untouched (see below) | main's parity check |
-| 6 | traffic loop (~`SMOKE_RPS` req/s on GET `/trace`) for `SMOKE_WARMUP` s, then `--rollout canary --rollout-steps 10 --rollout-step-seconds 60 --rollout-metrics-delay-seconds 30 --rollout-evaluation-seconds 30` | exit 0, SUCCEEDED, no `degraded to direct` warning, one hold of about 60 s | the canary really evaluates metrics |
+| 6 | traffic loop (~`SMOKE_RPS` req/s on GET `/trace`) for `SMOKE_WARMUP` s, then `--rollout canary --rollout-steps 10 --rollout-step-seconds 60 --rollout-metrics-delay-seconds 30 --rollout-evaluation-seconds 30` | exit 0, SUCCEEDED, no `degraded to direct` warning, one hold that ends at the early decision (cap 60 s); `canary-metrics` lines in the log | the canary really evaluates metrics |
 | 7 | prints `parallel10: not implemented, needs owner approval` | SKIP | design stub, below |
 
 Notes:
@@ -59,13 +59,13 @@ Notes:
   exact operation of 4, which 4 already resumed). `kill -9` leaves the service BUSY (operation RUNNING) until the lease expires, not BLOCKED
   (BLOCKED comes from Ctrl-C, see S7 of the pilot runbook); the script accepts both and prints what it saw. `resume` has no `--request-id`
   flag: it finds the operation by itself; it needs the same `GITHUB_SHA` and rollout flags.
-- Scenarios 3 and 4 use the canary with the traffic loop so the hold (60 s with the alias at 10%) is a wide kill window. `direct` finishes in
+- Scenarios 3 and 4 use the canary with the traffic loop so the hold (up to the 60 s cap with the alias at 10%) is a wide kill window. `direct` finishes in
   seconds. The kill is sent when the ledger shows the first `UPDATE_ALIAS CONFIRMED` (only `tracehttp` changes, so it is the only one).
 - Scenario 5: `platform-test` has HTTP API routes, and the code (`checkFunctionScope` in `internal/actions/deploy/deploy.go`) rejects
   `--function` for any service with routes, before anything is written. The scenario checks the rejection, not a one-function deploy.
   A one-function deploy needs a service without HTTP API routes (not part of this smoke).
 - Scenario 6 minimum traffic: the default `minInvocations` is 50 (`internal/deployer/bluegreen.go`; `strategy.ClassifyTraffic` calls a function LOW
-  below it) and the window is the evaluation window (30 s here). 4 req/s gives about 120 per window with margin; the loop is sequential curl, so
+  below it) and, since the stage hold polls (it is no longer a fixed window), the NEW version must reach 50 invocations before the 60 s cap, at 10% of the traffic: with 4 req/s it gets about 24 in 60 s, so raise `SMOKE_RPS` (about 20) or pass `--rollout-min-invocations` lower, otherwise dev ends the hold as `inconclusive` (a warning, judged by pings). The baseline classification still needs `minInvocations` in the 30 s evaluation window (4 req/s gives about 120 with margin); the loop is sequential curl, so
   the real rate is a bit lower. If the result says `degraded to direct`, raise `SMOKE_RPS` or `SMOKE_WARMUP`. The traffic loop is stopped by the exit trap.
 - Build vs deploy time: the CLI does not print them separately. "build" is a `prepare` run (compile + upload); "deploy" is the `deploy` that follows,
   which prepares again with a warm Go build cache (so its number slightly overstates pure deploy time).

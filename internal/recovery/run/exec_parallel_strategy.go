@@ -111,7 +111,7 @@ func (x *executor) releaseStaged(lanes []*laneSteps, rp *strategy.Plan) []laneFa
 			return f
 		}
 		part := x.splitting(keys)
-		if f := x.sharedWindow(lanes, rp, st.Hold, st.Window, part); len(f) > 0 {
+		if f := x.stageHold(lanes, rp, st, part); len(f) > 0 {
 			return f
 		}
 	}
@@ -250,4 +250,150 @@ func (x *executor) pingAll(keys []string) []laneFailure {
 		}
 		return x.kit.Alias.Healthcheck(x.ctx, p, p.Version)
 	}))
+}
+
+// polled is what the hold of a stage knows about the new version of one function judged by metrics.
+type polled struct {
+	key, function string
+	read          alias.WindowRead
+	decided       bool
+	// first and min are the seconds since the alias move at the poll that first saw a datapoint, and the minimum of
+	// invocations; -1 while not seen.
+	first, min int
+}
+
+// stageHold is the hold of ONE stage for the whole service, and it does not wait a fixed time. Every plan.PollInterval it
+// reads the metrics of the new version of the functions judged by metrics (ONE batched GetMetricData for all of them) and
+// decides as soon as each has accumulated plan.MinInvocations invocations: the hold ends when every one is decided (or
+// when one is decided bad: no reason to wait), not at the cap. st.Hold is the CAP. At the cap, a function that has not
+// accumulated enough data fails closed in a strict stage and is "inconclusive" in dev and feature (judged by the pings
+// only, with a warning). The pings of the new versions keep running by qualifier during the hold. Functions judged by
+// the healthcheck only (low traffic) are never waited for. Then ONE VALIDATE_STAGE row per function.
+func (x *executor) stageHold(lanes []*laneSteps, rp *strategy.Plan, st strategy.Stage, part []string) []laneFailure {
+	if !st.Window || x.kit.Alias == nil {
+		return x.sharedWindow(lanes, rp, st.Hold, false, part)
+	}
+	var ps []*polled
+	byKey := map[string]*polled{}
+	for _, k := range part {
+		if rp.Judge[k] != strategy.JudgeMetrics {
+			continue
+		}
+		p, _, _, err := x.splits(k)
+		if err != nil {
+			return []laneFailure{{key: k, err: err}}
+		}
+		pl := &polled{key: k, function: p.Function, first: -1, min: -1}
+		ps, byKey[k] = append(ps, pl), pl
+	}
+	since := x.r.clk.Now()
+	poll, pingEvery := rp.PollInterval, rp.PingInterval
+	if poll <= 0 {
+		poll = st.Hold
+	}
+	if pingEvery <= 0 {
+		pingEvery = st.Hold
+	}
+	bad := false
+	for elapsed, lastPing := time.Duration(0), time.Duration(0); elapsed < st.Hold && !bad; {
+		slice := min(poll, st.Hold-elapsed)
+		if err := engine.SleepOrStop(x.ctx, x.r.clk, x.kit.Stopper, slice); err != nil {
+			if errors.Is(err, engine.ErrStopped) {
+				return nil
+			}
+			return []laneFailure{{key: "", err: err}}
+		}
+		elapsed += slice
+		if elapsed < st.Hold && elapsed-lastPing >= pingEvery {
+			lastPing = elapsed
+			if f := x.pingAll(part); len(f) > 0 {
+				return f
+			}
+		}
+		var open []*polled
+		for _, pl := range ps {
+			if !pl.decided {
+				open = append(open, pl)
+			}
+		}
+		if len(open) == 0 {
+			break
+		}
+		if err := x.kit.Engine.GuardCall(); err != nil {
+			x.kit.Stopper.Set(err)
+			return []laneFailure{{key: "", err: err}}
+		}
+		qs := make([]alias.WindowQuery, len(open))
+		for i, pl := range open {
+			p, _, _, _ := x.splits(pl.key)
+			qs[i] = alias.WindowQuery{Function: pl.function, Version: p.Version}
+		}
+		now := x.r.clk.Now()
+		got, err := x.kit.Alias.ReadSince(x.ctx, x.r.in.Alias, qs, since, now)
+		if err != nil {
+			// One failed poll is not a verdict: the next one reads the same cumulative range. What cannot be read by the
+			// cap is judged like no data.
+			continue
+		}
+		sec := int(now.Sub(since).Round(time.Second) / time.Second)
+		done := true
+		for _, pl := range open {
+			pl.read = got[pl.function]
+			if pl.first < 0 && (pl.read.Datapoints > 0 || pl.read.Invocations > 0) {
+				pl.first = sec
+			}
+			if pl.read.Invocations >= rp.MinInvocations && pl.read.Datapoints > 0 {
+				pl.decided, pl.min = true, sec
+				if pl.read.Invocations > 0 && pl.read.Errors/pl.read.Invocations > rp.ErrorThreshold {
+					bad = true
+				}
+			} else {
+				done = false
+			}
+		}
+		if done {
+			break
+		}
+	}
+	if x.kit.Stopper.Stopped() {
+		return nil
+	}
+	for _, pl := range ps {
+		line := fmt.Sprintf("canary-metrics function=%s firstDatapointAfterSec=%s minInvocationsAfterSec=%s invocations=%.0f errors=%.0f stage=%d",
+			pl.function, secOrNone(pl.first), secOrNone(pl.min), pl.read.Invocations, pl.read.Errors, st.Percent)
+		x.measure(line)
+		if !pl.decided && !bad && rp.Inconclusive() {
+			why := "no metrics datapoints"
+			if pl.read.Datapoints > 0 {
+				why = fmt.Sprintf("%.0f of %.0f minimum invocations", pl.read.Invocations, rp.MinInvocations)
+			}
+			x.warn(fmt.Sprintf("%s: inconclusive: %s after the %s hold; judged by the healthcheck only", pl.function, why, st.Hold))
+		}
+	}
+	return failures(part, x.forEach(len(part), true, func(i int) error {
+		p, b, _, err := x.splits(part[i])
+		if err != nil {
+			return err
+		}
+		var w *alias.WindowRead
+		if pl := byKey[part[i]]; pl != nil && (pl.decided || (!rp.Inconclusive() && !bad)) {
+			r := pl.read
+			if !pl.decided {
+				r.Min = rp.MinInvocations // strict: not enough data fails closed
+			}
+			w = &r
+		}
+		if err := x.rollbackIfMoved(part[i], p, b, x.kit.Alias.ValidateStageFromWindow(x.ctx, p, b, w)); err != nil {
+			x.noteFailedOf(part[i])
+			return err
+		}
+		return nil
+	}))
+}
+
+func secOrNone(n int) string {
+	if n < 0 {
+		return "none"
+	}
+	return fmt.Sprint(n)
 }

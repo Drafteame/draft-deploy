@@ -27,6 +27,7 @@ An unknown strategy (flag or pkl) is an ERROR (it used to run `gradual` silently
 | `watchSeconds` | `--rollout-watch-seconds` | direct only (`direct + watch`) |
 | `evaluationSeconds`, `metricsDelaySeconds` | `--rollout-evaluation-seconds`, `--rollout-metrics-delay-seconds` | |
 | `pingIntervalSeconds`, `pingSpacingSeconds` | | hold/watch pings (30 s); direct final pings (3 s) |
+| `pollSeconds` | | canary/gradual: how often a stage hold reads CloudWatch (default 15 s, >= 1 s) |
 | `errorThreshold`, `minInvocations` | `--rollout-error-threshold`, `--rollout-min-invocations` | |
 | `concurrency` | `--concurrency` | 1..25, default 10 |
 | `parallelDeploys` | `--parallel-deploys` | rate limiter, see RATE-LIMIT.md |
@@ -37,6 +38,36 @@ A setting that does not apply to the strategy (steps with `direct`, bake with `c
 
 - prod (and any stage that is not `dev` or `feature`), strict: evaluation window >= 60 s, metrics delay >= 60 s, hold >= delay + window, bake and watch zero or >= delay + window.
 - dev and feature, relaxed: window >= 1 s, same hold rule, but no single wait above 60 s and at most 120 s of checks in total (steps x hold + bake + watch). `canary` IS allowed there (hold <= 60 s) so its path can be tested. Dev defaults: canary delay 30 s + window 30 s (hold 60 s); gradual step 45 s.
+
+## Early decision of a stage hold (canary and gradual stages)
+
+Evidence (real dev smoke): the CloudWatch metrics of the NEW version (dimension `ExecutedVersion`) arrive later than a fixed 30 s window, so
+`no invocation datapoints for green` rolled back a healthy deploy. The judge therefore does not wait a fixed time. After the alias move, every
+`pollSeconds` (default 15) the hold reads ONE batched `GetMetricData` for the whole service, from the move to now (no metrics delay), and
+decides each function with traffic as soon as its new version has accumulated `minInvocations` invocations (default 50):
+
+- error rate within `errorThreshold`: that function passes; above it: the service fails at once (atomic path, restore ALL, six close rules).
+- The hold ends as soon as EVERY function with traffic is decided (or one is bad), not at the cap.
+- The CAP is the hold of the step (`stepSeconds`; canary default = metrics delay + window: 60 s dev, 120 s prod; to be reviewed with the measured
+  latency). Dev and feature keep their limits (each wait <= 60 s, <= 120 s in total); nothing was loosened.
+- When the cap expires and a function with traffic has fewer than `minInvocations` (or no datapoint):
+  - prod and every stage that is not dev/feature (strict): FAIL CLOSED, the deploy reverts (`ROLLED_BACK`).
+  - dev and feature: INCONCLUSIVE. The function is judged by the healthcheck pings only (they run against the new version by qualifier during
+    the whole hold), the result carries the warning `<function>: inconclusive: no metrics datapoints after the <cap> hold; judged by the healthcheck only`
+    (or `N of M minimum invocations` when there was some data) and the deploy continues.
+- Functions that never had traffic (low class) are never waited for: pings only, as before.
+- Caution: `minInvocations` now applies to the NEW version, which at 10% gets a tenth of the traffic. A function with, say, 100 invocations per
+  minute in the baseline reaches 50 on the new version only after several minutes, so a strict stage with a 120 s cap would fail closed. Review
+  `minInvocations` and the cap together with the measured data.
+- Polling covers the stages. The bake after 100% and the `direct` watch keep the fixed evaluation window.
+
+Measurement (feeds the CloudWatch ingestion latency study, p50/p95): one line per function with traffic and stage, in `Report.Measurements`
+(result file key `measurements`) and in the deploy log:
+
+    canary-metrics function=<aws function name> firstDatapointAfterSec=<n|none> minInvocationsAfterSec=<n|none> invocations=<n> errors=<n> stage=<pct>
+
+`firstDatapointAfterSec` and `minInvocationsAfterSec` are the seconds from the end of the alias moves to the poll that FIRST saw a datapoint and the
+minimum of invocations (so they have the resolution of `pollSeconds`); `none` when it never happened; `invocations`/`errors` are the last read.
 
 ## Healthcheck
 
@@ -62,11 +93,11 @@ The executor (`run.executeParallel`, `Input.Concurrency > 1`) builds the `strate
 | Plan | Release |
 |---|---|
 | `direct` | every alias to 100% in the pool, then `FinalPings` rounds spaced `PingSpacing` that ping the NEW version by qualifier, then, if `Watch` is set, one shared hold (pings every `PingInterval`) and, when the plan has a metrics window, one evaluation. |
-| `canary` / `gradual` | barrier B2: every function with an alias moves to the stage percentage together (functions with provisioned concurrency or a new alias flip at 100%); ONE hold of the plan's length for the whole service, pinging the new versions by qualifier every `PingInterval` (a non-mutating wait that gives way to the stop; the renewer keeps running and `GuardCall` runs before each ping); ONE batched `GetMetricData` (2 queries per function, up to 250 functions per call, more are split) read for the functions judged by `metrics`; one VALIDATE_STAGE row per function per stage (functions judged by `healthcheck` only need their pings); then the next percentage, 100%, and the bake (one more shared window when `Bake > 0`). |
+| `canary` / `gradual` | barrier B2: every function with an alias moves to the stage percentage together (functions with provisioned concurrency or a new alias flip at 100%); ONE hold for the whole service that DOES NOT wait a fixed time (see "Early decision" below), pinging the new versions by qualifier every `PingInterval` (a non-mutating wait that gives way to the stop; the renewer keeps running and `GuardCall` runs before each ping); every `PollInterval` ONE batched `GetMetricData` (2 queries per function, up to 250 functions per call, more are split) for the functions judged by `metrics` that are not decided yet; one VALIDATE_STAGE row per function per stage (functions judged by `healthcheck` only need their pings); then the next percentage, 100%, and the bake (one more shared window when `Bake > 0`). |
 | degraded (`Plan.Degraded`) | runs as `direct` (no stage, no window); the warning `rollout canary degraded to direct: <reason>` is in the result. |
 
 Any function failing its ping or its judgment, or a window that cannot be read, takes the atomic path: stop, restore every moved alias,
 close by the six rules of CONTRACTS.md. B2 is not a ledger step: a cut in the hold leaves no open step and every alias at the stage
-percentage. `resume` re-derives from the ledger and AWS and finishes the rollout (it holds per function, not shared).
+percentage. `resume` re-derives from the ledger and AWS and finishes the rollout (it is the sequential executor: it holds per function, not shared, and does not poll).
 A `Metrics` client that is not a `BatchMetrics` (no `GetMetricData`) is read function by function.
 The baseline classification still reads one function at a time at the start (not batched yet).

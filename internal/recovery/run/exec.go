@@ -46,6 +46,9 @@ type Result struct {
 	// (a trigger cleanup that was skipped, a function rolled out without a
 	// healthcheck). Names only, no values.
 	Warnings []string
+	// Measurements are the `canary-metrics function=<f> firstDatapointAfterSec=<n|none> minInvocationsAfterSec=<n|none>
+	// invocations=<n> errors=<n> stage=<pct>` lines of the stage holds, one per function with traffic and stage.
+	Measurements []string
 }
 
 // Workaround is the way out the operator is told when a plan needs a validation
@@ -134,6 +137,7 @@ type executor struct {
 	phase           model.Phase
 	validatedPassed bool
 	warnings        []string
+	measurements    []string
 }
 
 func (x *executor) execute() (*Result, error) {
@@ -755,6 +759,13 @@ func (x *executor) concurrencyChange(function, field string) *ConcurrencyChange 
 	return nil
 }
 
+// measure records one canary-metrics line (the CloudWatch ingestion latency study); it is not a warning.
+func (x *executor) measure(line string) {
+	x.mu.Lock()
+	x.measurements = append(x.measurements, line)
+	x.mu.Unlock()
+}
+
 func (x *executor) warn(msg string) {
 	x.mu.Lock()
 	x.warnings = append(x.warnings, msg)
@@ -772,7 +783,7 @@ func (x *executor) wasAttempted(key string) bool {
 func (x *executor) result() *Result {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	return &Result{OpID: x.opID, Status: x.status, Warnings: slices.Clone(x.warnings)}
+	return &Result{OpID: x.opID, Status: x.status, Warnings: slices.Clone(x.warnings), Measurements: slices.Clone(x.measurements)}
 }
 
 // verifiedNotAppliedMove: the step that failed is an UPDATE_ALIAS the engine closed FAILED

@@ -32,6 +32,9 @@ const (
 	StrictMinWindow = 60 * time.Second
 )
 
+// DefaultPoll is how often a stage hold reads CloudWatch (pollSeconds).
+const DefaultPoll = 15 * time.Second
+
 // Flags are the rollout flags of `deploy` already parsed. nil / empty means "not given".
 type Flags struct {
 	Strategy            string
@@ -61,9 +64,11 @@ type Rollout struct {
 	EvaluationWindow, MetricsDelay time.Duration
 	// PingInterval spaces the pings of a hold or a watch; PingSpacing the final pings of a direct release.
 	PingInterval, PingSpacing time.Duration
-	ErrorThreshold            float64
-	MinInvocations            float64
-	Concurrency               int
+	// PollInterval is how often the hold of a stage reads CloudWatch to decide early; the hold is the cap.
+	PollInterval   time.Duration
+	ErrorThreshold float64
+	MinInvocations float64
+	Concurrency    int
 }
 
 // IsStrict tells the stages with the strict minimums: everything but dev and feature.
@@ -87,7 +92,7 @@ func defaults(st config.Strategy, strict bool) Rollout {
 		Strategy: st, Strict: strict,
 		ErrorThreshold: base.ErrorRateThreshold, MinInvocations: base.MinInvocations,
 		Concurrency: config.DefaultConcurrency,
-		PingSpacing: secs(3), PingInterval: secs(30),
+		PingSpacing: secs(3), PingInterval: secs(30), PollInterval: DefaultPoll,
 		MetricsDelay: secs(60), EvaluationWindow: secs(60),
 	}
 	if !strict {
@@ -159,6 +164,7 @@ func Resolve(stage string, svc *config.RolloutSettings, f Flags) (Rollout, error
 		{"metricsDelaySeconds", p.MetricsDelaySeconds, f.MetricsDelaySeconds, &r.MetricsDelay, windowed},
 		{"pingIntervalSeconds", general.PingIntervalSeconds, nil, &r.PingInterval, true},
 		{"pingSpacingSeconds", p.PingSpacingSeconds, nil, &r.PingSpacing, st == config.StrategyDirect},
+		{"pollSeconds", p.PollSeconds, nil, &r.PollInterval, st != config.StrategyDirect},
 	}
 	stepFromSetting := false
 	for _, s := range settings {
@@ -237,6 +243,9 @@ func (r Rollout) validate() error {
 	if r.PingInterval < time.Second || r.PingSpacing < time.Second {
 		return invalid("ping interval and ping spacing must be at least 1 s")
 	}
+	if r.PollInterval < time.Second {
+		return invalid("the poll interval must be at least 1 s")
+	}
 	if r.Strategy == config.StrategyCanary && len(r.Steps) != 1 {
 		return invalid("canary takes exactly one step, got %v: use gradual for several", r.Steps)
 	}
@@ -266,7 +275,7 @@ func (r Rollout) validate() error {
 	if !r.Strict {
 		for name, d := range map[string]time.Duration{
 			"step": r.Step, "bake": r.Bake, "watch": r.Watch, "evaluation window": r.EvaluationWindow,
-			"metrics delay": r.MetricsDelay, "ping interval": r.PingInterval, "ping spacing": r.PingSpacing,
+			"metrics delay": r.MetricsDelay, "ping interval": r.PingInterval, "ping spacing": r.PingSpacing, "poll interval": r.PollInterval,
 		} {
 			if d > RelaxedMaxWait {
 				return invalid("on stage %q no wait may exceed %s: the %s is %s", r.Stage, RelaxedMaxWait, name, d)

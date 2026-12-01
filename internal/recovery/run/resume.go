@@ -93,7 +93,7 @@ func Resume(ctx context.Context, d Deps, in ResumeInput) (rep Report, err error)
 		// The interrupted onboarding was finished: OP#op-0 ADOPTED, generation 1. The package of the
 		// request was NOT deployed (the deploy never started), so the exit code says so.
 		return Report{SchemaVersion: 1, Result: string(model.OpAdopted), OperationID: res.OpID, TraceID: traceID,
-			ClosedGeneration: res.ClosedGeneration, ExitCode: ExitNotDeployed, Warnings: res.Warnings}, err
+			ClosedGeneration: res.ClosedGeneration, ExitCode: ExitNotDeployed, Warnings: res.Warnings, Measurements: res.Measurements}, err
 	}
 	return reportOfResumeError(err, res, traceID), err
 }

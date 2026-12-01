@@ -214,6 +214,9 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 		deploy = run.Deploy
 	}
 	rep, err := deploy(ctx, deps, in)
+	for _, m := range rep.Measurements {
+		log.Info(m)
+	}
 	log.Infof("recoverable deploy: result=%s reason=%s operation=%s trace=%s", rep.Result, rep.Reason, rep.OperationID, rep.TraceID)
 	for _, w := range rep.Warnings {
 		log.Warnf("recoverable deploy: %s", w)
@@ -273,7 +276,7 @@ func (r *Recovery) input(ctx context.Context, rr recoveryRun, owner store.Owner,
 	svc := rr.svcCfg
 	in := run.Input{
 		Concurrency: rr.rollout.Concurrency, Resolved: &rr.rollout,
-		Service:     svc.Name, Stage: svc.Stage, Account: rr.accountID, Region: rr.cfg.Region,
+		Service: svc.Name, Stage: svc.Stage, Account: rr.accountID, Region: rr.cfg.Region,
 		StackName: r.env(EnvStackName), RequestID: requestID, Owner: owner, ReleaseID: r.env("GITHUB_SHA"), ReleaseSHA: strings.TrimSpace(r.env("GITHUB_SHA")), RunAttempt: attempt,
 		Strategy: rr.strategy(), Rollout: *rr.policy, KeepVersions: rr.opts.KeepVersions,
 		FunctionHealth: map[string]alias.Health{},

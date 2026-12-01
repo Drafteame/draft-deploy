@@ -218,3 +218,39 @@ func TestCanaryIsAllowedInDevWithShortWaits(t *testing.T) {
 		}
 	}
 }
+
+// The hold of a stage polls CloudWatch (default 15 s, pollSeconds) and the hold is its cap; the plan carries the poll, the
+// minimum and the stage rule for the cap: strict fails closed, dev and feature are inconclusive.
+func TestPollIntervalCapAndInconclusiveRule(t *testing.T) {
+	traffic := map[string]model.TrafficClass{"a": model.TrafficWithTraffic}
+	for stage, inconclusive := range map[string]bool{"dev": true, "feature": true, "prod": false, "staging": false} {
+		r, err := Resolve(stage, nil, Flags{Strategy: "canary"})
+		if err != nil {
+			t.Fatalf("%s: %v", stage, err)
+		}
+		p, err := Build(r, traffic)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.PollInterval != sec(15) || p.MinInvocations != 50 || p.Inconclusive() != inconclusive || p.Strict == inconclusive {
+			t.Errorf("%s: poll %s min %v strict %v", stage, p.PollInterval, p.MinInvocations, p.Strict)
+		}
+		if len(p.Stages) != 1 || p.Stages[0].Hold != r.Step {
+			t.Errorf("%s: the cap is the hold of the step: %+v", stage, p.Stages)
+		}
+	}
+	r, err := Resolve("dev", &config.RolloutSettings{PollSeconds: ip(5)}, Flags{Strategy: "canary"})
+	if err != nil || r.PollInterval != sec(5) {
+		t.Fatalf("pollSeconds: %v %+v", err, r)
+	}
+	if _, err := Resolve("dev", &config.RolloutSettings{PollSeconds: ip(0)}, Flags{Strategy: "canary"}); !errors.Is(err, ErrInvalid) {
+		t.Errorf("pollSeconds 0: %v", err)
+	}
+	if _, err := Resolve("dev", &config.RolloutSettings{Strategy: "direct", PollSeconds: ip(5)}, Flags{}); !errors.Is(err, ErrInvalid) {
+		t.Errorf("pollSeconds with direct: %v", err)
+	}
+	// Dev keeps its limits: the cap (the hold) may not exceed 60 s, a poll interval above it is refused too.
+	if _, err := Resolve("dev", &config.RolloutSettings{PollSeconds: ip(61)}, Flags{Strategy: "canary"}); !errors.Is(err, ErrInvalid) {
+		t.Errorf("a poll above the dev wait limit: %v", err)
+	}
+}

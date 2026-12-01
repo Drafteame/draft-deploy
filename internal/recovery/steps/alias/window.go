@@ -3,6 +3,7 @@ package alias
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"time"
 
@@ -34,12 +35,31 @@ type WindowRead struct {
 	Errors      float64
 	Invocations float64
 	Datapoints  int // of Invocations
+	// Min, when positive, is the number of invocations of the new version the judgment requires (the stage hold's
+	// minInvocations). A read with datapoints but fewer invocations does not pass: it is the cap of a strict stage
+	// expiring without enough data. Zero keeps the old rule (the error rate alone).
+	Min float64
 }
 
 // ReadWindow reads the Errors and Invocations of the new version of every function for the evaluation window that
 // ends `delay` ago, with ONE GetMetricData for up to MaxFunctionsPerCall functions (several calls above that).
 // It writes no step. A read that fails fails the whole window: real traffic is not approved blind.
 func (c *Controller) ReadWindow(ctx context.Context, aliasName string, qs []WindowQuery) (map[string]WindowRead, error) {
+	window, delay := c.cfg.Rollout.EvaluationWindow, c.cfg.Rollout.MetricsDelay
+	end := c.now().UTC().Add(-delay)
+	return c.readRange(ctx, aliasName, qs, end.Add(-window), end, max(int32(window/time.Second), 60))
+}
+
+// ReadSince is the poll of the canary hold: the Errors and Invocations of the new version of every function from
+// `since` (the alias move) to `now`, with ONE GetMetricData for up to MaxFunctionsPerCall functions. No metrics delay is
+// subtracted: the point of polling is to see the datapoints as soon as CloudWatch ingests them, whatever its latency. The
+// start is floored to the minute (the granularity of Lambda metrics). A Metrics without GetMetricData falls back to
+// ReadWindow's per-function read.
+func (c *Controller) ReadSince(ctx context.Context, aliasName string, qs []WindowQuery, since, now time.Time) (map[string]WindowRead, error) {
+	return c.readRange(ctx, aliasName, qs, since.UTC().Truncate(time.Minute), now.UTC(), 60)
+}
+
+func (c *Controller) readRange(ctx context.Context, aliasName string, qs []WindowQuery, start, end time.Time, period int32) (map[string]WindowRead, error) {
 	out := make(map[string]WindowRead, len(qs))
 	bm, batched := c.cfg.Metrics.(BatchMetrics)
 	if !batched {
@@ -52,10 +72,6 @@ func (c *Controller) ReadWindow(ctx context.Context, aliasName string, qs []Wind
 		}
 		return out, nil
 	}
-	window, delay := c.cfg.Rollout.EvaluationWindow, c.cfg.Rollout.MetricsDelay
-	end := c.now().UTC().Add(-delay)
-	start := end.Add(-window)
-	period := max(int32(window/time.Second), 60)
 	for lo := 0; lo < len(qs); lo += MaxFunctionsPerCall {
 		chunk := qs[lo:min(lo+MaxFunctionsPerCall, len(qs))]
 		in := &cloudwatch.GetMetricDataInput{StartTime: aws.Time(start), EndTime: aws.Time(end)}
@@ -129,6 +145,10 @@ func (c *Controller) ValidateStageFromWindow(ctx context.Context, p Params, b Ba
 					Decision string `json:"decision"`
 					Judge    string `json:"judge"`
 				}{"promote", "healthcheck"}), nil
+			}
+			if w.Min > 0 && w.Datapoints > 0 && w.Invocations < w.Min {
+				return "", &ValidationError{Function: p.Function, Version: p.Version, Reason: fmt.Sprintf(
+					"inconclusive: only %.0f of the %.0f minimum invocations of green after the hold (a strict stage fails closed)", w.Invocations, w.Min)}
 			}
 			return c.decide(p, b, metrics{Errors: w.Errors, Invocations: w.Invocations, Datapoints: w.Datapoints}, &info)
 		},
