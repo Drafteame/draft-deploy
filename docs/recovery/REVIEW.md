@@ -187,4 +187,10 @@ The independent mutation review of the MVP 1 delta (parallel executor, resume an
 - `rollback_health.go`: a `lease.Guard()` before the healthcheck `Invoke` of a rollback has no test. A deterministic test needs the lease lost between the alias write and the invoke, which is racy against the renewer; the exposure is one invoke of the old version after a lost lease.
 - `resume_staged.go` (`stageCtx`): a FAILED `VALIDATE_STAGE` row followed by a resumable split is hard to build in the fakes, so its retry permission is not pinned.
 - `resume_staged.go`: the `len(weights) == 1` shape check without the blue check has no test; it only matters for a function with no baseline.
+- `exec.go` (`restoreOne`): without the `BlueVersion` check the only difference is the text of the report; accepted.
+- `exec.go` (`rollbackIfMoved`): removing the `x.parallel` guard in its default branch only changes the timing (restore inside the lane versus the pooled restore); accepted.
+- `exec_parallel.go`: skipping `enterPhase` of the release is not asserted, because the phase progression is not an outcome; accepted.
+- `exec_parallel.go`: failing `ENSURE_IAM` through `fail()` instead of `failStep()` ends in the same `BLOCKED` outcome, so no test can tell them apart; accepted.
+- `exec_parallel_strategy.go` (`sharedWindow`): no lease guard before the CloudWatch read of a window-judged hold (a canary stage without the window or a gradual bake); the read does not mutate anything; accepted.
+- Design note, not fixed: `store.gateWrite` waits for the write gate without honoring the context, so a lease renewal queued behind a write that hangs is not bounded by `RenewTimeout`. The local `Guard` still protects every AWS call, so the exposure is a late renewal, not a late mutation.
 
