@@ -79,7 +79,11 @@ func (c *Controller) Baseline(ctx context.Context, p Params) (b Baseline, err er
 		return b, fmt.Errorf("%w: %w", ErrBaselineUnavailable, err)
 	}
 	cfg := c.cfg.Rollout
-	b.Traffic = telemetry.TrafficClass(strategy.ClassifyTraffic(m.Datapoints, m.Invocations, cfg.MinInvocations))
+	required := cfg.MinInvocations
+	if len(cfg.Steps) > 0 {
+		required = strategy.RequiredBlueInvocations(cfg.Steps[0], cfg.Interval, cfg.TrafficLookback, cfg.MinInvocations)
+	}
+	b.Traffic = telemetry.TrafficClass(strategy.ClassifyTraffic(m.Datapoints, m.Invocations, required))
 	b.Invocations = int64(m.Invocations)
 	b.WindowS = int64(window / time.Second)
 	info = c.trafficInfo(b)

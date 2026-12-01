@@ -89,7 +89,7 @@ func matrixService(t *testing.T, strat string) *matrix {
 		t.Fatal(err)
 	}
 	in := e.execInput(h, "x1")
-	in.Resolved, in.Strategy, in.Rollout, in.Concurrency = &r, deployer.RolloutStrategy(strat), r.Policy(), 4
+	in.Resolved, in.Strategy, in.Rollout, in.Concurrency = &r, deployer.RolloutStrategy(strat), holdTestPolicy(r), 4
 	return &matrix{e: e, in: in, d: d, hash: h, cw: cw, sleep: d.Sleep}
 }
 

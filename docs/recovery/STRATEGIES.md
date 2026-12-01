@@ -60,21 +60,27 @@ decides each function with traffic as soon as its new version has accumulated `m
 - Caution: `minInvocations` now applies to the NEW version, which at 10% gets a tenth of the traffic. A function with, say, 100 invocations per
   minute in the baseline reaches 50 on the new version only after several minutes, so a strict stage with a 120 s cap would fail closed. Review
   `minInvocations` and the cap together with the measured data.
-- KNOWN LIMITATION: `minInvocations` is compared with the invocations of the NEW version, which at the stage percentage gets only that share of the traffic, while the classification that sends a function down the canary path only asks the BLUE version for `minInvocations` over the whole lookback. Verified numbers (prod defaults: `minInvocations` 50, strict, fail closed):
-  - Classification today: Invocations Sum, period 60, over the last `trafficLookback` (default 300 s, minimum 180 s) ending 60 s before now; "with traffic" when there is at least one datapoint and the total is `>= minInvocations`. The lowest blue rate that passes is 50 / 300 s = 0.17 rps (10 per minute); 0.28 rps with the 180 s minimum lookback.
-  - Feasibility: `rps * stagePercent * (cap - ingestionP95) >= minInvocations`. The latency to subtract is the bucket-complete one (a 1-minute bucket holding >= 50 invocations: p50 62 s, p95 64 s), because only complete buckets are counted. The first-datapoint latency (p50 14 s, p95 18 s) is optimistic: a first datapoint is not yet the count. With the 15 s polling, whole buckets visible by the cap are 1 for a 120 s cap (the second is visible at about 124 s) and 2 for a 180 s hold, i.e. 60 s and 120 s of traffic: the same order as cap - 64 s (56 s and 116 s).
-  - Minimum total rps (blue rate, before the split) that can reach 50 invocations of the new version, with the 18 s first-datapoint latency (optimistic) and the 64 s bucket latency (right one):
+- The blue rate required to enter canary or gradual. `minInvocations` is compared with the invocations of the NEW version, which at the stage percentage gets only that share of the traffic, so a function enters canary/gradual only if its blue version can reach it in time. In the traffic lookback the blue version must have gathered at least
 
-    | prod plan | stage | cap | min rps (18 s) | min rps (64 s) | per minute (64 s) |
+      required = max(minInvocations, ceil(rps_95 * lookbackSeconds))
+
+  invocations; otherwise the function is classified low traffic (healthcheck only, the behavior of any low-traffic function; if every function is low the plan degrades to direct). `rps_95` is the mean total rate (blue invocations per second, before the split) at which the new version reaches `minInvocations` within the cap of the FIRST stage of the plan with 95% probability under Poisson arrivals: the smallest `lambda` such that
+
+      P( Poisson(lambda * stagePct/100 * (cap - 64 s)) >= ceil(minInvocations) ) >= 0.95
+
+  - `cap` is the hold of the first stage (canary: `stepSeconds`, default delay + window; gradual: `stepSeconds`) and 64 s is the p95 ingestion latency of a complete 1-minute bucket of the new version (a bucket holding >= 50 invocations: p50 62 s, p95 64 s). Only complete buckets count, so the first-datapoint latency (p50 14 s, p95 18 s) would be optimistic. Whole-bucket granularity: with the 15 s polling, 1 whole bucket is visible by a 120 s cap and 2 by a 180 s hold, 60 s and 120 s of traffic, the same order as cap - 64 s (56 s and 116 s), which is what is used. For `minInvocations` 50 the Poisson mean needed is 62.17 (not 50); `rps_95 = 62.17 / (stagePct/100 * (cap - 64 s))`.
+  - It is computed exactly in pure Go (`strategy.ReachableRPS95`, `strategy.RequiredBlueInvocations` in `internal/recovery/strategy/feasibility.go`): bisection on the Poisson tail. Unreachable cases (no share, or `cap <= 64 s`) give an infinite requirement: always low traffic. `minInvocations` 0 gives requirement 0. Without a lookback (classic path) the requirement is `minInvocations`.
+  - Prod defaults (`minInvocations` 50, strict, fail closed unchanged):
+
+    | prod plan | first stage | cap | rps_95 | invocations in 300 s | invocations in 180 s |
     |---|---|---|---|---|---|
-    | canary [10] | 10% | 120 s | 4.90 | 8.93 | 536 |
-    | gradual [10,50] | 10% | 180 s | 3.09 | 4.31 | 259 |
-    | gradual [10,50] | 50% | 180 s | 0.62 | 0.86 | 52 |
+    | canary [10] | 10% | 120 s | 11.10 | 3331 | 1999 |
+    | gradual [10,50] | 10% (the binding one) | 180 s | 5.36 | 1608 | 965 |
+    | gradual stage 50% alone | 50% | 180 s | 1.07 | 322 | 193 |
 
-    The owner estimate of about 6 rps for the canary sits between the two columns; with the bucket latency it is 8.9 rps, and that is the mean: with Poisson arrivals reaching 50 with 95% probability needs a mean of about 62, i.e. about 11 rps. The earlier figure of 250 invocations per minute (4.2 rps) ignored ingestion. For gradual, the 10% stage is the binding one.
-  - The gap: any blue rate between 0.17 rps and 8.93 rps (canary [10]) is classified "with traffic", enters the canary and fails closed in prod on every deploy (dev ends inconclusive). Pinned by `TestKnownLimitationMinInvocationsNeverReachedAtTenPercent`, `TestKnownLimitationClassificationAcceptsRatesThatCannotBeFeasible` and `TestMinFeasibleRPSTable`.
-  - PROPOSAL, awaiting an owner decision (NOT implemented; the classification and the judgment are unchanged): classify a function "with traffic" only when its blue rate can satisfy the condition at the FIRST stage, i.e. `blueInvocations(lookback) >= ceil(MinFeasibleRPS(firstStagePercent, cap, ingestionP95 = 64 s, minInvocations) * lookback)`. With the defaults that is about 2679 invocations in the 300 s lookback for canary [10] (cap 120 s) and about 1293 for gradual [10,50] (hold 180 s); functions below it would be judged by the healthcheck only, as low traffic. `MinFeasibleRPS` exists only as an unexported helper used by tests (`internal/recovery/strategy/feasibility.go`).
-  - Other options: (a) scale the minimum of the new version by the stage percentage (e.g. `minInvocations * pct`, so 5 at 10%), which keeps the classification but weakens the sample; (b) raise the classification threshold to the proposal above without changing `minInvocations`; (c) in prod, degrade to the healthcheck instead of failing closed when the minimum is not reached (weaker guarantee, no spurious rollbacks); (d) raise the prod cap (about 5 minutes at 10% lets 2 rps through) at the cost of a longer exposure.
+    The deterministic mean-rate bound (`rps * pct * (cap - 64 s) >= 50`) is 8.93, 4.31 and 0.86 rps; the 95% Poisson margin raises it to 11.10, 5.36 and 1.07. A blue version at 5 rps (1500 in 300 s) is low traffic under a canary [10] with a 120 s cap, and a prod deploy of that function is judged by the healthcheck pings only instead of failing closed on every deploy. Pinned by `TestRequiredBlueInvocationsTable`, `TestClassificationRequiresARateThatCanBeFeasible`, `TestBaselineTrafficTotalOverTheLookback` and `TestProdCanaryClassifiesLowTrafficBelowTheFeasibleRate`.
+  - dev and feature: the caps are at most 60 s, below the 64 s latency, so the first stage can never be reached and the requirement is infinite: a `canary` or `gradual` there always classifies low traffic and degrades to direct (healthcheck only). To exercise the canary path in dev, `--rollout-min-invocations 0` makes the requirement 0 (any blue datapoint counts as traffic, and the hold decides at the first poll). The classic non-recoverable deploy keeps its own rule (`minInvocations` over the evaluation window).
+  - Other options not taken: (a) scale the minimum of the new version by the stage percentage, which weakens the sample; (c) in prod, degrade to the healthcheck instead of failing closed when the minimum is not reached; (d) raise the prod cap (about 5 minutes at 10% lets 2 rps through) at the cost of a longer exposure.
 - Polling covers the stages. The bake after 100% and the `direct` watch keep the fixed evaluation window.
 
 Measurement (feeds the CloudWatch ingestion latency study, p50/p95): one line per function with traffic and stage, in `Report.Measurements`
@@ -105,7 +111,7 @@ step was CONFIRMED (`Step.ConfirmedAt`, the UPDATE_ALIAS step of that stage), no
 
 In canary and gradual the baseline is classified over its OWN lookback (`trafficLookbackSeconds`, default 300 s, minimum 180 s), independent of `evaluationSeconds`, `metricsDelaySeconds` and `stepSeconds`: the Invocations Sum (period 60) of the blue version over the last lookback, ending 60 s before now (ingestion), summed over the lookback. Evidence: reading a ~30 s window through 1-minute buckets made the canary-vs-direct decision flaky (the same traffic degraded to direct in 5 of 8 smoke runs). `Baseline.Traffic/Invocations` are persisted as before and `WindowS` is now the lookback. Direct and the classic deploy keep the evaluation window.
 
-A function is LOW when its baseline has no datapoints or fewer invocations than `minInvocations`
+A function is LOW when its baseline has no datapoints or fewer invocations than the required count of the first stage (`max(minInvocations, ceil(rps_95 * lookback))`, see "The blue rate required to enter canary or gradual" above)
 (`strategy.ClassifyTraffic`, the rule `alias.Controller.Baseline` persists in `FunctionRow.TrafficClass`).
 A function with no recorded class (new alias) counts as low. `strategy.Build(rollout, traffic)` returns the `Plan`:
 

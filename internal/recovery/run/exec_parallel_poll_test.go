@@ -117,7 +117,7 @@ func pollService(t *testing.T, n int, stage string, series func(e *env, key stri
 	if err != nil {
 		t.Fatal(err)
 	}
-	in.Resolved, in.Strategy, in.Rollout = &r, deployer.RolloutStrategyCanary, r.Policy()
+	in.Resolved, in.Strategy, in.Rollout = &r, deployer.RolloutStrategyCanary, holdTestPolicy(r)
 	return e, in, cw, d
 }
 

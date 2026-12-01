@@ -82,21 +82,32 @@ func TestBaselineTrafficUsesTheLookbackNotTheEvaluationWindow(t *testing.T) {
 	}
 }
 
-// Low traffic: the total over the lookback is below minInvocations (49 across the buckets); at the minimum (50) it has traffic.
+// The blue version must have gathered ceil(rps_95 * lookback) invocations to enter the canary: 3331 in 300 s for a canary
+// [10] with a 120 s cap (about 11.1 rps), not minInvocations. 5 rps (1500) is low traffic and goes to the healthcheck only;
+// 3330 is still low, 3331 has traffic. The total is spread over two buckets.
 func TestBaselineTrafficTotalOverTheLookback(t *testing.T) {
 	t.Parallel()
+	canary := lookbackPolicy(30 * time.Second)
+	canary.Steps, canary.Interval = []int{10, 100}, 120*time.Second
 	for _, tc := range []struct {
+		name  string
 		total float64
 		want  telemetry.TrafficClass
-	}{{49, telemetry.TrafficLow}, {50, telemetry.TrafficWithTraffic}} {
+	}{
+		{"50 (the old minimum)", 50, telemetry.TrafficLow},
+		{"5 rps", 1500, telemetry.TrafficLow},
+		{"just below the threshold", 3330, telemetry.TrafficLow},
+		{"the threshold", 3331, telemetry.TrafficWithTraffic},
+		{"20 rps", 6000, telemetry.TrafficWithTraffic},
+	} {
 		e := newEnv(t, false)
 		now := e.clock.Now().Truncate(time.Minute)
 		cw := &bucketCW{buckets: map[time.Time]float64{
-			now.Add(-2 * time.Minute): tc.total - 10, now.Add(-4 * time.Minute): 10, // spread over two buckets
+			now.Add(-2 * time.Minute): tc.total - 10, now.Add(-4 * time.Minute): 10,
 		}}
-		b := e.baselineWith(t, cw, lookbackPolicy(30*time.Second))
+		b := e.baselineWith(t, cw, canary)
 		if b.Traffic != tc.want || b.Invocations != int64(tc.total) {
-			t.Fatalf("total %v: %+v", tc.total, b)
+			t.Fatalf("%s: %+v", tc.name, b)
 		}
 	}
 }

@@ -2,6 +2,7 @@ package strategy
 
 import (
 	"errors"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -287,55 +288,66 @@ func TestTrafficLookback(t *testing.T) {
 	}
 }
 
-// KNOWN LIMITATION (STRATEGIES.md, "Early decision"): minInvocations applies to the NEW version, which at the stage percentage
-// receives only that share of the traffic. A function with 100 invocations per minute in total gets about 10 per minute at
-// 10 percent, so with minInvocations 50 the new version can NEVER reach the minimum within the cap (60 s in dev, 120 s in
-// prod): dev ends inconclusive, prod fails closed. The owner decides whether to scale minInvocations by the percentage.
-func TestKnownLimitationMinInvocationsNeverReachedAtTenPercent(t *testing.T) {
-	const perMinute = 100.0
-	for _, stage := range []string{"dev", "prod"} {
-		r, err := Resolve(stage, nil, Flags{Strategy: "canary"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		p, _ := Build(r, map[string]model.TrafficClass{"a": model.TrafficWithTraffic})
-		st := p.Stages[0]
-		onNew := perMinute * float64(st.Percent) / 100 * st.Hold.Minutes()
-		if onNew >= p.MinInvocations {
-			t.Errorf("%s: %.0f invocations of the new version within the %s cap reach %.0f: the limitation no longer holds", stage, onNew, st.Hold, p.MinInvocations)
-		}
-		// What it takes to reach it: the total traffic per minute the function must have.
-		need := p.MinInvocations / (float64(st.Percent) / 100 * st.Hold.Minutes())
-		if need <= perMinute {
-			t.Errorf("%s: needs %.0f per minute", stage, need)
-		}
-	}
-}
-
-// Documents the gap between the classification and the feasibility condition (no decision changes): the classification
-// only asks the blue version for minInvocations over the whole lookback (50 in 300 s is 0.17 rps), while a prod canary at
-// 10% with a 120 s cap needs about 8.9 rps for the NEW version to reach minInvocations (bucket-complete ingestion, 64 s).
-func TestKnownLimitationClassificationAcceptsRatesThatCannotBeFeasible(t *testing.T) {
+// Regression of the old gap: the classification used to ask the blue version for only minInvocations over the lookback
+// (50 in 300 s is 0.17 rps), while a prod canary [10] with a 120 s cap needs about 11.1 rps (rps_95) for the NEW version to
+// reach minInvocations. Every blue rate between those was classified with traffic, entered the canary and failed closed.
+// Now it is low traffic (healthcheck only) and the plan degrades to direct.
+func TestClassificationRequiresARateThatCanBeFeasible(t *testing.T) {
 	r, err := Resolve("prod", nil, Flags{Strategy: "canary"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, _ := Build(r, map[string]model.TrafficClass{"a": model.TrafficWithTraffic})
-	st := p.Stages[0]
-	needed := minFeasibleRPS(st.Percent, st.Hold, IngestionBucketCompleteP95, p.MinInvocations)
-
-	// The lowest blue rate the classification accepts: minInvocations over the lookback, in 1-minute buckets.
-	lowest := p.MinInvocations / r.TrafficLookback.Seconds()
-	for _, rps := range []float64{lowest, 1, 5, 8} {
-		got := ClassifyTraffic(int(r.TrafficLookback/time.Minute), rps*r.TrafficLookback.Seconds(), p.MinInvocations)
-		if got != model.TrafficWithTraffic {
-			t.Fatalf("%.2f rps: classified %s, the gap no longer exists", rps, got)
+	pol := r.Policy()
+	required := RequiredBlueInvocations(pol.Steps[0], pol.Interval, r.TrafficLookback, r.MinInvocations)
+	if required != 3331 {
+		t.Fatalf("required %v invocations in %s, want 3331", required, r.TrafficLookback)
+	}
+	dp := int(r.TrafficLookback / time.Minute)
+	for _, rps := range []float64{50 / r.TrafficLookback.Seconds(), 1, 5, 8, 11} {
+		inv := rps * r.TrafficLookback.Seconds()
+		got := ClassifyTraffic(dp, inv, required)
+		if got != model.TrafficLow {
+			t.Errorf("%.2f rps (%.0f invocations): classified %s, want low", rps, inv, got)
 		}
-		if rps >= needed {
-			t.Errorf("%.2f rps is feasible (needs %.2f): not a gap", rps, needed)
+		p, _ := Build(r, map[string]model.TrafficClass{"a": got})
+		if !p.Degraded || p.Judge["a"] != JudgeHealthcheck {
+			t.Errorf("%.2f rps: plan %+v, want direct with the healthcheck only", rps, p)
 		}
 	}
-	if needed < 8.9 || needed > 9 {
-		t.Errorf("needs %.2f rps, want about 8.93", needed)
+	// 5 rps in particular.
+	if got := ClassifyTraffic(dp, 5*r.TrafficLookback.Seconds(), required); got != model.TrafficLow {
+		t.Errorf("5 rps: %s", got)
+	}
+	// Just above the threshold it enters the canary and the stage is feasible with 95% probability.
+	if got := ClassifyTraffic(dp, required, required); got != model.TrafficWithTraffic {
+		t.Errorf("at the threshold: %s", got)
+	}
+	p, _ := Build(r, map[string]model.TrafficClass{"a": model.TrafficWithTraffic})
+	if p.Degraded || p.Strategy != config.StrategyCanary || p.Judge["a"] != JudgeMetrics {
+		t.Errorf("with traffic: %+v", p)
+	}
+}
+
+// Dev and feature (relaxed): every cap is at most 60 s, below the 64 s bucket-complete ingestion latency, so the first
+// stage can never be feasible and the requirement is infinite: a canary or gradual there always classifies low traffic.
+func TestRelaxedStagesNeverEnterCanaryByTheClassification(t *testing.T) {
+	for _, strat := range []string{"canary", "gradual"} {
+		r, err := Resolve("dev", nil, Flags{Strategy: strat})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pol := r.Policy()
+		required := RequiredBlueInvocations(pol.Steps[0], pol.Interval, r.TrafficLookback, r.MinInvocations)
+		if !math.IsInf(required, 1) {
+			t.Errorf("%s: required %v, want +Inf", strat, required)
+		}
+		if got := ClassifyTraffic(5, 1e9, required); got != model.TrafficLow {
+			t.Errorf("%s: classified %s at any rate", strat, got)
+		}
+	}
+	// minInvocations 0 is the explicit way to keep testing the early decision in dev.
+	r, _ := Resolve("dev", nil, Flags{Strategy: "canary", MinInvocations: fp(0)})
+	if got := RequiredBlueInvocations(10, r.Step, r.TrafficLookback, 0); got != 0 {
+		t.Errorf("minInvocations 0: required %v", got)
 	}
 }

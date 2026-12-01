@@ -21,7 +21,8 @@
 //
 // # Two scenarios
 //
-//   - Low traffic (fewer than MinInvocations in the window, or no datapoints): the
+//   - Low traffic (no datapoints, or fewer invocations in the lookback than strategy.RequiredBlueInvocations: at least
+//     MinInvocations and the blue rate from which the first stage can reach it), the
 //     healthcheck is mandatory (ErrHealthcheckRequired before publishing) and
 //     any error of the new version fails.
 //   - With traffic: healthcheck plus error rate <= ErrorRateThreshold, and

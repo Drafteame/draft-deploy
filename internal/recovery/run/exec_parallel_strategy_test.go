@@ -30,6 +30,8 @@ type cwBatch struct {
 	traffic func(fn string) bool
 	// green is the errors out of 1000 invocations of the new version of a function (AWS name).
 	green func(fn string) float64
+	// baseline is the invocations of the blue version over the lookback when it has traffic (1000 when zero).
+	baseline float64
 }
 
 func (m *cwBatch) GetMetricStatistics(_ context.Context, in *cloudwatch.GetMetricStatisticsInput, _ ...func(*cloudwatch.Options)) (*cloudwatch.GetMetricStatisticsOutput, error) {
@@ -44,7 +46,11 @@ func (m *cwBatch) GetMetricStatistics(_ context.Context, in *cloudwatch.GetMetri
 	}
 	out := &cloudwatch.GetMetricStatisticsOutput{}
 	if aws.ToString(in.MetricName) == "Invocations" && m.traffic(fn) {
-		out.Datapoints = []cwtypes.Datapoint{{Sum: aws.Float64(1000)}}
+		sum := m.baseline
+		if sum == 0 {
+			sum = 1000
+		}
+		out.Datapoints = []cwtypes.Datapoint{{Sum: aws.Float64(sum)}}
 	}
 	return out, nil
 }
@@ -82,8 +88,18 @@ func stratService(t *testing.T, n, c int, strat string, cw *cwBatch) (*env, Inpu
 		t.Fatal(err)
 	}
 	r.PingInterval = 20 * time.Second
-	in.Resolved, in.Strategy, in.Rollout = &r, deployer.RolloutStrategy(strat), r.Policy()
+	in.Resolved, in.Strategy, in.Rollout = &r, deployer.RolloutStrategy(strat), holdTestPolicy(r)
 	return e, in, pl, d
+}
+
+// holdTestPolicy is r.Policy() for the tests of the hold, which feed the blue version a fixed number of invocations
+// whatever the plan is: the classification of the baseline (a blue rate of at least rps_95 for the first stage, which in
+// dev is never feasible) is not what they exercise, so it asks for no minimum. The plan keeps r.MinInvocations, the
+// minimum the hold judges the new version with.
+func holdTestPolicy(r strategy.Rollout) deployer.RolloutConfig {
+	p := r.Policy()
+	p.MinInvocations = 0
+	return p
 }
 
 func countSleeps(e *env, d time.Duration) int {
@@ -297,5 +313,39 @@ func TestParallelDirectFinalPingsComeFromThePlan(t *testing.T) {
 	}
 	if cw.dataCalls != 0 {
 		t.Fatal("direct read a window")
+	}
+}
+
+// Prod canary [10] with a 120 s cap: the blue version must have gathered 3331 invocations in the 300 s lookback (about 11.1
+// rps). 1000 (3.3 rps) has data and passes minInvocations but is low traffic: the plan degrades to direct, judged by the
+// healthcheck only, with no CloudWatch window. 6000 (20 rps) enters the canary.
+func TestProdCanaryClassifiesLowTrafficBelowTheFeasibleRate(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		baseline float64
+		canary   bool
+	}{{"3.3 rps", 1000, false}, {"20 rps", 6000, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			cw := &cwBatch{traffic: func(string) bool { return true }, green: func(string) float64 { return 0 }, baseline: tc.baseline}
+			e, in, _, d := parService(t, 2, 2)
+			d.Clients.Metrics = cw
+			r, err := strategy.Resolve("prod", nil, strategy.Flags{Strategy: "canary"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			in.Resolved, in.Strategy, in.Rollout = &r, deployer.RolloutStrategyCanary, r.Policy()
+			rep, err := Deploy(t.Context(), d, in)
+			if err != nil || rep.Result != string(model.OpSucceeded) {
+				t.Fatalf("Deploy: %v %+v", err, rep)
+			}
+			e.requireAliasesOn(t, 2, "2")
+			degraded := false
+			for _, w := range rep.Warnings {
+				degraded = degraded || strings.Contains(w, "degraded to direct")
+			}
+			if degraded == tc.canary || (cw.dataCalls > 0) != tc.canary {
+				t.Fatalf("degraded=%v metric reads=%d warnings=%v, canary want %v", degraded, cw.dataCalls, rep.Warnings, tc.canary)
+			}
+		})
 	}
 }
