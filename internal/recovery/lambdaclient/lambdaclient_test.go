@@ -13,6 +13,7 @@ import (
 	"time"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
+	awsratelimit "github.com/aws/aws-sdk-go-v2/aws/ratelimit"
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
@@ -322,7 +323,7 @@ func TestClassicLambdaRoutesEveryMethodToItsClient(t *testing.T) {
 			})
 		})
 	}
-	c := classicLambda{reads: mk(0), writes: mk(1)}
+	c := classicLambda{reads: mk(0), writes: mk(1), invoke: mk(1)}
 	typ := reflect.TypeOf((*ratelimit.Full)(nil)).Elem()
 	for i := range typ.NumMethod() {
 		m := typ.Method(i)
@@ -354,3 +355,30 @@ func TestClassicLambdaRoutesEveryMethodToItsClient(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// The classic healthcheck Invoke keeps what it had before the factory: the SDK default of 3 attempts in all, on a
+// throttle and on a 5xx, even though the config carries the tuned 10-attempt retryer. (A write keeps those 10.)
+func TestClassicInvokeKeepsTheSDKDefaultOfThreeAttempts(t *testing.T) {
+	for name, reply := range map[string]func() (*http.Response, error){
+		"throttle": throttled,
+		"5xx":      func() (*http.Response, error) { return reply(500, "ServiceException", `{"Message":"boom"}`), nil },
+	} {
+		srv := newServer()
+		srv.script["Invoke"] = []func() (*http.Response, error){reply, reply, reply, reply, reply, reply, reply, reply, reply, reply, reply}
+		cfg := config(srv)
+		cfg.Retryer = func() awssdk.Retryer {
+			return retry.NewStandard(func(o *retry.StandardOptions) {
+				o.MaxAttempts = 10
+				o.Backoff = zeroBackoff{}
+				o.RateLimiter = awsratelimit.None
+			})
+		}
+		c := ClassicLambda(cfg, limiter(t))
+		if _, err := c.Invoke(t.Context(), &lambda.InvokeInput{FunctionName: awssdk.String("f")}); err == nil {
+			t.Fatalf("%s: want the error", name)
+		}
+		if n := srv.count("Invoke"); n != 3 {
+			t.Errorf("%s: Invoke reached AWS %d times, want 3 (SDK default)", name, n)
+		}
+	}
+}

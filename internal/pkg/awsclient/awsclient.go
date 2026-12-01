@@ -105,6 +105,14 @@ var _ LambdaAPI = (*lambda.Client)(nil)
 // limited ones are made of.
 func LambdaSDK(cfg awssdk.Config) *lambda.Client { return lambda.NewFromConfig(Tune(cfg)) }
 
+// LambdaSDKDefault builds the Lambda client with the SDK's own default retryer (3 attempts), ignoring the one Tune
+// installed. It is what the classic deployer used before the factory existed, and the classic healthcheck Invoke
+// keeps it: an Invoke may have run the function, so it must not be repeated up to 10 times on a 5xx or a timeout.
+func LambdaSDKDefault(cfg awssdk.Config) *lambda.Client {
+	cfg.Retryer = nil
+	return lambda.NewFromConfig(cfg)
+}
+
 // LambdaSingleAttempt builds a Lambda client with the SDK retryer OFF (RetryMaxAttempts=1): an SDK retry
 // happens inside the call, where the Limiter neither paces nor sees it, and a retry of a mutation belongs to
 // the engine. The reads are retried by the decorator that wraps it.

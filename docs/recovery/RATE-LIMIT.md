@@ -1,7 +1,11 @@
 # Lambda API rate limiting for the recoverable deploy
 
 Status: the limiter, its decorators and the read retries are wired into the recoverable production clients
-(`productionClients`, recoverable mode only; the no-flags path is untouched). The deploy was put on a call diet
+(`productionClients`). The classic (no-flags) deploy is NOT untouched: its preflight, the classic deployer, the HTTP API adapter,
+`plan`, `rollback` and `adopt` also build their Lambda client through the factory (section 3.1: every call through the process Limiter,
+reads retried), and `internal/pkg/aws.LoadConfig` applies `awsclient.Tune` (10 attempts, 20 s backoff cap) to every non-Lambda service
+and to the classic Lambda writes; the SDK default was 3 attempts. What the classic path keeps is its flags, its output and its write
+semantics (below). The deploy was put on a call diet
 (section 2): about half of the control plane calls per function it made before. The simulation (sections 4 to 6) is
 re-run with the new call profile and with other callers on the account quota.
 
@@ -155,13 +159,19 @@ sized by `lambdaclient.LimiterFor(parallelDeploys)` before the first call of `de
 |---|---|---|
 | Read (`GetFunction`, `GetAlias`, `ListVersionsByFunction`, `GetFunctionConcurrency`, `GetProvisionedConcurrencyConfig`, `GetFunctionEventInvokeConfig`, `ListTags`, `ListAliases`, `ListEventSourceMappings`, `GetPolicy`) | 12 | only a throttle (429, `TooManyRequestsException`, `ThrottlingException`); equal jitter 200 ms .. 20 s (cap per wait), at least the Retry-After; each attempt through the Limiter |
 | Write, recoverable mode | 1 at the transport | the ENGINE decides (INTENT, 12 attempts for a throttle, Verify reads through the retrying reader, never a blind repeat of a timeout or a 5xx) |
-| Write, classic deployer (`lambdaclient.ClassicLambda`, no engine above it) | SDK retryer of the config (`Tune`: 10) | what the classic deploy always had; the first attempt goes through the Limiter, a repeat inside the SDK does not. `ratelimit.WithWriteRetry` (throttle-only repeat, never a timeout or a 5xx) exists for a caller with neither engine nor SDK retryer; nothing uses it today |
-| `Invoke` (data plane, `ClassUnlimited`: not paced) | 1 | the healthcheck owns a bounded loop of 12 attempts, waiting at least the Retry-After |
+| Write, classic deployer (`lambdaclient.ClassicLambda`, no engine above it) | SDK retryer of the config (`Tune`: 10) | what the classic deploy always had, so a write the SDK repeats (a throttle, but also a 5xx or a timeout) CAN be sent again, `PublishVersion` included: a timeout on it may publish a second version (the recoverable mode never does that: one attempt, the engine decides); the first attempt goes through the Limiter, a repeat inside the SDK does not. `ratelimit.WithWriteRetry` (throttle-only repeat, never a timeout or a 5xx) exists for a caller with neither engine nor SDK retryer; nothing uses it today |
+| `Invoke`, recoverable mode (data plane, `ClassUnlimited`: not paced) | 1 at the transport | the healthcheck (`steps/alias/health.go`) owns a bounded loop of 12 attempts, ONLY for a throttle, waiting at least the Retry-After (capped at 1 minute per wait); a 5xx or a timeout is a failed healthcheck, never a second invocation |
+| `Invoke`, classic deployer (`ClassicLambda`) | the SDK default: 3 attempts in all | what it had before the factory (`awsclient.LambdaSDKDefault`: not the 10 of `Tune`); the SDK repeats a throttle, a 5xx and a timeout, invisible to the Limiter after the first attempt. Pinned by `TestClassicInvokeKeepsTheSDKDefaultOfThreeAttempts` |
 
 Total waiting cap: every layer that retries a call (the read retries of the limiter, the engine retries around them, the healthcheck loop does not count) draws
 from ONE `ratelimit.Budget` carried in the context (`ratelimit.WithBudget`, `ratelimit.DefaultWaitCap` = 3 minutes of waiting, set by the outermost layer; the
 nested ones share it). Each retry takes its wait from the budget before sleeping; when it is spent the last throttle is returned as it is and the retries are
-exhausted. So a throttle that lasts costs about 3 minutes in all, never 12 x 12 attempts. The budget counts planned waits, not the clock (it works the same with
+exhausted. So a throttle that lasts costs about 3 minutes in all, never 12 x 12 attempts. Details that follow from the code:
+
+- A wait that does not fit in what is left FAILS the `Take` and sets the budget to 0: one long Retry-After (say 100 s with 60 s left) ends the retries of every layer of the chain, including the ones that would have waited 200 ms.
+- The read retries (`ReadPolicy.delay`) are bounded ONLY by the budget: a Retry-After is honoured as given (a 170 s Retry-After is slept once; one above the budget is not slept and the throttle is returned). The engine (`delayAfter`) and the healthcheck loop cap the Retry-After they honour at 1 minute per wait; the limiter's own pause (`Acquire`) caps it at `MaxHold` = 30 s.
+- The Verify reads of a step do not run under the step's budget (it is set around the Call): each read call that goes through the decorator starts a budget of its own, so Verify reads draw from no shared budget.
+- The retries of a DynamoDB write (`RunWrite`) draw nothing from the budget and ignore Retry-After; they keep the default 6 attempts. The budget counts planned waits, not the clock (it works the same with
 an injected clock); the limiter's own pacing (`Acquire`) is not part of it. When the budget is spent, the failure policy below applies.
 
 Every other service (CloudWatch, API Gateway, DynamoDB, S3, STS, IAM, SSM, CloudWatch Logs, CloudFormation, EventBridge) keeps the SDK retryer with the
@@ -184,7 +194,8 @@ Where each layer was before (`throttle-inventory`) and is now:
 | `rollback` (Lambda, reader) | no Limiter, 1 attempt / SDK 3 | Limiter + 12 read attempts |
 | `adopt`, `deploy --adopt-drift` reader | SDK 3, no Limiter | Limiter + 12 read attempts |
 | `plan`, classic deployer, HTTP API adapter (Lambda part) | SDK 3, no Limiter | Limiter + 12 read attempts; writes keep the SDK retryer (10 attempts) |
-| healthcheck `Invoke` | raw client, 3 attempts | via the factory, 12 attempts, Retry-After |
+| healthcheck `Invoke`, recoverable | raw client, 3 attempts | via the factory, 1 attempt at the transport + the healthcheck loop (12 attempts, throttle only, Retry-After) |
+| healthcheck `Invoke`, classic deployer | raw client, 3 attempts | 3 attempts (SDK default, unchanged), through the Limiter for the first one |
 | CloudWatch, API Gateway, DynamoDB, S3, STS, SSM, IAM, Logs, CFN, EventBridge | SDK default (3 attempts) | SDK, 10 attempts, 20 s backoff cap |
 
 Failure policy under throttling (`internal/recovery/run`): a throttle that ran out its retries is a DEFINITE REJECTION (AWS refused the call before running it; the engine only
