@@ -8,12 +8,6 @@ import (
 	"strings"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
-	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
-	"github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
-	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
-	"github.com/aws/aws-sdk-go-v2/service/lambda"
-	"github.com/aws/aws-sdk-go-v2/service/ssm"
 
 	"github.com/Drafteame/draft-deploy/internal/config"
 	"github.com/Drafteame/draft-deploy/internal/deployer"
@@ -31,6 +25,9 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 	"github.com/Drafteame/draft-deploy/internal/recovery/strategy"
 	"github.com/Drafteame/draft-deploy/internal/resources"
+
+	"github.com/Drafteame/draft-deploy/internal/pkg/awsclient"
+	"github.com/Drafteame/draft-deploy/internal/recovery/lambdaclient"
 )
 
 // Recovery is the opt-in of the recoverable deploy (Deps.Recovery). The zero value
@@ -201,18 +198,18 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 	if err != nil {
 		return err
 	}
-	limiter, err := ratelimit.New(ratelimit.ForParallelDeploys(parallel))
+	limiter, err := lambdaclient.LimiterFor(parallel)
 	if err != nil {
 		return err
 	}
 	deps := run.Deps{
 		Store: st, Packages: pkgstore.New(clients.S3, rcfg.PackageBucket), Bucket: rcfg.PackageBucket,
-		Baseline: baseline.NewS3(clients.S3, rcfg.PackageBucket), CFN: cloudformation.NewFromConfig(rr.cfg),
+		Baseline: baseline.NewS3(clients.S3, rcfg.PackageBucket), CFN: awsclient.CloudFormation(rr.cfg),
 		Clients: productionClients(rr.cfg, rr.accountID, limiter),
 		// The references of the environment are resolved in memory, with the same
 		// resolver the default deploy uses.
 		ResolveEnv: func(ctx context.Context, env map[string]string) error {
-			return aws.ResolveSSMRefs(ctx, ssm.NewFromConfig(rr.cfg), env)
+			return aws.ResolveSSMRefs(ctx, awsclient.SSM(rr.cfg), env)
 		},
 	}
 	if err := run.CheckSplitAliases(ctx, deps, in, rr.deferredSplits); err != nil {
@@ -397,25 +394,21 @@ func (r *Recovery) parallelDeploys(rr recoveryRun) (int, error) {
 	return 1, nil
 }
 
-// productionClients are the AWS clients of the steps. Both Lambda clients are built with
-// RetryMaxAttempts=1 and no retryer: the engine, X3, X5 and X6 own the retries of what mutates and
-// read AWS before they declare "not applied" (an SDK retry inside would apply a change behind their
-// back), and the reads retry through the limiter (ratelimit.WrapReads) so that every retry is
-// paced and learned from, instead of the SDK's own retryer sending them where the limiter cannot see.
-// Every call but the healthchecks (data plane, not limited) goes through the one Limiter of the
-// process, which shares the 15 req/s control plane quota of the account with the other deploys of
-// the release. Every client comes from the same aws.Config (shared HTTP client and tracing).
+// productionClients are the AWS clients of the steps, all from awsclient. The Lambda client is ONE
+// ratelimit.Client: every call, read or write, goes through the one Limiter of the process (which
+// shares the 15 req/s control plane quota of the account with the other deploys of the release),
+// the reads that AWS throttles are sent again (12 attempts, Retry-After, each attempt paced), the SDK
+// retryer is off (it would retry where the Limiter cannot see), and a write gets one attempt: the
+// engine, X3, X5 and X6 own the retries of what mutates and read AWS (through the same retrying
+// reader) before they declare "not applied". Invoke is data plane: the healthcheck owns its loop.
+// Every other service keeps the SDK retryer with the defaults of awsclient.Tune. Every client comes
+// from the same aws.Config (shared HTTP client and tracing).
 func productionClients(cfg awssdk.Config, account string, limiter *ratelimit.Limiter) run.Clients {
-	single := cfg
-	single.RetryMaxAttempts = 1
-	single.Retryer = func() awssdk.Retryer { return awssdk.NopRetryer{} }
-	lam := lambda.NewFromConfig(single)
-	steps := ratelimit.Wrap(limiter, lam)
-	reader := ratelimit.WrapReads(limiter, lam, ratelimit.ReadPolicy{})
+	lam := lambdaclient.Lambda(cfg, limiter)
 	api := httpapisteps.NewClient(cfg, account)
 	return run.Clients{
-		Lambda: steps, Reader: reader, Invoker: lam, Metrics: cloudwatch.NewFromConfig(cfg), Aliases: reader, Triggers: steps, Lifecycle: reader,
-		Permissions: steps, EventBridge: eventbridge.NewFromConfig(cfg), IAM: resources.NewAWSIAM(cfg), API: api, APIPerms: api,
-		Logs: cloudwatchlogs.NewFromConfig(cfg),
+		Lambda: lam, Reader: lam, Invoker: lam, Metrics: awsclient.CloudWatch(cfg), Aliases: lam, Triggers: lam, Lifecycle: lam,
+		Permissions: lam, EventBridge: awsclient.EventBridge(cfg), IAM: resources.NewAWSIAMSingleAttempt(cfg), API: api, APIPerms: api,
+		Logs: awsclient.Logs(cfg),
 	}
 }

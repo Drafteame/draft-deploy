@@ -20,7 +20,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	ddbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 
 	"github.com/Drafteame/draft-deploy/internal/actions/deploy"
 	"github.com/Drafteame/draft-deploy/internal/config"
@@ -31,6 +30,8 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/pkgstore"
+
+	"github.com/Drafteame/draft-deploy/internal/pkg/awsclient"
 )
 
 // Options holds the prepare command inputs. Exactly one of ServiceDir or
@@ -149,14 +150,14 @@ func Exec(ctx context.Context, opts Options) (*Result, error) {
 	}
 	var ddb StateReader
 	if opts.StateTable != "" {
-		ddb = dynamodb.NewFromConfig(cfg)
+		ddb = awsclient.DynamoDB(cfg)
 	}
 	var res *Result
 	err = WithBuildFlags(func() error {
 		var runErr error
 		res, runErr = Run(ctx, opts, Deps{
 			Service: svc, ServiceDir: serviceDir, Account: account, Region: cfg.Region,
-			S3: s3.NewFromConfig(cfg), DynamoDB: ddb, Build: defaultBuild, SourceOf: config.FindSourceDir,
+			S3: awsclient.S3(cfg), DynamoDB: ddb, Build: defaultBuild, SourceOf: config.FindSourceDir,
 		})
 		return runErr
 	})

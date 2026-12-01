@@ -8,6 +8,8 @@ import (
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
+
+	"github.com/Drafteame/draft-deploy/internal/pkg/awsclient"
 )
 
 // LoadConfig loads the SDK config once for the whole run. An empty profile
@@ -28,5 +30,5 @@ func LoadConfig(ctx context.Context, profile string) (awssdk.Config, error) {
 		return awssdk.Config{}, errors.New("AWS region not set: configure it in the profile or AWS_REGION")
 	}
 
-	return cfg, nil
+	return awsclient.Tune(cfg), nil
 }

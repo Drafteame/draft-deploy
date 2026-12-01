@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/aws/aws-sdk-go-v2/service/lambda"
-
 	"github.com/Drafteame/draft-deploy/internal/pkg/log"
 	"github.com/Drafteame/draft-deploy/internal/recovery"
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
@@ -17,6 +15,8 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/recover"
 	"github.com/Drafteame/draft-deploy/internal/recovery/run"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
+
+	"github.com/Drafteame/draft-deploy/internal/recovery/lambdaclient"
 )
 
 // adoptDriftArgs are who and why of --adopt-drift, validated.
@@ -67,7 +67,7 @@ func (r *Recovery) adoptDrift(ctx context.Context, rcfg recovery.Config, rr reco
 	if err != nil {
 		return err
 	}
-	reader := awsapi.LambdaReader(lambda.NewFromConfig(rr.cfg))
+	reader := awsapi.LambdaReader(lambdaclient.Lambda(rr.cfg, nil))
 	deps := recover.AdoptDeps{
 		Store: st, Baseline: baseline.NewS3(clients.S3, rcfg.PackageBucket),
 		Observe: func(ctx context.Context, targets []observe.Target) (model.Snapshot, error) {

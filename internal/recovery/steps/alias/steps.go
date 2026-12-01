@@ -376,7 +376,7 @@ func (c *Controller) move(ctx context.Context, m Move) (engine.Result, error) {
 		if errors.As(err, &nf) {
 			return engine.Result{}, fmt.Errorf("%w: version %s of %s does not exist", ErrVersionMismatch, m.Version, m.Function)
 		}
-		return engine.Result{}, fmt.Errorf("reading version %s: %w", m.Version, err)
+		return engine.Result{}, &notStartedError{fmt.Errorf("reading version %s: %w", m.Version, err)}
 	}
 	if fn.Configuration == nil || aws.ToString(fn.Configuration.Version) != m.Version ||
 		(m.CodeSha256 != "" && aws.ToString(fn.Configuration.CodeSha256) != m.CodeSha256) {
@@ -384,7 +384,7 @@ func (c *Controller) move(ctx context.Context, m Move) (engine.Result, error) {
 	}
 	cur, exists, err := c.moveStart(ctx, m)
 	if err != nil {
-		return engine.Result{}, fmt.Errorf("reading alias: %w", err)
+		return engine.Result{}, &notStartedError{fmt.Errorf("reading alias: %w", err)}
 	}
 	switch {
 	case !exists && m.From != "":

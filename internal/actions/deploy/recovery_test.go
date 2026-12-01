@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/lambda"
 
 	"github.com/Drafteame/draft-deploy/internal/config"
 	"github.com/Drafteame/draft-deploy/internal/deployer"
@@ -18,39 +17,29 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 )
 
-// Both Lambda clients make ONE attempt in the SDK (the engine owns the retries of what mutates; the
-// reads retry through the limiter, ratelimit.WrapReads, so that every retry is paced and learned
-// from), every call but the healthchecks goes through the one limiter of the process, and the
-// healthchecks (data plane) keep the raw single-attempt client.
+// EVERY Lambda field of the clients is the one limited client (lambdaclient.Lambda): every call, read or
+// write, goes through the process limiter, the reads are retried by it (12 attempts, Retry-After), the SDK
+// makes ONE attempt (the engine owns the retries of what mutates) and the healthcheck Invoke, data plane,
+// is the same client (not paced, its loop is the healthcheck's own).
 func TestProductionClientsPutTheLimiterInFrontOfEveryLambdaCall(t *testing.T) {
 	lim, err := ratelimit.New(ratelimit.ForParallelDeploys(1))
 	if err != nil {
 		t.Fatal(err)
 	}
 	c := productionClients(awssdk.Config{Region: "us-east-1"}, "123456789012", lim)
-	if _, ok := c.Lambda.(*ratelimit.Client); !ok {
+	lam, ok := c.Lambda.(*ratelimit.Client)
+	if !ok {
 		t.Fatalf("Lambda is %T, want the limited client", c.Lambda)
 	}
-	if _, ok := c.Triggers.(*ratelimit.Client); !ok {
-		t.Fatalf("Triggers is %T, want the limited client", c.Triggers)
+	for name, got := range map[string]any{
+		"Reader": c.Reader, "Invoker": c.Invoker, "Aliases": c.Aliases, "Lifecycle": c.Lifecycle, "Triggers": c.Triggers, "Permissions": c.Permissions,
+	} {
+		if got != any(lam) {
+			t.Fatalf("%s is %T, want the one limited client", name, got)
+		}
 	}
-	if _, ok := c.Permissions.(*ratelimit.Client); !ok {
-		t.Fatalf("Permissions is %T, want the limited client", c.Permissions)
-	}
-	rd, ok := c.Reader.(*ratelimit.ReadClient)
-	if !ok {
-		t.Fatalf("Reader is %T, want the limited, retrying read client", c.Reader)
-	}
-	if c.Aliases != awsapi.LambdaAliasLister(rd) || c.Lifecycle != lifecycle.TriggerLister(rd) {
-		t.Fatal("the alias lister and the trigger lister must read through the same limited client")
-	}
-	inv, ok := c.Invoker.(*lambda.Client)
-	if !ok {
-		t.Fatalf("Invoker is %T: the healthchecks are data plane and are not limited", c.Invoker)
-	}
-	if o := inv.Options(); o.RetryMaxAttempts != 1 || o.Retryer == nil || o.Retryer.MaxAttempts() != 1 {
-		t.Fatalf("the Lambda client retries inside the SDK: %+v", o.RetryMaxAttempts)
-	}
+	var _ awsapi.LambdaAliasLister = lam
+	var _ lifecycle.TriggerLister = lam
 }
 
 func recoveryRunWith(opts Options, svc *config.ServiceConfig) recoveryRun {

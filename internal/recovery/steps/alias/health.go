@@ -13,6 +13,7 @@ import (
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
+	"github.com/Drafteame/draft-deploy/internal/recovery/ratelimit"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
@@ -28,10 +29,11 @@ const emptyHealthPayload = `{}`
 // the final checks of a new alias and of a direct flip; healthCheckInterval is
 // deployer's unexported healthCheckInterval. Both are repeated here because
 // bluegreen.go does not export them and must not be modified.
-// maxInvokeAttempts bounds the in-place retry of a throttled Invoke during a wait
-// (the client of bluegreen.go retries three times).
+// maxInvokeAttempts bounds the in-place retry of a throttled Invoke during a wait: as many attempts
+// as a throttled control plane read gets (ratelimit.ReadPolicy), so a throttle at the ping does not end
+// a deploy the engine would have waited out.
 const (
-	maxInvokeAttempts   = 3
+	maxInvokeAttempts   = 12
 	aliasHealthPings    = 3
 	healthCheckInterval = time.Minute
 )
@@ -73,7 +75,11 @@ func (c *Controller) healthcheck(ctx context.Context, p Params, qualifier string
 		// In the wait the engine cannot repeat the call (it would repeat the whole
 		// wait) and the client does not retry (RetryMaxAttempts=1): a bounded retry
 		// in place, with the engine's backoff and the injected clock.
-		if serr := c.cfg.Clock.Sleep(ctx, engine.Policy{}.Delay(attempt)); serr != nil {
+		wait := engine.Policy{}.Delay(attempt)
+		if ra, ok := ratelimit.RetryAfter(err); ok {
+			wait = max(wait, min(ra, time.Minute)) // what AWS asked for
+		}
+		if serr := c.cfg.Clock.Sleep(ctx, wait); serr != nil {
 			return serr
 		}
 	}

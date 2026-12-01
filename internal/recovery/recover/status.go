@@ -112,6 +112,18 @@ type StatusFunction struct {
 	Open     int64  `json:"open,omitempty"`
 }
 
+// StatusLaneFailure is the recorded cause of one failed lane.
+type StatusLaneFailure struct {
+	Function string `json:"function"`
+	Cause    string `json:"cause"`
+}
+
+// statusFunctionLister is what a StatusStore may also offer (*store.Store does): the FUNCTION rows of
+// an operation, for the lane failures. A store without it shows none.
+type statusFunctionLister interface {
+	ListFunctions(ctx context.Context, pk, opID string) ([]model.FunctionRow, error)
+}
+
 // StatusBlock says why a service is blocked, in words, and what to run.
 //
 // JSON: reason (the model.BlockReason code, empty when unknown), message,
@@ -168,7 +180,10 @@ type ServiceStatus struct {
 	Steps                []StatusStep `json:"steps"`
 	// Functions is the per-function state derived from the ledger (several lanes can be open at once).
 	Functions []StatusFunction `json:"functions,omitempty"`
-	Warnings  []string         `json:"warnings,omitempty"`
+	// LaneFailures is why each lane that failed failed (additive, optional): the function key and the
+	// cause the run recorded in its FUNCTION row.
+	LaneFailures []StatusLaneFailure `json:"laneFailures,omitempty"`
+	Warnings     []string            `json:"warnings,omitempty"`
 }
 
 // Service reads the state of one service with consistent reads only.
@@ -233,6 +248,18 @@ func (r *StatusReader) Service(ctx context.Context, req StatusRequest) (ServiceS
 		TraceID: statusTraceID(op.TraceParent),
 	}
 	out.Block = statusBlockOf(state, &op, out.Steps, req)
+	if fl, ok := r.store.(statusFunctionLister); ok {
+		rows, ferr := fl.ListFunctions(ctx, pk, state.ActiveOperationID)
+		if ferr != nil {
+			out.Warnings = append(out.Warnings, fmt.Sprintf("the lane failures could not be read: %v", ferr))
+		}
+		for _, row := range rows {
+			if row.FailureCause != "" {
+				_, key, _ := strings.Cut(row.SK, "#FUNCTION#")
+				out.LaneFailures = append(out.LaneFailures, StatusLaneFailure{Function: key, Cause: row.FailureCause})
+			}
+		}
+	}
 	return out, nil
 }
 
@@ -423,6 +450,9 @@ func (s ServiceStatus) WriteText(w io.Writer, now time.Time) error {
 		} else {
 			b.f("  function %s  %s\n", fn.Function, fn.State)
 		}
+	}
+	for _, lf := range s.LaneFailures {
+		b.f("  lane failure %s: %s\n", lf.Function, lf.Cause)
 	}
 	for _, w := range s.Warnings {
 		b.f("Warning:      %s\n", w)

@@ -70,29 +70,17 @@ func (p ReadPolicy) delay(failed int, err error) time.Duration {
 // Limiter neither paces nor sees it: build the underlying client with RetryMaxAttempts = 1.
 // Anything but a throttle is returned as it is.
 type ReadClient struct {
-	l   *Limiter
-	in  ReadAPI
-	pol ReadPolicy
+	w  *wrapper
+	in ReadAPI
 }
 
 // WrapReads returns the read client of inner.
 func WrapReads(l *Limiter, inner ReadAPI, p ReadPolicy) *ReadClient {
-	if p.Clock == nil {
-		p.Clock = RealClock{}
-	}
-	return &ReadClient{l: l, in: inner, pol: p}
+	return &ReadClient{w: newWrapper(l, []Option{WithReadPolicy(p)}), in: inner}
 }
 
 func doRead[T any](ctx context.Context, r *ReadClient, op string, f func() (*T, error)) (*T, error) {
-	for attempt := 1; ; attempt++ {
-		out, err := do(ctx, r.l, op, f)
-		if err == nil || !IsThrottle(err) || attempt >= r.pol.attempts() {
-			return out, err
-		}
-		if serr := r.pol.Clock.Sleep(ctx, r.pol.delay(attempt, err)); serr != nil {
-			return nil, serr
-		}
-	}
+	return do(ctx, r.w, op, f)
 }
 
 // GetFunction implements awsapi.LambdaReader.

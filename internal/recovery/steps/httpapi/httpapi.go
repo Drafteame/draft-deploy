@@ -85,6 +85,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 
 	apiv2 "github.com/Drafteame/draft-deploy/internal/httpapi"
+	"github.com/Drafteame/draft-deploy/internal/recovery/lambdaclient"
 )
 
 // Errors of the steps; distinguish them with errors.Is.
@@ -162,7 +163,7 @@ func New(cfg Config) (*Steps, error) {
 func NewClient(cfg aws.Config, account string) *apiv2.AWSClient {
 	cfg.RetryMaxAttempts = 1
 	cfg.Retryer = func() aws.Retryer { return aws.NopRetryer{} }
-	return apiv2.NewAWSClient(cfg, account)
+	return apiv2.NewAWSClientWithLambda(cfg, account, lambdaclient.ClassicLambda(cfg, nil))
 }
 
 // ReconcileInput describes one RECONCILE_HTTP_API step.

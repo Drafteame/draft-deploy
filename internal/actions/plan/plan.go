@@ -9,9 +9,6 @@ import (
 	"strings"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
-	"github.com/aws/aws-sdk-go-v2/service/lambda"
-	"github.com/aws/aws-sdk-go-v2/service/ssm"
 
 	deployaction "github.com/Drafteame/draft-deploy/internal/actions/deploy"
 	"github.com/Drafteame/draft-deploy/internal/config"
@@ -20,6 +17,9 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/pkg/aws"
 	coreplan "github.com/Drafteame/draft-deploy/internal/plan"
 	"github.com/Drafteame/draft-deploy/internal/resources"
+
+	"github.com/Drafteame/draft-deploy/internal/pkg/awsclient"
+	"github.com/Drafteame/draft-deploy/internal/recovery/lambdaclient"
 )
 
 type Options struct {
@@ -63,7 +63,7 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 	if err != nil {
 		return ExitError{1, fmt.Errorf("compiling HTTP API: %w", err)}
 	}
-	if err := aws.ResolveSSMRefs(ctx, ssm.NewFromConfig(cfg), svc.Environments()...); err != nil {
+	if err := aws.ResolveSSMRefs(ctx, awsclient.SSM(cfg), svc.Environments()...); err != nil {
 		return ExitError{1, fmt.Errorf("resolving SSM refs: %w", err)}
 	}
 	result := coreplan.Result{Schema: coreplan.SchemaVersion, Header: coreplan.Header{Service: svc.Name, Stage: svc.Stage, Account: account, Region: cfg.Region}}
@@ -81,7 +81,7 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 	if opts.OtelConfigDir != "" {
 		result.Warnings = append(result.Warnings, coreplan.Warning{Code: "otel-layer-unverified", Message: "generated OTel layer equivalence is not determined without publishing a layer version"})
 	}
-	reader := coreplan.LambdaReader{Client: lambda.NewFromConfig(cfg), EventBridge: eventbridge.NewFromConfig(cfg)}
+	reader := coreplan.LambdaReader{Client: lambdaclient.Lambda(cfg, nil), EventBridge: awsclient.EventBridge(cfg)}
 	for key := range svc.Functions {
 		desired, resolveErr := svc.ResolveFunction(key)
 		if resolveErr != nil {
@@ -153,7 +153,7 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 		)
 	}
 	if svc.HTTPAPI != nil {
-		httpClient := httpapi.NewAWSClient(cfg, account)
+		httpClient := httpapi.NewAWSClientWithLambda(cfg, account, lambdaclient.ClassicLambda(cfg, nil))
 		observed, observeErr := httpapi.Observe(ctx, httpClient, httpDesired)
 		if observeErr != nil {
 			changes, handled := plannedHTTPObservation(&httpDesired, observeErr)
@@ -273,7 +273,7 @@ func observeResources(ctx context.Context, service *config.ServiceConfig, cfg aw
 		}
 	}
 	if api := service.Resources.HTTPAPI; api != nil && api.Ref == "" {
-		client := httpapi.NewAWSClient(cfg, account)
+		client := httpapi.NewAWSClientWithLambda(cfg, account, lambdaclient.ClassicLambda(cfg, nil))
 		name := service.ResourceName(api.Name)
 		var matches []httpapi.API
 		for token := ""; ; {

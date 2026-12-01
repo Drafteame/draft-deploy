@@ -346,6 +346,9 @@ func (x *executor) failParallel(fails []laneFailure) (*Result, error) {
 		}
 	}
 	cause := fails[best].err
+	for _, f := range fails {
+		x.noteLaneCause(f.key, f.err)
+	}
 	x.mu.Lock()
 	row, has := x.failedRows[fails[best].key]
 	if has {

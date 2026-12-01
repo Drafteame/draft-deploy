@@ -13,8 +13,6 @@ import (
 	"time"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
-	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/spf13/cobra"
 
 	"github.com/Drafteame/draft-deploy/internal/actions/deploy"
@@ -26,6 +24,9 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
 	httpapisteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/httpapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
+
+	"github.com/Drafteame/draft-deploy/internal/pkg/awsclient"
+	"github.com/Drafteame/draft-deploy/internal/recovery/lambdaclient"
 )
 
 // Exit codes: the table of G1 (run.ExitOK ... run.ExitBusy), so CI reads one set of numbers
@@ -115,21 +116,16 @@ var newDeps = func(ctx context.Context, o options) (deps, error) {
 	}, nil
 }
 
-// productionClients are the AWS clients of the steps. The Lambda client that mutates
-// (and invokes the healthchecks) is built with RetryMaxAttempts=1 and no retryer: the
-// engine and the step packages own the retries and read AWS before they declare "not
-// applied". Reads use a SECOND client with the SDK's default retryer. Every client
+// productionClients are the AWS clients of the steps, all from awsclient: ONE Lambda client through
+// the process Limiter, reads retried (12 attempts, Retry-After), writes with one attempt (the engine
+// and the step packages own them and read AWS before they declare "not applied"). Every client
 // comes from the same aws.Config (shared HTTP client and tracing).
 func productionClients(cfg awssdk.Config, account string) recoverpkg.RollbackClients {
-	single := cfg
-	single.RetryMaxAttempts = 1
-	single.Retryer = func() awssdk.Retryer { return awssdk.NopRetryer{} }
-	lam := lambda.NewFromConfig(single)
-	reader := lambda.NewFromConfig(cfg)
+	lam := lambdaclient.Lambda(cfg, nil)
 	api := httpapisteps.NewClient(cfg, account)
 	return recoverpkg.RollbackClients{
-		Lambda: lam, Reader: reader, Invoker: lam, Metrics: cloudwatch.NewFromConfig(cfg),
-		Aliases: reader, Lifecycle: reader, API: api, APIPerms: api,
+		Lambda: lam, Reader: lam, Invoker: lam, Metrics: awsclient.CloudWatch(cfg),
+		Aliases: lam, Lifecycle: lam, API: api, APIPerms: api,
 	}
 }
 

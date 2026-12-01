@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/smithy-go"
 
 	"github.com/Drafteame/draft-deploy/internal/config"
@@ -269,13 +268,6 @@ func TestVerifyIAMReadsTheRole(t *testing.T) {
 	e.iam.failOn = map[string]error{"GetRole": &smithy.GenericAPIError{Code: "ServiceFailure"}}
 	if _, _, err := verify(t.Context()); err == nil {
 		t.Fatal("a failed read must be an error, not an answer")
-	}
-}
-
-func TestNewClientTurnsTheSDKRetryerOff(t *testing.T) {
-	t.Parallel()
-	if iam.NewClient(aws.Config{Region: "us-east-1", RetryMaxAttempts: 5}) == nil {
-		t.Fatal("no client")
 	}
 }
 

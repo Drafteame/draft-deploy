@@ -101,6 +101,10 @@ type FunctionRow struct {
 	// means the alias is new (or the baseline was not recorded).
 	BlueVersion  string       `json:"blueVersion,omitempty" dynamodbav:"blueVersion,omitempty"`
 	TrafficClass TrafficClass `json:"trafficClass,omitempty" dynamodbav:"trafficClass,omitempty"`
+	// FailureCause is why the lane of this function failed (error class and a bounded, single line
+	// message, never a payload), written best effort by the run that stopped it. Additive and optional:
+	// `status` shows it, nothing decides on it. Absent when the lane did not fail.
+	FailureCause string `json:"failureCause,omitempty" dynamodbav:"failureCause,omitempty"`
 }
 
 // TrafficClass is the traffic class of the blue version, measured before the

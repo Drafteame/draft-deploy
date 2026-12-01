@@ -4,12 +4,11 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 
 	pkgaws "github.com/Drafteame/draft-deploy/internal/pkg/aws"
-	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
+	"github.com/Drafteame/draft-deploy/internal/pkg/awsclient"
 )
 
 // StatusAWS is the production ClientFactory of the commands that only read or
@@ -40,7 +39,7 @@ func (f *StatusAWS) NewDynamoDB(ctx context.Context) (awsapi.DynamoDB, error) {
 	if err != nil {
 		return nil, err
 	}
-	return dynamodb.NewFromConfig(cfg), nil
+	return awsclient.DynamoDB(cfg), nil
 }
 
 // NewS3 implements recovery.ClientFactory.
@@ -49,7 +48,7 @@ func (f *StatusAWS) NewS3(ctx context.Context) (awsapi.S3, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s3.NewFromConfig(cfg), nil
+	return awsclient.S3(cfg), nil
 }
 
 // Identity returns the account and region of the credentials.

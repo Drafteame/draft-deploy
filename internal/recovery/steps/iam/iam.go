@@ -57,7 +57,6 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/smithy-go"
 
 	"github.com/Drafteame/draft-deploy/internal/config"
@@ -140,13 +139,6 @@ func New(cfg Config) (*Steps, error) {
 		return nil, fmt.Errorf("%w: an engine, an IAM client and the lease guard are required", ErrInvalidInput)
 	}
 	return &Steps{run: cfg.Engine, iam: cfg.IAM, guard: cfg.Guard}, nil
-}
-
-// NewClient is the production IAM client with the SDK retryer off.
-func NewClient(cfg aws.Config) resources.IAM {
-	cfg.RetryMaxAttempts = 1
-	cfg.Retryer = func() aws.Retryer { return aws.NopRetryer{} }
-	return resources.NewAWSIAM(cfg)
 }
 
 // EnsureInput describes one ENSURE_IAM step.

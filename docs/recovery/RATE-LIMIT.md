@@ -124,22 +124,70 @@ Details that are decisions, not obvious:
 - The increase needs use: the bucket must have served at least half of its rate during the quiet window
   (`MinUtilization`). A process waiting in a canary hold, or with fewer calls than its rate, proves nothing about
   the quota and does not grow.
-- The limiter paces and learns; it does not retry. The throttled error goes back to the engine untouched
-  and the engine's retry goes through the limiter again, by then slower and, if AWS said so, paused.
+- The limiter itself paces and learns; it does not retry. The retries live in the decorators of section 3.1 (reads) and in the engine (writes), and every attempt goes through the limiter again, by then slower and, if AWS said so, paused.
 - Never sleeps under its lock; all time comes from an injected `Clock` (same method set as `engine.Clock`).
 - `ParallelDeploys` comes from configuration: `service.pkl` `rollout.parallelDeploys`, flag `--parallel-deploys`,
   environment variable `DRAFT_DEPLOY_PARALLEL_DEPLOYS` (`ratelimit.ParallelDeploysEnv`), default 1. The CI knows its
   matrix size. `ratelimit.ForParallelDeploys(n)` builds the config. Precedence: flag, then environment, then pkl, then 1 (a deploy of one
   service). The flag and the pkl setting exist ONLY for the recoverable mode: outside it they are refused before anything is touched (pattern
   F15, `--parallel-deploys needs --state-table and --package-bucket (the recoverable mode)`; same for `rollout.parallelDeploys`); the environment
-  variable is ignored there (a CI shares it between steps). Resume reads the same environment variable; `rollback` builds its own clients and is not limited.
+  variable is ignored there (a CI shares it between steps). Resume reads the same environment variable; `rollback`, `adopt` and the preflight share the process Limiter through `awsclient` (section 3.1).
 
-Decorators (`wrap.go`) sit in front of EVERY call, the same way the fault injector wraps the interfaces:
-`WrapLambda` (`awsapi.Lambda`), `WrapAliasLister`, `WrapPermissions`, `WrapTriggers` (event source mappings and
-`GetPolicy`), and `Wrap`, which returns one value that satisfies all of them plus `steps/triggers.PermissionAPI`. Invoke is
-data plane and is not wrapped. The wiring (`productionClients`): one `Limiter` per process, `Wrap(limiter, client)` in `Lambda`, `Triggers` and `Permissions`,
-`WrapReads(limiter, client, ReadPolicy{})` (the same plus the retries through the gate) in `Reader`, `Aliases` and `Lifecycle`; the healthcheck
-`Invoker` keeps the raw client (data plane).
+### 3.1 Every call goes through the factory
+
+`internal/pkg/awsclient` is the ONLY place that builds an AWS service client. `TestNoBareClientConstructors` (an AST walk over every
+non-test Go file) fails the build of anyone who calls `lambda.NewFromConfig`, `<service>.NewFromConfig` / `.New` or `config.LoadDefaultConfig`
+anywhere else (the real-AWS parity harness is the one allowed exception). `TestEveryMethodOfFullGoesThroughTheLimiter` (reflection over
+`ratelimit.Full`, the production Lambda client interface) fails when a method is added and not decorated.
+
+The default deploy path may not depend on `internal/recovery/...` (`TestDefaultDeployPathDoesNotDependOnRecovery`), so the factory is in two layers:
+`internal/pkg/awsclient` (no recovery dependency: `Tune`, the constructors of every service, `LambdaSDK`, `LambdaSingleAttempt`, the `LambdaAPI` interface) and
+`internal/recovery/lambdaclient` (the Lambda client behind the process Limiter, `ProcessLimiter`, `LimiterFor`). `internal/actions` and `cmd` build the
+limited client and hand it to the classic deployer (`deployer.NewWithLambda`), to the HTTP API adapter (`httpapi.NewAWSClientWithLambda`) and to `plan`.
+`deployer.New(cfg)` (the seam of the REG-1 harness) keeps the plain SDK client.
+
+Lambda: `lambdaclient.Lambda` returns a `ratelimit.Client` over a client with the SDK retryer OFF (`RetryMaxAttempts=1`, `NopRetryer`: an SDK retry
+happens inside the call, where the Limiter neither paces nor sees it). EVERY call goes through the process Limiter (`lambdaclient.ProcessLimiter`,
+sized by `lambdaclient.LimiterFor(parallelDeploys)` before the first call of `deploy`, so the preflight is paced too):
+
+| Call | Attempts | Retry |
+|---|---|---|
+| Read (`GetFunction`, `GetAlias`, `ListVersionsByFunction`, `GetFunctionConcurrency`, `GetProvisionedConcurrencyConfig`, `GetFunctionEventInvokeConfig`, `ListTags`, `ListAliases`, `ListEventSourceMappings`, `GetPolicy`) | 12 | only a throttle (429, `TooManyRequestsException`, `ThrottlingException`); equal jitter 200 ms .. 20 s (cap per wait), at least the Retry-After; each attempt through the Limiter |
+| Write, recoverable mode | 1 at the transport | the ENGINE decides (INTENT, 12 attempts for a throttle, Verify reads through the retrying reader, never a blind repeat of a timeout or a 5xx) |
+| Write, classic deployer (`lambdaclient.ClassicLambda`, no engine above it) | SDK retryer of the config (`Tune`: 10) | what the classic deploy always had; the first attempt goes through the Limiter, a repeat inside the SDK does not. `ratelimit.WithWriteRetry` (throttle-only repeat, never a timeout or a 5xx) exists for a caller with neither engine nor SDK retryer; nothing uses it today |
+| `Invoke` (data plane, `ClassUnlimited`: not paced) | 1 | the healthcheck owns a bounded loop of 12 attempts, waiting at least the Retry-After |
+
+Total wait of one read: 12 attempts, the waits cap at 20 s (and a Retry-After at 30 s inside the Limiter, 60 s in the engine), so a read that AWS keeps
+throttling gives up after about 3 minutes at most (the sum of the capped waits: 0.2, 0.4, ... 20 s). A write inside an engine step adds the engine's own 12.
+
+Every other service (CloudWatch, API Gateway, DynamoDB, S3, STS, IAM, SSM, CloudWatch Logs, CloudFormation, EventBridge) keeps the SDK retryer with the
+settings of `awsclient.Tune`: standard mode, 10 attempts, backoff capped at 20 s, no client side retry quota. `internal/pkg/aws.LoadConfig` applies it, and
+every constructor of the factory applies it to a config that did not choose its own retryer. EventBridge writes keep their per call
+`RetryMaxAttempts=1`; ENSURE_IAM uses `resources.NewAWSIAMSingleAttempt` (the engine owns its writes; its reads put the retrying retryer back per call).
+(`steps/iam.NewClient` was never used by the production wiring, which built `resources.NewAWSIAM` and so left ENSURE_IAM mutations on the SDK retryer; it is deleted.)
+
+The lease renewal does not depend on the Limiter: it writes DynamoDB (`store`), never Lambda, so a call waiting for a slot or for a Retry-After cannot delay it.
+
+Where each layer was before (`throttle-inventory`) and is now:
+
+| Call site | Before | Now |
+|---|---|---|
+| preflight `ObserveRole` (3 reads per function) | SDK, 3 attempts, no Limiter | Limiter + 12 read attempts |
+| `steps/alias` `getAlias`, `move()` `GetFunction` (before `engine.Run`) | Limiter, 1 attempt | Limiter + 12 read attempts |
+| Verify closures, `lambda/wait.go`, `revision.go`, onboarding reads, `lifecycle` | Limiter, 1 attempt | Limiter + 12 read attempts |
+| observe, engine verifier, prune listing, close, resume probes | Limiter + 12 attempts | unchanged |
+| writes of the steps | Limiter, 1 attempt (engine retries) | unchanged |
+| `rollback` (Lambda, reader) | no Limiter, 1 attempt / SDK 3 | Limiter + 12 read attempts |
+| `adopt`, `deploy --adopt-drift` reader | SDK 3, no Limiter | Limiter + 12 read attempts |
+| `plan`, classic deployer, HTTP API adapter (Lambda part) | SDK 3, no Limiter | Limiter + 12 read attempts; writes keep the SDK retryer (10 attempts) |
+| healthcheck `Invoke` | raw client, 3 attempts | via the factory, 12 attempts, Retry-After |
+| CloudWatch, API Gateway, DynamoDB, S3, STS, SSM, IAM, Logs, CFN, EventBridge | SDK default (3 attempts) | SDK, 10 attempts, 20 s backoff cap |
+
+Failure policy under throttling (`internal/recovery/run`): a throttle that reaches the close rules AFTER its retries (a read that gave up, not a step of the
+engine) is a `definiteRejection` (AWS refused the call before running it). A move whose pre-`Run` read gave up carries `alias.ErrMoveNotStarted`: with no alias
+moved the operation closes FAILED (`VERIFIED_NOT_APPLIED`, service free); with other lanes already moved those moves are NOT rolled back, the operation BLOCKS
+(`AWS_ERROR`) and `resume` finishes the release. The throttle of each failed lane is written to its FUNCTION row (`failureCause`) and `status` prints it
+(`laneFailures` in `--json`).
 
 Classification (`ClassOf`): `GetFunction` -> GetFunction; `GetPolicy` -> GetPolicy; `Invoke*` -> unlimited; anything
 else (including `GetFunctionConfiguration`, `GetAlias`, `ListVersionsByFunction`, `ListTags`, concurrency, tags,
@@ -393,7 +441,7 @@ is a separate small commit on top (`internal/recovery/engine/retry.go`).
 Left:
 
 1. Telemetry from `Limiter.Stats` (`limiter.wait_ms` per step, decreases, rate) is not wired.
-2. `rollback` builds its own clients (`cmd/commands/rollback`) and is not limited; it runs alone on a service, so it has no fair-share problem.
+2. (done) `rollback` and `adopt` build their Lambda client with `lambdaclient.Lambda` and share the process Limiter.
 3. The real size of the `Retry-After` header in prod has not been observed (the simulation assumes 1 s).
 4. Parity WITH the extras for direct (12.8 against 12.6) would need one more call cut per function.
 5. The T0 scenarios of section 9 have to be re-run by the owner.

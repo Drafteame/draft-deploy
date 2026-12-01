@@ -18,6 +18,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
+	"github.com/Drafteame/draft-deploy/internal/recovery/ratelimit"
 	"github.com/Drafteame/draft-deploy/internal/recovery/recover"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
 	lambdasteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/lambda"
@@ -108,6 +109,9 @@ type executor struct {
 	rowFixed bool
 	// failedRows are the ledger rows that were failing, by function key (failedRow is the first one).
 	failedRows map[string]model.Step
+	// laneCauses is why each lane failed, by function key (the first cause wins); failStep writes them to the FUNCTION rows.
+	laneCauses map[string]error
+	causesDone bool
 
 	s    *Session
 	r    *runner
@@ -510,6 +514,10 @@ func (x *executor) updateAlias(ps PlanStep) error {
 	case b.BlueVersion == "": // a new alias: nothing to roll back to
 		x.markAttempt(ps.Function)
 		_, err = x.kit.Alias.MoveAlias(x.ctx, forward(100, ""))
+		if err != nil && x.moveNotStarted(ps.Function, err) {
+			x.noteFailedOf(ps.Function)
+			return errors.Join(err, errLaneNotStarted)
+		}
 		return err
 	case p.Strategy == deployer.RolloutStrategyDirect || x.forceDirect:
 		return x.rollbackIfMoved(ps.Function, p, b, move(100))
@@ -559,6 +567,7 @@ func (x *executor) rollbackIfMoved(key string, p alias.Params, b alias.Baseline,
 		return nil
 	}
 	x.noteFailedOf(key)
+	x.noteLaneCause(key, cause)
 	if b.BlueVersion == "" {
 		return cause
 	}
@@ -583,6 +592,12 @@ func (x *executor) rollbackIfMoved(key string, p alias.Params, b alias.Baseline,
 	case moveIndeterminate:
 		return errors.Join(cause, rerr)
 	default:
+		if x.moveNotStarted(key, cause) {
+			// The read the move starts from was throttled beyond its retries: no step, no call. This
+			// lane never left its previous version, so there is nothing to restore (see failStep for
+			// what the operation does with it).
+			return errors.Join(cause, errLaneNotStarted)
+		}
 		if x.moveNeverApplied(key, cause) {
 			// The move of this function was verified not applied (or AWS rejected it
 			// outright) and no earlier move of it is in the ledger: the alias never left the
@@ -997,13 +1012,18 @@ func (x *executor) moveNeverApplied(key string, cause error) bool {
 // A multi-call step that failed without a verify (SYNC_TRIGGERS, RECONCILE_HTTP_API,
 // ENSURE_IAM) may have applied part of its calls: the callers also require stepNotApplied.
 //
-// Never definite: a lost or unknown result, an exhausted retry (the client may have applied
-// an earlier attempt), a stale revision, throttling, timeouts and 5xx on a mutation.
+//   - a throttle (isPlainThrottle): AWS refused the call before running it. Only an error that did
+//     not come out of an engine step counts (a read the retrying client gave up on, 12 attempts).
+//
+// Never definite: a lost or unknown result, an exhausted retry of an engine step (the client may
+// have applied an earlier attempt), a stale revision, timeouts and 5xx on a mutation.
 func definiteRejection(err error) bool {
 	var he *alias.HealthcheckError
 	switch {
 	case errors.Is(err, engine.ErrResultUnknown):
 		return false
+	case isPlainThrottle(err):
+		return true
 	case errors.Is(err, alias.ErrBaselineUnavailable), errors.Is(err, alias.ErrHealthcheckRequired), errors.Is(err, alias.ErrHealthcheck), errors.As(err, &he):
 		return true
 	}
@@ -1033,6 +1053,7 @@ func definiteRejection(err error) bool {
 // that really moved (and was restored here) makes the run ROLLED_BACK.
 func (x *executor) failStep(err error) (*Result, error) {
 	x.noteFailed()
+	x.recordLaneCauses(err)
 	// A restoration made inside the step (the failing function's own) that was left
 	// UNKNOWN is what needs resolving: the block names it, not the original failure.
 	var pending *engine.UnknownError
@@ -1047,6 +1068,16 @@ func (x *executor) failStep(err error) (*Result, error) {
 	}
 	if len(x.moveOrder) == 0 || x.ctx.Err() != nil {
 		return x.failBeforeAlias(err)
+	}
+	if errors.Is(err, errLaneNotStarted) && x.ctx.Err() == nil && len(x.kit.Engine.Open()) == 0 {
+		// A lane could not even read where its move starts from (a 429 beyond the retry budget): that is
+		// not a failed step. Nothing moved anywhere: FAILED, the traffic never changed. Some other lane
+		// already moved: those moves are correct work, so they are NOT rolled back; the operation BLOCKS
+		// (AWS_ERROR) and `resume` finishes the release.
+		if x.noAliasTouched() && x.stepNotApplied(err) {
+			return x.closeFailed(err)
+		}
+		return x.fail(err)
 	}
 	if len(x.kit.Engine.Open()) > 0 {
 		// A pending UPDATE_ALIAS was resolved by rollbackIfMoved when it was the step of
@@ -1399,4 +1430,97 @@ func (x *executor) block(reason model.BlockReason, step int64, cause error) (*Re
 	telemetry.FinishRun(x.s.Ctx, telemetry.RunResult{Outcome: telemetry.OutcomeBlocked, BlockReason: reason, BlockStep: step})
 	res.Status, res.BlockReason, res.BlockStep = model.OpBlocked, reason, step
 	return res, &BlockedError{OpID: x.opID, Reason: reason, Cause: cause}
+}
+
+// errLaneNotStarted is joined to the error of a lane whose move did not start (its pre-Run read was
+// throttled beyond the retries) and whose ledger holds no move of that function.
+var errLaneNotStarted = errors.New("run: the alias move of this function did not start")
+
+// isPlainThrottle: err is a throttle that did not come out of an engine step (a read that gave up).
+func isPlainThrottle(err error) bool {
+	var sf *engine.StepFailedError
+	var un *engine.UnknownError
+	var we *engine.WriteError
+	if errors.As(err, &sf) || errors.As(err, &un) || errors.As(err, &we) || errors.Is(err, engine.ErrRetriesExhausted) || errors.Is(err, engine.ErrWriteRetriesExhausted) {
+		return false
+	}
+	return ratelimit.IsThrottle(err)
+}
+
+// moveNotStarted: cause is the throttled pre-Run read of a move (alias.ErrMoveNotStarted) and the ledger
+// holds no UPDATE_ALIAS of the function that may have applied (a canary lane past its first stage has,
+// and is restored as always). A ledger that cannot be read counts as "may have moved".
+func (x *executor) moveNotStarted(key string, cause error) bool {
+	if !errors.Is(cause, alias.ErrMoveNotStarted) || !ratelimit.IsThrottle(cause) || x.ctx.Err() != nil {
+		return false
+	}
+	rows, err := x.r.d.Store.ListSteps(x.ctx, x.s.PK, x.opID)
+	if err != nil {
+		return false
+	}
+	name := x.nameOf(key)
+	return !slices.ContainsFunc(rows, func(r model.Step) bool {
+		return r.Kind == model.StepUpdateAlias && r.Function == name && aliasMayHaveMoved(r)
+	})
+}
+
+// noteLaneCause remembers why the lane of a function failed (the first cause wins).
+func (x *executor) noteLaneCause(key string, err error) {
+	if err == nil || key == "" {
+		return
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.laneCauses == nil {
+		x.laneCauses = map[string]error{}
+	}
+	if _, ok := x.laneCauses[key]; !ok {
+		x.laneCauses[key] = err
+	}
+}
+
+// laneCauseText is the bounded, single line form of an error that goes to the ledger: its class and its
+// message (AWS error text and our own wrapping, never a payload), at most 200 bytes.
+func laneCauseText(err error) string {
+	msg := strings.Join(strings.Fields(err.Error()), " ")
+	if len(msg) > 200 {
+		msg = msg[:200]
+	}
+	return telemetry.ClassifyError(err) + ": " + msg
+}
+
+// recordLaneCauses writes, once, the cause of every failed lane into its FUNCTION row (FailureCause) so
+// `status` can say why, not only telemetry. A serial run has one lane: the function of the failing row.
+// Best effort: a lane that cannot be written (lost lease, throttled store) is only a warning; nothing
+// decides on this field.
+func (x *executor) recordLaneCauses(err error) {
+	x.mu.Lock()
+	if x.causesDone {
+		x.mu.Unlock()
+		return
+	}
+	x.causesDone = true
+	x.mu.Unlock()
+	if !x.parallel && x.failedRow != nil && x.failedRow.Function != "" {
+		for _, f := range x.plan.Functions {
+			if f.Name == x.failedRow.Function {
+				x.noteLaneCause(f.Key, err)
+			}
+		}
+	}
+	x.mu.Lock()
+	causes := maps.Clone(x.laneCauses)
+	x.mu.Unlock()
+	for _, key := range slices.Sorted(maps.Keys(causes)) {
+		row, gerr := x.r.d.Store.GetFunction(x.ctx, x.s.PK, x.opID, key)
+		if gerr != nil {
+			x.warn(fmt.Sprintf("the failure cause of %q was not recorded: %v", key, gerr))
+			continue
+		}
+		w := store.UpdateRow(model.Key{PK: x.s.PK, SK: model.FunctionSK(x.opID, key)}, row.Revision,
+			[]store.Change{store.Set("failureCause", laneCauseText(causes[key]))})
+		if _, werr := retryWrite(x.ctx, x.r.clk, func() (store.WriteInfo, error) { return x.s.Lease.TransactInfo(x.ctx, w) }); werr != nil {
+			x.warn(fmt.Sprintf("the failure cause of %q was not recorded: %v", key, werr))
+		}
+	}
 }

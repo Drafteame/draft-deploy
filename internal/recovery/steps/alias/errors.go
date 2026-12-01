@@ -18,6 +18,10 @@ var (
 	// ErrBaselineUnavailable: CloudWatch could not be read before publishing, so
 	// low and high traffic cannot be told apart. Nothing was changed.
 	ErrBaselineUnavailable = errors.New("alias: cannot read the baseline traffic from CloudWatch")
+	// ErrMoveNotStarted marks the error of a read that runs BEFORE the engine step of a move (the
+	// version and the alias it starts from): no INTENT was written and no write call was made, so the
+	// move did not start and nothing of it is applied.
+	ErrMoveNotStarted = errors.New("alias: the move did not start")
 	// ErrHealthcheckRequired: low traffic needs a healthcheck and the service has
 	// none. Nothing was changed.
 	ErrHealthcheckRequired = errors.New("alias: low-traffic rollout requires a healthcheck before publishing")
@@ -118,3 +122,10 @@ func init() {
 		return "", false
 	})
 }
+
+// notStartedError is err, marked ErrMoveNotStarted; its text is err's.
+type notStartedError struct{ err error }
+
+func (e *notStartedError) Error() string        { return e.err.Error() }
+func (e *notStartedError) Unwrap() error        { return e.err }
+func (e *notStartedError) Is(target error) bool { return target == ErrMoveNotStarted }

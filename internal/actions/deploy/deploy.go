@@ -16,7 +16,6 @@ import (
 	"time"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/ssm"
 
 	"github.com/Drafteame/draft-deploy/internal/config"
 	"github.com/Drafteame/draft-deploy/internal/deployer"
@@ -28,6 +27,10 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/pkg/pkl"
 	"github.com/Drafteame/draft-deploy/internal/recovery/strategy"
 	"github.com/Drafteame/draft-deploy/internal/resources"
+
+	"github.com/Drafteame/draft-deploy/internal/pkg/awsclient"
+	"github.com/Drafteame/draft-deploy/internal/recovery"
+	"github.com/Drafteame/draft-deploy/internal/recovery/lambdaclient"
 )
 
 // Options holds the deploy command inputs. Exactly one of ServiceDir or
@@ -218,12 +221,18 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 	// deferredSplits are the split aliases a resume does not refuse here: the operation it takes over may have split them itself,
 	// and only its ledger can tell (run.CheckSplitAliases, before anything is taken). Any other preflight error returns as always.
 	var deferredSplits []deployer.RoleCompatibilityError
+	// The preflight reads through the process Limiter, sized for the release before the first call:
+	// 30 processes each reading every function of the service would otherwise start unpaced.
+	if err := sizeLimiter(rec, deps.Recovery, opts, svcCfg); err != nil {
+		return err
+	}
+	preflight := deployer.NewWithLambda(cfg, lambdaclient.ClassicLambda(cfg, nil))
 	for _, key := range funcs {
 		desired, resolveErr := svcCfg.ResolveFunction(key)
 		if resolveErr != nil {
 			return resolveErr
 		}
-		observed, observeErr := deployer.New(cfg).ObserveRole(ctx, desired.AWSName, desired.Alias)
+		observed, observeErr := preflight.ObserveRole(ctx, desired.AWSName, desired.Alias)
 		if observeErr != nil {
 			return fmt.Errorf("checking execution role compatibility: %w", observeErr)
 		}
@@ -262,7 +271,7 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 		return deps.Recovery.exec(ctx, rec, recoveryRun{opts: opts, rollout: rollout, cfg: cfg, accountID: accountID, serviceDir: serviceDir, svcCfg: svcCfg, funcs: funcs, policy: policy, httpAPI: httpDesired, deferredSplits: deferredSplits})
 	}
 	if httpDesired.Name != "" {
-		client := httpapi.NewAWSClient(cfg, accountID)
+		client := httpapi.NewAWSClientWithLambda(cfg, accountID, lambdaclient.ClassicLambda(cfg, nil))
 		httpDesired, err = httpapi.Preflight(ctx, client, httpDesired)
 		if err != nil {
 			return fmt.Errorf("preflighting HTTP API: %w", err)
@@ -283,7 +292,7 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 
 	log.Info("Resolving SSM references...")
 
-	if err := aws.ResolveSSMRefs(ctx, ssm.NewFromConfig(cfg), svcCfg.Environments(funcs...)...); err != nil {
+	if err := aws.ResolveSSMRefs(ctx, awsclient.SSM(cfg), svcCfg.Environments(funcs...)...); err != nil {
 		return fmt.Errorf("resolving SSM refs: %w", err)
 	}
 
@@ -293,7 +302,7 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 		return fmt.Errorf("building app config: %w", err)
 	}
 
-	d := deployer.New(cfg)
+	d := deployer.NewWithLambda(cfg, lambdaclient.ClassicLambda(cfg, nil))
 
 	start := time.Now()
 	var results []*functionResult
@@ -304,7 +313,7 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 		if err != nil {
 			return fmt.Errorf("resolving HTTP API revision: %w", err)
 		}
-		client := httpapi.NewAWSClient(cfg, accountID)
+		client := httpapi.NewAWSClientWithLambda(cfg, accountID, lambdaclient.ClassicLambda(cfg, nil))
 		result, err := httpapi.ReconcileWithLogger(ctx, client, client, httpDesired, revision, func(ctx context.Context, _ httpapi.Desired) error {
 			log.Infof("HTTP API Lambda deployment starting functions=%d", len(funcs))
 			results = deployAll(ctx, d, svcCfg, serviceDir, funcs, opts, policy, deps)
@@ -528,4 +537,18 @@ func deployAll(ctx context.Context, d *deployer.Deployer, svcCfg *config.Service
 	wg.Wait()
 
 	return results
+}
+
+// sizeLimiter gives the process Limiter the share of this release (--parallel-deploys, the
+// environment or service.pkl) before any Lambda call. An invalid value is not reported here: the
+// recoverable mode refuses it with the message it always had, before it creates any client.
+func sizeLimiter(rec recovery.Config, hook *Recovery, opts Options, svcCfg *config.ServiceConfig) error {
+	parallel := 1
+	if rec.Enabled() && hook != nil {
+		if n, err := hook.parallelDeploys(recoveryRun{opts: opts, svcCfg: svcCfg}); err == nil {
+			parallel = n
+		}
+	}
+	_, err := lambdaclient.LimiterFor(parallel)
+	return err
 }

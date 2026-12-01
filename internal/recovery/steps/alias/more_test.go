@@ -331,7 +331,7 @@ func TestThrottledHealthcheckDuringTheWaitFailsWhenAttemptsRunOut(t *testing.T) 
 	th := &nthThrottle{inner: e.lam, n: 3, upTo: 100}
 	b := alias.Baseline{BlueVersion: e.blue, Traffic: telemetry.TrafficWithTraffic}
 	err := e.controller(th).ValidateStage(t.Context(), e.params(true), b, 3*time.Minute)
-	if !errors.Is(err, alias.ErrHealthcheck) || th.calls != 2+3 { // alias, green, then 3 attempts
+	if !errors.Is(err, alias.ErrHealthcheck) || th.calls != 2+12 { // alias, green, then the 12 attempts of the bounded loop
 		t.Fatalf("err = %v after %d invokes", err, th.calls)
 	}
 	if got := kinds(e.steps()); got != "VALIDATE_STAGE:FAILED" {

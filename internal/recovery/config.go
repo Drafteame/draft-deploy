@@ -12,10 +12,10 @@ import (
 	"strings"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
+
+	"github.com/Drafteame/draft-deploy/internal/pkg/awsclient"
 )
 
 // Environment variables that activate the recoverable mode.
@@ -147,9 +147,9 @@ func NewClientFactory(cfg awssdk.Config) ClientFactory { return configFactory{cf
 type configFactory struct{ cfg awssdk.Config }
 
 func (f configFactory) NewDynamoDB(context.Context) (awsapi.DynamoDB, error) {
-	return dynamodb.NewFromConfig(f.cfg), nil
+	return awsclient.DynamoDB(f.cfg), nil
 }
 
 func (f configFactory) NewS3(context.Context) (awsapi.S3, error) {
-	return s3.NewFromConfig(f.cfg), nil
+	return awsclient.S3(f.cfg), nil
 }

@@ -1,0 +1,124 @@
+package ratelimit
+
+import (
+	"context"
+	"net"
+	"reflect"
+	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
+)
+
+// scripted answers PublishVersion, GetAlias and UpdateAlias from queues; any other method panics.
+type scripted struct {
+	Full
+	errs  map[string][]error
+	calls map[string]int
+}
+
+func newScripted() *scripted { return &scripted{errs: map[string][]error{}, calls: map[string]int{}} }
+
+func (s *scripted) next(op string) error {
+	s.calls[op]++
+	if q := s.errs[op]; len(q) > 0 {
+		s.errs[op] = q[1:]
+		return q[0]
+	}
+	return nil
+}
+
+func (s *scripted) PublishVersion(context.Context, *lambda.PublishVersionInput, ...func(*lambda.Options)) (*lambda.PublishVersionOutput, error) {
+	return &lambda.PublishVersionOutput{}, s.next("PublishVersion")
+}
+
+func (s *scripted) UpdateAlias(context.Context, *lambda.UpdateAliasInput, ...func(*lambda.Options)) (*lambda.UpdateAliasOutput, error) {
+	return &lambda.UpdateAliasOutput{}, s.next("UpdateAlias")
+}
+
+func (s *scripted) GetAlias(context.Context, *lambda.GetAliasInput, ...func(*lambda.Options)) (*lambda.GetAliasOutput, error) {
+	return &lambda.GetAliasOutput{AliasArn: aws.String("ok")}, s.next("GetAlias")
+}
+
+type timeoutErr struct{}
+
+func (timeoutErr) Error() string   { return "i/o timeout" }
+func (timeoutErr) Timeout() bool   { return true }
+func (timeoutErr) Temporary() bool { return true }
+
+var _ net.Error = timeoutErr{}
+
+// Wrap sends a throttled read again through the gate (the steps client reads with the same budget
+// as the reader), with no write retry unless asked for.
+func TestWrapRetriesThrottledReads(t *testing.T) {
+	l, clk := newLimiter(t, nil)
+	in := newScripted()
+	in.errs["GetAlias"] = []error{throttleAfter("2"), throttle(), throttle()}
+	c := Wrap(l, in, WithReadPolicy(ReadPolicy{Clock: clk}))
+	out, err := c.GetAlias(t.Context(), &lambda.GetAliasInput{})
+	if err != nil || aws.ToString(out.AliasArn) != "ok" || in.calls["GetAlias"] != 4 {
+		t.Fatalf("out %v err %v calls %d, want success on the 4th attempt", out, err, in.calls["GetAlias"])
+	}
+	if l.Stats().Control.Calls != 4 {
+		t.Fatalf("limiter saw %d calls, want 4 (each retry is paced)", l.Stats().Control.Calls)
+	}
+}
+
+// A write is retried only for a throttle, and only when the caller has no engine above it.
+func TestWriteRetryIsOnlyForThrottlesAndOptIn(t *testing.T) {
+	l, clk := newLimiter(t, nil)
+
+	in := newScripted()
+	in.errs["UpdateAlias"] = []error{throttle()}
+	if _, err := Wrap(l, in).UpdateAlias(t.Context(), &lambda.UpdateAliasInput{}); !IsThrottle(err) || in.calls["UpdateAlias"] != 1 {
+		t.Fatalf("default Wrap must not retry a write: err %v calls %d", err, in.calls["UpdateAlias"])
+	}
+
+	in = newScripted()
+	in.errs["UpdateAlias"] = []error{throttle(), throttleAfter("1")}
+	c := Wrap(l, in, WithWriteRetry(ReadPolicy{Clock: clk}))
+	if _, err := c.UpdateAlias(t.Context(), &lambda.UpdateAliasInput{}); err != nil || in.calls["UpdateAlias"] != 3 {
+		t.Fatalf("a throttled write is sent again with WithWriteRetry: err %v calls %d", err, in.calls["UpdateAlias"])
+	}
+
+	// A timeout (the call may have applied) is never sent again: PublishVersion would duplicate a version.
+	in = newScripted()
+	in.errs["PublishVersion"] = []error{timeoutErr{}}
+	c = Wrap(l, in, WithWriteRetry(ReadPolicy{Clock: clk}))
+	if _, err := c.PublishVersion(t.Context(), &lambda.PublishVersionInput{}); err == nil || in.calls["PublishVersion"] != 1 {
+		t.Fatalf("a timeout on PublishVersion must not produce a second PublishVersion: err %v calls %d", err, in.calls["PublishVersion"])
+	}
+}
+
+// Every method of the production interface goes through the limiter: a method added to Full and not
+// decorated either does not compile (Client must satisfy Full) or is caught here, because the call
+// would reach the inner client without the limiter counting it.
+func TestEveryMethodOfFullGoesThroughTheLimiter(t *testing.T) {
+	typ := reflect.TypeOf((*Full)(nil)).Elem()
+	for i := range typ.NumMethod() {
+		m := typ.Method(i)
+		t.Run(m.Name, func(t *testing.T) {
+			l, _ := newLimiter(t, nil)
+			c := Wrap(l, &scripted{Full: nil, errs: map[string][]error{}, calls: map[string]int{}})
+			total := func() int64 {
+				st := l.Stats()
+				return int64(st.Control.Calls + st.GetFunction.Calls + st.GetPolicy.Calls)
+			}
+			before := total()
+			func() {
+				defer func() { _ = recover() }() // the inner stub has no such method: reaching it panics
+				args := []reflect.Value{reflect.ValueOf(t.Context()), reflect.New(m.Type.In(1).Elem())}
+				_ = reflect.ValueOf(c).MethodByName(m.Name).Call(args)
+			}()
+			if ClassOf(m.Name) == ClassUnlimited {
+				return // data plane: not paced; the decorator itself is checked below
+			}
+			if total() != before+1 {
+				t.Fatalf("%s did not go through the Limiter", m.Name)
+			}
+		})
+	}
+	if _, ok := Wrap(nil, nil).LambdaInvoker.(*invoker); !ok {
+		t.Fatal("Invoke is not decorated")
+	}
+}

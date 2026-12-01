@@ -7,8 +7,6 @@ import (
 	"os"
 	"path"
 
-	"github.com/aws/aws-sdk-go-v2/service/lambda"
-
 	pkgaws "github.com/Drafteame/draft-deploy/internal/pkg/aws"
 	"github.com/Drafteame/draft-deploy/internal/recovery"
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
@@ -18,6 +16,8 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/pkgstore"
 	recoverpkg "github.com/Drafteame/draft-deploy/internal/recovery/recover"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
+
+	"github.com/Drafteame/draft-deploy/internal/recovery/lambdaclient"
 )
 
 // newDeps builds the production collaborators from the one aws.Config of the run.
@@ -51,7 +51,7 @@ var newDeps = func(ctx context.Context, cfg recovery.Config, o options) (deps, e
 		return deps{}, err
 	}
 	pkgs := pkgstore.New(clients.S3, cfg.PackageBucket)
-	reader := lambda.NewFromConfig(awscfg)
+	reader := lambdaclient.Lambda(awscfg, nil)
 	alias := o.Alias
 	d := recoverpkg.AdoptDeps{
 		Store:    st,
