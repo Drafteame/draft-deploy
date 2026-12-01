@@ -2,6 +2,8 @@ package deploy
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -11,37 +13,113 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/config"
 	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/recovery"
+	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
+	"github.com/Drafteame/draft-deploy/internal/recovery/ratelimit"
 	"github.com/Drafteame/draft-deploy/internal/recovery/run"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/lifecycle"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 )
 
-// The client that mutates and invokes makes ONE attempt (the engine owns the retries
-// and reads AWS before it says "not applied"); the client that reads keeps the SDK's
-// retryer, so a throttled read does not abort the plan.
-func TestProductionClientsSplitTheSingleAttemptMutatorFromTheRetryingReader(t *testing.T) {
-	c := productionClients(awssdk.Config{Region: "us-east-1"}, "123456789012")
-	mut, ok := c.Lambda.(*lambda.Client)
+// Both Lambda clients make ONE attempt in the SDK (the engine owns the retries of what mutates; the
+// reads retry through the limiter, ratelimit.WrapReads, so that every retry is paced and learned
+// from), every call but the healthchecks goes through the one limiter of the process, and the
+// healthchecks (data plane) keep the raw single-attempt client.
+func TestProductionClientsPutTheLimiterInFrontOfEveryLambdaCall(t *testing.T) {
+	lim, err := ratelimit.New(ratelimit.ForParallelDeploys(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := productionClients(awssdk.Config{Region: "us-east-1"}, "123456789012", lim)
+	if _, ok := c.Lambda.(*ratelimit.Client); !ok {
+		t.Fatalf("Lambda is %T, want the limited client", c.Lambda)
+	}
+	if _, ok := c.Triggers.(*ratelimit.Client); !ok {
+		t.Fatalf("Triggers is %T, want the limited client", c.Triggers)
+	}
+	if _, ok := c.Permissions.(*ratelimit.Client); !ok {
+		t.Fatalf("Permissions is %T, want the limited client", c.Permissions)
+	}
+	rd, ok := c.Reader.(*ratelimit.ReadClient)
 	if !ok {
-		t.Fatalf("Lambda is %T", c.Lambda)
+		t.Fatalf("Reader is %T, want the limited, retrying read client", c.Reader)
 	}
-	if o := mut.Options(); o.RetryMaxAttempts != 1 || o.Retryer == nil {
-		t.Fatalf("the mutating client retries: %+v", o.RetryMaxAttempts)
+	if c.Aliases != awsapi.LambdaAliasLister(rd) || c.Lifecycle != lifecycle.TriggerLister(rd) {
+		t.Fatal("the alias lister and the trigger lister must read through the same limited client")
 	}
-	if n := mut.Options().Retryer.MaxAttempts(); n != 1 {
-		t.Fatalf("the mutating client allows %d attempts", n)
+	inv, ok := c.Invoker.(*lambda.Client)
+	if !ok {
+		t.Fatalf("Invoker is %T: the healthchecks are data plane and are not limited", c.Invoker)
 	}
-	if inv, ok := c.Invoker.(*lambda.Client); !ok || inv != mut {
-		t.Fatal("the healthchecks must go through the single-attempt client")
+	if o := inv.Options(); o.RetryMaxAttempts != 1 || o.Retryer == nil || o.Retryer.MaxAttempts() != 1 {
+		t.Fatalf("the Lambda client retries inside the SDK: %+v", o.RetryMaxAttempts)
 	}
-	rd, ok := c.Reader.(*lambda.Client)
-	if !ok || rd == mut {
-		t.Fatalf("Reader is %T (must be its own client)", c.Reader)
+}
+
+func recoveryRunWith(opts Options, svc *config.ServiceConfig) recoveryRun {
+	return recoveryRun{opts: opts, svcCfg: svc}
+}
+
+// --parallel-deploys, then DRAFT_DEPLOY_PARALLEL_DEPLOYS, then rollout.parallelDeploys, then 1; anything
+// that is not a positive integer is refused.
+func TestParallelDeploysPrecedence(t *testing.T) {
+	pkl := &config.ServiceConfig{Rollout: &config.RolloutSettings{ParallelDeploys: 7}}
+	for name, tc := range map[string]struct {
+		opts Options
+		env  string
+		svc  *config.ServiceConfig
+		want int
+		bad  bool
+	}{
+		"nothing: a single service":     {want: 1},
+		"pkl":                           {svc: pkl, want: 7},
+		"env over pkl":                  {svc: pkl, env: "12", want: 12},
+		"flag over env and pkl":         {svc: pkl, env: "12", opts: Options{ParallelDeploys: 30}, want: 30},
+		"a bad env is refused":          {env: "many", bad: true},
+		"zero env is refused":           {env: "0", bad: true},
+		"a negative flag is refused":    {opts: Options{ParallelDeploys: -1}, bad: true},
+		"a service without the setting": {svc: &config.ServiceConfig{}, want: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := &Recovery{Getenv: func(k string) string {
+				if k == ratelimit.ParallelDeploysEnv {
+					return tc.env
+				}
+				return ""
+			}}
+			got, err := r.parallelDeploys(recoveryRunWith(tc.opts, tc.svc))
+			if (err != nil) != tc.bad || (!tc.bad && got != tc.want) {
+				t.Fatalf("got %d err %v, want %d bad=%v", got, err, tc.want, tc.bad)
+			}
+		})
 	}
-	if n := rd.Options().Retryer.MaxAttempts(); n <= 1 {
-		t.Fatalf("the reading client does not retry (attempts %d)", n)
+}
+
+// Pattern F15: --parallel-deploys and rollout.parallelDeploys in the classic mode are refused before
+// any dependency is touched (the flag) or before anything is deployed (the setting of service.pkl).
+func TestParallelDeploysIsRecoverableOnly(t *testing.T) {
+	deps := Deps{LoadAWSConfig: func(context.Context, string) (awssdk.Config, error) {
+		t.Fatal("a dependency was called before the refusal")
+		return awssdk.Config{}, nil
+	}}
+	err := ExecWith(t.Context(), Options{ParallelDeploys: 4}, deps)
+	if err == nil || !strings.Contains(err.Error(), "--parallel-deploys needs --state-table and --package-bucket") {
+		t.Fatalf("err = %v", err)
 	}
-	if al, ok := c.Aliases.(*lambda.Client); !ok || al == mut {
-		t.Fatal("the alias lister must read through the retrying client")
+
+	deps = Deps{
+		LoadAWSConfig: func(context.Context, string) (awssdk.Config, error) { return awssdk.Config{Region: "us-east-1"}, nil },
+		GetAccountID:  func(context.Context, awssdk.Config) (string, error) { return "123456789012", nil },
+		LoadServiceConfig: func(context.Context, string, string, string, string) (*config.ServiceConfig, error) {
+			return &config.ServiceConfig{Name: "svc", Stage: "dev", Rollout: &config.RolloutSettings{ParallelDeploys: 4}}, nil
+		},
+	}
+	dir := t.TempDir()
+	if werr := os.WriteFile(filepath.Join(dir, "service.pkl"), nil, 0o600); werr != nil {
+		t.Fatal(werr)
+	}
+	err = ExecWith(t.Context(), Options{ServiceDir: dir}, deps)
+	if err == nil || !strings.Contains(err.Error(), "rollout.parallelDeploys needs --state-table and --package-bucket") {
+		t.Fatalf("err = %v", err)
 	}
 }
 

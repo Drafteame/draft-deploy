@@ -143,6 +143,10 @@ type Extras struct {
 	// Prune is the number of control plane calls of the version prune per
 	// function: ListAliases, ListVersionsByFunction and one DeleteFunction.
 	Prune int
+	// PruneRecoverable is the same for the recoverable deploy: ListAliases (only when
+	// something is deleted) and one DeleteFunction; the version list is the one it already
+	// has (the deletes patch the cached list).
+	PruneRecoverable int
 	// Triggers is the fraction of functions with an event source (one
 	// ListEventSourceMappings), and Policy the fraction that also reads GetPolicy.
 	Triggers, Policy float64
@@ -154,7 +158,7 @@ type Extras struct {
 // deploy, half of the functions have a trigger and a quarter an HTTP permission
 // (the api repo: 197 SQS, 184 httpApi and 50 schedule events over 687 functions).
 func DefaultExtras() Extras {
-	return Extras{ConfigChange: 0.3, Prune: 3, Triggers: 0.5, Policy: 0.25, Polls: true}
+	return Extras{ConfigChange: 0.3, Prune: 3, PruneRecoverable: 2, Triggers: 0.5, Policy: 0.25, Polls: true}
 }
 
 // NoExtras is exactly the measured profile of internal/recovery/run (one
@@ -167,17 +171,20 @@ func NoExtras() Extras { return Extras{} }
 // they drift). GetFunction is its own quota class; every other call is control plane.
 func MeasuredProfile(s Strategy) map[string]int {
 	p := map[string]int{
-		"GetFunction": 13, "GetAlias": 4, "ListVersionsByFunction": 4, "GetFunctionConcurrency": 2,
-		"GetProvisionedConcurrencyConfig": 2, "GetFunctionEventInvokeConfig": 2, "ListTags": 2,
+		"GetFunction": 13, "GetAlias": 3, "ListVersionsByFunction": 2,
+		"GetProvisionedConcurrencyConfig": 1, "GetFunctionEventInvokeConfig": 1,
 		"UpdateFunctionCode": 1, "PublishVersion": 1, "UpdateAlias": 1,
 	}
 	if s == Canary {
 		p["GetFunction"]++
-		p["GetAlias"]++
-		p["UpdateAlias"]++
+		p["UpdateAlias"]++ // the second move starts from the answer of the first: no GetAlias
 	}
 	return p
 }
+
+// MeasuredPerDeploy is what a deploy makes ONCE, whatever its number of functions: the permission
+// check of the tags (one ListTags on the first function observed).
+func MeasuredPerDeploy() map[string]int { return map[string]int{"ListTags": 1} }
 
 // ControlCalls is how many of a profile's calls count against the control plane quota.
 func ControlCalls(p map[string]int) int {

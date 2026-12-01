@@ -28,6 +28,17 @@ type ServiceConfig struct {
 	HTTPAPI       *HTTPAPIConfig            `json:"httpApi"`
 	Functions     map[string]FunctionConfig `json:"functions"`
 	Resources     *ResourcesConfig          `json:"resources,omitempty"`
+	// Rollout is read by the recoverable mode only (the classic deploy refuses it).
+	Rollout *RolloutSettings `json:"rollout,omitempty"`
+}
+
+// RolloutSettings are the deploy-wide settings of a service that the recoverable mode reads.
+type RolloutSettings struct {
+	// ParallelDeploys is how many deploys of the release (the CI matrix size) share the
+	// Lambda API quota of the account at once; it sets the rate each process starts at.
+	// 0 (absent) means 1, the right value for a deploy of one service. The flag
+	// --parallel-deploys and DRAFT_DEPLOY_PARALLEL_DEPLOYS take precedence.
+	ParallelDeploys int `json:"parallelDeploys,omitempty"`
 }
 
 const ManagedBy = "draft-deploy"

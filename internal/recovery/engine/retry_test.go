@@ -122,3 +122,45 @@ func TestACanceledContextEndsTheBackoffAndLeavesTheIntent(t *testing.T) {
 		t.Fatalf("step = %+v, want INTENT (nothing more can be written safely)", got)
 	}
 }
+
+// An AWS call that keeps being throttled gets 12 attempts by default (the Lambda quota is shared by every deploy of the
+// account); one that keeps meeting a busy function still gets 6; MaxAttempts, when set, applies to both.
+func TestThrottledCallsGetTwelveAttemptsByDefault(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		err      error
+		policy   engine.Policy
+		attempts int
+	}{
+		"throttle, default":  {&lambdatypes.TooManyRequestsException{Message: aws.String("Rate exceeded")}, engine.Policy{}, 12},
+		"conflict, default":  {&lambdatypes.ResourceConflictException{Message: aws.String("busy")}, engine.Policy{}, 6},
+		"throttle, explicit": {&lambdatypes.TooManyRequestsException{Message: aws.String("Rate exceeded")}, engine.Policy{MaxAttempts: 3}, 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t, nil)
+			for range 20 {
+				e.lam.RejectNext("UpdateFunctionConfiguration", tc.err)
+			}
+			tc.policy.Rand = func() float64 { return 0 }
+			res, err := e.engineWith(tc.policy).Run(t.Context(), e.spec(256))
+			if !errors.Is(err, engine.ErrRetriesExhausted) || res.Attempts != tc.attempts {
+				t.Fatalf("err = %v attempts = %d, want %d", err, res.Attempts, tc.attempts)
+			}
+		})
+	}
+}
+
+// The wait after a throttle is at least the Retry-After AWS gave.
+func TestTheWaitAfterAThrottleIsAtLeastRetryAfter(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, nil)
+	e.lam.RejectNext("UpdateFunctionConfiguration", &lambdatypes.TooManyRequestsException{Message: aws.String("Rate exceeded"), RetryAfterSeconds: aws.String("7")})
+	res, err := e.engineWith(engine.Policy{Rand: func() float64 { return 0 }}).Run(t.Context(), e.spec(256))
+	if err != nil || res.Status != model.StepConfirmed {
+		t.Fatalf("err = %v res = %+v", err, res)
+	}
+	if len(e.clock.Sleeps) != 1 || e.clock.Sleeps[0] != 7*time.Second {
+		t.Fatalf("sleeps = %v, want the 7 s of Retry-After (the policy alone waits 100 ms)", e.clock.Sleeps)
+	}
+}

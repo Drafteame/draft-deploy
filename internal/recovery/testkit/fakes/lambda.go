@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/aws/smithy-go"
 	"reflect"
 	"strconv"
 	"strings"
@@ -133,12 +134,15 @@ type Lambda struct {
 	reject map[string][]error
 
 	provReadyAfter int
-	rejectPutInPC  error // a Put on a config that is IN_PROGRESS fails with it (default: the measured 400); nil accepts it
-	settleReads    int   // reads of $LATEST an update stays InProgress for
-	revOnSettle    bool
-	handlers       map[handlerKey]InvokeHandler
-	invocations    map[string][]Invocation
-	roller         func() float64
+	// noListTags models a role without lambda:ListTags: ListTags is AccessDenied and GetFunction
+	// silently omits Tags (documented AWS behavior; the omission is not measured by T0).
+	noListTags    bool
+	rejectPutInPC error // a Put on a config that is IN_PROGRESS fails with it (default: the measured 400); nil accepts it
+	settleReads   int   // reads of $LATEST an update stays InProgress for
+	revOnSettle   bool
+	handlers      map[handlerKey]InvokeHandler
+	invocations   map[string][]Invocation
+	roller        func() float64
 }
 
 // NewLambda returns an empty fake. A nil clock uses time.Now.
@@ -1028,9 +1032,17 @@ func (l *Lambda) GetFunction(_ context.Context, in *lambda.GetFunctionInput, _ .
 				c.RevisionId = f.latest.RevisionId
 			}
 		}
-		out := &lambda.GetFunctionOutput{Configuration: c, Tags: copyTags(f.tags)}
-		if f.reserved != nil {
-			out.Concurrency = &types.Concurrency{ReservedConcurrentExecutions: f.reserved}
+		out := &lambda.GetFunctionOutput{Configuration: c}
+		// MEASURED on AWS (T0, getfunction_carries_tags_and_concurrency): only a GetFunction WITHOUT
+		// qualifier carries the tags and the Concurrency block; with Qualifier = a version or an alias
+		// it returns neither. (Qualifier "$LATEST" was not measured; it is treated as no qualifier.)
+		if q := aws.ToString(in.Qualifier); q == "" || q == latestQualifier {
+			if !l.noListTags {
+				out.Tags = copyTags(f.tags)
+			}
+			if f.reserved != nil {
+				out.Concurrency = &types.Concurrency{ReservedConcurrentExecutions: f.reserved}
+			}
 		}
 		return out, nil
 	})
@@ -1171,6 +1183,9 @@ func (l *Lambda) GetFunctionEventInvokeConfig(_ context.Context, in *lambda.GetF
 // ListTags implements awsapi.LambdaReader.
 func (l *Lambda) ListTags(_ context.Context, in *lambda.ListTagsInput, _ ...func(*lambda.Options)) (*lambda.ListTagsOutput, error) {
 	return read(l, "ListTags", func() (*lambda.ListTagsOutput, error) {
+		if l.noListTags {
+			return nil, &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "not authorized to perform: lambda:ListTags"}
+		}
 		f, err := l.fn(aws.ToString(in.Resource))
 		if err != nil {
 			return nil, err
@@ -1217,6 +1232,14 @@ const putInProgressMessage = "The provisioned concurrency of the alias is being 
 // (measured in a real T0 parity run, with a changed and with the same value).
 func putInProgressError() error {
 	return &types.InvalidParameterValueException{Message: aws.String(putInProgressMessage)}
+}
+
+// SetNoListTagsPermission makes the fake behave like a role without lambda:ListTags: ListTags
+// fails with AccessDeniedException and GetFunction omits the tags WITHOUT an error.
+func (l *Lambda) SetNoListTagsPermission(on bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.noListTags = on
 }
 
 // SetRejectPutDuringProvisioning sets how PutProvisionedConcurrencyConfig behaves

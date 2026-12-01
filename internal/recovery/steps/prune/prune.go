@@ -172,6 +172,13 @@ type Function struct {
 	AliasesObserved      bool
 	BaselineObserved     bool
 	OpenVersionsObserved bool
+
+	// LoadAliases, when set instead of AliasesObserved, reads the aliases only if the
+	// versions listed leave something to delete: the aliases can only PROTECT versions, so
+	// when nothing is a candidate without them nothing is a candidate with them and the
+	// call (control plane quota) is not made. A read that fails counts as "aliases not
+	// observed": nothing is deleted.
+	LoadAliases func() ([]Alias, error)
 }
 
 // DeleteFailure is one version that could not be deleted.
@@ -263,7 +270,7 @@ func firstFailure(results []Result) error {
 func pruneOne(ctx context.Context, l Lister, d Deleter, fn Function) Result {
 	res := Result{Function: fn.Name}
 	var missing []string
-	if !fn.AliasesObserved {
+	if !fn.AliasesObserved && fn.LoadAliases == nil {
 		missing = append(missing, "aliases")
 	}
 	if !fn.BaselineObserved {
@@ -280,6 +287,18 @@ func pruneOne(ctx context.Context, l Lister, d Deleter, fn Function) Result {
 	if err != nil {
 		res.ListErr = err
 		return res
+	}
+	if !fn.AliasesObserved {
+		if d0 := Decide(Input{Versions: versions, Baseline: fn.Baseline, OpenVersions: fn.OpenVersions, Keep: fn.Keep}); d0.Err == nil && len(d0.Delete) == 0 {
+			res.Protected = d0.Protected
+			return res // nothing to delete: the aliases could only protect more
+		}
+		aliases, aerr := fn.LoadAliases()
+		if aerr != nil {
+			res.InputErr = fmt.Errorf("%w: aliases: %v", ErrInputsNotObserved, aerr)
+			return res
+		}
+		fn.Aliases = aliases
 	}
 	dec := Decide(Input{
 		Versions: versions, Aliases: fn.Aliases, Baseline: fn.Baseline,

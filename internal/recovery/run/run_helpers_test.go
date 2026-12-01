@@ -333,7 +333,11 @@ func (e *env) deps() Deps {
 // report. Latest is the REAL $LATEST of the fake (independent of Published), so
 // a test can change it with setLatestConfig, as someone in the console would.
 func (e *env) observe(ctx context.Context, aliasName string, targets []observe.Target) (model.Snapshot, error) {
-	snap, err := observe.Observe(ctx, e.lam, aliasName, targets)
+	return e.observeOn(ctx, e.lam, aliasName, targets)
+}
+
+func (e *env) observeOn(ctx context.Context, r awsapi.LambdaReader, aliasName string, targets []observe.Target) (model.Snapshot, error) {
+	snap, err := observe.Observe(ctx, r, aliasName, targets)
 	for k, fs := range snap.Functions {
 		if fs.Exists {
 			if e.realSHA {
