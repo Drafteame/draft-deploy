@@ -125,8 +125,9 @@ edit_restore() {
 }
 edit_ok() {  # new body of GET /trace: "type": "http" -> "http-smoke-<tag>"
   edit_restore; edit_backup
-  perl -0pi -e "s/\"type\": \"http\",/\"type\": \"http-smoke-$1\",/" "$HANDLER"
-  grep -q "http-smoke-$1" "$HANDLER" || { echo "edit_ok did not apply" >> "$LOG"; return 1; }
+  # unique per run (the package hash is content addressed: the same code would reuse a package prepared against an older generation)
+  perl -0pi -e "s/\"type\": \"http\",/\"type\": \"http-smoke-$1-$(date +%s)\",/" "$HANDLER"
+  grep -q "http-smoke-$1-" "$HANDLER" || { echo "edit_ok did not apply" >> "$LOG"; return 1; }
 }
 edit_broken() {  # the health ping (CheckHealthRequest) now returns an error: the preflight fails
   edit_restore; edit_backup
