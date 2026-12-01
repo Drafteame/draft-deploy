@@ -105,6 +105,9 @@ type executor struct {
 	// gradual to direct, so every function flips at once whatever its Params.Strategy says.
 	rplan       *strategy.Plan
 	forceDirect bool
+	// planSince is when the first stage of a progressive plan was moved: the cumulative judgment reads the new version from
+	// there in every stage (CloudWatch holds the counters, so a resumed run reads the same range as the one that died).
+	planSince time.Time
 	// rowFixed: failedRow was chosen by the aggregation of a parallel run (nil is an answer); noteFailed keeps it.
 	rowFixed bool
 	// failedRows are the ledger rows that were failing, by function key (failedRow is the first one).

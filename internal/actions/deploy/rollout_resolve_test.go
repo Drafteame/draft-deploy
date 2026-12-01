@@ -30,8 +30,11 @@ func TestResolveRolloutPrecedenceAndDefaults(t *testing.T) {
 	if err != nil || r.Strategy != config.StrategyDirect || r.Concurrency != 8 {
 		t.Fatalf("flag: %+v %v", r, err)
 	}
-	if r, err = resolveRollout(Options{}, &config.ServiceConfig{Stage: "prod"}); err != nil || r.Strategy != config.StrategyCanary {
+	if r, err = resolveRollout(Options{}, &config.ServiceConfig{Stage: "prod"}); err != nil || r.Strategy != config.StrategyGradual || len(r.Steps) != 4 {
 		t.Fatalf("prod default: %+v %v", r, err)
+	}
+	if _, err = resolveRollout(Options{Rollout: "direct"}, &config.ServiceConfig{Stage: "prod"}); err == nil {
+		t.Fatal("--rollout direct accepted in prod")
 	}
 	if _, err = resolveRollout(Options{Concurrency: 0, ConcurrencySet: true}, svc); err == nil {
 		t.Fatal("--concurrency 0 accepted")

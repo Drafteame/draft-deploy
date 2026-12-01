@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/Drafteame/draft-deploy/internal/config"
 	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
@@ -112,6 +113,9 @@ func (x *executor) moveAll(keys []string, percent int) []laneFailure {
 func (x *executor) releaseStaged(lanes []*laneSteps, rp *strategy.Plan) []laneFailure {
 	keys := x.stagedKeys(lanes)
 	start := 0
+	if !x.resuming {
+		x.planSince = x.r.clk.Now() // the cumulative judgment reads from before the first stage's move
+	}
 	if x.resuming {
 		var err error
 		if start, err = x.resumeStageStart(rp, keys); err != nil {
@@ -287,10 +291,14 @@ func (x *executor) stageHold(lanes []*laneSteps, rp *strategy.Plan, st strategy.
 	if !st.Window || x.kit.Alias == nil {
 		return x.sharedWindow(lanes, rp, max(st.Hold-spent, 0), false, part)
 	}
+	// A progressive plan (gradual) judges CUMULATIVELY: every function (low traffic ones too, for "any error") is read from the
+	// first stage's move in every stage, each stage dwells its whole hold, and the rate is judged over complete buckets once
+	// they hold the minimum invocations. A canary is one shared stage that ends as soon as every function is decided.
+	cumulative := rp.Strategy == config.StrategyGradual
 	var ps []*polled
 	byKey := map[string]*polled{}
 	for _, k := range part {
-		if rp.Judge[k] != strategy.JudgeMetrics {
+		if !cumulative && rp.Judge[k] != strategy.JudgeMetrics {
 			continue
 		}
 		p, _, _, err := x.splits(k)
@@ -301,6 +309,9 @@ func (x *executor) stageHold(lanes []*laneSteps, rp *strategy.Plan, st strategy.
 		ps, byKey[k] = append(ps, pl), pl
 	}
 	since := began
+	if cumulative {
+		since = x.cumulativeSince(rp, part, began)
+	}
 	poll, pingEvery := rp.PollInterval, rp.PingInterval
 	if poll <= 0 {
 		poll = st.Hold
@@ -309,6 +320,7 @@ func (x *executor) stageHold(lanes []*laneSteps, rp *strategy.Plan, st strategy.
 		pingEvery = st.Hold
 	}
 	bad := false
+	reads := 0 // polls of this stage that read CloudWatch
 	// A resumed hold has already run for `spent`; when the cap passed while nobody was holding, one last poll still reads what the
 	// new versions accumulated before judging.
 	for elapsed, lastPing, last := spent, spent, spent == 0; (elapsed < st.Hold || !last) && !bad; last = true {
@@ -334,6 +346,9 @@ func (x *executor) stageHold(lanes []*laneSteps, rp *strategy.Plan, st strategy.
 				open = append(open, pl)
 			}
 		}
+		if cumulative {
+			open = ps // every function is read at every poll: the counters only grow and a later stage can still fail
+		}
 		if len(open) == 0 {
 			break
 		}
@@ -343,22 +358,47 @@ func (x *executor) stageHold(lanes []*laneSteps, rp *strategy.Plan, st strategy.
 		}
 		qs := make([]alias.WindowQuery, len(open))
 		for i, pl := range open {
-			p, _, _, _ := x.splits(pl.key)
+			p, b, _, _ := x.splits(pl.key)
 			qs[i] = alias.WindowQuery{Function: pl.function, Version: p.Version}
+			if cumulative {
+				qs[i].Blue = b.BlueVersion // the old version over the same range, in the same batched call
+			}
 		}
 		now := x.r.clk.Now()
-		got, err := x.kit.Alias.ReadSince(x.ctx, x.r.in.Alias, qs, since, now)
+		var got map[string]alias.WindowRead
+		var err error
+		if cumulative {
+			var through time.Time // strict: only the buckets that are complete by the ingestion latency count for the rate
+			if rp.Strict {
+				through = now.Add(-strategy.IngestionBucketCompleteP95)
+			}
+			got, err = x.kit.Alias.ReadCumulative(x.ctx, x.r.in.Alias, qs, since, now, through)
+		} else {
+			got, err = x.kit.Alias.ReadSince(x.ctx, x.r.in.Alias, qs, since, now)
+		}
 		if err != nil {
 			// One failed poll is not a verdict: the next one reads the same cumulative range. What cannot be read by the
 			// cap is judged like no data.
 			continue
 		}
+		reads++
 		sec := int(now.Sub(since).Round(time.Second) / time.Second)
 		done := true
 		for _, pl := range open {
 			pl.read = got[pl.function]
 			if pl.first < 0 && (pl.read.Datapoints > 0 || pl.read.Invocations > 0) {
 				pl.first = sec
+			}
+			if cumulative {
+				pl.read.Min = rp.MinInvocations
+				if pl.read.Judgeable() && pl.min < 0 {
+					pl.min = sec
+				}
+				if pl.read.Failing(rp.Judge[pl.key] != strategy.JudgeMetrics, rp.ErrorThreshold) {
+					bad = true
+				}
+				done = false // a stage of a progressive plan dwells its whole hold
+				continue
 			}
 			if pl.read.Invocations >= rp.MinInvocations && pl.read.Datapoints > 0 {
 				pl.decided, pl.min = true, sec
@@ -376,11 +416,16 @@ func (x *executor) stageHold(lanes []*laneSteps, rp *strategy.Plan, st strategy.
 	if x.kit.Stopper.Stopped() {
 		return nil
 	}
+	if cumulative && reads == 0 && len(ps) > 0 && rp.Strict {
+		err := &alias.ValidationError{Function: "service", Reason: "CloudWatch cannot be read; real traffic is not approved blind"}
+		x.kit.Stopper.Set(err)
+		return []laneFailure{{key: "", err: err}}
+	}
 	for _, pl := range ps {
 		line := fmt.Sprintf("canary-metrics function=%s firstDatapointAfterSec=%s minInvocationsAfterSec=%s invocations=%.0f errors=%.0f stage=%d",
 			pl.function, secOrNone(pl.first), secOrNone(pl.min), pl.read.Invocations, pl.read.Errors, st.Percent)
 		x.measure(line)
-		if !pl.decided && !bad && rp.Inconclusive() {
+		if !cumulative && !pl.decided && !bad && rp.Inconclusive() {
 			why := "no metrics datapoints"
 			if pl.read.Datapoints > 0 {
 				why = fmt.Sprintf("%.0f of %.0f minimum invocations", pl.read.Invocations, rp.MinInvocations)
@@ -394,7 +439,11 @@ func (x *executor) stageHold(lanes []*laneSteps, rp *strategy.Plan, st strategy.
 			return err
 		}
 		var w *alias.WindowRead
-		if pl := byKey[part[i]]; pl != nil && (pl.decided || (!rp.Inconclusive() && !bad)) {
+		if pl := byKey[part[i]]; cumulative && pl != nil {
+			r := pl.read
+			r.Cumulative, r.Min = true, rp.MinInvocations
+			w = &r
+		} else if pl != nil && (pl.decided || (!rp.Inconclusive() && !bad)) {
 			r := pl.read
 			if !pl.decided {
 				r.Min = rp.MinInvocations // strict: not enough data fails closed
@@ -414,4 +463,19 @@ func secOrNone(n int) string {
 		return "none"
 	}
 	return fmt.Sprint(n)
+}
+
+// cumulativeSince is where the cumulative reads of a progressive plan start: the move of the first stage. The first stage
+// takes it from its hold start; a resumed run takes the earliest CONFIRMED move to the first stage's percentage from the
+// ledger (CloudWatch holds the counters, so the reads are the ones the dead run would have made), or the hold start when
+// the ledger has no time.
+func (x *executor) cumulativeSince(rp *strategy.Plan, part []string, began time.Time) time.Time {
+	if !x.planSince.IsZero() {
+		return x.planSince
+	}
+	x.planSince = began
+	if t, ok := x.firstMove(part, rp.Stages[0].Percent); ok && t.Before(began) {
+		x.planSince = t
+	}
+	return x.planSince
 }

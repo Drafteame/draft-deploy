@@ -70,3 +70,38 @@ func (x *executor) holdStart(part []string, percent int) time.Time {
 	}
 	return start
 }
+
+// firstMove is the earliest CONFIRMED time of the UPDATE_ALIAS rows that put the functions of part at percent (the first stage
+// of a plan), from the ledger; false when a resumed run has no row with a time to say. Only a resume reads the ledger.
+func (x *executor) firstMove(part []string, percent int) (time.Time, bool) {
+	if !x.resuming {
+		return time.Time{}, false
+	}
+	rows, err := x.r.d.Store.ListSteps(x.ctx, x.s.PK, x.opID)
+	if err != nil {
+		return time.Time{}, false
+	}
+	var first int64
+	for _, k := range part {
+		p, _, _, err := x.splits(k)
+		if err != nil {
+			continue
+		}
+		for _, r := range rows {
+			if r.Kind != model.StepUpdateAlias || r.Status != model.StepConfirmed || r.Function != p.Function || r.ConfirmedAt == 0 {
+				continue
+			}
+			var d moveDesired
+			if json.Unmarshal([]byte(r.Desired), &d) != nil || d.GreenPercent != percent || d.Version != p.Version {
+				continue
+			}
+			if first == 0 || r.ConfirmedAt < first {
+				first = r.ConfirmedAt
+			}
+		}
+	}
+	if first == 0 {
+		return time.Time{}, false
+	}
+	return time.UnixMilli(first), true
+}

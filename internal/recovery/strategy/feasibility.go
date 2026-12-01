@@ -16,6 +16,15 @@ const (
 	IngestionBucketCompleteP95 = 64 * time.Second
 )
 
+// Reference inputs of the classification of strict stages (DEV-930): the first stage percentage and the cap of the canary
+// [10] with the 120 s hold. The classification does NOT follow the stages and holds of the plan that runs (the progressive
+// plan has 5% and 45 s, below the 64 s ingestion latency, which would make the requirement infinite): it uses these fixed
+// values for every strict plan, so rps_95 = 11.10 rps, that is 3331 invocations in a 300 s lookback and 1999 in 180 s.
+const (
+	ReferenceStagePct = 10
+	ReferenceCap      = 120 * time.Second
+)
+
 // minFeasibleRPS is the lowest total rate (invocations per second of the blue version, before the split) at which the
 // new version can gather minInvocations within the cap of a stage that sends stagePct percent of the traffic to it:
 //
@@ -92,4 +101,10 @@ func RequiredBlueInvocations(stagePct int, cap, lookback time.Duration, minInvoc
 	}
 	rps := ReachableRPS95(stagePct, cap, IngestionBucketCompleteP95, minInvocations)
 	return math.Max(minInvocations, math.Ceil(rps*lookback.Seconds()))
+}
+
+// RequiredBlueInvocationsReference is the requirement of the classification of every strict plan: RequiredBlueInvocations
+// with the fixed reference inputs (ReferenceStagePct, ReferenceCap), whatever the stages and the holds of the plan are.
+func RequiredBlueInvocationsReference(lookback time.Duration, minInvocations float64) float64 {
+	return RequiredBlueInvocations(ReferenceStagePct, ReferenceCap, lookback, minInvocations)
 }

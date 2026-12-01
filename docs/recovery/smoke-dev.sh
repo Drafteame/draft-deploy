@@ -227,7 +227,7 @@ s1() {
   timed_dd build prepare --service-name "$SERVICE" --stage "$STAGE" --profile "$AWS_PROFILE"
   local build_s=$SECS
   next_run; REQ=$(rid direct)
-  timed_dd deploy deploy --service-name "$SERVICE" --stage "$STAGE" --profile "$AWS_PROFILE" --request-id "$REQ" --rollout direct
+  timed_dd deploy deploy --service-name "$SERVICE" --stage "$STAGE" --profile "$AWS_PROFILE" --request-id "$REQ" --rollout direct --rollout-watch-seconds 0
   local deploy_s=$SECS dex=$EXIT; save_result 1
   st >> "$LOG" 2>&1
   local res; res=$(result_json .result)

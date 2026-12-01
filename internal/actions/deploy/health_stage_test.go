@@ -34,7 +34,7 @@ func TestHealthcheckRequirementPerStageAndStrategy(t *testing.T) {
 		cfg := *base
 		cfg.Stage = tc.stage
 		cfg.Functions = map[string]config.FunctionConfig{"cron": {Events: base.Functions["cron"].Events, AllowUnsafeDeploy: tc.unsafe}}
-		ro, err := strategy.Resolve(tc.stage, nil, strategy.Flags{Strategy: tc.strat})
+		ro, err := strategy.Resolve(tc.stage, &config.RolloutSettings{Strategy: tc.strat}, strategy.Flags{}) // via the pkl: --rollout direct is refused on a strict stage
 		if err != nil {
 			t.Fatalf("%+v: %v", tc, err)
 		}

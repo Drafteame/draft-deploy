@@ -27,11 +27,13 @@ func TestResolveDefaults(t *testing.T) {
 		eval     time.Duration
 		conc     int
 		pingSpac time.Duration
+		watch    time.Duration
 	}{
-		{"dev", config.StrategyDirect, nil, 0, 0, false, sec(30), sec(30), 10, sec(3)},
-		{"feature", config.StrategyDirect, nil, 0, 0, false, sec(30), sec(30), 10, sec(3)},
-		{"prod", config.StrategyCanary, []int{10}, sec(120), 0, true, sec(60), sec(60), 10, sec(3)},
-		{"staging", config.StrategyCanary, []int{10}, sec(120), 0, true, sec(60), sec(60), 10, sec(3)},
+		// dev and feature: direct to 100% then a 60 s watch. prod and every other stage: the progressive plan.
+		{"dev", config.StrategyDirect, nil, 0, 0, false, sec(30), sec(30), 10, sec(3), sec(60)},
+		{"feature", config.StrategyDirect, nil, 0, 0, false, sec(30), sec(30), 10, sec(3), sec(60)},
+		{"prod", config.StrategyGradual, []int{5, 20, 50, 75}, sec(45), 0, true, sec(60), sec(60), 10, sec(3), 0},
+		{"staging", config.StrategyGradual, []int{5, 20, 50, 75}, sec(45), 0, true, sec(60), sec(60), 10, sec(3), 0},
 	}
 	for _, c := range cases {
 		r, err := Resolve(c.stage, nil, Flags{})
@@ -39,7 +41,7 @@ func TestResolveDefaults(t *testing.T) {
 			t.Fatalf("%s: %v", c.stage, err)
 		}
 		if r.Strategy != c.want || !slices.Equal(r.Steps, c.steps) || r.Step != c.step || r.Bake != c.bake ||
-			r.Strict != c.strict || r.MetricsDelay != c.delay || r.EvaluationWindow != c.eval || r.Concurrency != c.conc || r.PingSpacing != c.pingSpac {
+			r.Strict != c.strict || r.MetricsDelay != c.delay || r.EvaluationWindow != c.eval || r.Concurrency != c.conc || r.PingSpacing != c.pingSpac || r.Watch != c.watch {
 			t.Errorf("%s: %+v", c.stage, r)
 		}
 	}
@@ -47,8 +49,18 @@ func TestResolveDefaults(t *testing.T) {
 
 func TestResolveGradualDefaults(t *testing.T) {
 	r, err := Resolve("prod", nil, Flags{Strategy: "gradual"})
-	if err != nil || !slices.Equal(r.Steps, []int{10, 50}) || r.Step != sec(180) || r.Bake != sec(180) {
+	if err != nil || !slices.Equal(r.Steps, []int{5, 20, 50, 75}) || r.Step != sec(45) || r.Bake != 0 {
 		t.Fatalf("prod gradual: %+v %v", r, err)
+	}
+	if p := r.Policy(); !slices.Equal(p.Steps, []int{5, 20, 50, 75, 100}) || p.Interval != sec(45) {
+		t.Fatalf("prod policy: %+v", p)
+	}
+	// the prod canary keeps its single stage and shared 120 s hold; the bake of a gradual stays opt-in
+	if c, err := Resolve("prod", nil, Flags{Strategy: "canary"}); err != nil || !slices.Equal(c.Steps, []int{10}) || c.Step != sec(120) {
+		t.Fatalf("prod canary: %+v %v", c, err)
+	}
+	if b, err := Resolve("prod", nil, Flags{BakeSeconds: ip(120)}); err != nil || b.Bake != sec(120) {
+		t.Fatalf("prod bake: %+v %v", b, err)
 	}
 	r, err = Resolve("dev", nil, Flags{Strategy: "gradual"})
 	if err != nil || r.Step > RelaxedMaxWait {
@@ -72,7 +84,7 @@ func TestResolvePrecedence(t *testing.T) {
 		t.Fatalf("flag: %+v %v", r, err)
 	}
 	// flag strategy overrides pkl strategy; strategy specific pkl values are ignored, general ones kept
-	r, err = Resolve("prod", pkl, Flags{Strategy: "direct"})
+	r, err = Resolve("dev", pkl, Flags{Strategy: "direct"})
 	if err != nil || r.Strategy != config.StrategyDirect || r.Steps != nil || r.Concurrency != 5 {
 		t.Fatalf("override: %+v %v", r, err)
 	}
@@ -104,9 +116,10 @@ func TestResolveErrors(t *testing.T) {
 		{"steps not increasing", "prod", nil, Flags{Strategy: "gradual", Steps: []int{50, 10}}, "strictly increasing"},
 		{"prod window 30", "prod", nil, Flags{EvaluationSeconds: ip(30)}, "evaluation window must be at least 60 s"},
 		{"prod delay 30", "prod", nil, Flags{MetricsDelaySeconds: ip(30)}, "metrics delay must be at least 60 s"},
-		{"prod hold short", "prod", nil, Flags{StepSeconds: ip(90)}, "must cover the metrics delay plus"},
+		{"prod canary hold short", "prod", nil, Flags{Strategy: "canary", StepSeconds: ip(90)}, "must cover the metrics delay plus"},
+		{"prod gradual hold below a poll", "prod", nil, Flags{StepSeconds: ip(10)}, "at least one poll interval"},
 		{"prod bake short", "prod", nil, Flags{Strategy: "gradual", BakeSeconds: ip(60)}, "bake"},
-		{"prod watch short", "prod", nil, Flags{Strategy: "direct", WatchSeconds: ip(30)}, "watch"},
+		{"prod watch short", "prod", &config.RolloutSettings{Strategy: "direct"}, Flags{WatchSeconds: ip(30)}, "watch"},
 		{"dev wait over 60", "dev", nil, Flags{Strategy: "canary", StepSeconds: ip(90), EvaluationSeconds: ip(30), MetricsDelaySeconds: ip(30)}, "no wait may exceed"},
 		{"dev total over 120", "dev", nil, Flags{Strategy: "gradual", Steps: []int{10, 20, 50}, StepSeconds: ip(60), EvaluationSeconds: ip(30), MetricsDelaySeconds: ip(30)}, "in total"},
 		{"dev window 0", "dev", nil, Flags{Strategy: "canary", EvaluationSeconds: ip(0), StepSeconds: ip(30), MetricsDelaySeconds: ip(30)}, "evaluation window"},
@@ -155,9 +168,10 @@ func TestClassifyTraffic(t *testing.T) {
 
 func TestBuildPlan(t *testing.T) {
 	hi, lo := model.TrafficWithTraffic, model.TrafficLow
-	canary, _ := Resolve("prod", nil, Flags{})
-	gradual, _ := Resolve("prod", nil, Flags{Strategy: "gradual"})
-	direct, _ := Resolve("dev", nil, Flags{})
+	canary, _ := Resolve("prod", nil, Flags{Strategy: "canary"})
+	gradual, _ := Resolve("prod", nil, Flags{Strategy: "gradual", BakeSeconds: ip(180)})
+	direct, _ := Resolve("dev", nil, Flags{WatchSeconds: ip(0)})
+	prod, _ := Resolve("prod", nil, Flags{})
 	watch, _ := Resolve("dev", nil, Flags{WatchSeconds: ip(60), EvaluationSeconds: ip(30), MetricsDelaySeconds: ip(30)})
 	cases := []struct {
 		name     string
@@ -171,10 +185,11 @@ func TestBuildPlan(t *testing.T) {
 		bake     time.Duration
 	}{
 		{"direct", direct, map[string]model.TrafficClass{"a": hi}, config.StrategyDirect, false, 0, false, nil, 0},
+		{"prod default", prod, map[string]model.TrafficClass{"a": hi, "b": lo}, config.StrategyGradual, false, 4, true, []string{"b"}, 0},
 		{"canary with traffic", canary, map[string]model.TrafficClass{"a": hi, "b": lo}, config.StrategyCanary, false, 1, true, []string{"b"}, 0},
 		{"canary all low", canary, map[string]model.TrafficClass{"a": lo, "b": ""}, config.StrategyDirect, true, 0, false, []string{"a", "b"}, 0},
 		{"canary none", canary, nil, config.StrategyDirect, true, 0, false, nil, 0},
-		{"gradual", gradual, map[string]model.TrafficClass{"a": hi}, config.StrategyGradual, false, 2, true, nil, sec(180)},
+		{"gradual", gradual, map[string]model.TrafficClass{"a": hi}, config.StrategyGradual, false, 4, true, nil, sec(180)},
 		{"gradual all low", gradual, map[string]model.TrafficClass{"a": lo}, config.StrategyDirect, true, 0, false, []string{"a"}, 0},
 		{"direct watch traffic", watch, map[string]model.TrafficClass{"a": hi}, config.StrategyDirect, false, 0, true, nil, 0},
 		{"direct watch low", watch, map[string]model.TrafficClass{"a": lo}, config.StrategyDirect, false, 0, false, []string{"a"}, 0},
@@ -374,5 +389,71 @@ func TestClassificationRuleAppliesToStrictStagesOnly(t *testing.T) {
 				t.Errorf("plan degraded = %v for %s", p.Degraded, want)
 			}
 		})
+	}
+}
+
+// One valid override per stage kind, and the precedence flag > pkl > default on the progressive plan.
+func TestResolveProgressiveOverrides(t *testing.T) {
+	r, err := Resolve("prod", nil, Flags{Steps: []int{10, 50, 100}, StepSeconds: ip(60)})
+	if err != nil || r.Strategy != config.StrategyGradual || !slices.Equal(r.Steps, []int{10, 50}) || r.Step != sec(60) {
+		t.Fatalf("prod override: %+v %v", r, err)
+	}
+	pkl := &config.RolloutSettings{Steps: []int{30}, StepSeconds: ip(40)}
+	if r, err = Resolve("prod", pkl, Flags{}); err != nil || !slices.Equal(r.Steps, []int{30}) || r.Step != sec(40) || r.Strategy != config.StrategyGradual {
+		t.Fatalf("pkl over default: %+v %v", r, err)
+	}
+	if r, err = Resolve("prod", pkl, Flags{Steps: []int{20}, StepSeconds: ip(50)}); err != nil || !slices.Equal(r.Steps, []int{20}) || r.Step != sec(50) {
+		t.Fatalf("flag over pkl: %+v %v", r, err)
+	}
+	// the dev watch can be turned off or changed with the existing flag
+	if r, err = Resolve("dev", nil, Flags{WatchSeconds: ip(0)}); err != nil || r.Watch != 0 {
+		t.Fatalf("--rollout-watch-seconds 0: %+v %v", r, err)
+	}
+	// the pkl strategy direct stays valid on a strict stage (only the flag is refused)
+	if r, err = Resolve("prod", &config.RolloutSettings{Strategy: "direct"}, Flags{}); err != nil || r.Strategy != config.StrategyDirect {
+		t.Fatalf("pkl direct in prod: %+v %v", r, err)
+	}
+}
+
+// The prod validations, refused before anything is deployed.
+func TestResolveProdValidations(t *testing.T) {
+	cases := []struct {
+		name  string
+		stage string
+		flags Flags
+		want  string
+	}{
+		{"prod direct", "prod", Flags{Strategy: "direct"}, "--rollout direct is not allowed"},
+		{"staging direct", "staging", Flags{Strategy: "direct"}, "--rollout direct is not allowed"},
+		{"prod no intermediate step", "prod", Flags{Steps: []int{100}}, "needs at least one step below 100"},
+		{"prod hold under 30 s", "prod", Flags{Strategy: "gradual", StepSeconds: ip(29)}, "at least 30s"},
+		{"prod hold under a poll", "prod", Flags{StepSeconds: ip(10)}, "poll interval"},
+	}
+	for _, c := range cases {
+		_, err := Resolve(c.stage, nil, c.flags)
+		if err == nil || !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: err = %v, want containing %q", c.name, err, c.want)
+		}
+	}
+	if _, err := Resolve("prod", nil, Flags{StepSeconds: ip(30)}); err != nil {
+		t.Errorf("30 s hold in prod: %v", err)
+	}
+	// dev keeps its limits and the default direct + 60 s watch fits them
+	r, err := Resolve("dev", nil, Flags{})
+	if err != nil || r.Watch != sec(60) {
+		t.Fatalf("dev default: %+v %v", r, err)
+	}
+	if _, err := Resolve("dev", nil, Flags{WatchSeconds: ip(61)}); err == nil {
+		t.Error("a 61 s watch accepted in dev")
+	}
+}
+
+// The healthcheck interval of dev and feature is 20 s (prod keeps 30 s); the watch is 60 s.
+func TestDefaultHealthcheckInterval(t *testing.T) {
+	for stage, want := range map[string]time.Duration{"dev": sec(20), "feature": sec(20), "prod": sec(30)} {
+		r, err := Resolve(stage, nil, Flags{})
+		if err != nil || r.PingInterval != want {
+			t.Errorf("%s: %v %v", stage, r.PingInterval, err)
+		}
 	}
 }

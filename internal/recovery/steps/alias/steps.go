@@ -81,7 +81,8 @@ func (c *Controller) Baseline(ctx context.Context, p Params) (b Baseline, err er
 	cfg := c.cfg.Rollout
 	required := cfg.MinInvocations
 	if cfg.Strict && len(cfg.Steps) > 0 {
-		required = strategy.RequiredBlueInvocations(cfg.Steps[0], cfg.Interval, cfg.TrafficLookback, cfg.MinInvocations)
+		// Fixed reference inputs, not the stage and hold of the plan (see strategy.ReferenceStagePct).
+		required = strategy.RequiredBlueInvocationsReference(cfg.TrafficLookback, cfg.MinInvocations)
 	}
 	b.Traffic = telemetry.TrafficClass(strategy.ClassifyTraffic(m.Datapoints, m.Invocations, required))
 	b.Invocations = int64(m.Invocations)
@@ -594,6 +595,46 @@ func (c *Controller) decide(p Params, b Baseline, m metrics, info *telemetry.Val
 		Errors      int64  `json:"errors"`
 		Invocations int64  `json:"invocations"`
 	}{"promote", int64(m.Errors), int64(m.Invocations)}), nil
+}
+
+// decideCumulative is the judgment of a stage of a progressive plan from a CUMULATIVE read (the new version since the first
+// stage's move, partial buckets included, with the complete buckets split out):
+//
+//   - a function judged by the healthcheck only (low traffic): any error of the new version fails;
+//   - a function with traffic whose complete buckets already hold the minimum invocations: the cumulative error RATE across
+//     every stage so far (partial buckets included) fails when it exceeds the threshold AND is more than double the old
+//     version's rate over the same range (the threshold alone when the old version has no data there);
+//   - a function with traffic that has not reached it yet (the rate cannot be judged): it is judged as low traffic, by
+//     the healthcheck and any error. Having no data is not a failure, whatever the stage.
+func (c *Controller) decideCumulative(p Params, b Baseline, w WindowRead, info *telemetry.ValidationInfo) (string, error) {
+	cfg := c.cfg.Rollout
+	info.Invocations = int64(w.Invocations)
+	if w.Invocations > 0 {
+		info.ErrorRate = w.Errors / w.Invocations
+	}
+	fail := func(reason string) (string, error) {
+		return "", &ValidationError{Function: p.Function, Version: p.Version, Reason: reason}
+	}
+	switch low, judgeable := b.Traffic == telemetry.TrafficLow, w.Judgeable(); {
+	case low && w.Errors > 0:
+		return fail(fmt.Sprintf("green had %.0f errors with low traffic", w.Errors))
+	case low:
+	case judgeable:
+		// Judgeable: the rate is the cumulative one of the whole read (partial buckets too, so a burst in the last minute is
+		// seen; the completeness only decides WHEN a rate can be judged). It fails only when it exceeds the threshold AND is
+		// more than double the old version's rate over the same range (the threshold alone when the old one has no data).
+		if w.RateFails(cfg.ErrorRateThreshold) {
+			return fail(fmt.Sprintf("green error rate %.4f exceeded policy over the stages so far and more than double blue's (errors=%.0f invocations=%.0f; blue errors=%.0f invocations=%.0f)",
+				info.ErrorRate, w.Errors, w.Invocations, w.BlueErrors, w.BlueInvocations))
+		}
+	case w.Errors > 0:
+		return fail(fmt.Sprintf("green had %.0f errors before its error rate could be judged (%.0f of %.0f minimum invocations in complete buckets)", w.Errors, w.CompleteInvocations, w.Min))
+	}
+	return canonical(struct {
+		Decision    string `json:"decision"`
+		Errors      int64  `json:"errors"`
+		Invocations int64  `json:"invocations"`
+	}{"promote", int64(w.Errors), int64(w.Invocations)}), nil
 }
 
 // ValidateService is the VALIDATE_SERVICE step: the healthcheck through the alias,

@@ -45,7 +45,7 @@ Variables: `SMOKE_ENV`, `SMOKE_RPS` (default 4), `SMOKE_WARMUP` (180 s), `SMOKE_
 | # | What it does | Expected | Proves |
 |---|---|---|---|
 | 0 | account check, `st` AVAILABLE, `go build` of the CLI, api clean with #10714, the 4 `live` aliases exist | all true | the environment is the right one |
-| 1 | `--rollout direct` with a body edit of `tracehttp`; `prepare` timed as the build, then `deploy` timed; `status`; GET `/trace` shows `http-smoke-s1` | exit 0, SUCCEEDED, deploy < 60 s (the real number is printed) | the normal path and its speed with 4 functions |
+| 1 | `--rollout direct --rollout-watch-seconds 0` with a body edit of `tracehttp`; `prepare` timed as the build, then `deploy` timed; `status`; GET `/trace` shows `http-smoke-s1` | exit 0, SUCCEEDED, deploy < 60 s (the real number is printed) | the normal path and its speed with 4 functions |
 | 2 | the edit makes the health ping fail (`CheckHealthRequest` returns an error) | exit 1, FAILED, AVAILABLE, same generation, aliases unchanged | a bad version never takes traffic and the service stays free |
 | 3 | (3b) a kill round (see 4), wait for the lease, `rollback` | exit 0 or 6 (informative healthcheck), aliases back to the previous versions, AVAILABLE | rollback of an open operation |
 | 4 | canary deploy in the background; poll `status` and the ledger until the first `UPDATE_ALIAS` is CONFIRMED; `kill -9` the process; `status`; wait for `expired at` (5 min lease); `resume` with the same `GITHUB_SHA` and flags | state BUSY or BLOCKED after the kill, resume exit 0, AVAILABLE | a hard kill is recoverable |
@@ -67,7 +67,7 @@ Notes:
 - Scenario 6 minimum traffic: in dev the blue version enters the canary when it gathered at least `minInvocations` (50 by default) invocations in the traffic lookback; the stricter `rps_95` rule of `strategy.RequiredBlueInvocations` applies only to strict stages (see STRATEGIES.md). The scenario keeps the default minimum, so the hold decides at the first poll in which the new version has `minInvocations` invocations at the stage share. Keep the traffic loop (`SMOKE_RPS`, `SMOKE_WARMUP`) high enough for that and the 60 s lookback end delay covered; otherwise the result says `degraded to direct` or the hold ends inconclusive at the cap with a warning. The traffic loop is stopped by the exit trap.
 - Build vs deploy time: the CLI does not print them separately. "build" is a `prepare` run (compile + upload); "deploy" is the `deploy` that follows,
   which prepares again with a warm Go build cache (so its number slightly overstates pure deploy time).
-- Scenario 1 uses `--rollout direct` explicitly even though `service.pkl` already says it.
+- Scenario 1 uses `--rollout direct` explicitly even though `service.pkl` already says it, and `--rollout-watch-seconds 0`: the dev default of `direct` is now a 60 s watch (healthcheck every 20 s) after 100%, which would be counted in the "deploy < 60 s" speed measure. Scenarios 2 and 5 never reach the watch (the new version fails before 100%, the `--function` rejection comes before any write); 3, 4 and 6 use the `canary` flags, which keep their meaning because `canary` stays opt-in with `--rollout canary`.
 
 ## Reading the final table
 

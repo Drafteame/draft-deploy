@@ -39,6 +39,8 @@ type cwTimed struct {
 	holdOpen bool
 	// perPoll is the number of queries of each GetMetricData call.
 	perPoll []int
+	// starts are the StartTime of every GetMetricData call.
+	starts []time.Time
 }
 
 // moved says an alias moved: the next 15 s sleep is the start of a hold, and its start is "the alias move" of the series.
@@ -60,6 +62,7 @@ func (m *cwTimed) GetMetricData(_ context.Context, in *cloudwatch.GetMetricDataI
 	m.polled++
 	elapsed := time.Duration(m.polled) * 15 * time.Second
 	m.perPoll = append(m.perPoll, len(in.MetricDataQueries))
+	m.starts = append(m.starts, aws.ToTime(in.StartTime))
 	m.mu2.Unlock()
 	out := &cloudwatch.GetMetricDataOutput{}
 	for _, q := range in.MetricDataQueries {

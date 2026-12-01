@@ -22,8 +22,7 @@
 // # Two scenarios
 //
 //   - Low traffic (no datapoints, or fewer invocations in the lookback than MinInvocations; in strict stages
-//     (Rollout.Strict) than strategy.RequiredBlueInvocations, which adds the blue rate from which the first stage can reach
-//     it), the
+//     (Rollout.Strict) than strategy.RequiredBlueInvocations with the fixed reference inputs of DEV-930, which adds the blue rate rps_95), the
 //     healthcheck is mandatory (ErrHealthcheckRequired before publishing) and
 //     any error of the new version fails.
 //   - With traffic: healthcheck plus error rate <= ErrorRateThreshold, and

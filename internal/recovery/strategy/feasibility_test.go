@@ -127,3 +127,24 @@ func TestRequiredBlueInvocationsEdges(t *testing.T) {
 		}
 	}
 }
+
+// The classification does not follow the plan that runs: the progressive plan (5%, 45 s holds, below the 64 s ingestion
+// latency, so a rate derived from it would be infinite) and the canary [10] / 120 s classify with the same fixed reference.
+func TestRequiredBlueInvocationsReferenceIsIndependentOfThePlan(t *testing.T) {
+	if got := RequiredBlueInvocationsReference(300*time.Second, 50); got != 3331 {
+		t.Errorf("300 s: %v, want 3331", got)
+	}
+	if got := RequiredBlueInvocationsReference(180*time.Second, 50); got != 1999 {
+		t.Errorf("180 s: %v, want 1999", got)
+	}
+	if got := fmt.Sprintf("%.2f", ReachableRPS95(ReferenceStagePct, ReferenceCap, IngestionBucketCompleteP95, 50)); got != "11.10" {
+		t.Errorf("rps_95 %s", got)
+	}
+	// What the plan's own first stage would give: infinite, which is why it is not used.
+	if got := RequiredBlueInvocations(5, 45*time.Second, 300*time.Second, 50); !math.IsInf(got, 1) {
+		t.Errorf("5%% / 45 s: %v, want +Inf", got)
+	}
+	if got := RequiredBlueInvocationsReference(300*time.Second, 0); got != 0 {
+		t.Errorf("minInvocations 0: %v", got)
+	}
+}

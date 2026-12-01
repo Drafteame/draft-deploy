@@ -32,8 +32,8 @@ import (
 
 // The kill matrix: a service of four functions in mixed states (a: code change, b: code and configuration change, c: unchanged,
 // d: new function) deployed in parallel (concurrency 4), the process killed at EVERY ledger step (whatever its kind) and at five
-// points of it (before the INTENT, after it, after the AWS call, before the CONFIRM, right after the CONFIRM), for direct and
-// canary. A kill writes nothing more: the table refuses every write and the hook stops the steps that have not started. Then the
+// points of it (before the INTENT, after it, after the AWS call, before the CONFIRM, right after the CONFIRM), for direct,
+// canary and the 5-stage progressive plan (prod defaults). A kill writes nothing more: the table refuses every write and the hook stops the steps that have not started. Then the
 // operation is finished with `resume` (through the same split-alias check the command makes) or taken back with `rollback`.
 
 const phaseAfterConfirm = "after_confirm"
@@ -84,12 +84,22 @@ func matrixService(t *testing.T, strat string) *matrix {
 		}
 		return nil
 	}
-	r, err := strategy.Resolve("dev", nil, strategy.Flags{Strategy: strat})
+	// "progressive" is the prod plan: gradual with the stage defaults of a strict stage (5, 20, 50, 75, 100 and a 45 s hold per
+	// stage); its blue traffic is above the threshold of the classification so every function enters the plan.
+	stage, name := "dev", strat
+	if strat == "progressive" {
+		stage, name = "prod", "gradual"
+		cw.baseline = 6000
+	}
+	r, err := strategy.Resolve(stage, nil, strategy.Flags{Strategy: name})
 	if err != nil {
 		t.Fatal(err)
 	}
+	if strat == "progressive" && (len(r.Steps) != 4 || r.Step != 45*time.Second) {
+		t.Fatalf("the progressive plan is %v with %s holds", r.Steps, r.Step)
+	}
 	in := e.execInput(h, "x1")
-	in.Resolved, in.Strategy, in.Rollout, in.Concurrency = &r, deployer.RolloutStrategy(strat), r.Policy(), 4
+	in.Resolved, in.Strategy, in.Rollout, in.Concurrency = &r, deployer.RolloutStrategy(name), r.Policy(), 4
 	return &matrix{e: e, in: in, d: d, hash: h, cw: cw, sleep: d.Sleep}
 }
 
@@ -200,7 +210,7 @@ func (m *matrix) requireQuietLedger(t *testing.T, opID string) {
 
 // Resume after a kill at every step: SUCCEEDED, with the AWS state, generation and baseline of the uncut deploy.
 func TestKillMatrixResume(t *testing.T) {
-	for _, strat := range []string{"direct", "canary"} {
+	for _, strat := range []string{"direct", "canary", "progressive"} {
 		t.Run(strat, func(t *testing.T) {
 			ref := matrixService(t, strat)
 			rep, err := Deploy(t.Context(), ref.d, ref.in)
@@ -209,6 +219,21 @@ func TestKillMatrixResume(t *testing.T) {
 			}
 			want := ref.outcome(t, rep.OperationID)
 			total := len(ref.e.steps(t, rep.OperationID))
+			if strat == "progressive" {
+				// The plan really has 5 stages: a and b (c is unchanged) move at 5, 20, 50, 75 and 100 percent, the new d once.
+				moves, stages := 0, 0
+				for _, r := range ref.e.steps(t, rep.OperationID) {
+					switch r.Kind {
+					case model.StepUpdateAlias:
+						moves++
+					case model.StepValidateStage:
+						stages++
+					}
+				}
+				if moves != 2*5+1 || stages != 2*4 {
+					t.Fatalf("the progressive plan made %d alias moves and %d stage validations, want 11 and 8", moves, stages)
+				}
+			}
 			covered := map[string]bool{}
 			runCase := func(t *testing.T, n int, ph string) {
 				m := matrixService(t, strat)
@@ -276,7 +301,7 @@ func TestKillMatrixResume(t *testing.T) {
 
 // Rollback after the same kills: ROLLED_BACK, every function that existed back on its previous version, nothing pending.
 func TestKillMatrixRollback(t *testing.T) {
-	for _, strat := range []string{"direct", "canary"} {
+	for _, strat := range []string{"direct", "canary", "progressive"} {
 		t.Run(strat, func(t *testing.T) {
 			ref := matrixService(t, strat)
 			rep, err := Deploy(t.Context(), ref.d, ref.in)

@@ -57,6 +57,9 @@ type Flags struct {
 	MinInvocations         *float64
 }
 
+// MinStrictStageHold is the shortest dwell of a stage of a progressive plan in a strict stage (prod).
+const MinStrictStageHold = 30 * time.Second
+
 // Rollout is the effective, validated configuration of a deploy.
 type Rollout struct {
 	Strategy config.Strategy
@@ -84,14 +87,26 @@ type Rollout struct {
 // IsStrict tells the stages with the strict minimums: everything but dev and feature.
 func IsStrict(stage string) bool { return stage != "dev" && stage != "feature" }
 
-// DefaultStrategy is direct in dev and feature, canary elsewhere (the executor degrades a canary
-// to direct when no function has traffic, see Resolve in plan.go).
+// DefaultStrategy is direct (with a watch) in dev and feature, and the progressive plan (gradual) elsewhere: prod rolls out
+// 5, 20, 50, 75 and 100 percent. The executor degrades a staged plan to direct when no function has traffic, see Build in plan.go.
 func DefaultStrategy(stage string) config.Strategy {
 	if IsStrict(stage) {
-		return config.StrategyCanary
+		return config.StrategyGradual
 	}
 	return config.StrategyDirect
 }
+
+// Defaults of the progressive plan (gradual) and of the watch of dev and feature.
+var (
+	// DefaultProdSteps are the intermediate stages of the progressive plan; the 100% that ends it is implicit.
+	DefaultProdSteps = []int{5, 20, 50, 75}
+	// DefaultProdStageHold is the dwell of each stage of the progressive plan in a strict stage.
+	DefaultProdStageHold = 45 * time.Second
+	// DefaultRelaxedWatch is the observation after 100% of a direct release in dev and feature.
+	DefaultRelaxedWatch = 60 * time.Second
+	// DefaultRelaxedPingInterval spaces the healthchecks of the watch (and of the holds) in dev and feature.
+	DefaultRelaxedPingInterval = 20 * time.Second
+)
 
 func secs(n int) time.Duration { return time.Duration(n) * time.Second }
 
@@ -107,6 +122,10 @@ func defaults(st config.Strategy, strict bool) Rollout {
 	}
 	if !strict {
 		r.MetricsDelay, r.EvaluationWindow = secs(30), secs(30)
+		r.PingInterval = DefaultRelaxedPingInterval
+		if st == config.StrategyDirect {
+			r.Watch = DefaultRelaxedWatch
+		}
 	}
 	if st != config.StrategyDirect {
 		r.TrafficLookback = DefaultTrafficLookback
@@ -115,11 +134,11 @@ func defaults(st config.Strategy, strict bool) Rollout {
 	case config.StrategyCanary:
 		r.Steps = []int{10}
 	case config.StrategyGradual:
-		r.Steps = []int{10, 50}
 		if strict {
-			r.Step, r.Bake, r.EvaluationWindow = secs(180), secs(180), secs(120)
+			// The progressive plan: every stage dwells DefaultProdStageHold and the 100% step is the end of the plan (no bake).
+			r.Steps, r.Step = append([]int(nil), DefaultProdSteps...), DefaultProdStageHold
 		} else {
-			r.Step, r.MetricsDelay, r.EvaluationWindow = secs(45), secs(20), secs(20)
+			r.Steps, r.Step, r.MetricsDelay, r.EvaluationWindow = []int{10, 50}, secs(45), secs(20), secs(20)
 		}
 	}
 	return r
@@ -143,6 +162,9 @@ func Resolve(stage string, svc *config.RolloutSettings, f Flags) (Rollout, error
 		parsed, err := config.ParseStrategy(f.Strategy)
 		if err != nil {
 			return Rollout{}, fmt.Errorf("%w: --rollout: %w", ErrInvalid, err)
+		}
+		if parsed == config.StrategyDirect && IsStrict(stage) {
+			return Rollout{}, invalid("--rollout direct is not allowed on stage %q: it rolls out progressively (gradual)", stage)
 		}
 		st = parsed
 	case pklStrategy != "":
@@ -280,8 +302,21 @@ func (r Rollout) validate() error {
 		}
 	}
 	need := r.MetricsDelay + r.EvaluationWindow
-	if r.Strategy != config.StrategyDirect && r.Step < need {
-		return invalid("the hold of a step (%s) must cover the metrics delay plus the evaluation window (%s)", r.Step, need)
+	switch r.Strategy {
+	case config.StrategyCanary:
+		// ONE shared window judged at the end of the hold: the hold must cover the delay and the window.
+		if r.Step < need {
+			return invalid("the hold of a step (%s) must cover the metrics delay plus the evaluation window (%s)", r.Step, need)
+		}
+	case config.StrategyGradual:
+		// The stages are judged cumulatively from polled reads, not from a window of their own: a hold only has to be long
+		// enough for one poll (the delay and the window belong to the bake).
+		if r.Step < r.PollInterval {
+			return invalid("the hold of a step (%s) must be at least one poll interval (%s)", r.Step, r.PollInterval)
+		}
+		if r.Strict && r.Step < MinStrictStageHold {
+			return invalid("the hold of a stage on stage %q must be at least %s, got %s", r.Stage, MinStrictStageHold, r.Step)
+		}
 	}
 	if r.Bake != 0 && r.Bake < need {
 		return invalid("the bake (%s) must be zero or cover the metrics delay plus the evaluation window (%s)", r.Bake, need)
