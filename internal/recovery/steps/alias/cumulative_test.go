@@ -146,3 +146,33 @@ func TestRateFailsComparesWithTheOldVersion(t *testing.T) {
 		t.Fatalf("new 1%% with old 2%%: %v", err)
 	}
 }
+
+// The edges of the cumulative verdicts: the old version with datapoints that hold no invocation does not make a rate (the
+// threshold alone judges), exactly the minimum in complete buckets can be judged, and a function judged by the healthcheck
+// only fails on ANY error whatever its rate.
+func TestCumulativeVerdictEdges(t *testing.T) {
+	t.Parallel()
+	const threshold = 0.0075
+	if w := (alias.WindowRead{Errors: 1, Invocations: 100, BlueDatapoints: 3, BlueInvocations: 0}); !w.RateFails(threshold) {
+		t.Error("the old version has datapoints but no invocation: the threshold alone must judge (new 1% fails)")
+	}
+	if w := (alias.WindowRead{Errors: 1, Invocations: 100, BlueInvocations: 500, BlueErrors: 50}); !w.RateFails(threshold) {
+		t.Error("the old version has invocations but no datapoint: the threshold alone must judge (new 1% fails)")
+	}
+	at := alias.WindowRead{Min: 50, CompleteInvocations: 50, CompleteDatapoints: 1}
+	if !at.Judgeable() {
+		t.Error("exactly the minimum invocations in complete buckets can be judged")
+	}
+	below := alias.WindowRead{Min: 50, CompleteInvocations: 49, CompleteDatapoints: 1}
+	if below.Judgeable() {
+		t.Error("one invocation below the minimum cannot be judged")
+	}
+	// one error in 10000 invocations: a rate far within the threshold, still a failure for a low traffic function
+	low := alias.WindowRead{Min: 50, Errors: 1, Invocations: 10000, Datapoints: 5, CompleteInvocations: 10000, CompleteDatapoints: 5}
+	if !low.Failing(true, threshold) {
+		t.Error("a low traffic function fails on any error")
+	}
+	if low.Failing(false, threshold) {
+		t.Error("a function with traffic whose rate can be judged passes within the threshold")
+	}
+}

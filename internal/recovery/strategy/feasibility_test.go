@@ -121,6 +121,10 @@ func TestRequiredBlueInvocationsEdges(t *testing.T) {
 	if got := RequiredBlueInvocations(10, 120*time.Second, 0, 50); got != 50 {
 		t.Errorf("no lookback: %v", got)
 	}
+	// without a lookback the requirement is minInvocations even when the stage could never gather them
+	if got := RequiredBlueInvocations(10, 60*time.Second, 0, 50); got != 50 {
+		t.Errorf("no lookback, unreachable stage: %v, want 50", got)
+	}
 	for _, cap := range []time.Duration{60 * time.Second, 64 * time.Second} {
 		if got := RequiredBlueInvocations(10, cap, 300*time.Second, 50); !math.IsInf(got, 1) {
 			t.Errorf("cap %s: %v, want +Inf", cap, got)

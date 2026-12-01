@@ -515,3 +515,46 @@ func TestDefaultHealthcheckInterval(t *testing.T) {
 		}
 	}
 }
+
+// A step list that ends in 100 loses that trailing 100 (it is implicit); a 100 anywhere else is not a step below 100.
+func TestResolveRefusesAHundredPercentStepThatIsNotTheTrailingOne(t *testing.T) {
+	for _, steps := range [][]int{{100, 100}, {50, 100, 100}, {100, 50}} {
+		_, err := Resolve("prod", nil, Flags{Strategy: "gradual", Steps: steps})
+		if err == nil || !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "strictly increasing percentages below 100") {
+			t.Errorf("steps %v: err = %v", steps, err)
+		}
+	}
+	if r, err := Resolve("prod", nil, Flags{Strategy: "gradual", Steps: []int{50, 99, 100}}); err != nil || !slices.Equal(r.Steps, []int{50, 99}) {
+		t.Fatalf("a trailing 100 is implicit: %+v %v", r, err)
+	}
+}
+
+// The bake counts in the 240 s of checks of dev and feature, and a bake must be zero or cover the delay plus the window exactly.
+func TestResolveBakeLimits(t *testing.T) {
+	gradual := func(stage string, f Flags) error {
+		f.Strategy = "gradual"
+		_, err := Resolve(stage, nil, f)
+		return err
+	}
+	// dev: three stages of 60 s and a 60 s bake are exactly 240 s; one more stage is not
+	if err := gradual("dev", Flags{Steps: []int{10, 20, 50}, StepSeconds: ip(60), BakeSeconds: ip(60)}); err != nil {
+		t.Fatalf("dev total at the limit with a bake: %v", err)
+	}
+	if err := gradual("dev", Flags{Steps: []int{10, 20, 50, 75}, StepSeconds: ip(60), BakeSeconds: ip(60)}); err == nil || !strings.Contains(err.Error(), "in total") {
+		t.Fatalf("dev total over the limit with a bake: %v", err)
+	}
+	// dev gradual: its default delay and window are 20 s each, so a bake of 40 s is the shortest one
+	if err := gradual("dev", Flags{BakeSeconds: ip(40)}); err != nil {
+		t.Fatalf("dev gradual bake = 20 s + 20 s: %v", err)
+	}
+	if err := gradual("dev", Flags{BakeSeconds: ip(39)}); err == nil || !strings.Contains(err.Error(), "bake") {
+		t.Fatalf("dev gradual bake below 40 s: %v", err)
+	}
+	// prod: delay + window = 120 s; a bake of exactly that passes, one second less does not
+	if err := gradual("prod", Flags{BakeSeconds: ip(120)}); err != nil {
+		t.Fatalf("prod bake = delay + window: %v", err)
+	}
+	if err := gradual("prod", Flags{BakeSeconds: ip(119)}); err == nil || !strings.Contains(err.Error(), "bake") {
+		t.Fatalf("prod bake below delay + window: %v", err)
+	}
+}

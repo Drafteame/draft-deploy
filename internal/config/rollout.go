@@ -13,7 +13,7 @@ const (
 	StrategyDirect Strategy = "direct"
 	// StrategyCanary: preflight, ONE intermediate step, ONE metrics window shared by the whole service, 100%.
 	StrategyCanary Strategy = "canary"
-	// StrategyGradual: preflight, several intermediate steps, a window per step, 100%, optional bake.
+	// StrategyGradual: preflight, one or more intermediate steps (the default of the strict stages is 5, 20, 50, 75), each held for its hold and judged from one polled, cumulative read of the new version across the stages, 100%, optional bake.
 	StrategyGradual Strategy = "gradual"
 )
 
@@ -46,7 +46,7 @@ type RolloutSettings struct {
 	// Concurrency is how many functions of the service are built and released at once
 	// (default 10, 1..25).
 	Concurrency *int `json:"concurrency,omitempty"`
-	// Strategy is "direct", "canary" or "gradual". Absent: direct in dev and feature, canary elsewhere.
+	// Strategy is "direct", "canary" or "gradual". Absent: direct in dev and feature, gradual (the progressive plan) in the strict stages.
 	Strategy string `json:"strategy,omitempty"`
 	// Steps are the intermediate percentages (canary: exactly one, gradual: one or more).
 	Steps []int `json:"steps,omitempty"`

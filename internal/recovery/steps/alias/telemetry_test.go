@@ -149,3 +149,22 @@ func TestValidateSpanForCloudWatchFailureMidDeploy(t *testing.T) {
 		t.Fatal("no validate span marks the CloudWatch error")
 	}
 }
+
+// The error rate a cumulative stage records is the one of the whole read (partial buckets included), not of the complete ones.
+func TestValidateSpanOfACumulativeStageRecordsTheCumulativeRate(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, false)
+	rec, ctx := telemetrytest.NewRecorder(t)
+	w := alias.WindowRead{Cumulative: true, Min: 50, Errors: 1, Invocations: 1000, Datapoints: 2,
+		CompleteErrors: 0, CompleteInvocations: 500, CompleteDatapoints: 1}
+	if err := e.ctl.ValidateStageFromWindow(ctx, e.params(false), alias.Baseline{BlueVersion: "1", Traffic: telemetry.TrafficWithTraffic}, &w); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range validations(rec) {
+		if v, ok := s.Attr("validation.error_rate"); ok && v.AsFloat64() == 0.001 {
+			s.RequireAttr(t, "validation.invocations", 1000)
+			return
+		}
+	}
+	t.Fatal("no validate span with the cumulative error rate 0.001")
+}
