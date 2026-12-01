@@ -97,12 +97,12 @@ func ClassicLambda(cfg awssdk.Config, l *ratelimit.Limiter) *ratelimit.Client {
 	}
 	reads := awsclient.LambdaSingleAttempt(cfg)
 	writes := awsclient.LambdaSDK(cfg)
-	return ratelimit.Wrap(l, classicLambda{reads: reads, writes: writes})
+	return ratelimit.Wrap(l, classicLambda{reads: reads, writes: writes, invoke: awsclient.LambdaSDKDefault(cfg)})
 }
 
 // classicLambda sends the reads to the client without retries (the decorator retries them) and the
-// writes to the client with the SDK retryer.
-type classicLambda struct{ reads, writes *lambda.Client }
+// writes to the client with the SDK retryer. Invoke (the healthcheck) keeps the SDK default of 3 attempts it always had.
+type classicLambda struct{ reads, writes, invoke *lambda.Client }
 
 func (c classicLambda) GetFunction(ctx context.Context, in *lambda.GetFunctionInput, o ...func(*lambda.Options)) (*lambda.GetFunctionOutput, error) {
 	return c.reads.GetFunction(ctx, in, o...)
@@ -225,7 +225,7 @@ func (c classicLambda) RemovePermission(ctx context.Context, in *lambda.RemovePe
 }
 
 func (c classicLambda) Invoke(ctx context.Context, in *lambda.InvokeInput, o ...func(*lambda.Options)) (*lambda.InvokeOutput, error) {
-	return c.writes.Invoke(ctx, in, o...)
+	return c.invoke.Invoke(ctx, in, o...)
 }
 
 var _ ratelimit.Full = classicLambda{}
