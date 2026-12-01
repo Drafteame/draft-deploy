@@ -50,37 +50,7 @@ func TestNoBareClientConstructors(t *testing.T) {
 		if perr != nil {
 			return perr
 		}
-		pkgOf := map[string]string{} // local name -> import path
-		for _, imp := range f.Imports {
-			p := strings.Trim(imp.Path.Value, `"`)
-			name := p[strings.LastIndex(p, "/")+1:]
-			if imp.Name != nil {
-				name = imp.Name.Name
-			}
-			pkgOf[name] = p
-		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-			sel, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok {
-				return true
-			}
-			id, ok := sel.X.(*ast.Ident)
-			if !ok {
-				return true
-			}
-			p := pkgOf[id.Name]
-			switch {
-			case strings.HasPrefix(p, sdkService) && (sel.Sel.Name == "NewFromConfig" || sel.Sel.Name == "New"):
-				found = append(found, rel+": "+id.Name+"."+sel.Sel.Name)
-			case p == "github.com/aws/aws-sdk-go-v2/config" && sel.Sel.Name == "LoadDefaultConfig" && rel != "internal/pkg/aws/config.go":
-				found = append(found, rel+": config.LoadDefaultConfig")
-			}
-			return true
-		})
+		found = append(found, bareUses(rel, f)...)
 		return nil
 	})
 	if err != nil {
@@ -88,6 +58,68 @@ func TestNoBareClientConstructors(t *testing.T) {
 	}
 	if len(found) > 0 {
 		t.Fatalf("AWS clients must be built by internal/pkg/awsclient only (Lambda through the Limiter with retries, the rest with the tuned retryer); found:\n  %s", strings.Join(found, "\n  "))
+	}
+}
+
+// bareUses lists the places of f that build an AWS client or load an aws.Config on their own. It looks at every
+// selector, not only at calls: `mk := s3.NewFromConfig` (a method value) and a dot import of a service package
+// would otherwise get past the guard.
+func bareUses(rel string, f *ast.File) []string {
+	var found []string
+	pkgOf := map[string]string{} // local name -> import path
+	for _, imp := range f.Imports {
+		p := strings.Trim(imp.Path.Value, `"`)
+		name := p[strings.LastIndex(p, "/")+1:]
+		if imp.Name != nil {
+			name = imp.Name.Name
+		}
+		if name == "." && strings.HasPrefix(p, sdkService) {
+			found = append(found, rel+": dot import of "+p)
+		}
+		pkgOf[name] = p
+	}
+	ast.Inspect(f, func(n ast.Node) bool {
+		sel, ok := n.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		id, ok := sel.X.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		p := pkgOf[id.Name]
+		switch {
+		case strings.HasPrefix(p, sdkService) && (sel.Sel.Name == "NewFromConfig" || sel.Sel.Name == "New"):
+			found = append(found, rel+": "+id.Name+"."+sel.Sel.Name)
+		case p == "github.com/aws/aws-sdk-go-v2/config" && sel.Sel.Name == "LoadDefaultConfig" && rel != "internal/pkg/aws/config.go":
+			found = append(found, rel+": config.LoadDefaultConfig")
+		}
+		return true
+	})
+	return found
+}
+
+// The guard has to fail on a bare client, in whatever shape it is written.
+func TestGuardCatchesEveryShapeOfBareClient(t *testing.T) {
+	for name, src := range map[string]string{
+		"call":         `package p; import "github.com/aws/aws-sdk-go-v2/service/lambda"; var _ = lambda.NewFromConfig`,
+		"call of New":  `package p; import "github.com/aws/aws-sdk-go-v2/service/sqs"; var _ = sqs.New(sqs.Options{})`,
+		"alias":        `package p; import l "github.com/aws/aws-sdk-go-v2/service/lambda"; var _ = l.NewFromConfig(nil)`,
+		"method value": `package p; import "github.com/aws/aws-sdk-go-v2/service/s3"; var mk = s3.NewFromConfig`,
+		"dot import":   `package p; import . "github.com/aws/aws-sdk-go-v2/service/s3"; var c = New(Options{})`,
+		"load config":  `package p; import "github.com/aws/aws-sdk-go-v2/config"; var _, _ = config.LoadDefaultConfig(nil)`,
+	} {
+		f, err := parser.ParseFile(token.NewFileSet(), "x.go", src, 0)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := bareUses("internal/x/x.go", f); len(got) == 0 {
+			t.Errorf("%s: the guard let a bare client through", name)
+		}
+	}
+	f, _ := parser.ParseFile(token.NewFileSet(), "x.go", `package p; import "github.com/aws/aws-sdk-go-v2/service/s3"; var _ s3.Options; var _ = s3.ErrNotThere`, 0)
+	if got := bareUses("internal/x/x.go", f); len(got) != 0 {
+		t.Errorf("the guard flagged something that is not a constructor: %v", got)
 	}
 }
 
