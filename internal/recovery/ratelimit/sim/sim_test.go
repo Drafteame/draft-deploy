@@ -122,10 +122,10 @@ const (
 	calibrated
 )
 
-func scenario(d design, st Strategy, svcs []Service, seed uint64, ov overlap) Scenario {
+func scenario(d design, st Strategy, svcs []Service, seed uint64, ov overlap, background float64) Scenario {
 	sc := Scenario{
 		Name: d.name, Mode: Recoverable, Strategy: st, Services: svcs, Parallel: 30, Workers: 10,
-		Timing: DefaultTiming(), Legacy: DefaultLegacyTiming(), Extras: DefaultExtras(), Account: DefaultAccount(), Seed: seed,
+		Timing: DefaultTiming(), Legacy: DefaultLegacyTiming(), Extras: DefaultExtras(), Account: DefaultAccount(), Seed: seed, Background: background,
 	}
 	if ov == tight {
 		sc.BuildBase, sc.BuildPerFunction, sc.BuildSigma = 90*time.Second, 2*time.Second, 0.25
@@ -168,12 +168,12 @@ type row struct {
 	throttles, failed, ctl, decreases, funcs []int
 }
 
-func runFamily(t *testing.T, st Strategy, ov overlap, seeds int) []row {
+func runFamily(t *testing.T, st Strategy, ov overlap, seeds int, background float64) []row {
 	var rows []row
 	for _, d := range designs {
 		r := row{name: d.name}
 		for seed := uint64(1); seed <= uint64(seeds); seed++ {
-			sc := scenario(d, st, Sample(APIServices, 46, seed), seed, ov)
+			sc := scenario(d, st, Sample(APIServices, 46, seed), seed, ov, background)
 			synctest.Test(t, func(t *testing.T) {
 				res := Run(context.Background(), sc)
 				p50, p95, last := durations(res)
@@ -227,10 +227,25 @@ func TestReleaseTable(t *testing.T) {
 		sizes = append(sizes, fmt.Sprint(TotalFunctions(Sample(APIServices, 46, s))))
 	}
 	t.Logf("functions per sample (46 services each): %s", strings.Join(sizes, ", "))
-	logTable(t, "DIRECT, calibrated build stagger (release wall-clock includes the build)", runFamily(t, Direct, calibrated, seeds))
-	logTable(t, "DIRECT, tight build stagger (heavy overlap of the deploy phases)", runFamily(t, Direct, tight, seeds))
-	logTable(t, "DIRECT, no build: the first 30 jobs deploy at t=0 (worst case for the quota)", runFamily(t, Direct, aligned, seeds))
-	logTable(t, "CANARY, calibrated build stagger", runFamily(t, Canary, calibrated, seeds))
+	logTable(t, "DIRECT, calibrated build stagger (release wall-clock includes the build)", runFamily(t, Direct, calibrated, seeds, 0))
+	logTable(t, "DIRECT, tight build stagger (heavy overlap of the deploy phases)", runFamily(t, Direct, tight, seeds, 0))
+	logTable(t, "DIRECT, no build: the first 30 jobs deploy at t=0 (worst case for the quota)", runFamily(t, Direct, aligned, seeds, 0))
+	logTable(t, "CANARY, calibrated build stagger", runFamily(t, Canary, calibrated, seeds, 0))
+}
+
+// TestReleaseTableBackground is TestReleaseTable with OTHER callers on the account quota: they
+// use 20 percent (3 req/s) and 40 percent (6 req/s) of the 15 req/s of the control plane for the
+// whole release, at random. Run it with
+// `go test -v -run TestReleaseTableBackground ./internal/recovery/ratelimit/sim`.
+func TestReleaseTableBackground(t *testing.T) {
+	const seeds = 5
+	for _, bg := range []float64{0.2, 0.4} {
+		pct := int(bg * 100)
+		logTable(t, fmt.Sprintf("DIRECT, calibrated build stagger, background %d%%", pct), runFamily(t, Direct, calibrated, seeds, bg))
+		logTable(t, fmt.Sprintf("DIRECT, tight build stagger, background %d%%", pct), runFamily(t, Direct, tight, seeds, bg))
+		logTable(t, fmt.Sprintf("DIRECT, no build (all 30 at t=0), background %d%%", pct), runFamily(t, Direct, aligned, seeds, bg))
+		logTable(t, fmt.Sprintf("CANARY, calibrated build stagger, background %d%%", pct), runFamily(t, Canary, calibrated, seeds, bg))
+	}
 }
 
 // The same model with a quota nobody can exceed finishes every service, so the
@@ -238,7 +253,7 @@ func TestReleaseTable(t *testing.T) {
 func TestNoQuotaNoFailures(t *testing.T) {
 	for _, st := range []Strategy{Direct, Canary} {
 		for _, d := range []design{designs[0], designs[7]} {
-			sc := scenario(d, st, Sample(APIServices, 46, 3), 3, calibrated)
+			sc := scenario(d, st, Sample(APIServices, 46, 3), 3, calibrated, 0)
 			if d.name == designs[7].name && st == Canary {
 				continue // hours of virtual time, nothing new
 			}
