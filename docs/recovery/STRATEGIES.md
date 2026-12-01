@@ -41,7 +41,7 @@ Refused before anything is deployed (the deploy stops with a clear error):
 
 - prod (and any stage that is not `dev` or `feature`), strict: `direct` is refused, from the flag AND from the pkl `strategy` (the check runs on the resolved strategy); evaluation window >= 60 s, metrics delay >= 60 s; a `gradual` plan needs at least one step below 100 and a hold of at least 30 s (and one poll interval); a `canary` hold >= delay + window; bake zero or >= delay + window. The direct watch has no such rule: any value >= 0 is accepted (0 disables it) in every stage; where `direct` exists (dev and feature) the relaxed limits below still apply, so a watch above 60 s is rejected there by the "no wait above 60 s" rule.
 - The rule `hold >= delay + window` now applies to `canary` only. A `gradual` stage is judged from polled, cumulative reads, not from a window of its own, so its hold only has to cover a poll (and the 30 s floor in strict stages); the delay and the window belong to the bake. This is what lets the 45 s hold exist.
-- dev and feature, relaxed: window >= 1 s, no single wait above 60 s and at most 120 s of checks in total (steps x hold + bake + watch). The default `direct` + 60 s watch fits (60 s). `canary` IS allowed there (hold <= 60 s) so its path can be tested. Dev defaults: canary delay 30 s + window 30 s (hold 60 s); gradual step 45 s.
+- dev and feature, relaxed: window >= 1 s, no single wait above 60 s and at most 240 s of checks in total (steps x hold + bake + watch; the 5-stage plan of prod, 4 x 45 s, fits). The default `direct` + 60 s watch fits (60 s). `canary` IS allowed there (hold <= 60 s) so its path can be tested. Dev defaults: canary delay 30 s + window 30 s (hold 60 s); gradual step 45 s.
 
 ## Progressive plan (`gradual`, the prod default)
 
@@ -72,7 +72,7 @@ decides each function with traffic as soon as its new version has accumulated `m
 - error rate within `errorThreshold`: that function passes; above it: the service fails at once (atomic path, restore ALL, six close rules).
 - The hold ends as soon as EVERY function with traffic is decided (or one is bad), not at the cap.
 - The CAP is the hold of the step (`stepSeconds`; canary default = metrics delay + window: 60 s dev, 120 s prod; to be reviewed with the measured
-  latency). Dev and feature keep their limits (each wait <= 60 s, <= 120 s in total); nothing was loosened.
+  latency). Dev and feature keep their limits (each wait <= 60 s, <= 240 s in total, raised from 120 s so that the 5-stage plan can run in dev).
 - When the cap expires and a function with traffic has fewer than `minInvocations` (or no datapoint):
   - prod and every stage that is not dev/feature (strict): FAIL CLOSED, the deploy reverts (`ROLLED_BACK`).
   - dev and feature: INCONCLUSIVE. The function is judged by the healthcheck pings only (they run against the new version by qualifier during
