@@ -110,6 +110,35 @@ func (c *Controller) baselineAlias(ctx context.Context, p Params) (aliasState, b
 	return c.getAlias(ctx, p.Function, p.Alias)
 }
 
+// remember keeps the answer of a successful UpdateAlias for the next move of the alias.
+func (c *Controller) remember(m Move, out *lambda.UpdateAliasOutput) {
+	if out == nil || aws.ToString(out.FunctionVersion) != m.Version || aws.ToString(out.RevisionId) == "" {
+		return
+	}
+	st := aliasState{version: aws.ToString(out.FunctionVersion), revision: aws.ToString(out.RevisionId)}
+	if out.RoutingConfig != nil {
+		st.weights = out.RoutingConfig.AdditionalVersionWeights
+	}
+	c.mu.Lock()
+	c.moved[movedKey(m.Function, m.Alias)] = st
+	c.mu.Unlock()
+}
+
+func movedKey(function, alias string) string { return function + ":" + alias }
+
+// moveStart is the alias a forward move starts from: what this process's last successful
+// UpdateAlias of it answered (used once), else a GetAlias. A rollback always reads.
+func (c *Controller) moveStart(ctx context.Context, m Move) (aliasState, bool, error) {
+	c.mu.Lock()
+	st, ok := c.moved[movedKey(m.Function, m.Alias)]
+	delete(c.moved, movedKey(m.Function, m.Alias))
+	c.mu.Unlock()
+	if ok && !m.Rollback {
+		return st, true, nil
+	}
+	return c.getAlias(ctx, m.Function, m.Alias)
+}
+
 type aliasState struct {
 	version  string
 	revision string
@@ -351,7 +380,7 @@ func (c *Controller) move(ctx context.Context, m Move) (engine.Result, error) {
 		(m.CodeSha256 != "" && aws.ToString(fn.Configuration.CodeSha256) != m.CodeSha256) {
 		return engine.Result{}, fmt.Errorf("%w: version %s of %s", ErrVersionMismatch, m.Version, m.Function)
 	}
-	cur, exists, err := c.getAlias(ctx, m.Function, m.Alias)
+	cur, exists, err := c.moveStart(ctx, m)
 	if err != nil {
 		return engine.Result{}, fmt.Errorf("reading alias: %w", err)
 	}
@@ -423,6 +452,7 @@ func (c *Controller) updateAlias(ctx context.Context, m Move, cur aliasState) er
 		out, err := c.cfg.Lambda.UpdateAlias(ctx, in)
 		if err == nil {
 			telemetry.Annotate(ctx, telemetry.LambdaRevisionAfter(aws.ToString(out.RevisionId)))
+			c.remember(m, out)
 			return nil
 		}
 		var stale *lambdatypes.PreconditionFailedException

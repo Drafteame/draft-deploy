@@ -251,7 +251,35 @@ func (w *writer) CreateFunction(ctx context.Context, in *lambda.CreateFunctionIn
 }
 
 func (w *writer) DeleteFunction(ctx context.Context, in *lambda.DeleteFunctionInput, o ...func(*lambda.Options)) (*lambda.DeleteFunctionOutput, error) {
-	return around(w.c, aws.ToString(in.FunctionName), kAll, func() (*lambda.DeleteFunctionOutput, error) { return w.w.DeleteFunction(ctx, in, o...) })
+	name, ver := aws.ToString(in.FunctionName), aws.ToString(in.Qualifier)
+	if ver == "" {
+		return around(w.c, name, kAll, func() (*lambda.DeleteFunctionOutput, error) { return w.w.DeleteFunction(ctx, in, o...) })
+	}
+	// One version deleted: the version lists LOSE that entry (patched, not dropped: the prune deletes
+	// several and the close lists again otherwise); a failed call may have applied, so it drops them.
+	w.c.mu.Lock()
+	w.c.entryLocked(base(name)).gen++ // a list read in flight is not stored
+	w.c.mu.Unlock()
+	out, err := w.w.DeleteFunction(ctx, in, o...)
+	if err != nil {
+		w.c.drop(name, kVersions)
+		return out, err
+	}
+	w.c.mu.Lock()
+	e := w.c.entryLocked(base(name))
+	e.gen++
+	for k, l := range e.versions {
+		cp := *l
+		cp.Versions = nil
+		for _, v := range l.Versions {
+			if aws.ToString(v.Version) != ver {
+				cp.Versions = append(cp.Versions, v)
+			}
+		}
+		e.versions[k] = &cp
+	}
+	w.c.mu.Unlock()
+	return out, nil
 }
 
 func (w *writer) UpdateFunctionCode(ctx context.Context, in *lambda.UpdateFunctionCodeInput, o ...func(*lambda.Options)) (*lambda.UpdateFunctionCodeOutput, error) {

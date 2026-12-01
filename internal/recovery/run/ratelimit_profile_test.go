@@ -22,8 +22,14 @@ const maxControlCallsPerFunction = 12.6
 // profileDeps is the deps of a profile run: the observation reads through the SAME client and
 // the same per-deploy read cache as the steps, as in production (the default test deps observe
 // through the raw fake, which would hide the sharing).
-func profileDeps(e *env) Deps {
+func profileDeps(e *env) Deps { return profileDepsWrapped(e, nil) }
+
+// profileDepsWrapped is profileDeps with wrap around the Lambda client of both the steps and the observation.
+func profileDepsWrapped(e *env, wrap func(awsapi.Lambda) awsapi.Lambda) Deps {
 	d := e.execDeps()
+	if wrap != nil {
+		d.Clients.Lambda = wrap(d.Clients.Lambda)
+	}
 	d.ReadCache = readcache.New()
 	steps := d.Clients.Lambda
 	d.Observe = func(ctx context.Context, aliasName string, targets []observe.Target) (model.Snapshot, error) {
@@ -91,6 +97,9 @@ func TestRateLimitProfile(t *testing.T) {
 				want := map[string]int{}
 				for op, c := range sim.MeasuredProfile(sim.Strategy(strat)) {
 					want[op] = c * n
+				}
+				for op, c := range sim.MeasuredPerDeploy() {
+					want[op] += c // once per deploy, not per function
 				}
 				if !maps.Equal(got, want) {
 					t.Fatalf("calls per deploy = %v, sim.MeasuredProfile x %d = %v", got, n, want)

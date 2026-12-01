@@ -119,6 +119,7 @@ package alias
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
@@ -155,6 +156,13 @@ type Config struct {
 // Controller runs the alias and validation steps of ONE operation.
 type Controller struct {
 	cfg Config
+	// moved remembers, per function and alias, what the last SUCCESSFUL UpdateAlias of this
+	// process answered (version, routing, RevisionId): the next forward move of the same alias
+	// (the second step of a canary) starts from it instead of a GetAlias. If someone else moved
+	// the alias since, the RevisionId guard of UpdateAlias refuses it (412) and updateAlias never
+	// resends over a foreign change. A move that is not a success forgets it.
+	mu    sync.Mutex
+	moved map[string]aliasState
 }
 
 // New validates the configuration.
@@ -171,7 +179,7 @@ func New(cfg Config) (*Controller, error) {
 	if len(cfg.Rollout.Steps) == 0 {
 		cfg.Rollout = deployer.DefaultRolloutConfig()
 	}
-	return &Controller{cfg: cfg}, nil
+	return &Controller{cfg: cfg, moved: map[string]aliasState{}}, nil
 }
 
 // Health is the healthcheck of the service (the same switches as

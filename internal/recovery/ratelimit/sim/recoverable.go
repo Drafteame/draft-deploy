@@ -72,8 +72,10 @@ func (p *proc) move(ctx context.Context, first bool) error {
 	if err := p.ledger(ctx); err != nil {
 		return err
 	}
-	if err := p.step(ctx, "GetAlias"); err != nil {
-		return err
+	if first {
+		if err := p.step(ctx, "GetAlias"); err != nil {
+			return err
+		}
 	}
 	if first {
 		if err := p.step(ctx, "GetFunction"); err != nil {
@@ -170,6 +172,9 @@ func RunRecoverable(ctx context.Context, svc Service, cfg ProcessConfig) ProcRes
 	t := cfg.Timing
 	_ = sleep(ctx, t.Start)
 
+	if n > 0 {
+		_ = p.read(ctx, "ListTags") // once per deploy: the role can read tags (run.checkTagsVisible)
+	}
 	p.lanes(ctx, n, func(fn int) error { return p.build(ctx, fn) })
 	if !p.hasFailed() {
 		p.lanes(ctx, n, func(fn int) error { return p.move(ctx, true) })

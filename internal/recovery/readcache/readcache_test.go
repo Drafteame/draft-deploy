@@ -2,7 +2,9 @@ package readcache_test
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
@@ -139,5 +141,37 @@ func TestAsyncConfigIsCachedUntilItChanges(t *testing.T) {
 	}
 	if err := get(); err != nil {
 		t.Fatalf("the config exists now: %v", err)
+	}
+}
+
+// Deleting one version patches the cached lists (no new list call); a failed delete drops them.
+func TestDeletingAVersionPatchesTheCachedList(t *testing.T) {
+	l, name := newFn(t)
+	rc := readcache.New()
+	w := rc.Lambda(l)
+	for range 2 {
+		if _, err := w.PublishVersion(t.Context(), &lambda.PublishVersionInput{FunctionName: aws.String(name)}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.UpdateFunctionConfiguration(t.Context(), &lambda.UpdateFunctionConfigurationInput{FunctionName: aws.String(name), Description: aws.String(t.Name() + time.Now().String())}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := list(t, w, name); n != 3 {
+		t.Fatalf("%d entries, want $LATEST and 2 versions", n)
+	}
+	before := l.CallCount("ListVersionsByFunction")
+	if _, err := w.DeleteFunction(t.Context(), &lambda.DeleteFunctionInput{FunctionName: aws.String(name), Qualifier: aws.String("1")}); err != nil {
+		t.Fatal(err)
+	}
+	if n := list(t, w, name); n != 2 || l.CallCount("ListVersionsByFunction") != before {
+		t.Fatalf("%d entries, %d list calls: want the patched list (2) and no call", n, l.CallCount("ListVersionsByFunction")-before)
+	}
+	l.RejectNext("DeleteFunction", errors.New("connection reset"))
+	if _, err := w.DeleteFunction(t.Context(), &lambda.DeleteFunctionInput{FunctionName: aws.String(name), Qualifier: aws.String("2")}); err == nil {
+		t.Fatal("the rejected delete must fail")
+	}
+	if n := list(t, w, name); n != 2 || l.CallCount("ListVersionsByFunction") != before+1 {
+		t.Fatalf("a failed delete must drop the list: %d entries, %d calls", n, l.CallCount("ListVersionsByFunction")-before)
 	}
 }

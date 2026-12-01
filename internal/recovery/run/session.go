@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -322,6 +325,8 @@ type runner struct {
 	renewer  *renewer
 	lease    *store.Lease
 	opID     string
+	// tagsChecked: the permission to read tags was verified in this run (see checkTagsVisible).
+	tagsChecked bool
 }
 
 func (r *runner) proceed(s *Session) error {
@@ -638,6 +643,17 @@ func (r *runner) writeFunctions(ctx context.Context, class planner.ClassifyResul
 
 // observe reads AWS (read-only) for the targets.
 func (r *runner) observe(targets []observe.Target) (model.Snapshot, error) {
+	snap, err := r.observeRaw(targets)
+	if err != nil {
+		return snap, err
+	}
+	if err := r.checkTagsVisible(snap); err != nil {
+		return model.Snapshot{}, err
+	}
+	return snap, nil
+}
+
+func (r *runner) observeRaw(targets []observe.Target) (model.Snapshot, error) {
 	if r.d.Observe != nil {
 		return r.d.Observe(r.ctx, r.in.Alias, targets)
 	}
@@ -645,6 +661,40 @@ func (r *runner) observe(targets []observe.Target) (model.Snapshot, error) {
 		return model.Snapshot{}, fmt.Errorf("%w: a Lambda client is required", ErrInvalidInput)
 	}
 	return observe.Observe(r.ctx, r.d.Clients.reader(), r.in.Alias, targets)
+}
+
+// ErrTagsUnreadable: the tags of a function cannot be trusted. The observation reads them from
+// GetFunction (its own quota bucket), which OMITS them without an error when the role lacks
+// lambda:ListTags, and "no tags" would read as "the deploy must remove them" (or as drift).
+var ErrTagsUnreadable = errors.New("run: the tags of a function cannot be read")
+
+// checkTagsVisible makes ONE ListTags per run, on the first function an observation finds (the plan's,
+// before anything is written; a run that only creates functions checks at the close), and fails hard
+// when it is denied or when it returns tags that GetFunction did not: the role of the deploy needs
+// lambda:ListTags. One call per deploy, not per function: the permission is the role's.
+func (r *runner) checkTagsVisible(snap model.Snapshot) error {
+	if r.tagsChecked {
+		return nil
+	}
+	for _, key := range slices.Sorted(maps.Keys(snap.Functions)) {
+		fs := snap.Functions[key]
+		if !fs.Exists {
+			continue
+		}
+		arn := "arn:aws:lambda:" + r.in.Region + ":" + r.in.Account + ":function:" + fs.Name
+		out, err := r.d.Clients.reader().ListTags(r.ctx, &lambda.ListTagsInput{Resource: aws.String(arn)})
+		switch {
+		case err != nil && r.ctx.Err() == nil:
+			return &observe.Error{Function: fs.Name, Op: "ListTags", Err: fmt.Errorf("%w: ListTags failed (the role of the deploy needs lambda:ListTags; GetFunction omits the tags without it): %w", ErrTagsUnreadable, err)}
+		case err != nil:
+			return err
+		case len(out.Tags) > 0 && len(fs.Tags) == 0:
+			return &observe.Error{Function: fs.Name, Op: "ListTags", Err: fmt.Errorf("%w: ListTags returns tags that GetFunction did not (the role of the deploy needs lambda:ListTags)", ErrTagsUnreadable)}
+		}
+		r.tagsChecked = true
+		return nil
+	}
+	return nil
 }
 
 // resolved returns a copy of the manifest whose environment values are resolved

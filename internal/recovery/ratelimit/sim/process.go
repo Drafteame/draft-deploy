@@ -173,11 +173,14 @@ func MeasuredProfile(s Strategy) map[string]int {
 	}
 	if s == Canary {
 		p["GetFunction"]++
-		p["GetAlias"]++
-		p["UpdateAlias"]++
+		p["UpdateAlias"]++ // the second move starts from the answer of the first: no GetAlias
 	}
 	return p
 }
+
+// MeasuredPerDeploy is what a deploy makes ONCE, whatever its number of functions: the permission
+// check of the tags (one ListTags on the first function observed).
+func MeasuredPerDeploy() map[string]int { return map[string]int{"ListTags": 1} }
 
 // ControlCalls is how many of a profile's calls count against the control plane quota.
 func ControlCalls(p map[string]int) int {

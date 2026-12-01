@@ -2,14 +2,19 @@ package run
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 
+	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/testkit/fakes"
 )
 
 // The tests of this file pin the call diet (docs/recovery/RATE-LIMIT.md): the control plane
@@ -58,10 +63,12 @@ func TestCallDietTagsAndReservedConcurrencyComeFromGetFunction(t *testing.T) {
 	cfg["concurrency"] = set(5)
 	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2", config: cfg})
 	runWith(t, e, profileDeps(e), e.execInput(h, "x1"))
-	for _, m := range []string{"ListTags", "GetFunctionConcurrency"} {
-		if n := e.lam.CallCount(m); n != 0 {
-			t.Errorf("%s was called %d times", m, n)
-		}
+	if n := e.lam.CallCount("GetFunctionConcurrency"); n != 0 {
+		t.Errorf("GetFunctionConcurrency was called %d times", n)
+	}
+	// ONE ListTags per deploy (the permission check), not one per observation or function.
+	if n := e.lam.CallCount("ListTags"); n != 1 {
+		t.Errorf("ListTags was called %d times, want exactly one for the whole deploy", n)
 	}
 	got := baselineOf(t, e, "a")
 	if got.Tags["team"] != "x" || got.ReservedConcurrency == nil || *got.ReservedConcurrency != 5 {
@@ -158,4 +165,217 @@ func TestCallDietProvisionedConcurrencyThatExistsIsReadFreshAtTheClose(t *testin
 	if got := baselineOf(t, e, "a"); got.ProvisionedStatus != "READY" || got.ProvisionedConcurrency == nil || *got.ProvisionedConcurrency != 2 {
 		t.Fatalf("baseline provisioned %v %q, want 2 READY", got.ProvisionedConcurrency, got.ProvisionedStatus)
 	}
+}
+
+// Tags and reserved concurrency are read ONLY from the GetFunction without qualifier: AWS returns neither
+// with a qualifier (T0). A function that HAS them and a package that declares the same ones is an unchanged
+// deploy: no UntagResource, no DeleteFunctionConcurrency, no TagResource, no PutFunctionConcurrency, no drift,
+// in the plan observation, in the close observation and in the next deploy over the baseline.
+func TestCallDietTagsAndReservedAreReadOnlyFromTheUnqualifiedGetFunction(t *testing.T) {
+	e := newEnv(t)
+	e.realSHA = true
+	e.serverlessFn("a", "code-a")
+	if _, err := e.lam.TagResource(t.Context(), &lambda.TagResourceInput{Resource: aws.String(fakes.FunctionARN(e.names["a"])), Tags: map[string]string{"team": "x"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.lam.PutFunctionConcurrency(t.Context(), &lambda.PutFunctionConcurrencyInput{FunctionName: aws.String(e.names["a"]), ReservedConcurrentExecutions: aws.Int32(5)}); err != nil {
+		t.Fatal(err)
+	}
+	e.seedService()
+	cfg := baseConfig()
+	cfg["tags"] = set(map[string]string{"team": "x"})
+	cfg["concurrency"] = set(5)
+	var before = map[string]int{}
+	for _, m := range []string{"UntagResource", "DeleteFunctionConcurrency", "TagResource", "PutFunctionConcurrency"} {
+		before[m] = e.lam.CallCount(m)
+	}
+	for i, code := range []string{"code-a2", "code-a3"} {
+		h := e.uploadPkg(i64(int64(i+1)), pkgFn{key: "a", code: code, config: cfg})
+		runWith(t, e, profileDeps(e), e.execInput(h, "x"+string(rune('1'+i))))
+	}
+	for m, n := range before {
+		if got := e.lam.CallCount(m); got != n {
+			t.Errorf("%s was called %d times in unchanged deploys", m, got-n)
+		}
+	}
+	got := baselineOf(t, e, "a")
+	if got.Tags["team"] != "x" || got.ReservedConcurrency == nil || *got.ReservedConcurrency != 5 {
+		t.Fatalf("baseline tags %v reserved %v", got.Tags, got.ReservedConcurrency)
+	}
+}
+
+// stripTags is a Lambda whose GetFunction omits the tags without an error, as AWS does for a role
+// without lambda:ListTags, while ListTags (a different permission check in the test) works.
+type stripTags struct{ awsapi.Lambda }
+
+func (l stripTags) GetFunction(ctx context.Context, in *lambda.GetFunctionInput, o ...func(*lambda.Options)) (*lambda.GetFunctionOutput, error) {
+	out, err := l.Lambda.GetFunction(ctx, in, o...)
+	if err == nil {
+		out.Tags = nil
+	}
+	return out, err
+}
+
+func tagsGuardEnv(t *testing.T) (*env, string) {
+	t.Helper()
+	e := newEnv(t)
+	e.realSHA = true
+	e.serverlessFn("a", "code-a")
+	if _, err := e.lam.TagResource(t.Context(), &lambda.TagResourceInput{Resource: aws.String(fakes.FunctionARN(e.names["a"])), Tags: map[string]string{"team": "x"}}); err != nil {
+		t.Fatal(err)
+	}
+	e.seedService()
+	cfg := baseConfig()
+	cfg["tags"] = set(map[string]string{"team": "x"})
+	return e, e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2", config: cfg})
+}
+
+var writeOps = []string{"UpdateFunctionCode", "PublishVersion", "UpdateAlias", "UntagResource", "TagResource", "UpdateFunctionConfiguration", "PutFunctionConcurrency", "DeleteFunctionConcurrency"}
+
+func writes(e *env) map[string]int {
+	m := map[string]int{}
+	for _, op := range writeOps {
+		m[op] = e.lam.CallCount(op)
+	}
+	return m
+}
+
+func requireNothingWritten(t *testing.T, e *env, before map[string]int) {
+	t.Helper()
+	for op, n := range before {
+		if got := e.lam.CallCount(op); got != n {
+			t.Errorf("%s was called %d times: the deploy must refuse before it writes", op, got-n)
+		}
+	}
+}
+
+// A role without lambda:ListTags: ListTags is AccessDenied and GetFunction hides the tags without an
+// error. The deploy refuses at the plan, before it writes, saying why; it does not read "no tags".
+func TestCallDietTagsPermissionDeniedFailsHardBeforeWriting(t *testing.T) {
+	e, h := tagsGuardEnv(t)
+	e.lam.SetNoListTagsPermission(true)
+	before := writes(e)
+	rep, err := Deploy(t.Context(), profileDeps(e), e.execInput(h, "x1"))
+	if err == nil || !errors.Is(err, ErrTagsUnreadable) || !strings.Contains(err.Error(), "lambda:ListTags") {
+		t.Fatalf("err = %v report %+v, want ErrTagsUnreadable naming lambda:ListTags", err, rep)
+	}
+	requireNothingWritten(t, e, before)
+}
+
+// GetFunction that omits tags that ListTags returns is a hidden tag, never "the tags were removed".
+func TestCallDietGetFunctionOmittingTagsIsNotReadAsNoTags(t *testing.T) {
+	e, h := tagsGuardEnv(t)
+	d := profileDepsWrapped(e, func(l awsapi.Lambda) awsapi.Lambda { return stripTags{l} })
+	before := writes(e)
+	rep, err := Deploy(t.Context(), d, e.execInput(h, "x1"))
+	if err == nil || !errors.Is(err, ErrTagsUnreadable) {
+		t.Fatalf("err = %v report %+v, want ErrTagsUnreadable", err, rep)
+	}
+	requireNothingWritten(t, e, before)
+}
+
+// countAliases counts the ListAliases calls of the prune.
+type countAliases struct {
+	stubAliases
+	n *int
+}
+
+func (c countAliases) ListAliases(ctx context.Context, in *lambda.ListAliasesInput, o ...func(*lambda.Options)) (*lambda.ListAliasesOutput, error) {
+	*c.n++
+	return c.stubAliases.ListAliases(ctx, in, o...)
+}
+
+func publishN(t *testing.T, e *env, key string, n int) {
+	t.Helper()
+	for i := range n {
+		if _, err := e.lam.UpdateFunctionConfiguration(t.Context(), &lambda.UpdateFunctionConfigurationInput{FunctionName: aws.String(e.names[key]), Description: aws.String("d" + string(rune('a'+i)))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.lam.PublishVersion(t.Context(), &lambda.PublishVersionInput{FunctionName: aws.String(e.names[key])}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Cut (c): the prune lists the aliases only when the version list leaves something to delete. And cut (a): the
+// deletes patch the cached version list, so the close does not list again (2 lists per function, deleting or not).
+func TestCallDietPruneListsAliasesOnlyWhenThereIsSomethingToDelete(t *testing.T) {
+	for name, tc := range map[string]struct {
+		extra, keep, wantAliases, wantDeleted int
+	}{
+		"nothing to delete": {extra: 0, keep: 5, wantAliases: 0},
+		"versions to prune": {extra: 4, keep: 2, wantAliases: 1, wantDeleted: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.realSHA = true
+			e.serverlessFn("a", "code-a")
+			e.seedService()
+			publishN(t, e, "a", tc.extra)
+			var calls int
+			d := profileDeps(e)
+			d.Clients.Aliases = countAliases{n: &calls}
+			in := e.execInput(e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"}), "x1")
+			in.KeepVersions = tc.keep
+			lists := e.lam.CallCount("ListVersionsByFunction")
+			runWith(t, e, d, in)
+			if calls != tc.wantAliases && (tc.wantAliases == 0 || calls == 0) {
+				t.Errorf("ListAliases called %d times, want %d", calls, tc.wantAliases)
+			}
+			if got := e.lam.CallCount("ListVersionsByFunction") - lists; got != 2 {
+				t.Errorf("%d ListVersionsByFunction calls, want 2 (before and after the publish; the prune deletes patch the cache)", got)
+			}
+			out, _ := e.lam.ListVersionsByFunction(t.Context(), &lambda.ListVersionsByFunctionInput{FunctionName: aws.String(e.names["a"])})
+			if tc.extra > 0 && len(out.Versions)-1 > tc.keep+1 {
+				t.Errorf("%d versions left, the prune did not run", len(out.Versions)-1)
+			}
+		})
+	}
+}
+
+// Cut (b): the second step of a canary starts from the answer of the first UpdateAlias (no GetAlias), and if someone
+// else moved the alias during the hold the RevisionId guard refuses the second move: it never writes over a foreign change.
+func TestCallDietCanarySecondMoveUsesTheUpdateAliasAnswerAndNeverOverwritesAForeignMove(t *testing.T) {
+	canary := func(e *env, h string) Input {
+		in := e.execInput(h, "x1")
+		in.Strategy = deployer.RolloutStrategyCanary
+		in.Rollout.Steps = []int{10, 100}
+		return in
+	}
+	t.Run("one GetAlias less", func(t *testing.T) {
+		e := newEnv(t)
+		e.realSHA = true
+		e.serverlessFn("a", "code-a")
+		e.seedService()
+		h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+		before := e.lam.CallCount("GetAlias")
+		runWith(t, e, profileDeps(e), canary(e, h))
+		// the plan's observation, the first move and the close: 3 (the second move and the baseline read none)
+		if got := e.lam.CallCount("GetAlias") - before; got != 3 {
+			t.Errorf("%d GetAlias calls, want 3", got)
+		}
+	})
+	t.Run("foreign move during the hold", func(t *testing.T) {
+		e := newEnv(t)
+		e.realSHA = true
+		e.serverlessFn("a", "code-a")
+		e.seedService()
+		h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+		d := profileDeps(e)
+		moves := 0
+		d.Clients.Lambda = afterUpdateAlias{Lambda: d.Clients.Lambda, after: func() {
+			if moves++; moves == 1 { // someone else puts the alias back on version 1 during the hold
+				if _, err := e.lam.UpdateAlias(context.Background(), &lambda.UpdateAliasInput{FunctionName: aws.String(e.names["a"]), Name: aws.String("live"), FunctionVersion: aws.String("1"), RoutingConfig: &lambdatypes.AliasRoutingConfiguration{AdditionalVersionWeights: map[string]float64{}}}); err != nil {
+					t.Error(err)
+				}
+			}
+		}}
+		rep, err := Deploy(t.Context(), d, canary(e, h))
+		if err == nil && rep.ExitCode == ExitOK {
+			t.Fatalf("the deploy ended OK over a foreign move: %+v", rep)
+		}
+		if v := e.aliasVersion(t, "a"); v != "1" {
+			t.Fatalf("the alias serves %q: the second move overwrote the foreign one (want 1)", v)
+		}
+	})
 }
