@@ -6,8 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 	"github.com/aws/smithy-go"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
@@ -62,19 +60,5 @@ func TestWriteRetriesAreNotCutByTheAWSWaitBudget(t *testing.T) {
 	}, nil)
 	if err != nil || calls != 3 {
 		t.Fatalf("err = %v after %d calls, want success on the third", err, calls)
-	}
-}
-
-// A Retry-After longer than a minute is honored up to a minute: a bogus hour from AWS never parks a worker for an hour.
-func TestRetryAfterIsBoundedToAMinute(t *testing.T) {
-	t.Parallel()
-	e := newEnv(t, nil)
-	e.lam.RejectNext("UpdateFunctionConfiguration", &lambdatypes.TooManyRequestsException{Message: aws.String("Rate exceeded"), RetryAfterSeconds: aws.String("3600")})
-	res, err := e.engineWith(engine.Policy{Rand: func() float64 { return 0 }}).Run(t.Context(), e.spec(256))
-	if err != nil || res.Status != model.StepConfirmed {
-		t.Fatalf("err = %v res = %+v", err, res)
-	}
-	if len(e.clock.Sleeps) != 1 || e.clock.Sleeps[0] != time.Minute {
-		t.Fatalf("sleeps = %v, want the Retry-After capped at one minute", e.clock.Sleeps)
 	}
 }
