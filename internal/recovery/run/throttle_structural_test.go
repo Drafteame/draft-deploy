@@ -61,6 +61,12 @@ type fullLambda struct {
 // steps and the observation read through, as productionClients does. Its clock is its own, so the waits of
 // the retries do not age the lease of the test.
 func (e *env) retryingClients(t *testing.T, d Deps) (Deps, *ratelimit.Client) {
+	d, w, _, _ := e.retryingClientsWith(t, d)
+	return d, w
+}
+
+// retryingClientsWith is retryingClients that also returns the Limiter and the clock the decorator sleeps on.
+func (e *env) retryingClientsWith(t *testing.T, d Deps) (Deps, *ratelimit.Client, *ratelimit.Limiter, *vclock) {
 	t.Helper()
 	clk := newVClock()
 	cfg := ratelimit.DefaultConfig()
@@ -76,7 +82,7 @@ func (e *env) retryingClients(t *testing.T, d Deps) (Deps, *ratelimit.Client) {
 	d.Observe = func(ctx context.Context, aliasName string, targets []observe.Target) (model.Snapshot, error) {
 		return e.observeOn(ctx, w, aliasName, targets)
 	}
-	return d, w
+	return d, w, lim, clk
 }
 
 // lamState is what AWS holds for the first n functions: the alias, its versions and the code of $LATEST.

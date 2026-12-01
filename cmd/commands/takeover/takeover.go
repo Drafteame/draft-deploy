@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 
 	pkgaws "github.com/Drafteame/draft-deploy/internal/pkg/aws"
+	"github.com/Drafteame/draft-deploy/internal/pkg/log"
 	"github.com/Drafteame/draft-deploy/internal/recovery"
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
@@ -186,7 +187,7 @@ func run(cmd *cobra.Command, o *options) error {
 const ExitNotConfirmed = 3
 
 // exit ends the process; tests replace it.
-var exit = os.Exit
+var exit = log.Terminate
 
 func busy(err error) bool {
 	return errors.Is(err, recoverpkg.ErrRunStillActive) || errors.Is(err, recoverpkg.ErrCannotConfirm) ||

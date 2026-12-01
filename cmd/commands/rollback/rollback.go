@@ -17,6 +17,7 @@ import (
 
 	"github.com/Drafteame/draft-deploy/internal/actions/deploy"
 	pkgaws "github.com/Drafteame/draft-deploy/internal/pkg/aws"
+	"github.com/Drafteame/draft-deploy/internal/pkg/log"
 	"github.com/Drafteame/draft-deploy/internal/recovery"
 	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
@@ -320,7 +321,7 @@ var loadHealth = func(ctx context.Context, o options, account, region string) (m
 var rollbackFn = recoverpkg.Rollback
 
 // exit ends the process; tests replace it.
-var exit = os.Exit
+var exit = log.Terminate
 
 // wait bounds takeover's wait for a canceled run to end; zero means the defaults
 // (tests shorten it).

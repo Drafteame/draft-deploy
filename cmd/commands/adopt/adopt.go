@@ -12,6 +12,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/Drafteame/draft-deploy/internal/pkg/log"
 	"github.com/Drafteame/draft-deploy/internal/recovery"
 	recoverpkg "github.com/Drafteame/draft-deploy/internal/recovery/recover"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
@@ -170,7 +171,7 @@ func firstNonEmpty(vs ...string) string {
 const ExitNotConfirmed = 3
 
 // exit ends the process; tests replace it.
-var exit = os.Exit
+var exit = log.Terminate
 
 func busy(err error) bool {
 	return errors.Is(err, recoverpkg.ErrAdoptBusy) || errors.Is(err, recoverpkg.ErrRunStillActive) ||

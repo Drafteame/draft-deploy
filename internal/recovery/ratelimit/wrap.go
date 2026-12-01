@@ -109,14 +109,20 @@ func (w *wrapper) policy(op string) *ReadPolicy {
 func do[T any](ctx context.Context, w *wrapper, op string, f func() (*T, error)) (*T, error) {
 	pol := w.policy(op)
 	ctx = WithBudget(ctx, DefaultWaitCap)
+	cnt := w.l.ops.of(op)
 	for attempt := 1; ; attempt++ {
 		sent, err := w.l.Acquire(ctx, op)
 		if err != nil {
 			return nil, err
 		}
 		out, err := f()
+		cnt.calls.Add(1)
+		throttled := err != nil && IsThrottle(err)
+		if throttled {
+			cnt.throttled.Add(1)
+		}
 		w.l.Report(op, sent, err)
-		if err == nil || pol == nil || !IsThrottle(err) || attempt >= pol.attempts() {
+		if !throttled || pol == nil || attempt >= pol.attempts() {
 			return out, err
 		}
 		d := pol.delay(attempt, err)
@@ -126,6 +132,8 @@ func do[T any](ctx context.Context, w *wrapper, op string, f func() (*T, error))
 		if serr := pol.Clock.Sleep(ctx, d); serr != nil {
 			return nil, serr
 		}
+		cnt.retries.Add(1)
+		cnt.waitedNs.Add(int64(d))
 	}
 }
 

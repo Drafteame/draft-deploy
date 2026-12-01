@@ -22,6 +22,7 @@ var (
 	procMu       sync.Mutex
 	procLimiter  *ratelimit.Limiter
 	procParallel int
+	retired      []*ratelimit.Limiter // Limiters LimiterFor replaced: their counters still belong to the summary
 )
 
 // ProcessLimiter is the one Limiter of the process (default configuration unless LimiterFor ran).
@@ -48,8 +49,24 @@ func LimiterFor(n int) (*ratelimit.Limiter, error) {
 	if err != nil {
 		return nil, err
 	}
+	if procLimiter != nil {
+		retired = append(retired, procLimiter)
+	}
 	procLimiter, procParallel = l, n
 	return l, nil
+}
+
+// Summary is the limiter-summary line of every API operation the process called through the process
+// Limiter (see ratelimit.OpStats for what is counted); empty when no client was built. The caller logs it
+// once, when the process closes.
+func Summary() []string {
+	procMu.Lock()
+	ls := append(append([]*ratelimit.Limiter(nil), retired...), procLimiter)
+	procMu.Unlock()
+	if ls[len(ls)-1] == nil {
+		ls = ls[:len(ls)-1]
+	}
+	return ratelimit.MergeSummary(ls...)
 }
 
 func mustLimiter(n int) *ratelimit.Limiter {

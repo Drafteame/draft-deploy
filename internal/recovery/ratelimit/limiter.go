@@ -307,6 +307,8 @@ type Limiter struct {
 
 	mu sync.Mutex
 	b  [numBuckets]bucket
+
+	ops opCounters // per operation, for the summary at close
 }
 
 // New builds a limiter.
@@ -418,6 +420,7 @@ func (l *Limiter) Acquire(ctx context.Context, op string) (time.Time, error) {
 			l.mu.Unlock()
 			return time.Time{}, err
 		}
+		l.ops.of(op).waitedNs.Add(int64(wait))
 	}
 	return l.clk.Now(), nil
 }
