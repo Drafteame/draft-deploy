@@ -2,6 +2,7 @@ package alias_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 
 	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
+	"github.com/Drafteame/draft-deploy/internal/recovery/strategy"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
@@ -88,7 +90,7 @@ func TestBaselineTrafficUsesTheLookbackNotTheEvaluationWindow(t *testing.T) {
 func TestBaselineTrafficTotalOverTheLookback(t *testing.T) {
 	t.Parallel()
 	canary := lookbackPolicy(30 * time.Second)
-	canary.Steps, canary.Interval = []int{10, 100}, 120*time.Second
+	canary.Steps, canary.Interval, canary.Strict = []int{10, 100}, 120*time.Second, true
 	for _, tc := range []struct {
 		name  string
 		total float64
@@ -142,5 +144,38 @@ func TestBaselineWithoutLookbackKeepsTheEvaluationWindow(t *testing.T) {
 	b := e.baselineWith(t, cw, c)
 	if b.WindowS != int64(c.EvaluationWindow/time.Second) {
 		t.Fatalf("WindowS = %d", b.WindowS)
+	}
+}
+
+// The rps_95 rule applies to strict stages only. 100 invocations in the lookback are above minInvocations (50) and below the
+// prod threshold (3331 for a canary [10] with a 120 s cap): dev and feature classify them with traffic, prod as low.
+func TestBaselineClassificationRuleByStage(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		stage string
+		total float64
+		want  telemetry.TrafficClass
+	}{
+		{"dev", 100, telemetry.TrafficWithTraffic},
+		{"feature", 100, telemetry.TrafficWithTraffic},
+		{"dev", 49, telemetry.TrafficLow},
+		{"feature", 49, telemetry.TrafficLow},
+		{"prod", 100, telemetry.TrafficLow},
+		{"prod", 1500, telemetry.TrafficLow},
+		{"prod", 3331, telemetry.TrafficWithTraffic},
+	} {
+		t.Run(fmt.Sprintf("%s/%v", tc.stage, tc.total), func(t *testing.T) {
+			t.Parallel()
+			r, err := strategy.Resolve(tc.stage, nil, strategy.Flags{Strategy: "canary"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			e := newEnv(t, false)
+			now := e.clock.Now().Truncate(time.Minute)
+			cw := &bucketCW{buckets: map[time.Time]float64{now.Add(-2 * time.Minute): tc.total}}
+			if b := e.baselineWith(t, cw, r.Policy()); b.Traffic != tc.want {
+				t.Fatalf("%+v, want %s", b, tc.want)
+			}
+		})
 	}
 }

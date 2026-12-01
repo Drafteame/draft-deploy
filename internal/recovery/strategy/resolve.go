@@ -324,7 +324,7 @@ func (r Rollout) Policy() deployer.RolloutConfig {
 		Steps: append(append([]int(nil), r.Steps...), 100), Interval: step, Bake: bake,
 		EvaluationWindow: r.EvaluationWindow, MetricsDelay: r.MetricsDelay,
 		ErrorRateThreshold: r.ErrorThreshold, MinInvocations: r.MinInvocations,
-		TrafficLookback: lookback,
+		TrafficLookback: lookback, Strict: r.Strict,
 	}
 }
 

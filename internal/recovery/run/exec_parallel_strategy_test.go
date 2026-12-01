@@ -88,18 +88,8 @@ func stratService(t *testing.T, n, c int, strat string, cw *cwBatch) (*env, Inpu
 		t.Fatal(err)
 	}
 	r.PingInterval = 20 * time.Second
-	in.Resolved, in.Strategy, in.Rollout = &r, deployer.RolloutStrategy(strat), holdTestPolicy(r)
+	in.Resolved, in.Strategy, in.Rollout = &r, deployer.RolloutStrategy(strat), r.Policy()
 	return e, in, pl, d
-}
-
-// holdTestPolicy is r.Policy() for the tests of the hold, which feed the blue version a fixed number of invocations
-// whatever the plan is: the classification of the baseline (a blue rate of at least rps_95 for the first stage, which in
-// dev is never feasible) is not what they exercise, so it asks for no minimum. The plan keeps r.MinInvocations, the
-// minimum the hold judges the new version with.
-func holdTestPolicy(r strategy.Rollout) deployer.RolloutConfig {
-	p := r.Policy()
-	p.MinInvocations = 0
-	return p
 }
 
 func countSleeps(e *env, d time.Duration) int {
@@ -316,20 +306,28 @@ func TestParallelDirectFinalPingsComeFromThePlan(t *testing.T) {
 	}
 }
 
-// Prod canary [10] with a 120 s cap: the blue version must have gathered 3331 invocations in the 300 s lookback (about 11.1
-// rps). 1000 (3.3 rps) has data and passes minInvocations but is low traffic: the plan degrades to direct, judged by the
-// healthcheck only, with no CloudWatch window. 6000 (20 rps) enters the canary.
-func TestProdCanaryClassifiesLowTrafficBelowTheFeasibleRate(t *testing.T) {
+// A blue version with 100 invocations in the lookback (above minInvocations, 0.33 rps) enters the canary on dev and feature
+// (the rps_95 rule applies to strict stages only) and is low traffic on prod, where the canary [10] with a 120 s cap needs
+// 3331 (about 11.1 rps): the plan degrades to direct, judged by the healthcheck only, with no CloudWatch window. On prod
+// 6000 (20 rps) enters the canary.
+func TestCanaryClassificationRuleByStage(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
+		stage    string
 		baseline float64
 		canary   bool
-	}{{"3.3 rps", 1000, false}, {"20 rps", 6000, true}} {
+	}{
+		{"dev 100", "dev", 100, true},
+		{"feature 100", "feature", 100, true},
+		{"prod 100", "prod", 100, false},
+		{"prod 3.3 rps", "prod", 1000, false},
+		{"prod 20 rps", "prod", 6000, true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cw := &cwBatch{traffic: func(string) bool { return true }, green: func(string) float64 { return 0 }, baseline: tc.baseline}
 			e, in, _, d := parService(t, 2, 2)
 			d.Clients.Metrics = cw
-			r, err := strategy.Resolve("prod", nil, strategy.Flags{Strategy: "canary"})
+			r, err := strategy.Resolve(tc.stage, nil, strategy.Flags{Strategy: "canary"})
 			if err != nil {
 				t.Fatal(err)
 			}

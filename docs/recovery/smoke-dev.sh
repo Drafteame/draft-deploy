@@ -22,7 +22,7 @@ SMOKE_FUNCS="tracehttp traceconsumer valkeyload eventtracktest"
 SMOKE_HANDLER_REL="services/platform-test/cmd/http/tracehttp/handler/bootstrap.go"
 
 # Canary with dev limits (each wait <= 60 s; hold = metrics delay + window = 60 s; one step).
-CANARY=(--rollout canary --rollout-steps 10 --rollout-step-seconds 60 --rollout-metrics-delay-seconds 30 --rollout-evaluation-seconds 30 --rollout-min-invocations 0)
+CANARY=(--rollout canary --rollout-steps 10 --rollout-step-seconds 60 --rollout-metrics-delay-seconds 30 --rollout-evaluation-seconds 30)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CMD="${1:-}"

@@ -91,6 +91,7 @@ func pollService(t *testing.T, n int, stage string, series func(e *env, key stri
 	e, in, pl, d := parService(t, n, n)
 	cw := &cwTimed{clk: e.clk}
 	cw.traffic = func(string) bool { return true }
+	cw.baseline = 6000 // 20 rps: above the prod threshold of the first stage (3331 in the lookback), so prod enters the canary
 	cw.green = func(string) float64 { return 0 }
 	cw.series = func(fn string) fnSeries {
 		for k, name := range e.names {
@@ -117,7 +118,7 @@ func pollService(t *testing.T, n int, stage string, series func(e *env, key stri
 	if err != nil {
 		t.Fatal(err)
 	}
-	in.Resolved, in.Strategy, in.Rollout = &r, deployer.RolloutStrategyCanary, holdTestPolicy(r)
+	in.Resolved, in.Strategy, in.Rollout = &r, deployer.RolloutStrategyCanary, r.Policy()
 	return e, in, cw, d
 }
 

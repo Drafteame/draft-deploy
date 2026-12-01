@@ -80,7 +80,7 @@ func (c *Controller) Baseline(ctx context.Context, p Params) (b Baseline, err er
 	}
 	cfg := c.cfg.Rollout
 	required := cfg.MinInvocations
-	if len(cfg.Steps) > 0 {
+	if cfg.Strict && len(cfg.Steps) > 0 {
 		required = strategy.RequiredBlueInvocations(cfg.Steps[0], cfg.Interval, cfg.TrafficLookback, cfg.MinInvocations)
 	}
 	b.Traffic = telemetry.TrafficClass(strategy.ClassifyTraffic(m.Datapoints, m.Invocations, required))

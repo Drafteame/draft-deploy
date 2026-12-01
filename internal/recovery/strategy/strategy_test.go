@@ -2,7 +2,6 @@ package strategy
 
 import (
 	"errors"
-	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -328,26 +327,52 @@ func TestClassificationRequiresARateThatCanBeFeasible(t *testing.T) {
 	}
 }
 
-// Dev and feature (relaxed): every cap is at most 60 s, below the 64 s bucket-complete ingestion latency, so the first
-// stage can never be feasible and the requirement is infinite: a canary or gradual there always classifies low traffic.
-func TestRelaxedStagesNeverEnterCanaryByTheClassification(t *testing.T) {
-	for _, strat := range []string{"canary", "gradual"} {
-		r, err := Resolve("dev", nil, Flags{Strategy: strat})
-		if err != nil {
-			t.Fatal(err)
-		}
-		pol := r.Policy()
-		required := RequiredBlueInvocations(pol.Steps[0], pol.Interval, r.TrafficLookback, r.MinInvocations)
-		if !math.IsInf(required, 1) {
-			t.Errorf("%s: required %v, want +Inf", strat, required)
-		}
-		if got := ClassifyTraffic(5, 1e9, required); got != model.TrafficLow {
-			t.Errorf("%s: classified %s at any rate", strat, got)
-		}
-	}
-	// minInvocations 0 is the explicit way to keep testing the early decision in dev.
-	r, _ := Resolve("dev", nil, Flags{Strategy: "canary", MinInvocations: fp(0)})
-	if got := RequiredBlueInvocations(10, r.Step, r.TrafficLookback, 0); got != 0 {
-		t.Errorf("minInvocations 0: required %v", got)
+// The rps_95 rule applies to strict stages only (Rollout.Strict). Dev and feature keep minInvocations as the requirement:
+// their caps are at most 60 s, below the 64 s ingestion latency, so the rule would be infinite there. A blue rate between
+// minInvocations and the prod threshold (100 invocations in the lookback) has traffic and enters the canary in dev and
+// feature, and is low traffic (healthcheck only) in prod; 5 rps is low in prod and the threshold has traffic.
+func TestClassificationRuleAppliesToStrictStagesOnly(t *testing.T) {
+	for _, tc := range []struct {
+		stage    string
+		strict   bool
+		strategy string
+	}{{"dev", false, "canary"}, {"feature", false, "canary"}, {"dev", false, "gradual"}, {"prod", true, "canary"}} {
+		t.Run(tc.stage+"/"+tc.strategy, func(t *testing.T) {
+			r, err := Resolve(tc.stage, nil, Flags{Strategy: tc.strategy})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pol := r.Policy()
+			if pol.Strict != tc.strict {
+				t.Fatalf("Policy().Strict = %v, want %v", pol.Strict, tc.strict)
+			}
+			required := r.MinInvocations
+			if pol.Strict {
+				required = RequiredBlueInvocations(pol.Steps[0], pol.Interval, r.TrafficLookback, r.MinInvocations)
+			}
+			dp := int(r.TrafficLookback / time.Minute)
+			want := model.TrafficWithTraffic
+			if tc.strict {
+				want = model.TrafficLow
+			}
+			if got := ClassifyTraffic(dp, 100, required); got != want {
+				t.Errorf("100 invocations: %s, want %s (required %v)", got, want, required)
+			}
+			if got := ClassifyTraffic(dp, 49, required); got != model.TrafficLow {
+				t.Errorf("49 invocations: %s", got)
+			}
+			if tc.strict {
+				if got := ClassifyTraffic(dp, 5*r.TrafficLookback.Seconds(), required); got != model.TrafficLow {
+					t.Errorf("5 rps: %s", got)
+				}
+				if got := ClassifyTraffic(dp, required, required); got != model.TrafficWithTraffic {
+					t.Errorf("at the threshold: %s", got)
+				}
+			}
+			p, _ := Build(r, map[string]model.TrafficClass{"a": want})
+			if p.Degraded == (want == model.TrafficWithTraffic) {
+				t.Errorf("plan degraded = %v for %s", p.Degraded, want)
+			}
+		})
 	}
 }
