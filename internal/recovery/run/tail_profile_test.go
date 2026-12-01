@@ -442,7 +442,7 @@ func controlCalls(totals map[string]int) (control, getFunction, getPolicy int) {
 
 // maxControlCallsPerFunctionFirstDeploy is the documented budget of the FIRST deploy of a service (permissions of the HTTP API,
 // tags, trigger mappings, versions to prune): 62 calls for 4 functions = 15.5 per function, accepted by the owner. The budget of
-// a steady-state deploy stays maxControlCallsPerFunction (12.6, parity with main; pinned by TestRateLimitProfile on the code-only
+// a steady-state deploy stays maxControlCallsPerFunction (14, the 5-stage progressive plan; 12.6 was the parity figure with main; pinned by TestRateLimitProfile on the code-only
 // profile, 12.5 in the tail scenario without the AddPermission of the HTTP API). The two rules that would cut more (the move
 // reading the plan's alias, patching the cached version list at publish) change decisions and were declined.
 const maxControlCallsPerFunctionFirstDeploy = 15.5

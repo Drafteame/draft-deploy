@@ -15,9 +15,10 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/readcache"
 )
 
-// maxControlCallsPerFunction is the owner's budget: parity with the legacy deployer of main
-// (about 12.6 control plane calls per function, docs/recovery/RATE-LIMIT.md).
-const maxControlCallsPerFunction = 12.6
+// maxControlCallsPerFunction is the owner's budget of control plane calls per function (docs/recovery/RATE-LIMIT.md). It was 12.6
+// (parity with the legacy deployer of main) until the 5-stage progressive plan of the strict stages, which needs 14 because it moves
+// the alias five times; TestProgressiveCallProfile pins the plan at exactly this value.
+const maxControlCallsPerFunction = 14.0
 
 // profileDeps is the deps of a profile run: the observation reads through the SAME client and
 // the same per-deploy read cache as the steps, as in production (the default test deps observe

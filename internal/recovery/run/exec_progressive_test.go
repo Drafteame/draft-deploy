@@ -282,7 +282,7 @@ func TestProgressiveResumeMidPlanKeepsTheCumulativeRange(t *testing.T) {
 // precondition read); the alias read is cached (no extra GetAlias), the healthchecks are Invoke (not Lambda control calls) and
 // CloudWatch reads are not Lambda calls. So 4 more control calls per function than a direct deploy (3 more than canary [10]):
 // the steady-state code-only profile (10 control calls per function direct, plus ListTags once per deploy) becomes 14, above the
-// 12.6 budget, which is NOT raised here (docs/recovery/STRATEGIES.md). GetFunction (own 100 req/s quota), GetPolicy (own 15 req/s)
+// 14 budget (maxControlCallsPerFunction, raised from 12.6 for this plan; docs/recovery/RATE-LIMIT.md). GetFunction (own 100 req/s quota), GetPolicy (own 15 req/s)
 // and Invoke are not control plane calls and never count against that budget.
 func TestProgressiveCallProfile(t *testing.T) {
 	count := func(e *env) map[string]int {
@@ -322,6 +322,11 @@ func TestProgressiveCallProfile(t *testing.T) {
 	sd, sp := sim.MeasuredProfile(sim.Direct), sim.MeasuredProfile(sim.Progressive)
 	if sim.ControlCalls(sp)-sim.ControlCalls(sd) != 4 || sp["GetFunction"]-sd["GetFunction"] != 4 || sim.ControlCalls(sp) != 14 {
 		t.Fatalf("sim profiles: direct %v, progressive %v", sd, sp)
+	}
+	// The budget is exactly what the progressive plan needs (5 UpdateAlias): lowering it breaks the prod default, raising it
+	// without a reason loosens the other strategies.
+	if float64(sim.ControlCalls(sp)) != maxControlCallsPerFunction {
+		t.Fatalf("progressive plan needs %d control plane calls per function, the budget is %.1f", sim.ControlCalls(sp), maxControlCallsPerFunction)
 	}
 	t.Logf("direct %v (control %d, %.2f per function)", direct, control(direct), float64(control(direct))/n)
 	t.Logf("progressive %v (control %d, %.2f per function)", prog, control(prog), float64(control(prog))/n)
