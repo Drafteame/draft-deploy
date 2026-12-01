@@ -12,7 +12,7 @@ import (
 // bucket) and no longer from ListTags and GetFunctionConcurrency (the 15 req/s control plane).
 // T0 measured that GetFunction($LATEST).Tags carries the tags (scenario tags, get.tagK2). It did NOT
 // measure the Concurrency block, and nothing measured that a qualified GetFunction carries them.
-// Every expectation below that is not the measured one is `unsure`, so the fake disagreeing is reported.
+// MEASURED (T0): without Qualifier GetFunction carries both; with Qualifier = version or alias it carries NEITHER Tags NOR the Concurrency block, so the deploy reads them ONLY from the unqualified GetFunction.
 var getFunctionCarries = Scenario{
 	Name:       "getfunction_carries_tags_and_concurrency",
 	Assumption: "Observation reads tags and reserved concurrency from GetFunction (call diet)",
@@ -63,20 +63,22 @@ var getFunctionCarries = Scenario{
 	},
 	Expect: map[string]Expectation{
 		"latest_noreserve.tagK":             ex("v"), // T0 (scenario tags): GetFunction($LATEST) carries the tags
-		"latest.tagsEqualListTags":          unsure("yes"),
-		"latest_noreserve.reserved":         unsure("<nil>"),
-		"latest_noreserve.concurrencyBlock": unsure("no"),
+		"latest.tagsEqualListTags":          ex("yes"),
+		"latest_noreserve.reserved":         ex("<nil>"),
+		"latest_noreserve.concurrencyBlock": ex("no"),
 		"put1.err":                          ex("ok"),
-		"latest.reserved":                   unsure("1"),
+		"latest.reserved":                   ex("1"),
 		"latest.tagK":                       ex("v"),
-		"version.reserved":                  unsure("1"), // not relied on
-		"version.tagK":                      unsure("v"), // not relied on
-		"alias.reserved":                    unsure("1"), // not relied on
-		"alias.tagK":                        unsure("v"), // not relied on
-		"zero.reserved":                     unsure("0"),
-		"zero.concurrencyBlock":             unsure("yes"),
+		"version.reserved":                  ex("<nil>"), // MEASURED T0: a qualified GetFunction has no Concurrency block
+		"version.tagK":                      ex(""),      // MEASURED T0: a qualified GetFunction has no Tags
+		"version.concurrencyBlock":          ex("no"),
+		"alias.reserved":                    ex("<nil>"), // MEASURED T0
+		"alias.tagK":                        ex(""),      // MEASURED T0
+		"alias.concurrencyBlock":            ex("no"),
+		"zero.reserved":                     ex("0"),
+		"zero.concurrencyBlock":             ex("yes"),
 		"delete.err":                        ex("ok"),
-		"deleted.reserved":                  unsure("<nil>"),
-		"deleted.concurrencyBlock":          unsure("no"),
+		"deleted.reserved":                  ex("<nil>"),
+		"deleted.concurrencyBlock":          ex("no"),
 	},
 }
