@@ -376,6 +376,15 @@ func runExecWith(t *testing.T, sc scenario, e *awsEndpoint, p deployer.DeployPar
 	}
 	if mutate != nil {
 		mutate(&deps)
+		if deps.Recovery != nil && deps.Recovery.Flags.Enabled() {
+			// The recoverable mode resolves its own rollout (direct in dev) and refuses the
+			// classic harness's sub-minimum gradual waits: these scenarios exercise the hook, not the rollout.
+			in.opts.Rollout = "direct"
+			in.opts.StepSecondsSet, in.opts.StepSeconds = false, 0
+			in.opts.BakeSecondsSet, in.opts.BakeSeconds = false, 0
+			in.opts.MetricsDelaySecondsSet, in.opts.MetricsDelaySeconds = false, 0
+			in.opts.RolloutSteps, in.opts.EvaluationSeconds, in.opts.EvaluationSecondsSet = "", 0, false
+		}
 	}
 
 	var run execRun

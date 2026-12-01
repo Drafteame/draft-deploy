@@ -102,6 +102,8 @@ func init() {
 	f.Float64Var(&opts.MinInvocations, "rollout-min-invocations", 0, "Invocation count below which blue is low traffic")
 	f.IntVar(&opts.EvaluationSeconds, "rollout-evaluation-seconds", 0, "CloudWatch evaluation window in seconds")
 	f.IntVar(&opts.MetricsDelaySeconds, "rollout-metrics-delay-seconds", 0, "CloudWatch metrics delay in seconds")
+	f.IntVar(&opts.WatchSeconds, "rollout-watch-seconds", 0, "Recoverable mode: seconds to watch after 100% of a direct release (0 disables)")
+	f.IntVar(&opts.Concurrency, "concurrency", 0, "Recoverable mode: functions of the service built and released at once (1..25; default 10, or rollout.concurrency in service.pkl)")
 	f.StringVar(&packageHash, "package-hash", "", "Package hash of the deploy that died: required to finish an interrupted first deploy (onboarding), ignored otherwise")
 	f.StringVar(&repo, "repo", "", "GitHub repository owner/name of the run that holds the reservation (default GITHUB_REPOSITORY)")
 	resumeCmd.MarkFlagsOneRequired("service-dir", "service-name")
@@ -125,6 +127,8 @@ func runCmd(cmd *cobra.Command) {
 		"rollout-min-invocations":       &opts.MinInvocationsSet,
 		"rollout-evaluation-seconds":    &opts.EvaluationSecondsSet,
 		"rollout-metrics-delay-seconds": &opts.MetricsDelaySecondsSet,
+		"rollout-watch-seconds":         &opts.WatchSecondsSet,
+		"concurrency":                   &opts.ConcurrencySet,
 	} {
 		*set = cmd.Flags().Changed(name)
 	}

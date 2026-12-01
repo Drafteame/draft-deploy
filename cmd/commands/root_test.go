@@ -62,11 +62,10 @@ func TestDeployWithoutStateTableIsUnchanged(t *testing.T) {
 	// --adopt-drift and --reason (R5) are the other one: they say why what AWS holds
 	// is the starting point of THIS deploy. All of them are refused before any AWS call
 	// unless the recoverable mode is on (internal/actions/deploy tests). So is
-	// --allow-iam-removal (it shares --reason), --parallel-deploys (it sizes the limiter) and
-	// --concurrency (the worker pool of the recoverable deploy).
+	// --allow-iam-removal (it shares --reason), --parallel-deploys (it sizes the limiter), and --concurrency / --rollout-watch-seconds.
 	wantDeployFlags := []string{
-		"reauthorize", "reauthorize-reason", "adopt-drift", "reason", "allow-iam-removal", "parallel-deploys",
-		"concurrency", "dry-run", "function", "keep-versions", "parallel", "profile",
+		"reauthorize", "reauthorize-reason", "adopt-drift", "reason", "allow-iam-removal", "parallel-deploys", "concurrency", "rollout-watch-seconds",
+		"dry-run", "function", "keep-versions", "parallel", "profile",
 		"rollout", "rollout-bake-seconds", "rollout-error-threshold",
 		"rollout-evaluation-seconds", "rollout-metrics-delay-seconds",
 		"rollout-min-invocations", "rollout-step-seconds", "rollout-steps",

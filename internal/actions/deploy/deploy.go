@@ -25,22 +25,20 @@ import (
 	commande "github.com/Drafteame/draft-deploy/internal/pkg/exec"
 	"github.com/Drafteame/draft-deploy/internal/pkg/log"
 	"github.com/Drafteame/draft-deploy/internal/pkg/pkl"
+	"github.com/Drafteame/draft-deploy/internal/recovery/strategy"
 	"github.com/Drafteame/draft-deploy/internal/resources"
 )
 
 // Options holds the deploy command inputs. Exactly one of ServiceDir or
 // ServiceName must be set.
 type Options struct {
-	ServiceDir  string
-	ServiceName string
-	Function    string
-	Stage       string
-	Profile     string
-	DryRun      bool
-	Parallel    int
-	// Concurrency (--concurrency, 1 to 25) is the worker pool of the recoverable deploy; 0 reads
-	// service.pkl rollout.concurrency and then the default (10).
-	Concurrency            int
+	ServiceDir             string
+	ServiceName            string
+	Function               string
+	Stage                  string
+	Profile                string
+	DryRun                 bool
+	Parallel               int
 	KeepVersions           int
 	Rollout                string
 	Source                 string
@@ -57,6 +55,13 @@ type Options struct {
 	MinInvocationsSet      bool
 	EvaluationSecondsSet   bool
 	MetricsDelaySecondsSet bool
+	// Concurrency (--concurrency) and WatchSeconds (--rollout-watch-seconds) are recoverable mode only
+	// (refused otherwise): how many functions of the service run at once, and the observation after
+	// 100% of a direct release. The Set fields tell "0" from "not given".
+	Concurrency     int
+	ConcurrencySet  bool
+	WatchSeconds    int
+	WatchSecondsSet bool
 	// Reauthorize and ReauthorizeReason (--reauthorize, --reauthorize-reason) deploy a
 	// package that was prepared against an older generation (recoverable mode only).
 	Reauthorize       bool
@@ -148,13 +153,13 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 	if opts.AllowIAMRemoval && !rec.Enabled() {
 		return fmt.Errorf("--allow-iam-removal needs --state-table and --package-bucket (the recoverable mode)")
 	}
+	// Same for the strategy flags: the classic deploy has one rollout, the one it always had.
+	if (opts.ConcurrencySet || opts.WatchSecondsSet) && !rec.Enabled() {
+		return fmt.Errorf("--concurrency and --rollout-watch-seconds need --state-table and --package-bucket (the recoverable mode)")
+	}
 	// Same for --parallel-deploys: the classic deploy has no limiter to size.
 	if opts.ParallelDeploys != 0 && !rec.Enabled() {
 		return fmt.Errorf("--parallel-deploys needs --state-table and --package-bucket (the recoverable mode)")
-	}
-	// Same for --concurrency (the worker pool of the recoverable deploy).
-	if opts.Concurrency != 0 && !rec.Enabled() {
-		return fmt.Errorf("--concurrency needs --state-table and --package-bucket (the recoverable mode)")
 	}
 	// Same for --adopt-drift and its reason: refused before any AWS call.
 	if (opts.AdoptDrift || opts.AdoptReason != "") && !rec.Enabled() {
@@ -183,9 +188,11 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 		return err
 	}
 
-	// rollout.parallelDeploys only means something in recoverable mode (it sizes the Lambda API limiter).
-	if svcCfg.Rollout != nil && svcCfg.Rollout.ParallelDeploys != 0 && !rec.Enabled() {
-		return fmt.Errorf("rollout.parallelDeploys needs --state-table and --package-bucket (the recoverable mode)")
+	// The rollout block of service.pkl only means something in recoverable mode. The classic
+	// deploy IGNORES it (one warning line), so turning the recoverable mode off still works.
+	if svcCfg.Rollout != nil && !rec.Enabled() {
+		log.Warnf("service.pkl declares a rollout block: ignored, the classic deploy does not use it (it needs --state-table and --package-bucket)")
+		svcCfg.Rollout = nil
 	}
 
 	log.Infof("Service: %s (%d functions)", svcCfg.Name, len(svcCfg.Functions))
@@ -217,8 +224,18 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 			return compatibilityErr
 		}
 	}
-	policy, err := buildRolloutPolicy(opts)
-	if err != nil {
+	var policy *deployer.RolloutConfig
+	var rollout strategy.Rollout
+	if rec.Enabled() {
+		// Recoverable mode: flag > service.pkl > default of the stage, with the minimums of the stage.
+		rollout, err = resolveRollout(opts, svcCfg)
+		if err != nil {
+			return err
+		}
+		p := rollout.Policy()
+		policy = &p
+		log.Infof("Rollout: strategy=%s steps=%v concurrency=%d", rollout.Strategy, rollout.Steps, rollout.Concurrency)
+	} else if policy, err = buildRolloutPolicy(opts); err != nil {
 		return err
 	}
 	httpDesired, err := httpapi.Compile(svcCfg)
@@ -230,7 +247,7 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 	}
 	if rec.Enabled() {
 		// Recoverable deploy: from here on the steps are the ledger's, not this function's.
-		return deps.Recovery.exec(ctx, rec, recoveryRun{opts: opts, cfg: cfg, accountID: accountID, serviceDir: serviceDir, svcCfg: svcCfg, funcs: funcs, policy: policy, httpAPI: httpDesired})
+		return deps.Recovery.exec(ctx, rec, recoveryRun{opts: opts, rollout: rollout, cfg: cfg, accountID: accountID, serviceDir: serviceDir, svcCfg: svcCfg, funcs: funcs, policy: policy, httpAPI: httpDesired})
 	}
 	if httpDesired.Name != "" {
 		client := httpapi.NewAWSClient(cfg, accountID)

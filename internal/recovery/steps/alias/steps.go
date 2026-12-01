@@ -17,6 +17,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/strategy"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
@@ -78,10 +79,7 @@ func (c *Controller) Baseline(ctx context.Context, p Params) (b Baseline, err er
 		return b, fmt.Errorf("%w: %w", ErrBaselineUnavailable, err)
 	}
 	cfg := c.cfg.Rollout
-	b.Traffic = telemetry.TrafficWithTraffic
-	if m.Datapoints == 0 || m.Invocations < cfg.MinInvocations {
-		b.Traffic = telemetry.TrafficLow
-	}
+	b.Traffic = telemetry.TrafficClass(strategy.ClassifyTraffic(m.Datapoints, m.Invocations, cfg.MinInvocations))
 	b.Invocations = int64(m.Invocations)
 	b.WindowS = int64(cfg.EvaluationWindow / time.Second)
 	info = c.trafficInfo(b)

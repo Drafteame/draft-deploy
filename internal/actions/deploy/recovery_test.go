@@ -2,8 +2,6 @@ package deploy
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -94,8 +92,9 @@ func TestParallelDeploysPrecedence(t *testing.T) {
 	}
 }
 
-// Pattern F15: --parallel-deploys and rollout.parallelDeploys in the classic mode are refused before
-// any dependency is touched (the flag) or before anything is deployed (the setting of service.pkl).
+// Pattern F15: --parallel-deploys in the classic mode is refused before any dependency is touched.
+// The rollout block of service.pkl is NOT refused there: the classic deploy ignores it with a warning
+// (TestClassicExecIgnoresTheRolloutBlockOfServicePkl).
 func TestParallelDeploysIsRecoverableOnly(t *testing.T) {
 	deps := Deps{LoadAWSConfig: func(context.Context, string) (awssdk.Config, error) {
 		t.Fatal("a dependency was called before the refusal")
@@ -103,22 +102,6 @@ func TestParallelDeploysIsRecoverableOnly(t *testing.T) {
 	}}
 	err := ExecWith(t.Context(), Options{ParallelDeploys: 4}, deps)
 	if err == nil || !strings.Contains(err.Error(), "--parallel-deploys needs --state-table and --package-bucket") {
-		t.Fatalf("err = %v", err)
-	}
-
-	deps = Deps{
-		LoadAWSConfig: func(context.Context, string) (awssdk.Config, error) { return awssdk.Config{Region: "us-east-1"}, nil },
-		GetAccountID:  func(context.Context, awssdk.Config) (string, error) { return "123456789012", nil },
-		LoadServiceConfig: func(context.Context, string, string, string, string) (*config.ServiceConfig, error) {
-			return &config.ServiceConfig{Name: "svc", Stage: "dev", Rollout: &config.RolloutSettings{ParallelDeploys: 4}}, nil
-		},
-	}
-	dir := t.TempDir()
-	if werr := os.WriteFile(filepath.Join(dir, "service.pkl"), nil, 0o600); werr != nil {
-		t.Fatal(werr)
-	}
-	err = ExecWith(t.Context(), Options{ServiceDir: dir}, deps)
-	if err == nil || !strings.Contains(err.Error(), "rollout.parallelDeploys needs --state-table and --package-bucket") {
 		t.Fatalf("err = %v", err)
 	}
 }
