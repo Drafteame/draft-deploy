@@ -1,8 +1,20 @@
 name: Pull Request
 
+# Test lines, one job each (a failing line is visible by name):
+#   Unit             every pull request   go test -timeout 20m -skip TestChaos ./...
+#   Chaos            every pull request   go test -race -timeout 20m -run TestChaos ./internal/recovery/...
+#   Fault injection  merge queue          go test -race -tags=faultinject -timeout 40m ./internal/recovery/...
+#   Parity           merge queue          go test -tags=parity ./...
+#   REG-1            merge queue          go test -tags=regression -timeout 20m ./internal/recovery/regression/
+# The merge queue is Aviator: it opens a draft pull request whose head branch starts with mq-bot- and tests it before merging.
+# The last three lines run only for those branches and on workflow_dispatch, which uses the ref it is dispatched on
+# (gh workflow run pull_request.yml --ref <branch>).
+# The Nix setup of every job is the one of Drafteame/api (.github/workflows/pull_request.yml): configure-nix, the Go module cache,
+# a warmed devshell and the cache saved at the end.
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -12,10 +24,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  tests:
-    name: Tests
-    if: ${{ !github.event.pull_request.draft || startsWith(github.head_ref, 'mq-bot-') }}
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+  unit:
+    name: Unit
+    if: ${{ github.event_name == 'pull_request' && (!github.event.pull_request.draft || startsWith(github.head_ref, 'mq-bot-')) }}
+    runs-on: blacksmith-4vcpu-ubuntu-2204
+    permissions:
+      contents: read
+      actions: write  # required by configure-nix's cache post-step
     steps:
       - name: Checkout
         uses: useblacksmith/checkout@v1
@@ -33,21 +48,244 @@ jobs:
 
       - name: Checkout backend-ci
         if: steps.changed-files.outputs.any_modified == 'true'
-        uses: actions/checkout@v7
+        uses: useblacksmith/checkout@v1
         with:
           repository: Drafteame/backend-ci
           ref: v0
           path: _backend-ci
           token: ${{ secrets.ACCESS_TOKEN }}
 
-      - name: Install Nix
+      - name: Configure Nix
         if: steps.changed-files.outputs.any_modified == 'true'
-        uses: DeterminateSystems/nix-installer-action@main
+        id: nix
+        uses: ./_backend-ci/.github/actions/configure-nix
 
-      - name: Test
+      - name: Setup Go module cache
         if: steps.changed-files.outputs.any_modified == 'true'
-        run: nix develop ./_backend-ci#ci-deploy --command go test -timeout 20m ./...
+        uses: ./_backend-ci/.github/actions/setup-go-cache
+        with:
+          flake-path: ./_backend-ci
+
+      - name: Warm the devshell
+        if: steps.changed-files.outputs.any_modified == 'true'
+        run: |
+          mkdir -p "$HOME/.cache/nix-profiles"
+          nix develop ./_backend-ci#ci-deploy \
+            --profile "$HOME/.cache/nix-profiles/ci-deploy" \
+            --command true
+
+      - name: Unit
+        if: steps.changed-files.outputs.any_modified == 'true'
+        run: nix develop ./_backend-ci#ci-deploy --command go test -timeout 20m -skip TestChaos ./...
 
       - name: No Go changes
         if: steps.changed-files.outputs.any_modified == 'false'
         run: echo "No Go changes, skipping tests"
+
+      - name: Save Nix cache
+        if: always() && steps.changed-files.outputs.any_modified == 'true' && steps.nix.outputs.hit-primary-key != 'true'
+        uses: ./_backend-ci/.github/actions/save-nix-cache
+        with:
+          cache-key: ${{ steps.nix.outputs.primary-key }}
+
+  chaos:
+    name: Chaos
+    if: ${{ github.event_name == 'pull_request' && (!github.event.pull_request.draft || startsWith(github.head_ref, 'mq-bot-')) }}
+    runs-on: blacksmith-4vcpu-ubuntu-2204
+    permissions:
+      contents: read
+      actions: write  # required by configure-nix's cache post-step
+    steps:
+      - name: Checkout
+        uses: useblacksmith/checkout@v1
+        with:
+          fetch-depth: 0
+
+      - name: Get changed files
+        id: changed-files
+        uses: tj-actions/changed-files@v47
+        with:
+          files: |
+            **.go
+            **.mod
+            **.sum
+
+      - name: Checkout backend-ci
+        if: steps.changed-files.outputs.any_modified == 'true'
+        uses: useblacksmith/checkout@v1
+        with:
+          repository: Drafteame/backend-ci
+          ref: v0
+          path: _backend-ci
+          token: ${{ secrets.ACCESS_TOKEN }}
+
+      - name: Configure Nix
+        if: steps.changed-files.outputs.any_modified == 'true'
+        id: nix
+        uses: ./_backend-ci/.github/actions/configure-nix
+
+      - name: Setup Go module cache
+        if: steps.changed-files.outputs.any_modified == 'true'
+        uses: ./_backend-ci/.github/actions/setup-go-cache
+        with:
+          flake-path: ./_backend-ci
+
+      - name: Warm the devshell
+        if: steps.changed-files.outputs.any_modified == 'true'
+        run: |
+          mkdir -p "$HOME/.cache/nix-profiles"
+          nix develop ./_backend-ci#ci-deploy \
+            --profile "$HOME/.cache/nix-profiles/ci-deploy" \
+            --command true
+
+      - name: Chaos
+        if: steps.changed-files.outputs.any_modified == 'true'
+        run: nix develop ./_backend-ci#ci-deploy --command go test -race -timeout 20m -run TestChaos ./internal/recovery/...
+
+      - name: No Go changes
+        if: steps.changed-files.outputs.any_modified == 'false'
+        run: echo "No Go changes, skipping tests"
+
+      - name: Save Nix cache
+        if: always() && steps.changed-files.outputs.any_modified == 'true' && steps.nix.outputs.hit-primary-key != 'true'
+        uses: ./_backend-ci/.github/actions/save-nix-cache
+        with:
+          cache-key: ${{ steps.nix.outputs.primary-key }}
+
+  fault-injection:
+    name: Fault injection
+    if: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'mq-bot-') }}
+    runs-on: blacksmith-4vcpu-ubuntu-2204
+    permissions:
+      contents: read
+      actions: write  # required by configure-nix's cache post-step
+    steps:
+      - name: Checkout
+        uses: useblacksmith/checkout@v1
+        with:
+          fetch-depth: 0
+
+      - name: Checkout backend-ci
+        uses: useblacksmith/checkout@v1
+        with:
+          repository: Drafteame/backend-ci
+          ref: v0
+          path: _backend-ci
+          token: ${{ secrets.ACCESS_TOKEN }}
+
+      - name: Configure Nix
+        id: nix
+        uses: ./_backend-ci/.github/actions/configure-nix
+
+      - name: Setup Go module cache
+        uses: ./_backend-ci/.github/actions/setup-go-cache
+        with:
+          flake-path: ./_backend-ci
+
+      - name: Warm the devshell
+        run: |
+          mkdir -p "$HOME/.cache/nix-profiles"
+          nix develop ./_backend-ci#ci-deploy \
+            --profile "$HOME/.cache/nix-profiles/ci-deploy" \
+            --command true
+
+      - name: Fault injection
+        run: nix develop ./_backend-ci#ci-deploy --command go test -race -tags=faultinject -timeout 40m ./internal/recovery/...
+
+      - name: Save Nix cache
+        if: always() && steps.nix.outputs.hit-primary-key != 'true'
+        uses: ./_backend-ci/.github/actions/save-nix-cache
+        with:
+          cache-key: ${{ steps.nix.outputs.primary-key }}
+
+  parity:
+    name: Parity
+    if: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'mq-bot-') }}
+    runs-on: blacksmith-4vcpu-ubuntu-2204
+    permissions:
+      contents: read
+      actions: write  # required by configure-nix's cache post-step
+    steps:
+      - name: Checkout
+        uses: useblacksmith/checkout@v1
+        with:
+          fetch-depth: 0
+
+      - name: Checkout backend-ci
+        uses: useblacksmith/checkout@v1
+        with:
+          repository: Drafteame/backend-ci
+          ref: v0
+          path: _backend-ci
+          token: ${{ secrets.ACCESS_TOKEN }}
+
+      - name: Configure Nix
+        id: nix
+        uses: ./_backend-ci/.github/actions/configure-nix
+
+      - name: Setup Go module cache
+        uses: ./_backend-ci/.github/actions/setup-go-cache
+        with:
+          flake-path: ./_backend-ci
+
+      - name: Warm the devshell
+        run: |
+          mkdir -p "$HOME/.cache/nix-profiles"
+          nix develop ./_backend-ci#ci-deploy \
+            --profile "$HOME/.cache/nix-profiles/ci-deploy" \
+            --command true
+
+      - name: Parity
+        run: nix develop ./_backend-ci#ci-deploy --command go test -tags=parity ./...
+
+      - name: Save Nix cache
+        if: always() && steps.nix.outputs.hit-primary-key != 'true'
+        uses: ./_backend-ci/.github/actions/save-nix-cache
+        with:
+          cache-key: ${{ steps.nix.outputs.primary-key }}
+
+  reg1:
+    name: REG-1
+    if: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'mq-bot-') }}
+    runs-on: blacksmith-4vcpu-ubuntu-2204
+    permissions:
+      contents: read
+      actions: write  # required by configure-nix's cache post-step
+    steps:
+      - name: Checkout
+        uses: useblacksmith/checkout@v1
+        with:
+          fetch-depth: 0
+
+      - name: Checkout backend-ci
+        uses: useblacksmith/checkout@v1
+        with:
+          repository: Drafteame/backend-ci
+          ref: v0
+          path: _backend-ci
+          token: ${{ secrets.ACCESS_TOKEN }}
+
+      - name: Configure Nix
+        id: nix
+        uses: ./_backend-ci/.github/actions/configure-nix
+
+      - name: Setup Go module cache
+        uses: ./_backend-ci/.github/actions/setup-go-cache
+        with:
+          flake-path: ./_backend-ci
+
+      - name: Warm the devshell
+        run: |
+          mkdir -p "$HOME/.cache/nix-profiles"
+          nix develop ./_backend-ci#ci-deploy \
+            --profile "$HOME/.cache/nix-profiles/ci-deploy" \
+            --command true
+
+      - name: REG-1
+        run: nix develop ./_backend-ci#ci-deploy --command go test -tags=regression -timeout 20m ./internal/recovery/regression/
+
+      - name: Save Nix cache
+        if: always() && steps.nix.outputs.hit-primary-key != 'true'
+        uses: ./_backend-ci/.github/actions/save-nix-cache
+        with:
+          cache-key: ${{ steps.nix.outputs.primary-key }}

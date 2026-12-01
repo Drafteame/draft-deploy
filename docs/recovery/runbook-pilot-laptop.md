@@ -715,9 +715,27 @@ Full procedures, conditions and the production gate are in `runbook-exit.md`. Fo
 
 Always: do not edit the state table by hand, do not move an alias while `status` shows a live reservation, write every command in `$PILOT_DIR/log.md`.
 
-### 4.00 REG-1 runs in the merge queue
+### 4.00 CI lines and the merge checklist
 
-REG-1 (`internal/recovery/regression`, the guard that a deploy without the recoverable flags makes the same AWS calls as `main`) takes about 7 minutes, so its slow golden tests carry the build tag `regression` and do not run with `go test ./...`. The fast rules of that package (for example `TestRecoveryImportersAreAllowlisted`) still run with `go test ./...` in every pull request. The `REG-1` workflow (`.github/workflows/reg1.yml`) runs `go test -tags=regression -timeout 20m ./internal/recovery/regression/` on `merge_group` and on `workflow_dispatch` (Actions > REG-1 > Run workflow). Without a merge queue, run it by hand before asking for a merge: `go test -tags=regression -timeout 20m ./internal/recovery/regression/`. `regen-golden.sh` and `exec-mutations.sh` already pass the tag.
+`.github/workflows/pull_request.yml` has one job per test line, so a failing line is visible by name:
+
+| Job | Command | When |
+|---|---|---|
+| Unit | `go test -timeout 20m -skip TestChaos ./...` | every pull request |
+| Chaos | `go test -race -timeout 20m -run TestChaos ./internal/recovery/...` | every pull request |
+| Fault injection | `go test -race -tags=faultinject -timeout 40m ./internal/recovery/...` | head branch starting with `mq-bot-`, or `workflow_dispatch` |
+| Parity | `go test -tags=parity ./...` | same as Fault injection |
+| REG-1 | `go test -tags=regression -timeout 20m ./internal/recovery/regression/` | same as Fault injection |
+
+REG-1 (`internal/recovery/regression`, the guard that a deploy without the recoverable flags makes the same AWS calls as `main`) takes about 7 minutes, so its slow golden tests carry the build tag `regression` and do not run with `go test ./...`; its fast rules (for example `TestRecoveryImportersAreAllowlisted`) stay in Unit. `regen-golden.sh` and `exec-mutations.sh` pass the tag. The three slow lines are meant for the merge queue (Aviator opens `mq-bot-*` draft pull requests); draft-deploy does not use Aviator yet, so they have no automatic trigger today.
+
+**Merge checklist (until Aviator is enabled):** before merging, dispatch the three slow lines on the branch to merge and wait for them to pass:
+
+```
+gh workflow run pull_request.yml --ref <branch>
+```
+
+`workflow_dispatch` takes the ref it is dispatched on and has no inputs. The Unit and Chaos lines run on the pull request itself.
 
 ### 4.0 Rollout defaults per stage
 
