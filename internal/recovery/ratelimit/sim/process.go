@@ -143,6 +143,10 @@ type Extras struct {
 	// Prune is the number of control plane calls of the version prune per
 	// function: ListAliases, ListVersionsByFunction and one DeleteFunction.
 	Prune int
+	// PruneRecoverable is the same for the recoverable deploy: ListAliases (only when
+	// something is deleted) and one DeleteFunction; the version list is the one it already
+	// has (the deletes patch the cached list).
+	PruneRecoverable int
 	// Triggers is the fraction of functions with an event source (one
 	// ListEventSourceMappings), and Policy the fraction that also reads GetPolicy.
 	Triggers, Policy float64
@@ -154,7 +158,7 @@ type Extras struct {
 // deploy, half of the functions have a trigger and a quarter an HTTP permission
 // (the api repo: 197 SQS, 184 httpApi and 50 schedule events over 687 functions).
 func DefaultExtras() Extras {
-	return Extras{ConfigChange: 0.3, Prune: 3, Triggers: 0.5, Policy: 0.25, Polls: true}
+	return Extras{ConfigChange: 0.3, Prune: 3, PruneRecoverable: 2, Triggers: 0.5, Policy: 0.25, Polls: true}
 }
 
 // NoExtras is exactly the measured profile of internal/recovery/run (one

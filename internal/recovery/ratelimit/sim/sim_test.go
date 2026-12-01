@@ -194,7 +194,9 @@ func runFamily(t *testing.T, st Strategy, ov overlap, seeds int, background floa
 				if pk := res.Account.Control.PeakPerSecond; pk > 2*int(sc.Account.Control) {
 					t.Errorf("%s: %d control plane calls accepted in one second, quota %v", sc.Name, pk, sc.Account.Control)
 				}
-				if res.FailedServices == 0 && res.Makespan < res.FloorControl {
+				// With background traffic the floor assumes the others use their AVERAGE share; random arrivals
+				// leave a little more room in some seconds, so allow 10 percent.
+				if res.FailedServices == 0 && res.Makespan < res.FloorControl*90/100 {
 					t.Errorf("%s: makespan %v below the quota floor %v", sc.Name, res.Makespan, res.FloorControl)
 				}
 			})

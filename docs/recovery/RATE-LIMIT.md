@@ -28,20 +28,20 @@ branch, before the diet); AFTER is this branch. Calls per function, by quota buc
 
 | Call | Bucket | Before direct | After direct | Before canary | After canary |
 |---|---|---|---|---|---|
-| `GetAlias` | control | 4 | 3 | 5 | 4 |
+| `GetAlias` | control | 4 | 3 | 5 | 3 |
 | `ListVersionsByFunction` | control | 4 | 2 | 4 | 2 |
 | `GetProvisionedConcurrencyConfig` | control | 2 | 1 | 2 | 1 |
 | `GetFunctionEventInvokeConfig` | control | 2 | 1 | 2 | 1 |
 | `GetFunctionConcurrency` | control | 2 | 0 | 2 | 0 |
-| `ListTags` | control | 2 | 0 | 2 | 0 |
+| `ListTags` (permission check, ONCE per deploy, not per function) | control | 2 | 0 (+1 per deploy) | 2 | 0 (+1 per deploy) |
 | `UpdateFunctionCode`, `PublishVersion` | control | 1 + 1 | 1 + 1 | 1 + 1 | 1 + 1 |
 | `UpdateAlias` | control | 1 | 1 | 2 | 2 |
-| **Control plane total** | 15 req/s | **19** | **10** | **21** | **12** |
+| **Control plane total per function** | 15 req/s | **19** | **10** (+1 per deploy) | **21** | **11** (+1 per deploy) |
 | `GetFunction` ($LATEST, published version, settle polls, existence checks) | GetFunction, 100 req/s | 13 | 13 | 14 | 14 |
 | `GetPolicy` | GetPolicy, 15 req/s | 0 | 0 | 0 | 0 |
 
 The owner's budget is at most 12.6 control plane calls per function (the measured figure of main's legacy deployer, about
-12.6 with its extras). Both strategies are inside it (`maxControlCallsPerFunction` in the profile test).
+12.6 with its extras). Both strategies are inside it (`maxControlCallsPerFunction` in the profile test; a deploy of ONE function pays the whole per-deploy ListTags, 11 and 12, still inside). `ListAliases` is not in the measured table: the fake has no `ListAliases` and the tests use a stub, so neither before nor after counts it. Before the diet the prune called it for every function (real before: 20 and 22); now it is called only when the version list leaves something to delete, so for a function that deletes nothing it is 0.
 
 What was done, in the order of its weight:
 
@@ -65,20 +65,18 @@ What was done, in the order of its weight:
    one that exists is read). Test: `TestCallDietFinalObservationIsFreshNotThePlans`.
 5. **Not stopped reading what the manifest does not declare**: the async config, the provisioned concurrency, the reserved concurrency and the
    tags are still read (once; main removes them when they exist), the data is reused where it is safe.
-6. **`GetPolicy` is not cached on purpose**: its RevisionId is the one that guards `AddPermission` / `RemovePermission` and it moves with
+6. **Three further cuts**: the prune deletes patch the cached version list instead of dropping it (no re-list at the close); the second move of a canary starts from the answer of the first `UpdateAlias` instead of a `GetAlias` (if someone else moved the alias during the hold, the RevisionId guard of `UpdateAlias` refuses the move: it never writes over a foreign change); the prune lists the aliases only when the version list leaves something to delete (the aliases can only protect versions).
+7. **Tags come ONLY from the `GetFunction` WITHOUT qualifier** (T0 measured: with `Qualifier` = a version or an alias it returns neither Tags nor the Concurrency block). Audit: the observation reads them from the $LATEST response; the verifies of the runtime steps use the function ARN without qualifier. `GetFunction` also omits the tags silently when the role lacks `lambda:ListTags`, which would read as "no tags" (the deploy would remove them, or report drift): one `ListTags` per deploy, on the first function the plan observes (a run that only creates functions checks at the close), fails the deploy before it writes when it is denied or when it returns tags that GetFunction did not. It is one call per deploy because the permission belongs to the role, not to the function.
+8. **`GetPolicy` is not cached on purpose**: its RevisionId is the one that guards `AddPermission` / `RemovePermission` and it moves with
    many other operations (T0: the alias RevisionId), so the steps read it right before each call. It is its own bucket (15 req/s) and 0.25
    per function by estimate.
 
 Real functions add calls that a code-only fixture does not have (estimates, not measured): `UpdateFunctionConfiguration` (assumed 30
-percent of the functions), the version prune (3: ListAliases, one ListVersionsByFunction that the close then repeats because the delete dropped
-the cached list, DeleteFunction), triggers (1 `ListEventSourceMappings` for half of the functions: the api repo has 197 SQS, 184 httpApi and 50
-schedule events over 687 functions) and `GetPolicy` for a quarter. With those, about 13.8 control plane calls per function (direct, 5983 over a
-435-function release) and 15.8 (canary), against 22.8 / 24.8 before the diet and **12.6 for main's legacy deployer** (read from the code,
+percent of the functions), the version prune (2: ListAliases, DeleteFunction; the deletes patch the cached list), triggers (1 `ListEventSourceMappings` for half of the functions: the api repo has 197 SQS, 184 httpApi and 50
+schedule events over 687 functions) and `GetPolicy` for a quarter. With those, about 12.8 control plane calls per function (direct, 5594 over a
+435-function release) and 13.8 (canary, 6029), against 22.8 / 24.8 before the diet and **12.6 for main's legacy deployer** (read from the code,
 not measured: UpdateCode, UpdateConfiguration, ListTags, DeleteFunctionConcurrency, GetAlias x2, GetProvisionedConcurrencyConfig, PublishVersion,
-UpdateAlias, plus the same extras; 5484 over the same release). So the measured code-only figure is under the budget, and with the estimated
-extras the recoverable deploy is still about 1.2 calls (9 percent) above legacy for direct. What would close it, none done (they are outside the
-decisions taken): patch the cached version list on a delete instead of dropping it (-1 on the functions that prune), take the second `GetAlias` of a
-canary from the `UpdateAlias` answer (-1 for canary), skip the `ListAliases` of the prune when nothing is deleted.
+UpdateAlias, plus the same extras; 5484 over the same release). So the measured code-only figure is under the budget, and with the estimated extras the recoverable deploy is 0.2 calls above legacy for direct (12.8 against 12.6, +2 percent) and below it for canary in the release totals (6029 against 6354: the legacy canary repeats reads at every step, as modeled). The extras are estimates (every function assumed to prune one version); a function that deletes nothing saves the `ListAliases` too.
 
 Its function parallelism is `--parallel`, default `runtime.NumCPU()` (4 on the `blacksmith-4vcpu` runner) for main; the recoverable design uses a
 pool of C = 10.
@@ -197,53 +195,53 @@ Calibrated build stagger (closest to production):
 
 | Design | Release wall-clock | Quota floor | svc p50 | svc p95 | Throttles | False FAILED (of 46) | Control calls |
 |---|---|---|---|---|---|---|---|
-| ideal, no quota | 25m27s [11m35s-50m56s] | - | 26s | 1m7s | 0 | 0 | 5983 |
-| a fixed 10/s | 26m2s [11m41s-51m32s] | 5m5s | 26s | 48s | 367 | 13 | 4580 |
-| b AIMD | 27m13s [12m47s-53m23s] | 6m39s | 1m2s | 2m57s | 30 | 1 | 5981 |
-| b2 AIMD + engine 12 + Retry-After | 27m13s [12m47s-53m23s] | 6m35s | 58s | 2m36s | 23 | 0 | 5922 |
-| b3 b2 + reads through the gate | 27m13s [12m49s-53m23s] | 6m39s | 58s | 2m52s | 15 | 0 | 5983 |
-| c no limiter | 25m13s [11m36s-51m10s] | 3m36s | 23s | 37s | 838 | 14 | 3240 |
-| d main legacy | 28m49s [11m47s-53m58s] | 6m0s | 30s | 2m41s | 290 | 9 | 5403 |
-| d0 legacy, no quota | 28m57s [11m49s-53m59s] | - | 31s | 2m43s | 0 | 0 | 5484 |
+| ideal, no quota | 25m26s [11m35s-50m56s] | - | 26s | 1m6s | 0 | 0 | 5594 |
+| a fixed 10/s | 25m55s [11m41s-51m28s] | 4m46s | 26s | 47s | 364 | 11 | 4285 |
+| b AIMD | 27m5s [12m46s-53m15s] | 6m13s | 59s | 2m42s | 24 | 0 | 5594 |
+| b2 AIMD + engine 12 + Retry-After | 27m6s [12m46s-53m15s] | 6m13s | 59s | 2m41s | 18 | 0 | 5594 |
+| b3 b2 + reads through the gate | 27m3s [12m45s-53m15s] | 6m13s | 59s | 2m41s | 15 | 0 | 5594 |
+| c no limiter | 25m35s [11m35s-51m6s] | 3m41s | 22s | 35s | 728 | 15 | 3318 |
+| d main legacy | 28m57s [11m49s-53m56s] | 6m1s | 30s | 2m40s | 233 | 6 | 5413 |
+| d0 legacy, no quota | 28m49s [11m48s-53m55s] | - | 31s | 2m41s | 0 | 0 | 5484 |
 
 Tight build stagger (heavy overlap of the deploy phases):
 
 | Design | Release wall-clock | Quota floor | svc p50 | svc p95 | Throttles | False FAILED (of 46) | Control calls |
 |---|---|---|---|---|---|---|---|
-| ideal, no quota | 7m14s [4m40s-10m56s] | - | 26s | 1m7s | 0 | 0 | 5983 |
-| a fixed 10/s | 6m58s [4m30s-11m22s] | 3m14s | 23s | 41s | 804 | 29 | 2910 |
-| b AIMD | 9m1s [6m41s-13m12s] | 5m35s | 1m0s | 2m38s | 256 | 11 | 5024 |
-| b2 AIMD + engine 12 + Retry-After | 8m59s [6m54s-13m27s] | 5m23s | 1m3s | 2m34s | 232 | 11 | 4851 |
-| b3 b2 + reads through the gate | 9m52s [7m45s-13m39s] | 6m39s | 1m20s | 3m56s | 147 | 0 | 5983 |
-| c no limiter | 6m47s [4m33s-10m41s] | 2m54s | 22s | 32s | 1027 | 30 | 2613 |
-| d main legacy | 10m33s [5m38s-13m54s] | 5m10s | 26s | 2m48s | 1083 | 30 | 4654 |
-| d0 legacy, no quota | 10m36s [5m39s-13m46s] | - | 31s | 2m43s | 0 | 0 | 5484 |
+| ideal, no quota | 7m13s [4m40s-10m55s] | - | 26s | 1m6s | 0 | 0 | 5594 |
+| a fixed 10/s | 6m52s [4m46s-11m16s] | 3m10s | 23s | 40s | 782 | 26 | 2853 |
+| b AIMD | 8m52s [6m30s-13m15s] | 5m21s | 1m2s | 2m56s | 214 | 8 | 4816 |
+| b2 AIMD + engine 12 + Retry-After | 8m52s [6m29s-13m25s] | 5m38s | 1m0s | 2m45s | 224 | 8 | 5063 |
+| b3 b2 + reads through the gate | 9m28s [7m10s-13m37s] | 6m13s | 1m19s | 3m47s | 135 | 0 | 5594 |
+| c no limiter | 6m11s [4m41s-10m59s] | 2m23s | 22s | 31s | 1038 | 26 | 2142 |
+| d main legacy | 10m36s [5m44s-13m57s] | 5m12s | 29s | 2m45s | 1073 | 33 | 4678 |
+| d0 legacy, no quota | 10m41s [5m38s-13m52s] | - | 31s | 2m41s | 0 | 0 | 5484 |
 
 No build, all 30 deploys at t=0 (worst case):
 
 | Design | Release wall-clock | Quota floor | svc p50 | svc p95 | Throttles | False FAILED (of 46) | Control calls |
 |---|---|---|---|---|---|---|---|
-| ideal, no quota | 2m0s [1m7s-2m13s] | - | 26s | 1m7s | 0 | 0 | 5983 |
-| a fixed 10/s | 32s [31s-34s] | 16s | 8s | 22s | 972 | 45 | 233 |
-| b AIMD | 2m8s [2m0s-4m20s] | 1m27s | 53s | 1m20s | 782 | 36 | 1309 |
-| b2 AIMD + engine 12 + Retry-After | 2m22s [2m11s-3m43s] | 1m34s | 51s | 1m25s | 750 | 36 | 1410 |
-| b3 b2 + reads through the gate | 8m17s [6m42s-8m45s] | 6m39s | 2m16s | 6m2s | 726 | 0 | 5983 |
-| c no limiter | 28s [27s-32s] | 14s | 8s | 21s | 967 | 45 | 217 |
-| d main legacy | 4m39s [2m28s-5m9s] | 2m57s | 17s | 2m8s | 1268 | 46 | 2662 |
-| d0 legacy, no quota | 5m19s [2m51s-5m26s] | - | 31s | 2m40s | 0 | 0 | 5484 |
+| ideal, no quota | 1m59s [1m7s-2m12s] | - | 26s | 1m6s | 0 | 0 | 5594 |
+| a fixed 10/s | 31s [27s-35s] | 17s | 8s | 22s | 1003 | 46 | 255 |
+| b AIMD | 2m21s [1m55s-4m9s] | 1m31s | 50s | 1m24s | 796 | 38 | 1364 |
+| b2 AIMD + engine 12 + Retry-After | 2m31s [1m59s-3m32s] | 1m39s | 56s | 1m27s | 816 | 36 | 1485 |
+| b3 b2 + reads through the gate | 7m48s [6m9s-8m17s] | 6m13s | 2m6s | 6m9s | 687 | 0 | 5594 |
+| c no limiter | 30s [29s-36s] | 17s | 8s | 23s | 1022 | 45 | 249 |
+| d main legacy | 4m43s [2m23s-5m8s] | 2m50s | 16s | 2m12s | 1329 | 46 | 2547 |
+| d0 legacy, no quota | 5m23s [2m51s-5m27s] | - | 31s | 2m43s | 0 | 0 | 5484 |
 
 Canary strategy, calibrated build stagger:
 
 | Design | Release wall-clock | Quota floor | svc p50 | svc p95 | Throttles | False FAILED (of 46) | Control calls |
 |---|---|---|---|---|---|---|---|
-| ideal, no quota | 27m32s [15m37s-55m2s] | - | 2m26s | 3m9s | 0 | 0 | 6853 |
-| a fixed 10/s | 28m18s [15m44s-55m16s] | 6m2s | 2m27s | 2m55s | 391 | 13 | 5428 |
-| b AIMD | 29m29s [16m55s-57m42s] | 7m29s | 3m7s | 4m52s | 41 | 1 | 6734 |
-| b2 AIMD + engine 12 + Retry-After | 29m30s [16m58s-57m42s] | 7m31s | 3m7s | 4m48s | 38 | 0 | 6763 |
-| b3 b2 + reads through the gate | 29m30s [16m58s-57m42s] | 7m37s | 3m6s | 4m58s | 17 | 0 | 6853 |
-| c no limiter | 27m25s [15m5s-54m12s] | 4m7s | 2m23s | 2m36s | 917 | 17 | 3698 |
-| d main legacy | 3h19m4s [1h41m1s-3h41m17s] | 7m4s | 18m26s | 1h32m16s | 8 | 0 | 6354 |
-| d0 legacy, no quota | 3h19m10s [1h40m57s-3h41m17s] | - | 18m26s | 1h32m16s | 0 | 0 | 6354 |
+| ideal, no quota | 27m31s [15m36s-55m0s] | - | 2m26s | 3m9s | 0 | 0 | 6029 |
+| a fixed 10/s | 28m4s [15m42s-55m2s] | 5m14s | 2m26s | 2m52s | 335 | 12 | 4717 |
+| b AIMD | 29m12s [16m50s-57m25s] | 6m42s | 3m3s | 4m38s | 26 | 0 | 6029 |
+| b2 AIMD + engine 12 + Retry-After | 29m15s [16m49s-57m24s] | 6m33s | 3m2s | 4m46s | 10 | 0 | 5898 |
+| b3 b2 + reads through the gate | 29m14s [16m49s-57m24s] | 6m42s | 3m2s | 4m48s | 5 | 0 | 6029 |
+| c no limiter | 27m39s [15m4s-54m33s] | 4m8s | 2m23s | 2m37s | 714 | 14 | 3714 |
+| d main legacy | 3h19m3s [1h40m58s-3h41m13s] | 7m4s | 18m25s | 1h32m18s | 3 | 0 | 6354 |
+| d0 legacy, no quota | 3h19m9s [1h41m1s-3h41m5s] | - | 18m26s | 1h32m17s | 0 | 0 | 6354 |
 
 Reading a row with false FAILED above zero: the services that failed stopped early, so the release "finished" sooner
 and made fewer calls; its wall-clock is not comparable with a release that finished every service. Only rows with 0 (the ideal, d0, b3
@@ -260,126 +258,125 @@ Same releases with other callers using 20 percent (3 req/s) and 40 percent (6 re
 
 | Design | Release wall-clock | Quota floor | svc p50 | svc p95 | Throttles | False FAILED (of 46) | Control calls |
 |---|---|---|---|---|---|---|---|
-| ideal, no quota | 25m27s [11m35s-50m56s] | - | 26s | 1m7s | 0 | 0 | 5983 |
-| a fixed 10/s | 26m2s [11m41s-51m23s] | 6m10s | 24s | 47s | 499 | 15 | 4441 |
-| b AIMD | 27m13s [12m46s-53m22s] | 8m1s | 1m1s | 2m45s | 80 | 2 | 5770 |
-| b2 AIMD + engine 12 + Retry-After | 27m13s [12m46s-53m21s] | 7m56s | 57s | 2m45s | 107 | 3 | 5717 |
-| b3 b2 + reads through the gate | 27m11s [12m50s-53m23s] | 8m19s | 1m3s | 3m20s | 38 | 0 | 5983 |
-| c no limiter | 23m48s [11m16s-50m35s] | 4m13s | 22s | 36s | 880 | 19 | 3037 |
-| d main legacy | 28m49s [11m49s-54m4s] | 7m17s | 31s | 2m41s | 441 | 13 | 5242 |
-| d0 legacy, no quota | 28m54s [11m49s-53m58s] | - | 31s | 2m41s | 0 | 0 | 5484 |
+| ideal, no quota | 25m26s [11m35s-50m56s] | - | 26s | 1m6s | 0 | 0 | 5594 |
+| a fixed 10/s | 25m55s [11m40s-51m27s] | 5m49s | 26s | 51s | 413 | 13 | 4182 |
+| b AIMD | 27m4s [12m47s-53m15s] | 7m35s | 1m0s | 2m43s | 90 | 3 | 5460 |
+| b2 AIMD + engine 12 + Retry-After | 27m6s [12m45s-53m11s] | 7m16s | 1m0s | 2m39s | 85 | 3 | 5230 |
+| b3 b2 + reads through the gate | 27m5s [12m43s-53m11s] | 7m46s | 1m0s | 2m52s | 34 | 0 | 5594 |
+| c no limiter | 23m49s [11m16s-50m34s] | 3m9s | 22s | 32s | 689 | 18 | 2271 |
+| d main legacy | 28m54s [11m48s-54m3s] | 7m15s | 31s | 2m40s | 512 | 15 | 5216 |
+| d0 legacy, no quota | 28m54s [11m45s-53m53s] | - | 31s | 2m41s | 0 | 0 | 5484 |
 
 **DIRECT, tight build stagger, background 20%**
 
 | Design | Release wall-clock | Quota floor | svc p50 | svc p95 | Throttles | False FAILED (of 46) | Control calls |
 |---|---|---|---|---|---|---|---|
-| ideal, no quota | 7m14s [4m40s-10m56s] | - | 26s | 1m7s | 0 | 0 | 5983 |
-| a fixed 10/s | 7m1s [4m41s-11m21s] | 3m39s | 22s | 33s | 822 | 32 | 2624 |
-| b AIMD | 10m4s [6m0s-13m30s] | 6m39s | 1m2s | 2m43s | 403 | 14 | 4793 |
-| b2 AIMD + engine 12 + Retry-After | 8m28s [5m59s-13m27s] | 6m7s | 1m1s | 2m44s | 367 | 14 | 4402 |
-| b3 b2 + reads through the gate | 11m28s [9m7s-14m5s] | 8m19s | 1m45s | 4m51s | 366 | 0 | 5983 |
-| c no limiter | 6m9s [4m17s-10m25s] | 2m20s | 20s | 29s | 977 | 31 | 1678 |
-| d main legacy | 10m39s [5m40s-13m54s] | 6m6s | 27s | 2m38s | 1229 | 35 | 4395 |
-| d0 legacy, no quota | 10m36s [5m38s-13m50s] | - | 31s | 2m41s | 0 | 0 | 5484 |
+| ideal, no quota | 7m13s [4m40s-10m55s] | - | 26s | 1m6s | 0 | 0 | 5594 |
+| a fixed 10/s | 7m42s [4m41s-11m15s] | 3m39s | 22s | 39s | 803 | 30 | 2623 |
+| b AIMD | 9m27s [6m1s-13m26s] | 6m9s | 1m4s | 2m47s | 298 | 13 | 4422 |
+| b2 AIMD + engine 12 + Retry-After | 9m15s [6m56s-13m17s] | 6m14s | 1m2s | 2m57s | 363 | 15 | 4486 |
+| b3 b2 + reads through the gate | 10m57s [8m22s-13m40s] | 7m46s | 1m34s | 4m33s | 298 | 0 | 5594 |
+| c no limiter | 6m30s [4m38s-10m26s] | 2m34s | 22s | 30s | 986 | 31 | 1846 |
+| d main legacy | 10m46s [5m46s-13m49s] | 6m8s | 27s | 2m47s | 1296 | 36 | 4417 |
+| d0 legacy, no quota | 10m41s [5m39s-13m51s] | - | 31s | 2m43s | 0 | 0 | 5484 |
 
 **DIRECT, no build (all 30 at t=0), background 20%**
 
 | Design | Release wall-clock | Quota floor | svc p50 | svc p95 | Throttles | False FAILED (of 46) | Control calls |
 |---|---|---|---|---|---|---|---|
-| ideal, no quota | 2m0s [1m7s-2m13s] | - | 26s | 1m7s | 0 | 0 | 5983 |
-| a fixed 10/s | 28s [27s-33s] | 18s | 7s | 21s | 972 | 46 | 212 |
-| b AIMD | 2m13s [1m47s-3m22s] | 1m39s | 54s | 1m22s | 858 | 38 | 1186 |
-| b2 AIMD + engine 12 + Retry-After | 2m48s [1m34s-4m40s] | 1m43s | 53s | 1m24s | 900 | 39 | 1231 |
-| b3 b2 + reads through the gate | 9m42s [7m29s-10m39s] | 8m19s | 2m42s | 8m6s | 1132 | 0 | 5983 |
-| c no limiter | 28s [27s-29s] | 18s | 8s | 21s | 1001 | 46 | 212 |
-| d main legacy | 4m53s [2m34s-5m3s] | 3m29s | 17s | 2m27s | 1389 | 46 | 2505 |
-| d0 legacy, no quota | 5m19s [2m51s-5m20s] | - | 31s | 2m41s | 0 | 0 | 5484 |
+| ideal, no quota | 1m59s [1m7s-2m12s] | - | 26s | 1m6s | 0 | 0 | 5594 |
+| a fixed 10/s | 30s [27s-38s] | 20s | 8s | 21s | 994 | 46 | 235 |
+| b AIMD | 2m14s [1m42s-4m8s] | 1m34s | 52s | 1m24s | 908 | 40 | 1122 |
+| b2 AIMD + engine 12 + Retry-After | 2m19s [1m48s-4m41s] | 1m43s | 55s | 1m23s | 880 | 37 | 1240 |
+| b3 b2 + reads through the gate | 9m19s [6m58s-9m33s] | 7m46s | 2m31s | 6m59s | 989 | 0 | 5594 |
+| c no limiter | 29s [26s-35s] | 19s | 8s | 23s | 996 | 46 | 223 |
+| d main legacy | 4m42s [2m38s-5m7s] | 3m25s | 17s | 2m16s | 1442 | 46 | 2457 |
+| d0 legacy, no quota | 5m19s [2m51s-5m30s] | - | 31s | 2m41s | 0 | 0 | 5484 |
 
 **CANARY, calibrated build stagger, background 20%**
 
 | Design | Release wall-clock | Quota floor | svc p50 | svc p95 | Throttles | False FAILED (of 46) | Control calls |
 |---|---|---|---|---|---|---|---|
-| ideal, no quota | 27m32s [15m37s-55m2s] | - | 2m26s | 3m9s | 0 | 0 | 6853 |
-| a fixed 10/s | 28m17s [15m13s-55m7s] | 6m44s | 2m26s | 2m51s | 545 | 15 | 4850 |
-| b AIMD | 31m7s [16m55s-57m41s] | 9m0s | 3m7s | 4m43s | 80 | 3 | 6482 |
-| b2 AIMD + engine 12 + Retry-After | 30m24s [16m59s-57m42s] | 9m7s | 3m4s | 4m39s | 82 | 1 | 6567 |
-| b3 b2 + reads through the gate | 30m45s [16m57s-57m41s] | 9m31s | 3m11s | 4m58s | 38 | 0 | 6853 |
-| c no limiter | 26m9s [14m30s-52m5s] | 4m12s | 2m23s | 2m34s | 879 | 18 | 3023 |
-| d main legacy | 3h18m59s [1h40m57s-3h41m16s] | 8m50s | 18m26s | 1h32m15s | 21 | 0 | 6354 |
-| d0 legacy, no quota | 3h19m3s [1h41m1s-3h41m17s] | - | 18m26s | 1h32m15s | 0 | 0 | 6354 |
+| ideal, no quota | 27m31s [15m36s-55m0s] | - | 2m26s | 3m9s | 0 | 0 | 6029 |
+| a fixed 10/s | 26m52s [15m20s-55m2s] | 5m38s | 2m26s | 2m46s | 430 | 12 | 4060 |
+| b AIMD | 29m38s [16m49s-57m25s] | 8m22s | 3m4s | 4m49s | 57 | 1 | 6025 |
+| b2 AIMD + engine 12 + Retry-After | 30m43s [16m50s-57m18s] | 7m17s | 2m59s | 4m5s | 39 | 3 | 5247 |
+| b3 b2 + reads through the gate | 29m14s [16m50s-57m24s] | 8m22s | 3m5s | 4m48s | 19 | 0 | 6029 |
+| c no limiter | 23m49s [14m53s-51m58s] | 3m46s | 2m23s | 2m33s | 727 | 16 | 2711 |
+| d main legacy | 3h19m13s [1h41m1s-3h41m3s] | 8m50s | 18m26s | 1h32m16s | 16 | 0 | 6354 |
+| d0 legacy, no quota | 3h19m3s [1h40m58s-3h41m5s] | - | 18m26s | 1h32m15s | 0 | 0 | 6354 |
 
 **DIRECT, calibrated build stagger, background 40%**
 
 | Design | Release wall-clock | Quota floor | svc p50 | svc p95 | Throttles | False FAILED (of 46) | Control calls |
 |---|---|---|---|---|---|---|---|
-| ideal, no quota | 25m27s [11m35s-50m56s] | - | 26s | 1m7s | 0 | 0 | 5983 |
-| a fixed 10/s | 25m23s [11m40s-51m33s] | 6m18s | 24s | 45s | 585 | 18 | 3402 |
-| b AIMD | 27m11s [12m49s-53m23s] | 9m53s | 1m1s | 2m45s | 125 | 4 | 5338 |
-| b2 AIMD + engine 12 + Retry-After | 27m38s [12m46s-53m15s] | 10m3s | 1m2s | 2m45s | 140 | 5 | 5430 |
-| b3 b2 + reads through the gate | 27m11s [13m32s-53m27s] | 11m5s | 1m10s | 3m40s | 105 | 0 | 5983 |
-| c no limiter | 25m14s [11m17s-49m28s] | 4m1s | 22s | 29s | 759 | 22 | 2173 |
-| d main legacy | 28m46s [11m46s-53m58s] | 9m27s | 31s | 2m49s | 665 | 15 | 5104 |
-| d0 legacy, no quota | 28m49s [11m48s-53m55s] | - | 31s | 2m41s | 0 | 0 | 5484 |
+| ideal, no quota | 25m26s [11m35s-50m56s] | - | 26s | 1m6s | 0 | 0 | 5594 |
+| a fixed 10/s | 25m26s [11m36s-51m25s] | 7m5s | 23s | 45s | 576 | 18 | 3822 |
+| b AIMD | 27m5s [12m42s-53m11s] | 9m51s | 1m0s | 2m49s | 130 | 3 | 5319 |
+| b2 AIMD + engine 12 + Retry-After | 27m4s [12m43s-53m12s] | 9m17s | 59s | 2m40s | 135 | 3 | 5015 |
+| b3 b2 + reads through the gate | 27m3s [12m45s-53m15s] | 10m22s | 1m7s | 3m25s | 78 | 0 | 5594 |
+| c no limiter | 23m50s [11m28s-49m21s] | 3m56s | 22s | 29s | 714 | 21 | 2125 |
+| d main legacy | 28m57s [11m48s-53m57s] | 9m17s | 31s | 2m41s | 636 | 16 | 5012 |
+| d0 legacy, no quota | 28m57s [11m47s-53m56s] | - | 31s | 2m43s | 0 | 0 | 5484 |
 
 **DIRECT, tight build stagger, background 40%**
 
 | Design | Release wall-clock | Quota floor | svc p50 | svc p95 | Throttles | False FAILED (of 46) | Control calls |
 |---|---|---|---|---|---|---|---|
-| ideal, no quota | 7m14s [4m40s-10m56s] | - | 26s | 1m7s | 0 | 0 | 5983 |
-| a fixed 10/s | 6m6s [4m46s-11m22s] | 3m20s | 21s | 32s | 818 | 32 | 1796 |
-| b AIMD | 10m18s [6m22s-13m14s] | 7m32s | 1m3s | 2m31s | 522 | 20 | 4067 |
-| b2 AIMD + engine 12 + Retry-After | 10m8s [7m35s-13m32s] | 7m33s | 1m4s | 3m21s | 518 | 22 | 4075 |
-| b3 b2 + reads through the gate | 14m5s [9m32s-15m8s] | 11m5s | 2m20s | 6m36s | 702 | 0 | 5983 |
-| c no limiter | 6m6s [4m22s-10m24s] | 3m5s | 20s | 30s | 986 | 33 | 1662 |
-| d main legacy | 10m40s [5m38s-13m49s] | 7m45s | 28s | 2m37s | 1463 | 39 | 4183 |
-| d0 legacy, no quota | 10m36s [5m38s-13m48s] | - | 31s | 2m41s | 0 | 0 | 5484 |
+| ideal, no quota | 7m13s [4m40s-10m55s] | - | 26s | 1m6s | 0 | 0 | 5594 |
+| a fixed 10/s | 6m10s [4m36s-10m57s] | 3m31s | 21s | 31s | 912 | 33 | 1903 |
+| b AIMD | 10m30s [6m17s-13m13s] | 6m56s | 1m1s | 2m41s | 458 | 21 | 3740 |
+| b2 AIMD + engine 12 + Retry-After | 9m58s [6m53s-13m12s] | 8m2s | 1m6s | 2m56s | 544 | 21 | 4334 |
+| b3 b2 + reads through the gate | 13m17s [9m17s-14m22s] | 10m22s | 2m0s | 5m50s | 617 | 0 | 5594 |
+| c no limiter | 6m7s [4m22s-9m21s] | 2m48s | 19s | 29s | 940 | 33 | 1509 |
+| d main legacy | 10m40s [5m26s-13m54s] | 7m38s | 28s | 2m39s | 1455 | 40 | 4126 |
+| d0 legacy, no quota | 10m44s [5m39s-13m48s] | - | 31s | 2m41s | 0 | 0 | 5484 |
 
 **DIRECT, no build (all 30 at t=0), background 40%**
 
 | Design | Release wall-clock | Quota floor | svc p50 | svc p95 | Throttles | False FAILED (of 46) | Control calls |
 |---|---|---|---|---|---|---|---|
-| ideal, no quota | 2m0s [1m7s-2m13s] | - | 26s | 1m7s | 0 | 0 | 5983 |
-| a fixed 10/s | 28s [27s-32s] | 23s | 8s | 21s | 973 | 46 | 209 |
-| b AIMD | 1m46s [1m38s-4m0s] | 1m46s | 52s | 1m22s | 953 | 42 | 956 |
-| b2 AIMD + engine 12 + Retry-After | 1m46s [1m42s-2m49s] | 1m50s | 52s | 1m23s | 946 | 41 | 989 |
-| b3 b2 + reads through the gate | 11m46s [8m32s-13m0s] | 11m5s | 3m27s | 9m9s | 1638 | 0 | 5983 |
-| c no limiter | 28s [26s-34s] | 22s | 8s | 20s | 988 | 45 | 196 |
-| d main legacy | 4m47s [2m45s-5m2s] | 4m7s | 16s | 2m10s | 1535 | 46 | 2227 |
-| d0 legacy, no quota | 5m20s [2m51s-5m27s] | - | 31s | 2m43s | 0 | 0 | 5484 |
+| ideal, no quota | 1m59s [1m7s-2m12s] | - | 26s | 1m6s | 0 | 0 | 5594 |
+| a fixed 10/s | 34s [30s-38s] | 25s | 8s | 21s | 987 | 45 | 224 |
+| b AIMD | 2m8s [1m36s-3m23s] | 1m57s | 51s | 1m25s | 988 | 43 | 1052 |
+| b2 AIMD + engine 12 + Retry-After | 2m2s [1m39s-5m32s] | 2m2s | 57s | 1m25s | 1017 | 39 | 1101 |
+| b3 b2 + reads through the gate | 11m9s [7m51s-12m46s] | 10m22s | 3m16s | 8m32s | 1568 | 0 | 5594 |
+| c no limiter | 30s [29s-36s] | 25s | 8s | 22s | 1022 | 46 | 223 |
+| d main legacy | 4m47s [2m47s-5m8s] | 4m8s | 17s | 2m3s | 1462 | 46 | 2228 |
+| d0 legacy, no quota | 5m19s [2m51s-5m27s] | - | 31s | 2m40s | 0 | 0 | 5484 |
 
 **CANARY, calibrated build stagger, background 40%**
 
 | Design | Release wall-clock | Quota floor | svc p50 | svc p95 | Throttles | False FAILED (of 46) | Control calls |
 |---|---|---|---|---|---|---|---|
-| ideal, no quota | 27m32s [15m37s-55m2s] | - | 2m26s | 3m9s | 0 | 0 | 6853 |
-| a fixed 10/s | 23m52s [15m2s-54m23s] | 6m7s | 2m24s | 2m48s | 487 | 19 | 3302 |
-| b AIMD | 30m48s [17m12s-57m42s] | 11m25s | 3m2s | 5m2s | 131 | 4 | 6167 |
-| b2 AIMD + engine 12 + Retry-After | 29m14s [16m57s-57m25s] | 10m36s | 3m7s | 4m36s | 124 | 5 | 5723 |
-| b3 b2 + reads through the gate | 31m34s [16m57s-57m53s] | 12m41s | 3m15s | 5m56s | 75 | 0 | 6853 |
-| c no limiter | 25m56s [14m28s-50m43s] | 4m31s | 2m23s | 2m30s | 786 | 19 | 2440 |
-| d main legacy | 3h19m17s [1h40m58s-3h37m28s] | 11m45s | 18m26s | 1h32m22s | 60 | 1 | 6344 |
-| d0 legacy, no quota | 3h19m10s [1h41m1s-3h41m16s] | - | 18m26s | 1h32m17s | 0 | 0 | 6354 |
+| ideal, no quota | 27m31s [15m36s-55m0s] | - | 2m26s | 3m9s | 0 | 0 | 6029 |
+| a fixed 10/s | 26m49s [15m10s-54m53s] | 5m43s | 2m25s | 2m41s | 567 | 20 | 3091 |
+| b AIMD | 30m43s [16m49s-57m18s] | 10m55s | 3m7s | 5m4s | 124 | 3 | 5894 |
+| b2 AIMD + engine 12 + Retry-After | 29m44s [16m49s-57m18s] | 10m27s | 3m4s | 4m55s | 116 | 5 | 5639 |
+| b3 b2 + reads through the gate | 30m27s [16m49s-57m25s] | 11m10s | 3m11s | 5m33s | 64 | 0 | 6029 |
+| c no limiter | 25m50s [14m28s-50m20s] | 4m13s | 2m22s | 2m28s | 786 | 21 | 2277 |
+| d main legacy | 3h19m16s [1h40m52s-3h37m20s] | 11m45s | 18m25s | 1h32m14s | 55 | 1 | 6345 |
+| d0 legacy, no quota | 3h19m9s [1h40m58s-3h41m2s] | - | 18m26s | 1h32m15s | 0 | 0 | 6354 |
 
 ## 6. What the numbers say
 
 The owner's rule: if the release time of the recoverable deploy with the AIMD limiter comes out above today's, stop and report.
 
 1. **The call diet moved the quota floor.** The control plane calls of a median release (435 functions, with the estimated extras) went from
-   9898 to 5983 (direct) against 5484 for main's legacy: the least time they take at 15 req/s is now 6m39s against 6m0s for legacy (it was 11m
-   against 6m). The recoverable deploy still makes about 9 percent more calls than legacy (13.8 against 12.6 per function; section 2).
-2. **Calibrated overlap (closest to production): a tie or a little better, with no false FAILED.** `b3` (the design that is wired) takes 27m13s
-   against 28m49s for legacy, inside the spread of the samples, because 20+ minutes of it are build; with 20 percent of the quota used by others
-   27m11s against 28m49s, with 40 percent 27m11s against 28m46s. The deploy of one service is slower than legacy's (p50 58s to 1m10s against 30s,
-   p95 2m52s to 3m40s against 2m41s to 2m49s) because the limiter holds each process to its share. Legacy fails services with throttling in the same
-   runs (9 of 46 alone, 13 with 20 percent, 15 with 40 percent); `b3` fails none. Canary: 29m30s to 31m34s for `b3` against 3h19m for legacy.
-3. **When the deploy phases of the 30 jobs overlap a lot, the recoverable release is slower than the legacy release that is never throttled
-   (`d0`).** Tight: `b3` 9m52s (11m28s with 20 percent background, 14m05s with 40) against `d0` 10m36s; no build: 8m17s (9m42s, 11m46s) against 5m19s.
-   Legacy itself does not finish those releases (`d`: 30 to 46 of 46 services fail with throttling, so its "4m39s" is a release that stopped early),
+   9898 to 5594 (direct) against 5484 for main's legacy: the least time they take at 15 req/s is now 6m13s against 6m1s for legacy (it was 11m
+   against 6m). The recoverable deploy still makes about 2 percent more calls than legacy (12.8 against 12.6 per function; section 2); canary makes fewer (6029 against 6354).
+2. **Calibrated overlap (closest to production): a little better, with no false FAILED.** `b3` (the design that is wired) takes 27m3s
+   against 28m57s for legacy, inside the spread of the samples, because 20+ minutes of it are build; with 20 percent of the quota used by others
+   27m5s against 28m54s, with 40 percent 27m3s against 28m57s. The deploy of one service is slower than legacy's (p50 59s to 1m7s against 30s,
+   p95 2m41s to 3m25s against 2m40s) because the limiter holds each process to its share. Legacy fails services with throttling in the same
+   runs (6 of 46 alone, 15 with 20 percent, 16 with 40 percent); `b3` fails none. Canary: 29m14s to 30m27s for `b3` against 3h19m for legacy.
+3. **When the deploy phases of the 30 jobs overlap a lot, the recoverable release can be slower than the legacy release that is never throttled
+   (`d0`).** Tight: `b3` 9m28s alone (10m57s with 20 percent background, 13m17s with 40) against `d0` 10m41s; no build: 7m48s (9m19s, 11m9s) against 5m23s.
+   Legacy itself does not finish those releases (`d`: 33 to 46 of 46 services fail with throttling, so its "4m43s" is a release that stopped early),
    and `a` and `c` fail even more; only `b3` completes every service. This is the model's worst case (all 30 deploy at the same instant) and the
-   regime in which the floor (6m39s to 11m at 15 req/s) is what limits the release: nothing goes under it but fewer calls.
+   regime in which the floor (6m13s to 10m22s at the available quota) is what limits the release: nothing goes under it but fewer calls.
 4. **AIMD with the reads through the gate (`b3`) is the variant that does not fail services**: 0 false FAILED in every regime and background level,
-   where `b` and `b2` (the SDK retries inside the read client, not paced) still lose 0 to 5 services in the calibrated regime and 11 to 42 in the tight
-   and aligned ones. That is why the reads moved into the gate (wired).
+   where `b` and `b2` (the SDK retries inside the read client, not paced) still lose services in the overlapping regimes (see the tables). That is why the reads moved into the gate (wired).
 5. **`parallelDeploys` matters.** A single-service deploy says 1 and starts at the cap (10 req/s); a release of 30 starts each process at 0.5 req/s and
    climbs. The CI has to pass its matrix size (`--parallel-deploys`, `DRAFT_DEPLOY_PARALLEL_DEPLOYS` or `rollout.parallelDeploys`).
 
@@ -398,8 +395,7 @@ Left:
 1. Telemetry from `Limiter.Stats` (`limiter.wait_ms` per step, decreases, rate) is not wired.
 2. `rollback` builds its own clients (`cmd/commands/rollback`) and is not limited; it runs alone on a service, so it has no fair-share problem.
 3. The real size of the `Retry-After` header in prod has not been observed (the simulation assumes 1 s).
-4. Reduce calls further if parity WITH the extras is wanted (section 2: patch the cached version list on a delete, the second `GetAlias` of a canary
-   from the `UpdateAlias` answer, skip `ListAliases` when nothing is deleted).
+4. Parity WITH the extras for direct (12.8 against 12.6) would need one more call cut per function.
 5. The T0 scenarios of section 9 have to be re-run by the owner.
 
 ## 8. Limits of this study
@@ -418,19 +414,15 @@ Left:
   reads it fresh; the close reads fresh what it must (GetAlias, GetFunction, a provisioned concurrency that exists) and takes the rest from what
   this deploy last saw.
 
-## 9. AWS assumptions the call diet makes, and the T0 scenarios to re-run
+## 9. AWS facts the call diet relies on (T0 run of the new scenario)
 
-1. `GetFunction` without Qualifier carries the tags: MEASURED by T0 (scenario `tags`, `get.tagK2`), but with a role that has `lambda:ListTags`;
-   without it AWS omits `Tags` silently (run/stackcheck.go reads `ListTags` on purpose for that reason). The role of the deploy must have it: an
-   observation that reads no tags would see every tag as removed, where `ListTags` failed loudly with AccessDenied.
-2. `GetFunction` (no Qualifier) carries `Concurrency.ReservedConcurrentExecutions` when there is a reservation, an explicit 0 as a present 0, and
-   nothing when there is none: NOT measured (scenario `getfunction_carries_tags_and_concurrency`, `unsure`).
-3. The tags and the concurrency of `GetFunction` are as fresh as `ListTags` / `GetFunctionConcurrency` right after a write (no extra lag): NOT
-   measured (the same scenario, `latest.tagsEqualListTags`).
-4. `GetFunction` with `Qualifier` = a version or an alias: the diet does not rely on it (the observation reads the published version by its number,
-   after reading the alias); the scenario records what it returns, `unsure`. T0 already measured the RevisionId of `GetFunction(Qualifier = alias)`
-   and of `GetAlias` (`revision_id_changing_operations`).
+`getfunction_carries_tags_and_concurrency` was run on AWS (dev) by the owner:
 
-To re-run on AWS (the owner runs the AWS half): the new `getfunction_carries_tags_and_concurrency` (`-run 'TestParity/getfunction_carries_tags_and_concurrency'`);
-`tags` and `reserved_concurrency` are the reference it is compared with (they read the same data through `ListTags` and `GetFunctionConcurrency`) and are
-worth re-running in the same session. Every other T0 scenario calls the API directly and does not depend on what the deploy now reads.
+1. `GetFunction` WITHOUT qualifier returns the tags (and they equal `ListTags` right after a `TagResource`) and the
+   `Concurrency` block (the reservation, an explicit 0 as a present 0, nothing when there is none): MEASURED.
+2. `GetFunction` WITH `Qualifier` = a version or an alias returns NEITHER Tags NOR the Concurrency block: MEASURED (it was assumed
+   otherwise; the fake was wrong and is fixed). The deploy reads tags and reserved concurrency ONLY from the unqualified call.
+3. `GetFunction` omits the tags silently when the role lacks `lambda:ListTags` (documented by AWS and relied on by `run/stackcheck.go`;
+   NOT measured). The deploy guards it (section 2, item 7): one `ListTags` per deploy, a hard failure before any write.
+
+Nothing new to run on AWS: the scenario's expectations are now all measured values. `tags` and `reserved_concurrency` were clean.

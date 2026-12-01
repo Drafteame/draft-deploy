@@ -110,7 +110,7 @@ func (p *proc) closeFn(ctx context.Context, fn int) error {
 		return err
 	}
 	x := p.cfg.Extras
-	for _, op := range []string{"ListAliases", "ListVersionsByFunction", "DeleteFunction"}[:min(x.Prune, 3)] {
+	for _, op := range []string{"ListAliases", "DeleteFunction"}[:min(x.PruneRecoverable, 2)] {
 		if err := p.read(ctx, op); err != nil {
 			return err
 		}
