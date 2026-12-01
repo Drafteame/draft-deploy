@@ -80,6 +80,7 @@ func (r *runner) resumePlan(s *Session) error {
 	if err != nil {
 		return r.blockAt(model.BlockCheckFailed, 0, fmt.Errorf("baseline of generation %d: %w", s.State.Generation, err))
 	}
+	doc.Snapshot = scopedBaseline(s.Manifest, doc.Snapshot)
 	s.Baseline = doc.Snapshot
 	manifest, err := r.resolved(s.Manifest)
 	if err != nil {

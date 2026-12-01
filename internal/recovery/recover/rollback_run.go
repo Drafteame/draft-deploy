@@ -107,6 +107,10 @@ type rollbacker struct {
 	op    model.Op
 	view  ledgerView
 	doc   baseline.Doc
+	// full is the baseline as STATE has it when the operation touched only some of its
+	// functions (a --function deploy): doc holds only those, full the rest to carry over.
+	full   *model.Snapshot
+	inRows map[string]bool
 	// keys maps a function NAME of the baseline to its key.
 	keys map[string]string
 
@@ -208,6 +212,22 @@ func (r *rollbacker) load(ctx context.Context) error {
 	// restored without anybody noticing (S3 integrity only proves the bytes are the ones named).
 	if r.doc.Generation != r.state.Generation {
 		return fmt.Errorf("%w: STATE is at generation %d but its baseline %s holds generation %d", baseline.ErrIntegrity, r.state.Generation, r.state.BaselineRef, r.doc.Generation)
+	}
+	// A --function deploy classified (FUNCTION row) only its function: the rollback restores,
+	// observes and checks only those, and carries the rest of the baseline over at the close.
+	rows, err := r.d.Store.ListFunctions(ctx, r.pk, opID)
+	if err != nil {
+		return fmt.Errorf("recover: read the FUNCTION rows of %s: %w", opID, err)
+	}
+	if len(rows) > 0 {
+		r.inRows = make(map[string]bool, len(rows))
+		for _, row := range rows {
+			r.inRows[strings.TrimPrefix(row.SK, model.FunctionPrefix(opID))] = true
+		}
+		if narrowed := r.doc.Snapshot.Only(func(k string) bool { return r.inRows[k] }); len(narrowed.Functions) < len(r.doc.Snapshot.Functions) {
+			full := r.doc.Snapshot
+			r.full, r.doc.Snapshot = &full, narrowed
+		}
 	}
 	r.keys = map[string]string{}
 	for k, fs := range r.doc.Snapshot.Functions {

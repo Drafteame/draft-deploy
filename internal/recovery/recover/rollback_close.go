@@ -41,6 +41,9 @@ func (r *rollbacker) closeOp() error {
 	if err := r.checkFinal(final); err != nil {
 		return r.blockOrFail(0, err)
 	}
+	if r.full != nil { // a --function operation: the rest of the baseline is carried over
+		final = final.CarryOver(*r.full, func(k string) bool { return r.inRows[k] })
+	}
 	op, err := r.d.Store.GetOp(r.work, r.pk, r.state.ActiveOperationID)
 	if err != nil {
 		return r.blockOrFail(0, fmt.Errorf("recover: read the operation before closing: %w", err))

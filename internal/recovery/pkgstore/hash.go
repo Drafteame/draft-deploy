@@ -29,6 +29,7 @@ func writeField(h hash.Hash, v string) {
 // fields, each written as uvarint(byte length) followed by its bytes:
 //
 //	hashDomain, version (decimal), service, stage, account, region,
+//	then, only for a --function package, "scope" and the key,
 //	then for each function key in lexicographic order:
 //	  key, name, zipSha256, json(config)
 //
@@ -45,6 +46,10 @@ func ComputeHash(m model.Manifest) (string, error) {
 	h := sha256.New()
 	for _, v := range []string{hashDomain, strconv.Itoa(m.Version), m.Service, m.Stage, m.Account, m.Region} {
 		writeField(h, v)
+	}
+	if m.Scope != "" { // only a --function package: the hash of a whole-service one does not move
+		writeField(h, "scope")
+		writeField(h, m.Scope)
 	}
 	for _, key := range slices.Sorted(maps.Keys(m.Functions)) {
 		fn := m.Functions[key]

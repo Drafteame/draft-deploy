@@ -47,6 +47,10 @@ func (x *executor) closeWith(dir model.Direction, cause error) (*Result, error) 
 			delete(final.Functions, f.Key)
 		}
 	}
+	final, err = x.carryRest(final)
+	if err != nil {
+		return x.fail(err)
+	}
 	op, err := x.r.d.Store.GetOp(x.ctx, x.s.PK, x.opID)
 	if err != nil {
 		return x.fail(fmt.Errorf("run: read OP before closing: %w", err))

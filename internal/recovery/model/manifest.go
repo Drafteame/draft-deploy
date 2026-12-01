@@ -11,6 +11,11 @@ type Manifest struct {
 	Region    string                      `json:"region"`
 	ReleaseID string                      `json:"releaseId,omitempty"` // CI release that originated it
 	Functions map[string]ManifestFunction `json:"functions"`
+	// Scope is the function key of a `--function` package: the package holds only that
+	// function, and the run deploys it without touching, deleting or pruning the rest of
+	// the service (the other functions stay as the baseline has them). Empty: the package
+	// is the whole service. It is part of the hash only when set.
+	Scope string `json:"scope,omitempty"`
 	// Hash identifies the package: same code and config give the same hash.
 	Hash string `json:"hash"`
 	// BaseGeneration is STATE.generation read by prepare (read-only GetItem)

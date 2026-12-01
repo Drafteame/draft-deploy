@@ -124,11 +124,8 @@ type recoveryRun struct {
 // exec is the recoverable deploy. The requirements of run.Input come first and in
 // this order, before anything is compiled or any client is made: the owner of the
 // lease (GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT), the request id, the per function
-// healthchecks, and then `prepare`, whose package hash is the last input.
+// healthchecks (of the selected function only with --function: rr.funcs), and then `prepare`, whose package hash is the last input.
 func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRun) error {
-	if rr.opts.Function != "" {
-		return fmt.Errorf("--function cannot be combined with the recoverable mode: the package holds the whole service")
-	}
 	owner, attempt, err := r.owner()
 	if err != nil {
 		return err

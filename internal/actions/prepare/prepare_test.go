@@ -508,3 +508,30 @@ func TestRepeatedPrepareKeepsFirstBaseGeneration(t *testing.T) {
 		t.Fatalf("stored generation = %v, want first writer's 4", stored.BaseGeneration)
 	}
 }
+
+// --function: only that function is built and uploaded, the manifest says so (Scope) and the
+// hash differs from the whole-service package; an unknown key gives the default deploy's error.
+func TestPrepareWithFunctionBuildsOnlyThatFunction(t *testing.T) {
+	t.Parallel()
+	build, calls := builder(map[string]string{"bootstrap": "x"})
+	s3c := s3fake.New()
+	d := deps(s3c, build)
+	res, err := prepare.Run(t.Context(), prepare.Options{Bucket: "b", Function: "worker"}, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 1 || len(res.Manifest.Functions) != 1 || res.Manifest.Scope != "worker" || res.Manifest.Functions["worker"].ZipKey == "" {
+		t.Fatalf("builds=%d functions=%d scope=%q", calls.Load(), len(res.Manifest.Functions), res.Manifest.Scope)
+	}
+	full, err := prepare.Run(t.Context(), prepare.Options{Bucket: "b"}, deps(s3fake.New(), build))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if full.Manifest.Scope != "" || full.Manifest.Hash == res.Manifest.Hash {
+		t.Fatalf("whole-service package: scope %q, hash equal %v", full.Manifest.Scope, full.Manifest.Hash == res.Manifest.Hash)
+	}
+	_, err = prepare.Run(t.Context(), prepare.Options{Bucket: "b", Function: "nope"}, d)
+	if err == nil || !strings.Contains(err.Error(), `function "nope" not found in service config (available: [api worker])`) {
+		t.Fatalf("err = %v", err)
+	}
+}

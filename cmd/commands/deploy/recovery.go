@@ -46,7 +46,7 @@ func preparePackage(ctx context.Context, o deployaction.Options, req deployactio
 	}
 	res, err := build(ctx, prepareaction.Options{
 		ServiceDir: o.ServiceDir, ServiceName: o.ServiceName, Stage: o.Stage, Profile: o.Profile,
-		Bucket: cfg.PackageBucket, StateTable: cfg.StateTable, ReleaseID: os.Getenv("GITHUB_SHA"),
+		Bucket: cfg.PackageBucket, StateTable: cfg.StateTable, ReleaseID: os.Getenv("GITHUB_SHA"), Function: o.Function,
 	})
 	if err != nil {
 		return "", err

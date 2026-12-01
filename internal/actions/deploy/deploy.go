@@ -225,8 +225,8 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 	if err != nil {
 		return fmt.Errorf("compiling HTTP API: %w", err)
 	}
-	if opts.Function != "" && len(httpDesired.Routes) > 0 {
-		return fmt.Errorf("--function cannot be combined with HTTP API routes; deploy the service to reconcile the complete API")
+	if err := checkFunctionScope(opts.Function, httpDesired); err != nil {
+		return err
 	}
 	if rec.Enabled() {
 		// Recoverable deploy: from here on the steps are the ledger's, not this function's.
@@ -299,6 +299,16 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 		return fmt.Errorf("%d function(s) failed to deploy", failed)
 	}
 
+	return nil
+}
+
+// checkFunctionScope refuses --function when the service declares ANY HTTP API route (the
+// check is service-wide, not per function). Both the default and the recoverable mode pass it
+// before anything is written.
+func checkFunctionScope(function string, desired httpapi.Desired) error {
+	if function != "" && len(desired.Routes) > 0 {
+		return fmt.Errorf("--function cannot be combined with HTTP API routes; deploy the service to reconcile the complete API")
+	}
 	return nil
 }
 
