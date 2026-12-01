@@ -138,8 +138,10 @@ edit_broken() {  # the health ping (CheckHealthRequest) now returns an error: th
 # ---------------------------------------------------------------- synthetic traffic
 traffic_start() {
   if [ -s "$TRAFFIC_PID_FILE" ] && kill -0 "$(cat "$TRAFFIC_PID_FILE")" 2>/dev/null; then return 0; fi
-  local iv; iv=$(awk "BEGIN{printf \"%.3f\", 1/$SMOKE_RPS}")
-  ( while :; do curl -s -o /dev/null -m 5 "$SMOKE_URL"; sleep "$iv"; done ) >/dev/null 2>&1 &
+  # SMOKE_PAR parallel loops: ONE sequential curl loop only reaches ~1.6 req/s (each call takes ~0.6 s), which never gives the
+  # canary its minimum of invocations. Each loop sleeps so that the total is about SMOKE_RPS (the tracehttp reserved concurrency is 10).
+  local par="${SMOKE_PAR:-16}" iv; iv=$(awk "BEGIN{v=$par/$SMOKE_RPS-0.45; if (v<0) v=0; printf \"%.3f\", v}")
+  ( for _ in $(seq 1 "$par"); do ( while :; do curl -s -o /dev/null -m 5 "$SMOKE_URL"; sleep "$iv"; done ) & done; wait ) >/dev/null 2>&1 &
   echo $! > "$TRAFFIC_PID_FILE"
   echo "traffic loop started pid $(cat "$TRAFFIC_PID_FILE") at ~${SMOKE_RPS} rps" >> "$LOG"
   echo "-- traffic: ~${SMOKE_RPS} rps, warm-up ${SMOKE_WARMUP}s (CloudWatch baseline)"
@@ -147,7 +149,7 @@ traffic_start() {
 }
 traffic_stop() {
   [ -s "$TRAFFIC_PID_FILE" ] || return 0
-  kill "$(cat "$TRAFFIC_PID_FILE")" 2>/dev/null; rm -f "$TRAFFIC_PID_FILE"; return 0
+  local p; p=$(cat "$TRAFFIC_PID_FILE"); pkill -P "$p" 2>/dev/null; kill "$p" 2>/dev/null; rm -f "$TRAFFIC_PID_FILE"; return 0
 }
 
 cleanup() {
