@@ -268,13 +268,22 @@ func TestParallelFailureLetsTheStepInFlightFinishAndStartsNothingNew(t *testing.
 	e, in, pl, d := parService(t, 3, 3)
 	before := e.cbvState(t)
 	a, b := e.names["f00"], e.names["f01"]
-	failed := make(chan struct{})
+	failed, parked := make(chan struct{}), make(chan struct{})
+	var parkedOnce sync.Once
 	pl.hook = func(m, fn string) error {
 		switch {
 		case m == "PublishVersion" && fn == a:
 			defer close(failed)
+			// b must be inside its call before a fails: the lanes start in any order, and a lane that
+			// started after the stop would have no step in flight at all.
+			select {
+			case <-parked:
+			case <-time.After(30 * time.Second):
+				t.Error("b never reached UpdateFunctionCode")
+			}
 			return deniedErr(m)
 		case m == "UpdateFunctionCode" && fn == b:
+			parkedOnce.Do(func() { close(parked) })
 			<-failed
 			time.Sleep(100 * time.Millisecond) // the stop is set right after the failure returns
 		}

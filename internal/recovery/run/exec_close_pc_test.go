@@ -195,9 +195,9 @@ func TestExecuteCloseDoesNotWaitForAFunctionWithoutProvisionedConcurrency(t *tes
 // lasts longer than the lease (5 minutes) and only the renewals keep it. The renewer is stopped only
 // after the baseline is written, right before Close, so the lease is still held there.
 //
-// The clock is virtual and shared with the renewer goroutine, so every wait of the close checks that
-// the renewer really renewed once a lease-minute of virtual time has passed with no renewal: that is
-// what makes the test deterministic (the renewer only needs real time to run, never the other way).
+// The renewer follows the virtual clock without driving it (vclock.renewSleep), and every advance of the
+// clock returns only once the renewer that fell due has renewed, so every wait of the close checks that a
+// renewal landed once a lease-minute of virtual time has passed with none: deterministic, no real waiting.
 func TestExecuteCloseRenewsTheLeaseWhileItWaitsForTheProvisionedConcurrency(t *testing.T) {
 	e := newEnv(t)
 	e.serverlessFn("a", "code-a")
@@ -216,7 +216,7 @@ func TestExecuteCloseRenewsTheLeaseWhileItWaitsForTheProvisionedConcurrency(t *t
 		if err := e.clk.Sleep(ctx, dur); err != nil {
 			return err
 		}
-		if dur != stableWait { // the renewer sleeps store.RenewEvery; only the wait of the close counts
+		if dur != stableWait { // only the wait of the close counts
 			return nil
 		}
 		closeWaits.Add(1)
@@ -226,14 +226,8 @@ func TestExecuteCloseRenewsTheLeaseWhileItWaitsForTheProvisionedConcurrency(t *t
 			return nil
 		}
 		if e.clk.Now().Sub(lastAt) >= 2*time.Minute { // the renewer must have renewed by now
-			deadline := time.Now().Add(2 * time.Second)
-			for e.flaky.updates.Load() == lastRenewals.Load() && time.Now().Before(deadline) {
-				time.Sleep(time.Millisecond)
-			}
-			if e.flaky.updates.Load() == lastRenewals.Load() {
-				t.Error("no lease renewal in the wait of the close: the renewer is not alive")
-				return context.Canceled
-			}
+			t.Error("no lease renewal in the wait of the close: the renewer is not alive")
+			return context.Canceled
 		}
 		return nil
 	}

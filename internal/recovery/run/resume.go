@@ -246,7 +246,7 @@ func resumeOp(ctx context.Context, d Deps, in ResumeInput, state model.State, op
 		return s, nil, err
 	}
 	r.lease, s.Lease = take.Lease, take.Lease
-	r.renewer = startRenewer(r.ctx, take.Lease, clk, cancel)
+	r.renewer = startRenewer(r.ctx, take.Lease, d.renewClock(), cancel)
 	s.renewer = r.renewer
 	telemetry.UpdateRun(rctx, telemetry.RunInfo{LeaseEpoch: take.Lease.Epoch})
 

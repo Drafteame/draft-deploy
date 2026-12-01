@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
@@ -17,6 +16,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
 	httpapisteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/httpapi"
+	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 	"github.com/Drafteame/draft-deploy/internal/recovery/testkit/fakes"
 )
 
@@ -549,7 +549,7 @@ func TestExecuteStopsTheRenewalBeforeTheClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(50 * time.Millisecond) // the renewer spins on the virtual clock: a surviving one would have tried by now
+	e.clk.Advance(2 * store.RenewEvery) // a surviving renewer falls due here and renews (Advance waits for it): the fence refuses it
 	if cause := context.Cause(s.Ctx); cause != nil {
 		t.Fatalf("the work context was canceled after the close: %v", cause)
 	}

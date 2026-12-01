@@ -28,7 +28,7 @@ type fnSeries struct {
 }
 
 // cwTimed is a CloudWatch with latency: GetMetricData answers by the time elapsed since the hold started, counted in polls of
-// 15 s (the virtual clock is shared with the lease renewer, which advances it too, so it is not a measure of the hold).
+// 15 s (a count of the polls, not the virtual clock: the clock also moves for the waits that are not the hold).
 type cwTimed struct {
 	cwBatch
 	clk    *vclock

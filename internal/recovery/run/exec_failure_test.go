@@ -25,8 +25,8 @@ func (e *env) mutations() int {
 }
 
 // stealLease lets the lease of the session expire and gives it to another run, as
-// R2 does after GitHub says the first run ended. The renewal stops first: with the
-// shared virtual clock it would renew the lease again at once.
+// R2 does after GitHub says the first run ended. The renewal stops first: a live
+// renewer would fall due at the jump and renew the lease again.
 func stealLease(t *testing.T, e *env, s *Session) {
 	t.Helper()
 	s.renewer.Stop()

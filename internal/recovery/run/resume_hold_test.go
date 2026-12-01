@@ -13,7 +13,6 @@ import (
 	ddbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
-	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 )
 
 // setRowAttr writes one attribute of a ledger row by hand (what a ledger written by an older version, or a clock gone wrong, looks like).
@@ -60,9 +59,6 @@ func holdRun(t *testing.T, edit func(e *env, moves map[string]model.Step)) (int,
 			// The hold counts its own slices: the virtual clock stays where the resume took the service, so the time it judges
 			// the hold from is the one of the ledger and the lease never runs out.
 			polls++
-			return ctx.Err()
-		case store.RenewEvery:
-			time.Sleep(50 * time.Microsecond)
 			return ctx.Err()
 		}
 		return sleep(ctx, dur)
