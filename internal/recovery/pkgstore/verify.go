@@ -208,6 +208,9 @@ func checkManifest(m model.Manifest, service, stage, account, region, hash strin
 	if len(m.Functions) > MaxFunctions {
 		return fmt.Errorf("%w: %d functions (max %d)", ErrManifestTampered, len(m.Functions), MaxFunctions)
 	}
+	if _, ok := m.Functions[m.Scope]; m.Scope != "" && (!ok || len(m.Functions) != 1) {
+		return fmt.Errorf("%w: scope %q is not the only function of the package", ErrManifestTampered, m.Scope)
+	}
 	if m.Service != service || m.Stage != stage || m.Hash != hash {
 		return fmt.Errorf("%w: manifest identity %s/%s/%s differs from prefix", ErrManifestTampered, m.Service, m.Stage, m.Hash)
 	}

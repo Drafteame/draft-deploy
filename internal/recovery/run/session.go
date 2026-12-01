@@ -331,6 +331,11 @@ func (r *runner) proceed(s *Session) error {
 	// 3. Onboard when STATE is missing (before acquiring).
 	state, err := d.Store.GetState(r.ctx, r.pk)
 	if errors.Is(err, store.ErrNotFound) {
+		if pkg.Manifest.Scope != "" {
+			// The onboarding would write a baseline of one function, and the next whole-service
+			// deploy would read every other function as new.
+			return fmt.Errorf("%w: --function needs a service that is already onboarded: deploy the whole service first", ErrInvalidInput)
+		}
 		// Before ANY effect (the onboarding writes STATE and a baseline): a package
 		// prepared against another generation than the one the onboarding leaves
 		// must stop here.
@@ -511,6 +516,9 @@ func (r *runner) plan(s *Session, state model.State) error {
 		// A service that is not new must have a baseline: hard error (L3).
 		return r.block(model.BlockCheckFailed, fmt.Errorf("baseline of generation %d: %w", state.Generation, err))
 	}
+	// A --function run sees only its function: the rest of the baseline is not read,
+	// compared or observed (no drift gate on it, no DELETE), and is carried at the close.
+	doc.Snapshot = scopedBaseline(s.Manifest, doc.Snapshot)
 	s.Baseline = doc.Snapshot
 	targets := targetsFor(s.Manifest, &doc.Snapshot)
 

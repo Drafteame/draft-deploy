@@ -10,7 +10,7 @@ import (
 
 	"github.com/Drafteame/draft-deploy/internal/config"
 	"github.com/Drafteame/draft-deploy/internal/deployer"
-	"github.com/Drafteame/draft-deploy/internal/recovery"
+	"github.com/Drafteame/draft-deploy/internal/httpapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/run"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 )
@@ -45,14 +45,31 @@ func TestProductionClientsSplitTheSingleAttemptMutatorFromTheRetryingReader(t *t
 	}
 }
 
-// --function is refused in recoverable mode (the package holds the whole service),
-// before anything is prepared or any client is made.
-func TestRecoveryRefusesFunction(t *testing.T) {
-	prepared := false
-	r := &Recovery{Package: func(context.Context, Options, PackageRequest) (string, error) { prepared = true; return "h", nil }}
-	err := r.exec(t.Context(), recovery.Config{StateTable: "t", PackageBucket: "b"}, recoveryRun{opts: Options{Function: "one"}})
-	if err == nil || !strings.Contains(err.Error(), "--function") || prepared {
-		t.Fatalf("err %v prepared %v", err, prepared)
+// --function is accepted in recoverable mode: the package step and the deploy run, and the
+// package step sees the selected key (it builds only that function and marks the manifest).
+func TestRecoveryAcceptsFunctionAndHandsItToThePackage(t *testing.T) {
+	c := &adoptCalls{}
+	h := adoptHook(c, adoptEnv(nil), nil)
+	var got string
+	pkg := h.Package
+	h.Package = func(ctx context.Context, o Options, r PackageRequest) (string, error) { got = o.Function; return pkg(ctx, o, r) }
+	if err := execAdopt(h, Options{Function: "one"}); err != nil {
+		t.Fatal(err)
+	}
+	if got != "one" || strings.Join(c.order, ",") != "package,deploy" {
+		t.Fatalf("function %q order %v", got, c.order)
+	}
+}
+
+// The same refusal and text as the default deploy: a service with HTTP API routes cannot be
+// deployed with --function, whatever the mode.
+func TestFunctionIsRefusedWithHTTPAPIRoutes(t *testing.T) {
+	err := checkFunctionScope("one", httpapi.Desired{Routes: []httpapi.Route{{}}})
+	if err == nil || err.Error() != "--function cannot be combined with HTTP API routes; deploy the service to reconcile the complete API" {
+		t.Fatalf("err %v", err)
+	}
+	if checkFunctionScope("", httpapi.Desired{Routes: []httpapi.Route{{}}}) != nil || checkFunctionScope("one", httpapi.Desired{}) != nil {
+		t.Fatal("refused with no --function or with no routes")
 	}
 }
 

@@ -7,6 +7,34 @@ type Snapshot struct {
 	Functions map[string]FunctionSnapshot `json:"functions"` // key: function key
 }
 
+// Only returns a copy of the snapshot with the functions of keep: the view of a
+// --function run (the other functions are out of its scope).
+func (s Snapshot) Only(keep func(key string) bool) Snapshot {
+	out := Snapshot{Functions: map[string]FunctionSnapshot{}}
+	for k, f := range s.Functions {
+		if keep(k) {
+			out.Functions[k] = f
+		}
+	}
+	return out
+}
+
+// CarryOver returns a copy of s with the functions of base that keep rejects added
+// as they are: the new baseline of a --function run is the observation of its scope
+// plus the rest of the previous baseline, carried over untouched.
+func (s Snapshot) CarryOver(base Snapshot, keep func(key string) bool) Snapshot {
+	out := Snapshot{Functions: make(map[string]FunctionSnapshot, len(s.Functions))}
+	for k, f := range base.Functions {
+		if !keep(k) {
+			out.Functions[k] = f
+		}
+	}
+	for k, f := range s.Functions {
+		out.Functions[k] = f
+	}
+	return out
+}
+
 // FunctionSnapshot is the observed state of one Lambda function.
 type FunctionSnapshot struct {
 	Name         string             `json:"name"`

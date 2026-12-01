@@ -48,6 +48,10 @@ type Options struct {
 	// ReleaseID is the optional CI release that originated the package. It is
 	// recorded in the manifest but does not change the package hash.
 	ReleaseID string
+	// Function limits the package to one function key (--function): only it is
+	// read, built and uploaded, and the manifest says so (Manifest.Scope). Empty:
+	// the whole service.
+	Function string
 }
 
 // BuildFunc compiles one function and returns its ZIP bytes.
@@ -168,7 +172,7 @@ func defaultBuild(ctx context.Context, sourceDir, buildTags, goarch string) ([]b
 	return os.ReadFile(zipPath)
 }
 
-// Run builds all functions, normalizes their ZIPs, computes the package hash
+// Run builds all functions (or only opts.Function), normalizes their ZIPs, computes the package hash
 // and uploads the package. Running it twice on the same code is idempotent.
 func Run(ctx context.Context, opts Options, d Deps) (*Result, error) {
 	svc := d.Service
@@ -178,6 +182,13 @@ func Run(ctx context.Context, opts Options, d Deps) (*Result, error) {
 	keys := slices.Sorted(maps.Keys(svc.Functions))
 	if len(keys) == 0 {
 		return nil, errors.New("service has no functions")
+	}
+	if opts.Function != "" {
+		// The same selection (and error) as the default deploy.
+		if _, ok := svc.Functions[opts.Function]; !ok {
+			return nil, fmt.Errorf("function %q not found in service config (available: %v)", opts.Function, keys)
+		}
+		keys = []string{opts.Function}
 	}
 
 	for _, key := range keys {
@@ -206,6 +217,7 @@ func Run(ctx context.Context, opts Options, d Deps) (*Result, error) {
 		Account:   d.Account,
 		Region:    d.Region,
 		ReleaseID: opts.ReleaseID,
+		Scope:     opts.Function,
 		// Not part of the hash (see pkgstore.ComputeHash).
 		BaseGeneration: baseGen,
 		Functions:      make(map[string]model.ManifestFunction, len(keys)),
