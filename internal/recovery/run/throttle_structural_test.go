@@ -12,6 +12,7 @@ import (
 	"go/parser"
 	"go/token"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -157,26 +158,36 @@ func TestEveryLambdaOperationThrottledNTimesStillDeploysCleanly(t *testing.T) {
 }
 
 // aliasGate answers a throttle that already outlived the retries (what the retrying client returns after
-// its 12 attempts) to GetAlias, for the functions the predicate names, once armed.
+// its attempts) to the FIRST GetAlias of each function the predicate names, once armed: the read the alias
+// move starts from. The reads of the restore that follow pass.
 type aliasGate struct {
 	*ratelimit.Client
-	armed atomic.Bool
-	deny  func(function string) bool
+	armed  atomic.Bool
+	deny   func(function string) bool
+	mu     sync.Mutex
+	denied map[string]bool
 }
 
 func (g *aliasGate) GetAlias(ctx context.Context, in *lambda.GetAliasInput, o ...func(*lambda.Options)) (*lambda.GetAliasOutput, error) {
-	if g.armed.Load() && g.deny(aws.ToString(in.FunctionName)) {
-		return nil, tooManyRequests()
+	fn := aws.ToString(in.FunctionName)
+	if g.armed.Load() && g.deny(fn) {
+		g.mu.Lock()
+		first := !g.denied[fn]
+		g.denied[fn] = true
+		g.mu.Unlock()
+		if first {
+			return nil, tooManyRequests()
+		}
 	}
 	return g.Client.GetAlias(ctx, in, o...)
 }
 
-// gated wires the gate in front of every client that reads aliases. The gate arms at the
-// publication numbered armAfter: the next alias read is the one the move starts from, before its step exists.
+// gated wires the gate in front of every client that reads aliases. The gate arms at the publication
+// numbered armAfter: the next alias read is the one the move starts from, before its step exists.
 func (e *env) gated(t *testing.T, armAfter int, d Deps, pl *pLambda, deny func(string) bool) (Deps, *aliasGate) {
 	t.Helper()
 	d, w := e.retryingClients(t, d)
-	g := &aliasGate{Client: w, deny: deny}
+	g := &aliasGate{Client: w, deny: deny, denied: map[string]bool{}}
 	d.Clients.Lambda, d.Clients.Reader, d.Clients.Aliases = g, g, g
 	var published atomic.Int64
 	pl.hook = func(method, _ string) error {
@@ -188,82 +199,108 @@ func (e *env) gated(t *testing.T, armAfter int, d Deps, pl *pLambda, deny func(s
 	return d, g
 }
 
-// rdtest-par-11: a 429 on the read the first alias move starts from, longer than the retry budget, with no
-// alias moved. The traffic never changed, so the operation closes FAILED (VERIFIED_NOT_APPLIED), the
-// service is free and a new deploy proceeds. It used to BLOCK (AWS_ERROR).
-func TestThrottledPreRunReadWithNoAliasMovedClosesFailed(t *testing.T) {
-	e, in, pl, d := parService(t, 3, 1)
-	d, _ = e.gated(t, 1, d, pl, func(string) bool { return true })
-	before := e.cbvState(t)
-	rep, err := Deploy(t.Context(), d, in)
+func requireFailedFree(t *testing.T, e *env, rep Report, err error, n int) {
+	t.Helper()
 	if rep.Result != string(model.OpFailed) || rep.FailReason != string(model.FailVerifiedNotApplied) || rep.ExitCode != ExitFailed {
 		t.Fatalf("report = %+v (%v), want FAILED / VERIFIED_NOT_APPLIED", rep, err)
 	}
-	after := e.cbvState(t)
-	requireFree(t, after, before.generation)
 	for _, r := range e.steps(t, rep.OperationID) {
 		if r.Kind == model.StepUpdateAlias {
 			t.Fatalf("an UPDATE_ALIAS row exists: %+v", r)
 		}
 	}
-	e.requireAliasesOn(t, 3, "1")
-	if op := e.op(t, rep.OperationID); op.Status != model.OpFailed {
-		t.Fatalf("op = %+v", op)
+	e.requireAliasesOn(t, n, "1")
+	if st := e.cbvState(t); st.availability != model.AvailabilityAvailable || st.activeOp != "" {
+		t.Fatalf("the service is not free: %+v", st)
 	}
 }
 
-// The ROLLED_BACK cases of the scenario: some lanes already moved when another lane cannot read where its
-// move starts from. Those moves are correct work and are NOT rolled back; the operation BLOCKS (AWS_ERROR)
-// with the cause of the lane in its FUNCTION row, and resume finishes the release.
-func TestThrottledPreRunReadAfterOtherLanesMovedBlocksWithoutRollingBack(t *testing.T) {
+func (e *env) requireRolledBack(t *testing.T, res *Result, n int) {
+	t.Helper()
+	if res.Status != model.OpRolledBack {
+		t.Fatalf("result = %+v, want ROLLED_BACK (an exhausted throttle is a definite rejection: what moved is restored)", res)
+	}
+	e.requireAliasesOn(t, n, "1")
+}
+
+// A 429 on the read the first alias move starts from, longer than the retry budget, with NO alias moved:
+// the traffic never changed, so the operation closes FAILED (VERIFIED_NOT_APPLIED), the service is free.
+// (rdtest-par-11 BLOCKED with AWS_ERROR here.)
+func TestThrottledPreRunReadWithNoAliasMovedClosesFailed(t *testing.T) {
+	e, in, pl, d := parService(t, 3, 1)
+	d, _ = e.gated(t, 1, d, pl, func(string) bool { return true })
+	rep, err := Deploy(t.Context(), d, in)
+	requireFailedFree(t, e, rep, err, 3)
+}
+
+// The same read for the lane of f01 after f00 already moved (the ROLLED_BACK cases of the scenario): an
+// exhausted throttle is a definite rejection, so what moved is restored atomically.
+func TestThrottledPreRunReadAfterAnotherLaneMovedRollsBack(t *testing.T) {
 	e, in, pl, d := parService(t, 3, 1)
 	slow := e.names["f01"]
-	d, g := e.gated(t, 2, d, pl, func(fn string) bool { return fn == slow })
+	d, _ = e.gated(t, 2, d, pl, func(fn string) bool { return fn == slow })
 	s, err := Run(t.Context(), d, in)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Finish(nil) })
 	res, _ := s.Execute()
-	if res.Status != model.OpBlocked || res.BlockReason != model.BlockAWSError {
-		t.Fatalf("result = %+v, want BLOCKED AWS_ERROR (not ROLLED_BACK)", res)
-	}
-	e.die(s)
-	rep := Report{OperationID: res.OpID}
-	if v := e.aliasVersion(t, "f00"); v != "2" {
-		t.Fatalf("f00 serves %q: a lane that moved correctly was rolled back", v)
-	}
-	if v := e.aliasVersion(t, "f01"); v != "1" {
-		t.Fatalf("f01 serves %q, want the previous version 1", v)
-	}
-	for _, r := range e.steps(t, rep.OperationID) {
-		if r.Kind == model.StepUpdateAlias && !strings.Contains(r.Desired, `"version":"2"`) {
-			t.Fatalf("a restore row exists: %+v", r)
-		}
-	}
-	row, gerr := e.store.GetFunction(t.Context(), rPK, rep.OperationID, "f01")
+	e.requireRolledBack(t, res, 3)
+	row, gerr := e.store.GetFunction(t.Context(), rPK, res.OpID, "f01")
 	if gerr != nil || !strings.Contains(row.FailureCause, "throttle") {
 		t.Fatalf("FUNCTION row of f01 = %+v (%v), want the throttle recorded as its failure cause", row, gerr)
 	}
-	// The gate lifts: the same release is finished by resume.
-	g.armed.Store(false)
-	rin, _ := e.resumeInput(t, in.PackageHash)
-	rrep, err := Resume(t.Context(), d, rin)
-	if err != nil || rrep.Result != string(model.OpSucceeded) {
-		t.Fatalf("resume: %v %+v", err, rrep)
-	}
-	e.requireAliasesOn(t, 3, "2")
 }
 
-// In the pool the same read failure never ends ROLLED_BACK either.
-func TestThrottledPreRunReadInThePoolNeverRollsBack(t *testing.T) {
+// In the pool the same failure ends FAILED or ROLLED_BACK, never BLOCKED.
+func TestThrottledPreRunReadInThePoolNeverBlocks(t *testing.T) {
 	e, in, pl, d := parService(t, 6, 3)
 	slow := e.names["f03"]
 	d, _ = e.gated(t, 6, d, pl, func(fn string) bool { return fn == slow })
 	rep, _ := Deploy(t.Context(), d, in)
-	if rep.Result == string(model.OpRolledBack) || rep.Result == string(model.OpSucceeded) {
-		t.Fatalf("report = %+v: want FAILED or BLOCKED, never ROLLED_BACK", rep)
+	if rep.Result != string(model.OpFailed) && rep.Result != string(model.OpRolledBack) {
+		t.Fatalf("report = %+v: want FAILED or ROLLED_BACK, never BLOCKED or SUCCEEDED", rep)
 	}
+}
+
+// An engine step that exhausts its retries on a throttle, with NOTHING moved: FAILED.
+func TestEngineStepThrottledBeyondItsRetriesWithNothingMovedClosesFailed(t *testing.T) {
+	e, in, pl, d := parService(t, 3, 1)
+	d, _ = e.retryingClients(t, d)
+	pl.hook = func(method, fn string) error {
+		if method == "PublishVersion" && fn == e.names["f00"] {
+			return tooManyRequests()
+		}
+		return nil
+	}
+	rep, err := Deploy(t.Context(), d, in)
+	requireFailedFree(t, e, rep, err, 3)
+}
+
+// An engine step that exhausts its retries on a throttle after another lane moved: atomic rollback, for a
+// step before the alias (PublishVersion of f01) and for the alias move itself (UpdateAlias of f01).
+func TestEngineStepThrottledBeyondItsRetriesAfterAnotherLaneMovedRollsBack(t *testing.T) {
+	for _, op := range []string{"PublishVersion", "UpdateAlias"} {
+		t.Run(op, func(t *testing.T) { engineStepRollsBack(t, op) })
+	}
+}
+
+func engineStepRollsBack(t *testing.T, op string) {
+	e, in, pl, d := parService(t, 3, 1)
+	d, _ = e.retryingClients(t, d)
+	pl.hook = func(method, fn string) error {
+		if method == op && fn == e.names["f01"] {
+			return tooManyRequests()
+		}
+		return nil
+	}
+	s, err := Run(t.Context(), d, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Finish(nil) })
+	res, _ := s.Execute()
+	e.requireRolledBack(t, res, 3)
 }
 
 // resume under the same fault: a blocked deploy finishes SUCCEEDED when the first N calls of every

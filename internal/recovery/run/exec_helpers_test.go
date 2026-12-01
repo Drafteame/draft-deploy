@@ -95,14 +95,14 @@ func (e *env) failHealth(key, version string) {
 	})
 }
 
-// blockHealth makes every invocation of the given version of a function answer throttling
-// until the engine gives up (ErrRetriesExhausted): the PREFLIGHT step is FAILED but the
-// result is NOT a definite rejection (the client may have retried), so a deploy with no
-// alias moved still BLOCKS. Fixtures that need a BLOCKED operation use this; a failed
+// blockHealth makes every invocation of the given version of a function answer "function busy"
+// (ResourceConflictException) until the engine gives up (ErrRetriesExhausted): the PREFLIGHT step is
+// FAILED but the result is NOT a definite rejection (a busy function says nothing about the call),
+// so a deploy with no alias moved still BLOCKS. (Throttling that runs out IS a definite rejection.) Fixtures that need a BLOCKED operation use this; a failed
 // healthcheck (failHealth) now ends FAILED.
 func (e *env) blockHealth(key, version string) {
 	e.lam.SetInvokeHandler(e.names[key], version, func(string, []byte) (fakes.InvokeResult, error) {
-		return fakes.InvokeResult{}, &smithy.GenericAPIError{Code: "TooManyRequestsException", Message: "chaos: throttled", Fault: smithy.FaultClient}
+		return fakes.InvokeResult{}, &smithy.GenericAPIError{Code: "ResourceConflictException", Message: "chaos: busy", Fault: smithy.FaultClient}
 	})
 }
 

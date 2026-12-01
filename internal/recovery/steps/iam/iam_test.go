@@ -415,3 +415,30 @@ func TestEntityAlreadyExistsOfSomeoneElsesRoleIsNotTolerated(t *testing.T) {
 		t.Fatal("policies were written to a role that is not ours")
 	}
 }
+
+// IAM throttles (the production client makes ONE attempt: the engine owns the retries of a mutation) are waited
+// out by the engine step like any other AWS throttle: up to 12 attempts with backoff, which is more than the 3
+// the SDK retryer gave before (the READS keep the SDK retryer per call, see resources.NewAWSIAMSingleAttempt). N = 3 on every write and N = 11 on each one alone end CONFIRMED with the
+// same role the fault-free run makes.
+func TestEnsureIAMUnderThrottlingStillCreatesTheRole(t *testing.T) {
+	t.Parallel()
+	for name, throttle := range map[string]map[string]int{
+		"3 on every write": {"CreateRole": 3, "UpdateTrust": 3, "PutPolicy": 3},
+		"11 on CreateRole": {"CreateRole": 11},
+		"11 on PutPolicy":  {"PutPolicy": 11},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			e.iam.throttleFirst = throttle
+			res, err := e.steps(e.engine()).EnsureIAM(t.Context(), input(map[string]map[string]any{"p": policy("*", "s3:GetObject")}))
+			if err != nil || res.Status != model.StepConfirmed {
+				t.Fatalf("res = %+v err = %v", res, err)
+			}
+			role, ok := e.iam.role(roleName)
+			if !ok || role.ManagedBy != config.ManagedBy || len(role.Policies["p"]) == 0 {
+				t.Fatalf("role = %+v", role)
+			}
+		})
+	}
+}

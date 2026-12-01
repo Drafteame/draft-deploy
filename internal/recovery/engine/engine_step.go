@@ -9,6 +9,7 @@ import (
 	"github.com/aws/smithy-go"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/ratelimit"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
@@ -101,9 +102,9 @@ func asGuard(err error, target **guardError) bool { return errors.As(err, target
 // DynamoDB write (the step stays as it was). Only AWS throttling counts in
 // step.throttled.count and the throttled event; a DynamoDB throttle is only in
 // step.retry.count.
-func (e *Engine) retrying(st *stepState, kind error, retryable func(error) bool, op func() error) error {
+func (e *Engine) retrying(ctx context.Context, st *stepState, kind error, retryable func(error) bool, op func() error) error {
 	attempt := 0
-	return e.cfg.Retry.run(st.sctx, e.cfg.Clock, func() error {
+	return e.cfg.Retry.run(ctx, e.cfg.Clock, func() error {
 		attempt++
 		err := op()
 		var ge *guardError
@@ -123,7 +124,9 @@ func (e *Engine) retrying(st *stepState, kind error, retryable func(error) bool,
 // else happens between the Guard and the call (rule 5).
 func (e *Engine) call(sctx context.Context, st *stepState, spec Spec) (string, error) {
 	var result string
-	err := e.retrying(st, ErrRetriesExhausted, retryableCall, func() error {
+	// One waiting budget for the whole call chain: these retries and the retries of the reads inside Call.
+	sctx = ratelimit.WithBudget(sctx, ratelimit.DefaultWaitCap)
+	err := e.retrying(sctx, st, ErrRetriesExhausted, retryableCall, func() error {
 		if gerr := e.cfg.Lease.Guard(); gerr != nil {
 			return &guardError{err: gerr}
 		}
@@ -156,7 +159,7 @@ func (e *Engine) persist(sctx context.Context, st *stepState, phase telemetry.Ph
 	pctx, end := telemetry.Phase(sctx, phase)
 	defer telemetry.EndWith(end, &err)()
 	var info store.WriteInfo
-	err = e.retrying(st, ErrWriteRetriesExhausted, retryableWrite, func() error {
+	err = e.retrying(st.sctx, st, ErrWriteRetriesExhausted, retryableWrite, func() error {
 		var werr error
 		info, werr = e.cfg.Lease.TransactInfo(pctx, w)
 		return werr

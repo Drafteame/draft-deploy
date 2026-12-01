@@ -62,11 +62,11 @@ func TestFailedCloseOfADefinitelyRejectedAliasMove(t *testing.T) {
 	}
 }
 
-// A FAILED UPDATE_ALIAS that is NOT a definite rejection (throttling that ran out: the client
-// may have applied an earlier attempt) has no proof: it blocks.
+// A FAILED UPDATE_ALIAS that is NOT a definite rejection (a busy function that ran out of retries: it
+// says nothing about the call) has no proof: it blocks.
 func TestFailedCloseNeedsTheVerifyProof(t *testing.T) {
 	_, s, x := notMoved(t)
-	serr := inject(t, s, model.StepUpdateAlias, errors.Join(engine.ErrRetriesExhausted, &lambdatypes.TooManyRequestsException{Message: ptr("slow")}), nil)
+	serr := inject(t, s, model.StepUpdateAlias, errors.Join(engine.ErrRetriesExhausted, &lambdatypes.ResourceConflictException{Message: ptr("busy")}), nil)
 	_, err := x.failStep(serr)
 	assertBlocked(t, err)
 }

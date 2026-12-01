@@ -7,10 +7,12 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/ratelimit"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
@@ -162,5 +164,59 @@ func TestTheWaitAfterAThrottleIsAtLeastRetryAfter(t *testing.T) {
 	}
 	if len(e.clock.Sleeps) != 1 || e.clock.Sleeps[0] != 7*time.Second {
 		t.Fatalf("sleeps = %v, want the 7 s of Retry-After (the policy alone waits 100 ms)", e.clock.Sleeps)
+	}
+}
+
+func sumOf(ds []time.Duration) (t time.Duration) {
+	for _, d := range ds {
+		t += d
+	}
+	return t
+}
+
+// A throttle that lasts ends within the waiting cap, however long AWS asks to wait: the step fails
+// exhausted (a throttle: nothing was applied) after a few attempts, not after 12 waits of a minute.
+func TestAPersistentThrottleEndsWithinTheWaitCap(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, nil)
+	for range 30 {
+		e.lam.RejectNext("UpdateFunctionConfiguration", &lambdatypes.TooManyRequestsException{Message: aws.String("Rate exceeded"), RetryAfterSeconds: aws.String("60")})
+	}
+	res, err := e.engineWith(engine.Policy{Rand: func() float64 { return 0 }}).Run(t.Context(), e.spec(256))
+	if !errors.Is(err, engine.ErrRetriesExhausted) || telemetry.ClassifyError(err) != telemetry.ClassThrottle {
+		t.Fatalf("err = %v", err)
+	}
+	if got := sumOf(e.clock.Sleeps); got > ratelimit.DefaultWaitCap || res.Attempts >= 12 {
+		t.Fatalf("waited %s over %d attempts: the cap is %s", got, res.Attempts, ratelimit.DefaultWaitCap)
+	}
+}
+
+type alwaysThrottled struct{ ratelimit.ReadAPI }
+
+func (alwaysThrottled) GetAlias(context.Context, *lambda.GetAliasInput, ...func(*lambda.Options)) (*lambda.GetAliasOutput, error) {
+	return nil, &lambdatypes.TooManyRequestsException{Message: aws.String("Rate exceeded"), RetryAfterSeconds: aws.String("20")}
+}
+
+// The reads inside the Call and the engine retries around them draw from ONE budget: a persistent throttle
+// costs about the cap in all, not 12 attempts of the engine times 12 of each read.
+func TestNestedRetriesShareTheWaitCap(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, nil)
+	lim, err := ratelimit.New(ratelimit.Config{Clock: e.clock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rd := ratelimit.WrapReads(lim, alwaysThrottled{}, ratelimit.ReadPolicy{Clock: e.clock, Rand: func() float64 { return 0 }})
+	spec := e.spec(256)
+	spec.Call = func(ctx context.Context) (string, error) {
+		_, err := rd.GetAlias(ctx, &lambda.GetAliasInput{})
+		return "", err
+	}
+	_, err = e.engineWith(engine.Policy{Rand: func() float64 { return 0 }}).Run(t.Context(), spec)
+	if !errors.Is(err, engine.ErrRetriesExhausted) || telemetry.ClassifyError(err) != telemetry.ClassThrottle {
+		t.Fatalf("err = %v", err)
+	}
+	if got := sumOf(e.clock.Sleeps); got > ratelimit.DefaultWaitCap {
+		t.Fatalf("waited %s in all (nested read retries and engine retries), the cap is %s", got, ratelimit.DefaultWaitCap)
 	}
 }

@@ -157,8 +157,11 @@ sized by `lambdaclient.LimiterFor(parallelDeploys)` before the first call of `de
 | Write, classic deployer (`lambdaclient.ClassicLambda`, no engine above it) | SDK retryer of the config (`Tune`: 10) | what the classic deploy always had; the first attempt goes through the Limiter, a repeat inside the SDK does not. `ratelimit.WithWriteRetry` (throttle-only repeat, never a timeout or a 5xx) exists for a caller with neither engine nor SDK retryer; nothing uses it today |
 | `Invoke` (data plane, `ClassUnlimited`: not paced) | 1 | the healthcheck owns a bounded loop of 12 attempts, waiting at least the Retry-After |
 
-Total wait of one read: 12 attempts, the waits cap at 20 s (and a Retry-After at 30 s inside the Limiter, 60 s in the engine), so a read that AWS keeps
-throttling gives up after about 3 minutes at most (the sum of the capped waits: 0.2, 0.4, ... 20 s). A write inside an engine step adds the engine's own 12.
+Total waiting cap: every layer that retries a call (the read retries of the limiter, the engine retries around them, the healthcheck loop does not count) draws
+from ONE `ratelimit.Budget` carried in the context (`ratelimit.WithBudget`, `ratelimit.DefaultWaitCap` = 3 minutes of waiting, set by the outermost layer; the
+nested ones share it). Each retry takes its wait from the budget before sleeping; when it is spent the last throttle is returned as it is and the retries are
+exhausted. So a throttle that lasts costs about 3 minutes in all, never 12 x 12 attempts. The budget counts planned waits, not the clock (it works the same with
+an injected clock); the limiter's own pacing (`Acquire`) is not part of it. When the budget is spent, the failure policy below applies.
 
 Every other service (CloudWatch, API Gateway, DynamoDB, S3, STS, IAM, SSM, CloudWatch Logs, CloudFormation, EventBridge) keeps the SDK retryer with the
 settings of `awsclient.Tune`: standard mode, 10 attempts, backoff capped at 20 s, no client side retry quota. `internal/pkg/aws.LoadConfig` applies it, and
@@ -183,11 +186,24 @@ Where each layer was before (`throttle-inventory`) and is now:
 | healthcheck `Invoke` | raw client, 3 attempts | via the factory, 12 attempts, Retry-After |
 | CloudWatch, API Gateway, DynamoDB, S3, STS, SSM, IAM, Logs, CFN, EventBridge | SDK default (3 attempts) | SDK, 10 attempts, 20 s backoff cap |
 
-Failure policy under throttling (`internal/recovery/run`): a throttle that reaches the close rules AFTER its retries (a read that gave up, not a step of the
-engine) is a `definiteRejection` (AWS refused the call before running it). A move whose pre-`Run` read gave up carries `alias.ErrMoveNotStarted`: with no alias
-moved the operation closes FAILED (`VERIFIED_NOT_APPLIED`, service free); with other lanes already moved those moves are NOT rolled back, the operation BLOCKS
-(`AWS_ERROR`) and `resume` finishes the release. The throttle of each failed lane is written to its FUNCTION row (`failureCause`) and `status` prints it
-(`laneFailures` in `--json`).
+Failure policy under throttling (`internal/recovery/run`): a throttle that ran out its retries is a DEFINITE REJECTION (AWS refused the call before running it; the engine only
+repeats a call after a throttle or a busy function, never after a timeout or a 5xx, so an exhausted throttle never hides an applied attempt). With no alias
+moved the operation closes FAILED (`VERIFIED_NOT_APPLIED`, service free); with aliases moved they are restored atomically and it closes ROLLED_BACK. That holds
+for a read that gave up (the pre-`Run` read of an alias move included) and for an engine step whose retries ran out. "A 429 never rolls back" holds only while
+retries remain. Which throttles are NOT definite, and why:
+
+- a throttle of a DynamoDB WRITE (`engine.WriteError`, `ErrWriteRetriesExhausted`): the state store may or may not hold the row, and that is not an AWS call being refused: BLOCKED as before
+  (chaos CH03.5);
+- a step left UNKNOWN because its Verify read could not tell (a timeout or lost response first): the step may have applied: BLOCKED `AWS_RESULT_UNKNOWN`;
+- a retry that ran out on a busy function (`ResourceConflictException`) rather than a throttle;
+- a multi-call step (SYNC_TRIGGERS, RECONCILE_HTTP_API, ENSURE_IAM) that ran out of retries after some of its calls applied: it may be partially applied, so it BLOCKS.
+
+The throttle of each failed lane is written to its FUNCTION row (`failureCause`) and `status` prints it (`laneFailures` in `--json`).
+
+ENSURE_IAM: the IAM client is `resources.NewAWSIAMSingleAttempt` (one attempt per write, because the engine owns the INTENT/Verify semantics of a mutation). Its throttled
+writes are retried by the ENGINE (12 attempts with backoff, more than the 3 of the SDK retryer it had before, and within the shared waiting cap); a 5xx or a timeout of a write goes to Verify,
+as for every other step. Its reads keep the retrying SDK retryer per call (10 attempts). Pinned by `TestEnsureIAMUnderThrottlingStillCreatesTheRole` and
+`TestSingleAttemptIAMStillRetriesItsReads`.
 
 Classification (`ClassOf`): `GetFunction` -> GetFunction; `GetPolicy` -> GetPolicy; `Invoke*` -> unlimited; anything
 else (including `GetFunctionConfiguration`, `GetAlias`, `ListVersionsByFunction`, `ListTags`, concurrency, tags,

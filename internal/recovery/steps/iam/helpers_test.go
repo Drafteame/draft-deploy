@@ -161,6 +161,8 @@ type fakeIAM struct {
 	// with failOn[name] (a process that dies in the middle of a multi-call step).
 	failAfter map[string]int
 	calls     map[string]int
+	// throttleFirst[name] = n makes the first n calls of name answer IAM's throttling error.
+	throttleFirst map[string]int
 }
 
 func (f *fakeIAM) hit(name string) error {
@@ -171,6 +173,9 @@ func (f *fakeIAM) hit(name string) error {
 	}
 	f.calls[name]++
 	f.log.add(name)
+	if f.calls[name] <= f.throttleFirst[name] {
+		return &smithy.GenericAPIError{Code: "Throttling", Message: "Rate exceeded", Fault: smithy.FaultClient}
+	}
 	if n := f.failAfter[name]; n > 0 {
 		f.failAfter[name]--
 		return nil

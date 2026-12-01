@@ -57,19 +57,16 @@ func TestDefiniteRejectionBeforeTheAliasMovedEndsFailedAndTheNextDeployProceeds(
 
 // An UNCERTAIN result of a mutating step before the alias moved keeps BLOCKING: throttling
 // that ran out (the client may have applied an earlier attempt) or a 5xx whose effect is
-// not known are not definite.
+// not known are not definite. (Throttling that ran out is NOT uncertain: AWS refused every attempt, see
+// TestThrottlingThatRanOutBeforeTheAliasMovedEndsFailed.)
 func TestUncertainMutationBeforeTheAliasMovedStaysBlocked(t *testing.T) {
-	throttled := func() error {
-		return &smithy.GenericAPIError{Code: "TooManyRequestsException", Message: "slow down", Fault: smithy.FaultClient}
-	}
 	for name, tc := range map[string]struct {
 		method string
 		err    func() error
 		n      int
 	}{
-		"throttling ran out on PublishVersion": {"PublishVersion", throttled, 12},
-		"5xx on UpdateFunctionCode":            {"UpdateFunctionCode", func() error { return &lambdatypes.ServiceException{Message: aws.String("boom")} }, 1},
-		"5xx on PublishVersion":                {"PublishVersion", func() error { return &lambdatypes.ServiceException{Message: aws.String("boom")} }, 1},
+		"5xx on UpdateFunctionCode": {"UpdateFunctionCode", func() error { return &lambdatypes.ServiceException{Message: aws.String("boom")} }, 1},
+		"5xx on PublishVersion":     {"PublishVersion", func() error { return &lambdatypes.ServiceException{Message: aws.String("boom")} }, 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e, h := cbvService(t)
@@ -148,8 +145,12 @@ func TestDefiniteRejection(t *testing.T) {
 		"AccessDenied but the result is unknown":           {errors.Join(&engine.UnknownError{Seq: 3, Err: deniedErr("x")}, denied), false},
 		"AccessDenied after the client ran out of retries": {&engine.StepFailedError{Seq: 3, Err: errors.Join(engine.ErrRetriesExhausted, deniedErr("x"))}, false},
 		"verified not applied (a read decided it)":         {&engine.StepFailedError{Seq: 3, Err: errors.Join(engine.ErrNotApplied, deniedErr("x"))}, false},
-		"throttling": {&engine.StepFailedError{Seq: 3, Err: &lambdatypes.TooManyRequestsException{Message: aws.String("slow")}}, false},
-		"5xx":        {&engine.StepFailedError{Seq: 3, Err: &lambdatypes.ServiceException{Message: aws.String("boom")}}, false},
+		"throttling":                                             {&engine.StepFailedError{Seq: 3, Err: &lambdatypes.TooManyRequestsException{Message: aws.String("slow")}}, true},
+		"throttling that ran out its retries":                    {&engine.StepFailedError{Seq: 3, Err: errors.Join(engine.ErrRetriesExhausted, &lambdatypes.TooManyRequestsException{Message: aws.String("slow")})}, true},
+		"a busy function that ran out of retries":                {&engine.StepFailedError{Seq: 3, Err: errors.Join(engine.ErrRetriesExhausted, &lambdatypes.ResourceConflictException{Message: aws.String("busy")})}, false},
+		"a read that gave up on a throttle":                      {fmt.Errorf("reading alias: %w", &lambdatypes.TooManyRequestsException{Message: aws.String("slow")}), true},
+		"a DynamoDB write that ran out of retries on a throttle": {&engine.WriteError{Seq: 3, Err: errors.Join(engine.ErrWriteRetriesExhausted, &lambdatypes.TooManyRequestsException{Message: aws.String("slow")})}, false},
+		"5xx": {&engine.StepFailedError{Seq: 3, Err: &lambdatypes.ServiceException{Message: aws.String("boom")}}, false},
 		"AccessDenied that did not come from a failed step": {deniedErr("x"), false},
 		"an unknown error": {errors.New("boom"), false},
 	} {
@@ -185,4 +186,16 @@ func TestNoAliasTouchedReadsTheLedger(t *testing.T) {
 	if x := run(t, model.StepUpdateAlias, deniedErr("UpdateAlias"), nil); !x.noAliasTouched() {
 		t.Fatal("a FAILED (rejected) UPDATE_ALIAS moved nothing")
 	}
+}
+
+// Throttling that ran out its retries on a mutation before any alias moved is a definite rejection (AWS refused
+// every attempt before running it): the operation ends FAILED and the service is free.
+func TestThrottlingThatRanOutBeforeTheAliasMovedEndsFailed(t *testing.T) {
+	e, h := cbvService(t)
+	before := e.cbvState(t)
+	for range 12 {
+		e.lam.RejectNext("PublishVersion", &smithy.GenericAPIError{Code: "TooManyRequestsException", Message: "slow down", Fault: smithy.FaultClient})
+	}
+	rep, err := Deploy(t.Context(), e.cbvDeps(cbvTraffic(0)), withRequest(e.execInput(h, "x1"), "req-1"))
+	e.requireFailedFreeWithoutChange(t, before, rep, err)
 }

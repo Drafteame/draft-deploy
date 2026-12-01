@@ -5,6 +5,7 @@ import (
 	"net"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
@@ -120,5 +121,26 @@ func TestEveryMethodOfFullGoesThroughTheLimiter(t *testing.T) {
 	}
 	if _, ok := Wrap(nil, nil).LambdaInvoker.(*invoker); !ok {
 		t.Fatal("Invoke is not decorated")
+	}
+}
+
+// A read that is throttled for good gives up within the waiting cap (the limiter's own pacing aside).
+func TestAPersistentReadThrottleEndsWithinTheWaitCap(t *testing.T) {
+	l, clk := newLimiter(t, nil)
+	in := newScripted()
+	for range 50 {
+		in.errs["GetAlias"] = append(in.errs["GetAlias"], throttleAfter("30"))
+	}
+	c := Wrap(l, in, WithReadPolicy(ReadPolicy{Clock: clk, Attempts: 50}))
+	before := clk.slept
+	_, err := c.GetAlias(t.Context(), &lambda.GetAliasInput{})
+	if !IsThrottle(err) {
+		t.Fatalf("err = %v, want the throttle that outlived the budget", err)
+	}
+	if got := clk.slept - before; got > DefaultWaitCap+time.Minute { // + the limiter's own Retry-After holds
+		t.Fatalf("slept %s, the cap is %s", got, DefaultWaitCap)
+	}
+	if in.calls["GetAlias"] >= 50 {
+		t.Fatalf("%d attempts: the budget did not stop the retries", in.calls["GetAlias"])
 	}
 }

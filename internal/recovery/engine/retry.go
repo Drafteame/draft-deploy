@@ -183,6 +183,10 @@ func (p Policy) run(ctx context.Context, clk Clock, op func() error, kind error,
 			return &exhaustedError{kind: kind, attempts: attempt, err: err}
 		}
 		d := p.delayAfter(kind, attempt, err)
+		if kind == ErrRetriesExhausted && !ratelimit.BudgetFrom(ctx).Take(d) {
+			// The waiting budget of the call chain (the reads inside the call drew from it too) is spent.
+			return &exhaustedError{kind: kind, attempts: attempt, err: err}
+		}
 		onRetry(attempt, d, err)
 		if serr := clk.Sleep(ctx, d); serr != nil {
 			return serr

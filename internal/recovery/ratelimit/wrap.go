@@ -108,6 +108,7 @@ func (w *wrapper) policy(op string) *ReadPolicy {
 // the policy of op sends again, wait and repeat (each attempt paced and learned from).
 func do[T any](ctx context.Context, w *wrapper, op string, f func() (*T, error)) (*T, error) {
 	pol := w.policy(op)
+	ctx = WithBudget(ctx, DefaultWaitCap)
 	for attempt := 1; ; attempt++ {
 		sent, err := w.l.Acquire(ctx, op)
 		if err != nil {
@@ -118,7 +119,11 @@ func do[T any](ctx context.Context, w *wrapper, op string, f func() (*T, error))
 		if err == nil || pol == nil || !IsThrottle(err) || attempt >= pol.attempts() {
 			return out, err
 		}
-		if serr := pol.Clock.Sleep(ctx, pol.delay(attempt, err)); serr != nil {
+		d := pol.delay(attempt, err)
+		if !BudgetFrom(ctx).Take(d) {
+			return out, err // the waiting budget of the whole call chain is spent: the retries ran out
+		}
+		if serr := pol.Clock.Sleep(ctx, d); serr != nil {
 			return nil, serr
 		}
 	}

@@ -514,10 +514,6 @@ func (x *executor) updateAlias(ps PlanStep) error {
 	case b.BlueVersion == "": // a new alias: nothing to roll back to
 		x.markAttempt(ps.Function)
 		_, err = x.kit.Alias.MoveAlias(x.ctx, forward(100, ""))
-		if err != nil && x.moveNotStarted(ps.Function, err) {
-			x.noteFailedOf(ps.Function)
-			return errors.Join(err, errLaneNotStarted)
-		}
 		return err
 	case p.Strategy == deployer.RolloutStrategyDirect || x.forceDirect:
 		return x.rollbackIfMoved(ps.Function, p, b, move(100))
@@ -592,12 +588,6 @@ func (x *executor) rollbackIfMoved(key string, p alias.Params, b alias.Baseline,
 	case moveIndeterminate:
 		return errors.Join(cause, rerr)
 	default:
-		if x.moveNotStarted(key, cause) {
-			// The read the move starts from was throttled beyond its retries: no step, no call. This
-			// lane never left its previous version, so there is nothing to restore (see failStep for
-			// what the operation does with it).
-			return errors.Join(cause, errLaneNotStarted)
-		}
 		if x.moveNeverApplied(key, cause) {
 			// The move of this function was verified not applied (or AWS rejected it
 			// outright) and no earlier move of it is in the ledger: the alias never left the
@@ -1007,16 +997,21 @@ func (x *executor) moveNeverApplied(key string, cause error) bool {
 //   - a failed healthcheck, CloudWatch that cannot measure the baseline, or a missing
 //     healthcheck where one is required (checks that run before the alias moves);
 //   - a step the engine closed FAILED because AWS rejected the call outright: a permission
-//     (ClassPermission) or an invalid request (ClassValidation).
+//     (ClassPermission), an invalid request (ClassValidation) or throttling that ran out its
+//     retries (ClassThrottle);
+//   - a throttle that did not come out of an engine step (a read the retrying client gave up on).
+//
+// A throttle is AWS refusing the call before it runs, and the engine only repeats a call after a
+// throttle or a busy function, never after a timeout or a 5xx (those go to Verify as UNKNOWN), so
+// an exhausted throttle never hides an applied attempt. NOT definite, and so never closes FAILED:
+// a throttle of a DynamoDB WRITE (engine.WriteError, ErrWriteRetriesExhausted): the state store
+// may or may not hold the row, which is not an AWS call being refused; a step left UNKNOWN (its
+// Verify read could not tell); and an exhausted retry whose last error is a conflict.
 //
 // A multi-call step that failed without a verify (SYNC_TRIGGERS, RECONCILE_HTTP_API,
 // ENSURE_IAM) may have applied part of its calls: the callers also require stepNotApplied.
 //
-//   - a throttle (isPlainThrottle): AWS refused the call before running it. Only an error that did
-//     not come out of an engine step counts (a read the retrying client gave up on, 12 attempts).
-//
-// Never definite: a lost or unknown result, an exhausted retry of an engine step (the client may
-// have applied an earlier attempt), a stale revision, timeouts and 5xx on a mutation.
+// Never definite: a lost or unknown result, a stale revision, timeouts and 5xx on a mutation.
 func definiteRejection(err error) bool {
 	var he *alias.HealthcheckError
 	switch {
@@ -1028,14 +1023,18 @@ func definiteRejection(err error) bool {
 		return true
 	}
 	var sf *engine.StepFailedError
-	if !errors.As(err, &sf) || errors.Is(err, engine.ErrNotApplied) || errors.Is(err, engine.ErrRetriesExhausted) {
+	if !errors.As(err, &sf) || errors.Is(err, engine.ErrWriteRetriesExhausted) {
 		return false
 	}
-	switch telemetry.ClassifyError(sf.Err) {
-	case telemetry.ClassPermission, telemetry.ClassValidation:
+	class := telemetry.ClassifyError(sf.Err)
+	if class == telemetry.ClassThrottle {
+		// AWS refused the call every time: nothing was applied, whether or not a Verify read confirmed it.
 		return true
 	}
-	return false
+	if errors.Is(err, engine.ErrNotApplied) || errors.Is(err, engine.ErrRetriesExhausted) {
+		return false
+	}
+	return class == telemetry.ClassPermission || class == telemetry.ClassValidation
 }
 
 // failStep ends a plan whose step failed. When an alias moved (the alias of ANY
@@ -1068,16 +1067,6 @@ func (x *executor) failStep(err error) (*Result, error) {
 	}
 	if len(x.moveOrder) == 0 || x.ctx.Err() != nil {
 		return x.failBeforeAlias(err)
-	}
-	if errors.Is(err, errLaneNotStarted) && x.ctx.Err() == nil && len(x.kit.Engine.Open()) == 0 {
-		// A lane could not even read where its move starts from (a 429 beyond the retry budget): that is
-		// not a failed step. Nothing moved anywhere: FAILED, the traffic never changed. Some other lane
-		// already moved: those moves are correct work, so they are NOT rolled back; the operation BLOCKS
-		// (AWS_ERROR) and `resume` finishes the release.
-		if x.noAliasTouched() && x.stepNotApplied(err) {
-			return x.closeFailed(err)
-		}
-		return x.fail(err)
 	}
 	if len(x.kit.Engine.Open()) > 0 {
 		// A pending UPDATE_ALIAS was resolved by rollbackIfMoved when it was the step of
@@ -1432,36 +1421,15 @@ func (x *executor) block(reason model.BlockReason, step int64, cause error) (*Re
 	return res, &BlockedError{OpID: x.opID, Reason: reason, Cause: cause}
 }
 
-// errLaneNotStarted is joined to the error of a lane whose move did not start (its pre-Run read was
-// throttled beyond the retries) and whose ledger holds no move of that function.
-var errLaneNotStarted = errors.New("run: the alias move of this function did not start")
-
 // isPlainThrottle: err is a throttle that did not come out of an engine step (a read that gave up).
 func isPlainThrottle(err error) bool {
 	var sf *engine.StepFailedError
 	var un *engine.UnknownError
 	var we *engine.WriteError
-	if errors.As(err, &sf) || errors.As(err, &un) || errors.As(err, &we) || errors.Is(err, engine.ErrRetriesExhausted) || errors.Is(err, engine.ErrWriteRetriesExhausted) {
+	if errors.As(err, &sf) || errors.As(err, &un) || errors.As(err, &we) || errors.Is(err, engine.ErrWriteRetriesExhausted) {
 		return false
 	}
 	return ratelimit.IsThrottle(err)
-}
-
-// moveNotStarted: cause is the throttled pre-Run read of a move (alias.ErrMoveNotStarted) and the ledger
-// holds no UPDATE_ALIAS of the function that may have applied (a canary lane past its first stage has,
-// and is restored as always). A ledger that cannot be read counts as "may have moved".
-func (x *executor) moveNotStarted(key string, cause error) bool {
-	if !errors.Is(cause, alias.ErrMoveNotStarted) || !ratelimit.IsThrottle(cause) || x.ctx.Err() != nil {
-		return false
-	}
-	rows, err := x.r.d.Store.ListSteps(x.ctx, x.s.PK, x.opID)
-	if err != nil {
-		return false
-	}
-	name := x.nameOf(key)
-	return !slices.ContainsFunc(rows, func(r model.Step) bool {
-		return r.Kind == model.StepUpdateAlias && r.Function == name && aliasMayHaveMoved(r)
-	})
 }
 
 // noteLaneCause remembers why the lane of a function failed (the first cause wins).
