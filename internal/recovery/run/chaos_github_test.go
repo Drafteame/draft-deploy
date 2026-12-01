@@ -300,10 +300,6 @@ type cghMerge struct {
 // they really collide on the reservation.
 func (e *env) cghRace(merges ...cghMerge) ([]Report, []error) {
 	gate := newWriteGate(e.flaky, len(merges))
-	st, err := store.New(gate, rTable, store.WithClock(e.clk.Now))
-	if err != nil {
-		e.t.Fatal(err)
-	}
 	reps := make([]Report, len(merges))
 	errs := make([]error, len(merges))
 	var wg sync.WaitGroup
@@ -312,6 +308,11 @@ func (e *env) cghRace(merges ...cghMerge) ([]Report, []error) {
 		go func() {
 			defer wg.Done()
 			d := e.execDeps()
+			st, err := store.New(gate, rTable, store.WithClock(e.clk.Now)) // one Store per process: each has its own write gate
+			if err != nil {
+				e.t.Error(err)
+				return
+			}
 			d.Store = st
 			reps[i], errs[i] = Deploy(e.t.Context(), d, e.cghInput(m.hash, m.runID, 1, m.sha))
 		}()

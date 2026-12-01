@@ -269,7 +269,7 @@ func (e *env) run(kind model.StepKind) {
 
 func (e *env) runResult(kind model.StepKind, result string) {
 	e.t.Helper()
-	if _, err := e.eng.Run(e.t.Context(), engine.Spec{Kind: kind, Call: func(context.Context) (string, error) { return result, nil }}); err != nil {
+	if _, err := e.eng.Run(e.t.Context(), engine.Spec{Kind: kind, Function: fnName, Call: func(context.Context) (string, error) { return result, nil }}); err != nil {
 		e.t.Fatal(err)
 	}
 }

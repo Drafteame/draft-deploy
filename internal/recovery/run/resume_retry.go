@@ -2,7 +2,7 @@ package run
 
 import (
 	"context"
-	"sync/atomic"
+	"sync"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 )
@@ -20,23 +20,43 @@ type stepRunner interface {
 //
 // Two ways to reach that state, both a decision to try again: resolvePending closed the step a cut left open
 // FAILED because AWS did not have the change (verify: not applied), or the earlier process ended a step FAILED
-// (a failed preflight) and the operation was blocked. Only the FIRST step is flagged: every later step starts
-// behind the CONFIRMED row of this one, and nothing else may skip a FAILED row. INTENT and UNKNOWN are never
+// (a failed preflight) and the operation was blocked. Only the FIRST step of each lane (Spec.Function) is flagged
+// (contract-15: the gate is per lane, so the FAILED row blocks its own lane even when another lane's step ran
+// first): every later step of a lane starts behind the CONFIRMED row of that one, and nothing else may skip a
+// FAILED row. INTENT and UNKNOWN are never
 // skipped (the engine ignores the flag for them), so a pending step still blocks.
 //
 // The alias controller (X6) takes the concrete engine and has no retry flag: its validations use engine.AllowAfterFailed
 // (resumeStep), see the doc of Resume.
 type retryRunner struct {
 	eng   *engine.Engine
-	spent atomic.Bool
+	mu    sync.Mutex
+	spent map[string]bool // lanes whose first step already took the flag
 }
 
 // take reports whether the retry flag is still to be used, and uses it. It is nil-safe: a Kit without a retry
 // has nothing to take.
-func (r *retryRunner) take() bool { return r != nil && !r.spent.Swap(true) }
+func (r *retryRunner) take() bool { return r.takeLane("") }
+
+// takeLane is take for the lane of function fn ("" is the global lane).
+func (r *retryRunner) takeLane(fn string) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.spent[fn] {
+		return false
+	}
+	if r.spent == nil {
+		r.spent = map[string]bool{}
+	}
+	r.spent[fn] = true
+	return true
+}
 
 func (r *retryRunner) Run(ctx context.Context, spec engine.Spec) (engine.Result, error) {
-	if r.take() {
+	if r.takeLane(spec.Function) {
 		spec.AfterFailed = true
 	}
 	return r.eng.Run(ctx, spec)

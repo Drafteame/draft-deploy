@@ -494,7 +494,7 @@ func syncInput() triggers.SyncInput {
 // confirmed writes a CONFIRMED step of kind into the ledger by running it.
 func (e *env) validate(en *engine.Engine, result string) {
 	e.t.Helper()
-	_, err := en.Run(e.t.Context(), engine.Spec{Kind: model.StepValidateService, Desired: "{}",
+	_, err := en.Run(e.t.Context(), engine.Spec{Kind: model.StepValidateService, Function: fn, Desired: "{}",
 		Call: func(context.Context) (string, error) { return result, nil }})
 	if err != nil {
 		e.t.Fatal(err)

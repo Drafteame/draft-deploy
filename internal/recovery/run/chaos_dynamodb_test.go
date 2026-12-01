@@ -585,7 +585,8 @@ func TestChaos_CH03_3_applied_but_the_confirmation_is_not_written(t *testing.T) 
 			// The process stops: the engine refuses the next step while the previous one is not CONFIRMED, and
 			// it does not even call AWS.
 			called := false
-			_, gerr := s.Kit.Engine.Run(t.Context(), engine.Spec{Kind: model.StepPreflight, Function: "x", Desired: "{}",
+			_, gerr := s.Kit.Engine.Run(t.Context(), engine.Spec{Kind: model.StepPreflight, Function: last.Function, Desired: "{}", // same lane as the open step: the gate is per lane
+
 				Call: func(context.Context) (string, error) { called = true; return "", nil }})
 			var pc *engine.PreviousNotConfirmedError
 			if !errors.As(gerr, &pc) || called || pc.Seq != int64(len(rows)) || pc.Status != model.StepIntent {

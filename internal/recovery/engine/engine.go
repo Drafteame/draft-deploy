@@ -114,7 +114,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/fault"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
@@ -166,8 +165,9 @@ type Engine struct {
 	// are contiguous (a failed INTENT write takes none) and two Runs of one lane
 	// cannot both pass the gate. It is never held during an AWS call.
 	intentMu sync.Mutex
-	mu       sync.Mutex // protects lanes and next; held only for field access, never for I/O
-	lanes    map[string]*lane
+	mu       sync.Mutex       // protects lanes and next; held only for field access, never for I/O
+	lanes    map[string]*lane // only lanes that have a step in the ledger: last is never nil
+	ran      map[string]bool  // lanes where this engine already admitted a step (AllowAfterFailed is for the first one only)
 	next     int64
 }
 
@@ -175,7 +175,6 @@ type Engine struct {
 type lane struct {
 	last *model.Step // last ledger step of the lane, with the revision this process knows
 	seq  int64       // its step number
-	ran  bool        // a step was already run in this lane by this engine (AllowAfterFailed is for the first one only)
 }
 
 // New builds the engine of an operation and reads its ledger (consistently), so
@@ -194,7 +193,7 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 	if err != nil {
 		return nil, fmt.Errorf("engine: read the ledger: %w", err)
 	}
-	e := &Engine{cfg: cfg, next: 1, lanes: map[string]*lane{}}
+	e := &Engine{cfg: cfg, next: 1, lanes: map[string]*lane{}, ran: map[string]bool{}}
 	if n := len(steps); n > 0 {
 		// The next number follows the very last row, TAKEOVER included: R2 writes
 		// its row at the next number and nothing may reuse it.
@@ -579,12 +578,7 @@ func (e *Engine) admit(ctx context.Context, spec Spec) (int64, error) {
 	if err := e.gate(spec.Function, spec.AfterFailed || afterFailed); err != nil {
 		return 0, err
 	}
-	l := e.lanes[spec.Function]
-	if l == nil {
-		l = &lane{}
-		e.lanes[spec.Function] = l
-	}
-	l.ran = true
+	e.ran[spec.Function] = true
 	return e.next, nil
 }
 
@@ -642,7 +636,24 @@ func (e *Engine) gate(fn string, afterFailed bool) error {
 }
 
 // retryAllowance is the one-shot permission AllowAfterFailed puts in a context.
-type retryAllowance struct{ used atomic.Bool }
+type retryAllowance struct {
+	mu   sync.Mutex
+	used map[string]bool // lanes whose permission is spent
+}
+
+// spend uses the permission of the lane of function fn; it reports whether it was still there.
+func (a *retryAllowance) spend(fn string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.used[fn] {
+		return false
+	}
+	if a.used == nil {
+		a.used = map[string]bool{}
+	}
+	a.used[fn] = true
+	return true
+}
 
 type retryAllowanceKey struct{}
 
@@ -656,8 +667,10 @@ type retryAllowanceKey struct{}
 //     with effect (UPDATE_ALIAS, UPDATE_CODE...) never gets it;
 //   - only the first step the engine runs in its lane (the function of the step), and only when it is of the SAME
 //     kind as the FAILED step right before it in that lane (otherwise ErrInvalidSpec);
-//   - it is consumed by the first Run that sees the context, whatever happens: a later Run with the same context
-//     gets nothing from it and meets the ordinary gate (FAILED blocks).
+//   - it is consumed per lane (contract-15) by the first Run of that lane that sees the context, whatever happens: a
+//     later Run of the same lane with the same context gets nothing from it and meets the ordinary gate (FAILED
+//     blocks). A Run of another lane has its own permission: a step of a lane that did not fail cannot use up the
+//     one of the lane that did.
 func AllowAfterFailed(ctx context.Context) context.Context {
 	return context.WithValue(ctx, retryAllowanceKey{}, &retryAllowance{})
 }
@@ -666,7 +679,7 @@ func AllowAfterFailed(ctx context.Context) context.Context {
 // The caller holds e.mu.
 func (e *Engine) retryPermit(ctx context.Context, spec Spec) (bool, error) {
 	a, _ := ctx.Value(retryAllowanceKey{}).(*retryAllowance)
-	if a == nil || a.used.Swap(true) {
+	if a == nil || !a.spend(spec.Function) {
 		return false, nil
 	}
 	switch {
@@ -677,7 +690,7 @@ func (e *Engine) retryPermit(ctx context.Context, spec Spec) (bool, error) {
 	}
 	l := e.lanes[spec.Function]
 	switch {
-	case l != nil && l.ran:
+	case e.ran[spec.Function]:
 		return false, fmt.Errorf("%w: AllowAfterFailed is only for the first step of each lane of a resume", ErrInvalidSpec)
 	case l != nil && l.last.Status == model.StepFailed && l.last.Kind != spec.Kind:
 		return false, fmt.Errorf("%w: AllowAfterFailed retries the same kind as the FAILED step (%s), not %s", ErrInvalidSpec, l.last.Kind, spec.Kind)

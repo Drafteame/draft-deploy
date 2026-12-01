@@ -187,16 +187,15 @@ func queryPrefixFilter[T any](ctx context.Context, s *Store, pk, prefix string, 
 }
 
 // gateWrite runs one DynamoDB write call inside the write gate. It waits for its turn
-// until ctx ends; a context that ends first returns ctx.Err() and the write is not sent.
+// without looking at ctx: the wait lasts at most one other write, which the client bounds
+// with the same cancellation, and a write whose context ended is then sent (and refused by
+// the client) exactly as it was before the gate, so the behavior of a canceled step does not
+// depend on who holds the gate.
 func (s *Store) gateWrite(ctx context.Context, call func() error) error {
 	if s.writeGate == nil { // a test that stands for several processes with one Store (race_test.go)
 		return call()
 	}
-	select {
-	case s.writeGate <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	s.writeGate <- struct{}{}
 	defer func() { <-s.writeGate }()
 	return call()
 }

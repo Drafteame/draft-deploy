@@ -196,7 +196,7 @@ func TestTheGateRefusesAStepThatCameAfterTheValidation(t *testing.T) {
 	e := newEnv(t)
 	en := e.engine()
 	e.validate(en, `{"healthcheck":"passed"}`)
-	if _, err := en.Run(t.Context(), engine.Spec{Kind: model.StepUpdateAlias, Desired: "{}",
+	if _, err := en.Run(t.Context(), engine.Spec{Kind: model.StepUpdateAlias, Function: fn, Desired: "{}",
 		Call: func(context.Context) (string, error) { return "", nil }}); err != nil {
 		t.Fatal(err)
 	}

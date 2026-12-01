@@ -674,3 +674,21 @@ func TestLaneKindsRequireTheFunction(t *testing.T) {
 		}
 	}
 }
+
+// One context carries the permission for every lane, spent per lane: a step of a lane that did not fail
+// cannot use up the permission of the lane that did.
+func TestAllowAfterFailedOfOneContextIsNotSpentByAnotherLane(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, nil)
+	if _, err := e.engine().Run(t.Context(), laneSpec(laneFn(2), model.StepPreflight, failingCall)); err == nil {
+		t.Fatal("setup: must end FAILED")
+	}
+	en := e.resumeEngine(true)
+	ctx := engine.AllowAfterFailed(t.Context())
+	if _, err := en.Run(ctx, laneSpec(laneFn(1), model.StepPreflight, nil)); err != nil { // a lane that never failed
+		t.Fatal(err)
+	}
+	if _, err := en.Run(ctx, laneSpec(laneFn(2), model.StepPreflight, nil)); err != nil {
+		t.Fatalf("the lane that failed must still have its permission: %v", err)
+	}
+}

@@ -549,7 +549,13 @@ func TestBlockWithAStaleOpRevisionWritesNothing(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t, model.OpRunning)
 	e.db.before = func() {
-		err := e.store.Do(context.Background(), store.UpdateRow(model.Key{PK: pk, SK: model.OpSK(opID)}, 1,
+		// another process: a second Store (one write gate each), as it is in production
+		other, err := store.New(e.ddb, table, store.WithClock(e.clock.Now))
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		err = other.Do(context.Background(), store.UpdateRow(model.Key{PK: pk, SK: model.OpSK(opID)}, 1,
 			[]store.Change{store.Set("phase", model.PhaseReconciling)}))
 		if err != nil {
 			t.Error(err)

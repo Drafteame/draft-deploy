@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -97,28 +96,29 @@ func TestWriteGateNeverOverlapsWrites(t *testing.T) {
 	}
 }
 
-// A writer waiting for the gate gives up when its context ends, and its write is never sent.
-func TestWriteGateWaitEndsWithTheContext(t *testing.T) {
+// A writer waits for its turn: while one write is in flight the next is not sent, and both land.
+func TestWriteGateSecondWriteWaitsForTheFirst(t *testing.T) {
 	t.Parallel()
 	s, db := newOverlapStore(t)
 	db.hold = make(chan struct{})
-	db.entered = make(chan struct{}, 1)
-	first := make(chan error, 1)
-	go func() {
-		first <- s.Do(t.Context(), Create(model.Step{Key: model.Key{PK: testPK, SK: model.StepSK("op-gate", 1)}, Kind: model.StepPreflight, Status: model.StepIntent}))
-	}()
-	<-db.entered // the first write holds the gate
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	err := s.Do(ctx, Create(model.Step{Key: model.Key{PK: testPK, SK: model.StepSK("op-gate", 2)}, Kind: model.StepPreflight, Status: model.StepIntent}))
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("second write = %v, want context.Canceled", err)
+	db.entered = make(chan struct{}, 2)
+	errs := make(chan error, 2)
+	for i := range 2 {
+		go func() {
+			errs <- s.Do(t.Context(), Create(model.Step{Key: model.Key{PK: testPK, SK: model.StepSK("op-gate", int64(i+1))}, Kind: model.StepPreflight, Status: model.StepIntent}))
+		}()
+	}
+	<-db.entered // one write holds the gate; the other must wait
+	if got := db.inflight.Load(); got != 1 {
+		t.Fatalf("in flight = %d, want 1", got)
 	}
 	close(db.hold)
-	if err := <-first; err != nil {
-		t.Fatal(err)
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, err := s.GetStep(t.Context(), testPK, "op-gate", 2); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("the refused write reached DynamoDB: %v", err)
+	if got := db.peak.Load(); got != 1 {
+		t.Fatalf("peak = %d, want 1", got)
 	}
 }

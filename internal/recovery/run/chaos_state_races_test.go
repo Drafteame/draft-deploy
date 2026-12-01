@@ -173,10 +173,6 @@ func (g *writeGate) TransactWriteItems(ctx context.Context, in *dynamodb.Transac
 // their first writes held at a writeGate (see there) so they really collide.
 func (e *env) racers(h string, requestID string, ids ...string) ([]Report, []error) {
 	gate := newWriteGate(e.flaky, len(ids))
-	st, err := store.New(gate, rTable, store.WithClock(e.clk.Now))
-	if err != nil {
-		e.t.Fatal(err)
-	}
 	reps := make([]Report, len(ids))
 	errs := make([]error, len(ids))
 	var wg sync.WaitGroup
@@ -185,6 +181,11 @@ func (e *env) racers(h string, requestID string, ids ...string) ([]Report, []err
 		go func() {
 			defer wg.Done()
 			d := e.execDeps()
+			st, err := store.New(gate, rTable, store.WithClock(e.clk.Now)) // one Store per process: each has its own write gate
+			if err != nil {
+				e.t.Error(err)
+				return
+			}
 			d.Store = st
 			in := e.execInput(h, id)
 			in.RequestID = requestID

@@ -110,12 +110,12 @@ func (e *env) chuCommand(t *testing.T, st *store.Store, kind chuKind, idx int, h
 func (e *env) chuRace(t *testing.T, hash string, kinds ...chuKind) []chuResult {
 	t.Helper()
 	gate := newWriteGate(e.flaky, len(kinds))
-	st, err := store.New(gate, rTable, store.WithClock(e.clk.Now))
-	if err != nil {
-		t.Fatal(err)
-	}
 	cmds := make([]func() chuResult, len(kinds))
 	for i, k := range kinds {
+		st, err := store.New(gate, rTable, store.WithClock(e.clk.Now)) // one Store per process: each has its own write gate
+		if err != nil {
+			t.Fatal(err)
+		}
 		cmds[i] = e.chuCommand(t, st, k, i, hash)
 	}
 	out := make([]chuResult, len(kinds))

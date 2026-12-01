@@ -354,7 +354,7 @@ func (x *executor) resumeStep(ps PlanStep) error {
 		}
 	case model.StepUpdateUnpublishedField:
 		// runtimeField sends its specs straight to the engine, not through the Kit's steps: the retry flag goes on the first one.
-		if x.kit.retry.take() && len(ps.Spec.Runtime) > 0 {
+		if x.kit.retry.takeLane(ps.Function) && len(ps.Spec.Runtime) > 0 {
 			ps.Spec.Runtime = slices.Clone(ps.Spec.Runtime)
 			ps.Spec.Runtime[0].AfterFailed = true
 		}
