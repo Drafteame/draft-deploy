@@ -1334,6 +1334,14 @@ func (x *executor) stepNotApplied(err error) bool {
 	if row.Status != model.StepFailed {
 		return false
 	}
+	switch row.Kind {
+	case model.StepReconcileHTTPAPI, model.StepSyncTriggers, model.StepEnsureIAM:
+		// A throttle that ran out its retries in the middle of a multi-call step: some of its calls may have
+		// applied and a later one was refused. That is a real partial state, not a definite rejection.
+		if telemetry.ClassifyError(err) == telemetry.ClassThrottle {
+			return false
+		}
+	}
 	if errors.Is(err, engine.ErrNotApplied) {
 		return true
 	}
@@ -1476,6 +1484,10 @@ func (x *executor) recordLaneCauses(err error) {
 			}
 		}
 	}
+	if !x.parallel && x.failedRow != nil && x.failedRow.Function == "" && x.failedRow.Status == model.StepFailed {
+		// A global step (SYNC_TRIGGERS, RECONCILE_HTTP_API, ENSURE_IAM) belongs to no lane: its cause goes in its own row.
+		x.recordStepCause(*x.failedRow, err)
+	}
 	x.mu.Lock()
 	causes := maps.Clone(x.laneCauses)
 	x.mu.Unlock()
@@ -1490,5 +1502,19 @@ func (x *executor) recordLaneCauses(err error) {
 		if _, werr := retryWrite(x.ctx, x.r.clk, func() (store.WriteInfo, error) { return x.s.Lease.TransactInfo(x.ctx, w) }); werr != nil {
 			x.warn(fmt.Sprintf("the failure cause of %q was not recorded: %v", key, werr))
 		}
+	}
+}
+
+// recordStepCause writes FailureCause into the FAILED row of a global step (best effort, like recordLaneCauses).
+func (x *executor) recordStepCause(row model.Step, err error) {
+	n := stepSeq(row)
+	cur, gerr := x.r.d.Store.GetStep(x.ctx, x.s.PK, x.opID, n)
+	if gerr != nil {
+		x.warn(fmt.Sprintf("the failure cause of step %d was not recorded: %v", n, gerr))
+		return
+	}
+	w := store.UpdateRow(model.Key{PK: x.s.PK, SK: row.SK}, cur.Revision, []store.Change{store.Set("failureCause", laneCauseText(err))})
+	if _, werr := retryWrite(x.ctx, x.r.clk, func() (store.WriteInfo, error) { return x.s.Lease.TransactInfo(x.ctx, w) }); werr != nil {
+		x.warn(fmt.Sprintf("the failure cause of step %d was not recorded: %v", n, werr))
 	}
 }

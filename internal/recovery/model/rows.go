@@ -172,6 +172,10 @@ type Step struct {
 	ObservedRef string `dynamodbav:"observedRef,omitempty"`
 	Actor       string `dynamodbav:"actor,omitempty"`
 	Reason      string `dynamodbav:"reason,omitempty"`
+	// FailureCause is why the run stopped at this GLOBAL step (one that belongs to no function: SYNC_TRIGGERS,
+	// RECONCILE_HTTP_API, ENSURE_IAM): error class and a bounded single line message. Additive and optional,
+	// written best effort after the failure; `status` shows it, nothing decides on it.
+	FailureCause string `json:"failureCause,omitempty" dynamodbav:"failureCause,omitempty"`
 	// Revision is the optimistic control of this row (a missing attribute is 0).
 	// A step is written at least twice (intent, then result), so the second
 	// write needs the revision the first one left.

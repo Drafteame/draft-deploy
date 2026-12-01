@@ -98,6 +98,8 @@ type StatusStep struct {
 	Result  string           `json:"result,omitempty"`
 	// Function is the lane of the step (Step.function, contract-14/15). Optional: empty for a global step.
 	Function string `json:"function,omitempty"`
+	// FailureCause is why the run stopped at this global step (additive, optional).
+	FailureCause string `json:"failureCause,omitempty"`
 }
 
 // StatusFunction is the state of ONE function (one lane) of the active operation, derived from its ledger rows
@@ -288,7 +290,7 @@ func statusStepOf(s model.Step) StatusStep {
 	if _, tail, ok := strings.Cut(s.SK, "#STEP#"); ok {
 		n, _ = strconv.ParseInt(tail, 10, 64)
 	}
-	return StatusStep{Number: n, Kind: s.Kind, Status: s.Status, Desired: s.Desired, Result: s.Result, Function: s.Function}
+	return StatusStep{Number: n, Kind: s.Kind, Status: s.Status, Desired: s.Desired, Result: s.Result, Function: s.Function, FailureCause: s.FailureCause}
 }
 
 // statusFunctionsOf derives the state of each lane from the rows, in order of first appearance. Only lane steps
@@ -449,6 +451,11 @@ func (s ServiceStatus) WriteText(w io.Writer, now time.Time) error {
 			b.f("  function %s  %s  (step %d open)\n", fn.Function, fn.State, fn.Open)
 		} else {
 			b.f("  function %s  %s\n", fn.Function, fn.State)
+		}
+	}
+	for _, st := range s.Steps {
+		if st.FailureCause != "" {
+			b.f("  step %d failure: %s\n", st.Number, st.FailureCause)
 		}
 	}
 	for _, lf := range s.LaneFailures {

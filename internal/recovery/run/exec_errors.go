@@ -75,6 +75,8 @@ func blockReasonOf(err error) model.BlockReason {
 		return model.BlockUnsupportedChange
 	case errors.As(err, &quota), strings.Contains(err.Error(), "CodeStorageExceeded"):
 		return model.BlockCodeStorageQuota
+	case errors.Is(err, engine.ErrNotApplied) && telemetry.ClassifyError(err) == telemetry.ClassThrottle:
+		return model.BlockAWSError // a throttle that ran out its retries, read back as "not complete": AWS refused, nothing wrong with a check
 	case isCheck(err):
 		return model.BlockCheckFailed
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
