@@ -23,6 +23,9 @@ var (
 	ErrNotApplied = errors.New("engine: AWS does not have the change")
 	// ErrNothingToResolve: Resolve found no step in INTENT or UNKNOWN.
 	ErrNothingToResolve = errors.New("engine: no step to resolve")
+	// ErrStopped: the cooperative stop of the run is set (Config.Stopper). Run returns it before writing the
+	// INTENT: no row exists and AWS was not called. It is not a failure of the step.
+	ErrStopped = errors.New("engine: the run was stopped")
 	// ErrInvalidSpec: the Spec or Config is malformed.
 	ErrInvalidSpec = errors.New("engine: invalid input")
 )

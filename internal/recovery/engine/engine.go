@@ -16,16 +16,42 @@
 //     next process finds the INTENT, refuses to advance (Run returns
 //     ErrPreviousNotConfirmed) and Resolve reads AWS to close it.
 //
-// A step never starts without the previous one CONFIRMED. A FAILED previous
-// step also blocks, unless the caller says (Spec.AfterFailed) that this step is
-// the decision taken after the failure: a rollback step, or the retry of a step
-// that verify found not applied. Only FAILED is skipped: INTENT and UNKNOWN
-// always block, whatever the flag says. The engine does not know the direction
-// of the operation, so it cannot tell a rollback step from a forward one: the
-// callers (R2, R3, R4, G1) must set AfterFailed only on rollback steps or on the
-// explicit retry of a step verify found not applied. A closed step is never
-// modified: the retry of a FAILED step is a new step. The one other exception is
-// AllowAfterFailed (see there): resume only, first step only, no-effect kinds only.
+// # Lanes (contract-15)
+//
+// A lane is the sequence of steps of one function: Spec.Function. Steps with an
+// empty function are the global lane. The lanes run in parallel over one ledger
+// with one global step sequence: there may be several open (INTENT or UNKNOWN)
+// steps at once, at most one per lane.
+//
+// A step never starts without the previous step OF ITS LANE CONFIRMED. A FAILED
+// previous step also blocks, unless the caller says (Spec.AfterFailed) that this
+// step is the decision taken after the failure: a rollback step, or the retry of
+// a step that verify found not applied. Only FAILED is skipped: INTENT and
+// UNKNOWN always block, whatever the flag says. A global step also needs every
+// lane without an open step, and no lane step starts while a global step is open
+// (lane steps share, a global step is exclusive). A FAILED step of another lane
+// blocks nobody. The engine does not know the direction of the operation, so it
+// cannot tell a rollback step from a forward one: the callers (R2, R3, R4, G1)
+// must set AfterFailed only on rollback steps or on the explicit retry of a step
+// verify found not applied. A closed step is never modified: the retry of a
+// FAILED step is a new step. The one other exception is AllowAfterFailed (see
+// there): resume only, first step of each lane only, no-effect kinds only. With
+// one function (or only the global lane) this is the old rule, step by step.
+//
+// Concurrency: no engine lock is held during the AWS call, so the minutes-long
+// waits of one lane never delay another. What is serialized, in process, is the
+// gate check, the step number and the INTENT write (a failed write takes no
+// number: the sequence has no gaps), and every DynamoDB write goes through the
+// store's write gate (store.Store), the renewal of the lease included. Several
+// goroutines may call Run, Resolve, Guard and GuardCall at once; the caller must
+// not run two steps of the same lane at once (the second is refused with
+// ErrPreviousNotConfirmed).
+//
+// The cooperative stop (Config.Stopper): Run checks it BEFORE it writes the
+// INTENT and returns ErrStopped, with no row and no AWS call; a step already
+// started finishes and closes normally. SleepOrStop is the interruptible wait
+// for non-mutating waits. It is not a context cancel: losing the lease or
+// canceling the context is the other path, which leaves the INTENT rows open.
 //
 // TAKEOVER rows (written by R2 CONFIRMED after the step a dead process left open)
 // are not steps for the engine: Last, the gate and Resolve skip them, so an open
@@ -84,6 +110,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -121,17 +148,34 @@ type Config struct {
 	Retry       Policy // zero value: the defaults
 	// Resume says this engine belongs to a resumed operation (R3). Only such an engine honors AllowAfterFailed.
 	Resume bool
+	// Stopper is the cooperative stop of the run (optional). Once set, Run returns ErrStopped before it writes
+	// the INTENT of any step: no row, no AWS call. A step already started is finished normally.
+	Stopper *Stopper
 }
 
-// Engine records and runs the steps of ONE operation. Steps run one at a time
-// (Run and Resolve are serialized); a second process on the same operation is
-// stopped by the lease fence and by the step's Create condition.
+// Engine records and runs the steps of ONE operation. The steps of one lane (one
+// function, Spec.Function) run one at a time; the lanes run in parallel, at most
+// one open step per lane. Run and Resolve do not hold any engine lock while the
+// AWS call runs: only the gate, the number allocation and the INTENT write are
+// serialized (intentMu), and the DynamoDB writes go through the store's write
+// gate. A second process on the same operation is stopped by the lease fence and
+// by the step's Create condition.
 type Engine struct {
-	cfg  Config
-	mu   sync.Mutex
-	last *model.Step // last step of the ledger, with the revision this process knows
-	next int64
-	ran  bool // a step was already run by this engine (AllowAfterFailed is for the first one only)
+	cfg Config
+	// intentMu serializes gate check + step number + INTENT write, so the numbers
+	// are contiguous (a failed INTENT write takes none) and two Runs of one lane
+	// cannot both pass the gate. It is never held during an AWS call.
+	intentMu sync.Mutex
+	mu       sync.Mutex // protects lanes and next; held only for field access, never for I/O
+	lanes    map[string]*lane
+	next     int64
+}
+
+// lane is the state of one function inside the operation ("" is the global lane).
+type lane struct {
+	last *model.Step // last ledger step of the lane, with the revision this process knows
+	seq  int64       // its step number
+	ran  bool        // a step was already run in this lane by this engine (AllowAfterFailed is for the first one only)
 }
 
 // New builds the engine of an operation and reads its ledger (consistently), so
@@ -150,7 +194,7 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 	if err != nil {
 		return nil, fmt.Errorf("engine: read the ledger: %w", err)
 	}
-	e := &Engine{cfg: cfg, next: 1}
+	e := &Engine{cfg: cfg, next: 1, lanes: map[string]*lane{}}
 	if n := len(steps); n > 0 {
 		// The next number follows the very last row, TAKEOVER included: R2 writes
 		// its row at the next number and nothing may reuse it.
@@ -159,14 +203,19 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 			return nil, err
 		}
 		e.next = seq + 1
-		// But the last STEP of the ledger, the one the gate and Resolve look at,
-		// ignores TAKEOVER rows (see isLedgerStep).
-		for i := n - 1; i >= 0; i-- {
-			if isLedgerStep(steps[i]) {
-				last := steps[i]
-				e.last = &last
-				break
+		// But the last STEP of each lane, the one the gate and Resolve look at,
+		// ignores TAKEOVER rows (see isLedgerStep). The ledger is in step order, so
+		// the last row seen of a function is the last of its lane.
+		for _, st := range steps {
+			if !isLedgerStep(st) {
+				continue
 			}
+			sq, err := e.seqOf(st)
+			if err != nil {
+				return nil, err
+			}
+			row := st
+			e.lanes[st.Function] = &lane{last: &row, seq: sq}
 		}
 	}
 	return e, nil
@@ -195,15 +244,65 @@ func (e *Engine) Next() int64 {
 	return e.next
 }
 
-// Last returns the last step of the ledger as this process knows it. TAKEOVER
-// rows are not steps for this purpose: they are skipped.
+// Last returns the last step of the ledger (the highest number) as this process
+// knows it, whatever its lane. TAKEOVER rows are not steps for this purpose: they
+// are skipped. With several lanes in flight it is only one of them: use LastOf or
+// Open.
 func (e *Engine) Last() (model.Step, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.last == nil {
+	var best *lane
+	for _, l := range e.lanes {
+		if best == nil || l.seq > best.seq {
+			best = l
+		}
+	}
+	if best == nil {
 		return model.Step{}, false
 	}
-	return *e.last, true
+	return *best.last, true
+}
+
+// LastOf returns the last step of the lane of function fn ("" is the global
+// lane), as this process knows it.
+func (e *Engine) LastOf(fn string) (model.Step, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if l := e.lanes[fn]; l != nil {
+		return *l.last, true
+	}
+	return model.Step{}, false
+}
+
+// Open returns the steps that are still INTENT or UNKNOWN, at most one per lane,
+// in step order.
+func (e *Engine) Open() []model.Step {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.openLocked()
+}
+
+func (e *Engine) openLocked() []model.Step {
+	var open []model.Step
+	for _, l := range e.lanes {
+		if !l.last.Status.IsClosed() {
+			open = append(open, *l.last)
+		}
+	}
+	sort.Slice(open, func(i, j int) bool { return open[i].SK < open[j].SK })
+	return open
+}
+
+// record stores row as the last step of its lane. seq is its number.
+func (e *Engine) record(row model.Step, seq int64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	l := e.lanes[row.Function]
+	if l == nil {
+		l = &lane{}
+		e.lanes[row.Function] = l
+	}
+	l.last, l.seq = &row, seq
 }
 
 // VerifyFunc reads AWS and says whether the change of the step is there. result
@@ -263,14 +362,15 @@ func (s Spec) validate() error {
 	return nil
 }
 
-// needsFunction: the kinds where a step is about exactly one function, so an
-// empty STEP.function could only be a mistake. The others (UPDATE_ALIAS,
-// UPDATE_UNPUBLISHED_FIELD, PREFLIGHT, VALIDATE_*, SYNC_TRIGGERS) may leave it
-// empty without ambiguity for the reader, and the global ones (ENSURE_IAM,
+// needsFunction: the kinds that run in a lane (contract-15). With lanes an empty
+// STEP.function means the exclusive global lane, so a step that is about one
+// function must name it. SYNC_TRIGGERS may leave it empty (it can run per
+// function or for the whole service), and the global ones (ENSURE_IAM,
 // RECONCILE_HTTP_API) always do.
 func needsFunction(k model.StepKind) bool {
 	switch k {
-	case model.StepCreateFunction, model.StepUpdateCode, model.StepUpdatePublishedConfig, model.StepPublishVersion, model.StepDeleteFunction:
+	case model.StepCreateFunction, model.StepUpdateCode, model.StepUpdatePublishedConfig, model.StepPublishVersion, model.StepDeleteFunction,
+		model.StepUpdateAlias, model.StepPreflight, model.StepValidateStage, model.StepValidateService, model.StepUpdateUnpublishedField:
 		return true
 	}
 	return false
@@ -280,6 +380,7 @@ func needsFunction(k model.StepKind) bool {
 type stepState struct {
 	e       *Engine
 	seq     int64
+	row     model.Step // the step's own row, as this process knows it (revision included)
 	res     Result
 	waitMS  int64
 	polls   int64
@@ -326,17 +427,27 @@ func (e *Engine) Run(ctx context.Context, spec Spec) (res Result, err error) {
 	if err := spec.validate(); err != nil {
 		return Result{}, err
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	afterFailed, err := e.retryPermit(ctx, spec)
+	// The cooperative stop is checked before anything is written: no row, no call.
+	if e.cfg.Stopper.Stopped() {
+		return Result{}, ErrStopped
+	}
+	// Gate, number and INTENT write are one critical section (never the AWS call).
+	e.intentMu.Lock()
+	intentHeld := true
+	unlockIntent := func() {
+		if intentHeld {
+			intentHeld = false
+			e.intentMu.Unlock()
+		}
+	}
+	defer unlockIntent()
+	if e.cfg.Stopper.Stopped() { // it may have been set while this Run waited for its turn
+		return Result{}, ErrStopped
+	}
+	seq, err := e.admit(ctx, spec)
 	if err != nil {
 		return Result{}, err
 	}
-	if err := e.gate(spec.AfterFailed || afterFailed); err != nil {
-		return Result{}, err
-	}
-	e.ran = true
-	seq := e.next
 	st := &stepState{e: e, seq: seq, res: Result{Seq: seq}}
 	sctx, end := telemetry.StartStep(ctx, telemetry.StepInfo{Seq: seq, Kind: spec.Kind, Function: spec.Function})
 	defer telemetry.EndWith(end, &err)()
@@ -364,7 +475,12 @@ func (e *Engine) Run(ctx context.Context, spec Spec) (res Result, err error) {
 	if err = e.persist(sctx, st, telemetry.PhaseIntent, store.Create(row)); err != nil {
 		return res, err
 	}
-	e.last, e.next = &row, seq+1
+	e.mu.Lock()
+	e.next = seq + 1
+	e.mu.Unlock()
+	e.record(row, seq)
+	st.row = row
+	unlockIntent() // the INTENT is written: other lanes may now take the next number
 	st.res.Status, st.started = model.StepIntent, true
 
 	if err = fault.Cut(strconv.FormatInt(seq, 10), fault.AfterIntent); err != nil {
@@ -411,11 +527,14 @@ func (e *Engine) Run(ctx context.Context, spec Spec) (res Result, err error) {
 
 // ResolveSpec resolves the pending step of a resumed operation.
 type ResolveSpec struct {
-	Function string // telemetry only; empty: the function stored in the step row
+	// Function is the lane to resolve: its open step is the one closed. When it names no lane with an open
+	// step, or is empty, the open step of the operation is resolved, which must be the only one (several open
+	// lanes need a name: ErrInvalidSpec). It also labels the span; empty: the function stored in the step row.
+	Function string
 	Verify   VerifyFunc
 }
 
-// Resolve closes the last step of the ledger when it is INTENT or UNKNOWN (a cut
+// Resolve closes the open step of a lane (see ResolveSpec.Function), INTENT or UNKNOWN (a cut
 // process left it so): it reads AWS (ResolveSpec.Verify) and closes it CONFIRMED
 // if the change is there or FAILED (ErrNotApplied) if it is not. When the read
 // fails the step is left as it was.
@@ -423,21 +542,20 @@ func (e *Engine) Resolve(ctx context.Context, rs ResolveSpec) (res Result, err e
 	if rs.Verify == nil {
 		return Result{}, fmt.Errorf("%w: resolve needs a verify function", ErrInvalidSpec)
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.last == nil || e.last.Status.IsClosed() {
-		return Result{}, ErrNothingToResolve
-	}
-	seq, err := e.seqOf(*e.last)
+	pending, err := e.pendingFor(rs.Function)
 	if err != nil {
 		return Result{}, err
 	}
-	st := &stepState{e: e, seq: seq, res: Result{Seq: seq, Status: e.last.Status}, started: true}
+	seq, err := e.seqOf(pending)
+	if err != nil {
+		return Result{}, err
+	}
+	st := &stepState{e: e, seq: seq, row: pending, res: Result{Seq: seq, Status: pending.Status}, started: true}
 	fn := rs.Function
 	if fn == "" {
-		fn = e.last.Function
+		fn = pending.Function
 	}
-	sctx, end := telemetry.StartStep(ctx, telemetry.StepInfo{Seq: seq, Kind: e.last.Kind, Function: fn})
+	sctx, end := telemetry.StartStep(ctx, telemetry.StepInfo{Seq: seq, Kind: pending.Kind, Function: fn})
 	defer telemetry.EndWith(end, &err)()
 	sctx = context.WithValue(sctx, stateKey{}, st)
 	st.sctx = sctx
@@ -448,16 +566,79 @@ func (e *Engine) Resolve(ctx context.Context, rs ResolveSpec) (res Result, err e
 	return res, e.verify(sctx, st, rs.Verify, nil)
 }
 
-// gate enforces "a step never starts without the previous one CONFIRMED".
-func (e *Engine) gate(afterFailed bool) error {
-	if e.last == nil || e.last.Status == model.StepConfirmed {
-		return nil
+// admit is the gate plus the number: under intentMu it checks the lane rules, spends the
+// AllowAfterFailed permission and returns the number the step will take. Nothing is
+// consumed: e.next only moves when the INTENT is written.
+func (e *Engine) admit(ctx context.Context, spec Spec) (int64, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	afterFailed, err := e.retryPermit(ctx, spec)
+	if err != nil {
+		return 0, err
 	}
-	if e.last.Status == model.StepFailed && afterFailed {
-		return nil
+	if err := e.gate(spec.Function, spec.AfterFailed || afterFailed); err != nil {
+		return 0, err
 	}
-	seq, _ := e.seqOf(*e.last)
-	return &PreviousNotConfirmedError{Seq: seq, Status: e.last.Status}
+	l := e.lanes[spec.Function]
+	if l == nil {
+		l = &lane{}
+		e.lanes[spec.Function] = l
+	}
+	l.ran = true
+	return e.next, nil
+}
+
+// pendingFor picks the step Resolve closes. fn is the lane to resolve; when it names a lane with an open
+// step that one is taken. Otherwise (fn empty, or only a label for telemetry) the open step of the
+// operation, which must be unique: with several lanes open the caller has to say which.
+func (e *Engine) pendingFor(fn string) (model.Step, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if l := e.lanes[fn]; fn != "" && l != nil && !l.last.Status.IsClosed() {
+		return *l.last, nil
+	}
+	switch open := e.openLocked(); len(open) {
+	case 0:
+		return model.Step{}, ErrNothingToResolve
+	case 1:
+		return open[0], nil
+	default:
+		return model.Step{}, fmt.Errorf("%w: %d steps are open (%s...), name the function to resolve", ErrInvalidSpec, len(open), open[0].SK)
+	}
+}
+
+// gate enforces "a step never starts without the previous one CONFIRMED", per lane (contract-15):
+//   - a step needs the previous step of its own lane CONFIRMED (FAILED only with afterFailed);
+//   - a global step (fn empty) needs every lane without an open (INTENT/UNKNOWN) step;
+//   - a lane step needs the global lane without an open step.
+//
+// A closed FAILED row of another lane does not block (a superseded failure of lane A never blocks lane B).
+// The caller holds e.mu.
+func (e *Engine) gate(fn string, afterFailed bool) error {
+	if l := e.lanes[fn]; l != nil {
+		switch l.last.Status {
+		case model.StepConfirmed:
+		case model.StepFailed:
+			if !afterFailed {
+				return &PreviousNotConfirmedError{Seq: l.seq, Status: l.last.Status}
+			}
+		default:
+			return &PreviousNotConfirmedError{Seq: l.seq, Status: l.last.Status}
+		}
+	}
+	var blocker *lane
+	for name, l := range e.lanes {
+		if name == fn || l.last.Status.IsClosed() || (fn != "" && name != "") {
+			continue // own lane done above; lane steps share (only the global lane excludes them)
+		}
+		if blocker == nil || l.seq < blocker.seq {
+			blocker = l
+		}
+	}
+	if blocker != nil {
+		return &PreviousNotConfirmedError{Seq: blocker.seq, Status: blocker.last.Status}
+	}
+	return nil
 }
 
 // retryAllowance is the one-shot permission AllowAfterFailed puts in a context.
@@ -473,8 +654,8 @@ type retryAllowanceKey struct{}
 //   - only an engine built with Config.Resume honors it; any other engine refuses the step (ErrInvalidSpec);
 //   - only PREFLIGHT, VALIDATE_STAGE and VALIDATE_SERVICE: any other kind is refused (ErrInvalidSpec), so a step
 //     with effect (UPDATE_ALIAS, UPDATE_CODE...) never gets it;
-//   - only the first step the engine runs, and only when it is of the SAME kind as the FAILED step right before it
-//     (otherwise ErrInvalidSpec);
+//   - only the first step the engine runs in its lane (the function of the step), and only when it is of the SAME
+//     kind as the FAILED step right before it in that lane (otherwise ErrInvalidSpec);
 //   - it is consumed by the first Run that sees the context, whatever happens: a later Run with the same context
 //     gets nothing from it and meets the ordinary gate (FAILED blocks).
 func AllowAfterFailed(ctx context.Context) context.Context {
@@ -493,10 +674,13 @@ func (e *Engine) retryPermit(ctx context.Context, spec Spec) (bool, error) {
 		return false, fmt.Errorf("%w: AllowAfterFailed is only honored for a resumed operation", ErrInvalidSpec)
 	case spec.Kind != model.StepPreflight && spec.Kind != model.StepValidateStage && spec.Kind != model.StepValidateService:
 		return false, fmt.Errorf("%w: AllowAfterFailed is only for PREFLIGHT, VALIDATE_STAGE and VALIDATE_SERVICE, not %s", ErrInvalidSpec, spec.Kind)
-	case e.ran:
-		return false, fmt.Errorf("%w: AllowAfterFailed is only for the first step of a resume", ErrInvalidSpec)
-	case e.last != nil && e.last.Status == model.StepFailed && e.last.Kind != spec.Kind:
-		return false, fmt.Errorf("%w: AllowAfterFailed retries the same kind as the FAILED step (%s), not %s", ErrInvalidSpec, e.last.Kind, spec.Kind)
+	}
+	l := e.lanes[spec.Function]
+	switch {
+	case l != nil && l.ran:
+		return false, fmt.Errorf("%w: AllowAfterFailed is only for the first step of each lane of a resume", ErrInvalidSpec)
+	case l != nil && l.last.Status == model.StepFailed && l.last.Kind != spec.Kind:
+		return false, fmt.Errorf("%w: AllowAfterFailed retries the same kind as the FAILED step (%s), not %s", ErrInvalidSpec, l.last.Kind, spec.Kind)
 	}
 	return true, nil
 }

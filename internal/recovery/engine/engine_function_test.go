@@ -143,7 +143,7 @@ func TestOpenIntentBehindATakeoverRowIsStillTheLastStep(t *testing.T) {
 		t.Fatalf("Next = %d, want 4 (the TAKEOVER keeps its number)", en.Next())
 	}
 	ran := false
-	next := okSpec(fnName, `{"n":3}`)
+	next := okSpec(otherFn, `{"n":3}`) // same lane as the open INTENT: the gate is per lane
 	next.Call = func(context.Context) (string, error) { ran = true; return "", nil }
 	_, err := en.Run(t.Context(), next)
 	var pe *engine.PreviousNotConfirmedError
@@ -271,10 +271,11 @@ func TestSpecFunctionIsValidated(t *testing.T) {
 		"config without":          {model.StepUpdatePublishedConfig, "", false},
 		"publish without":         {model.StepPublishVersion, "", false},
 		"delete without":          {model.StepDeleteFunction, "", false},
-		"alias without":           {model.StepUpdateAlias, "", true},
-		"field without":           {model.StepUpdateUnpublishedField, "", true},
-		"preflight without":       {model.StepPreflight, "", true},
-		"validate without":        {model.StepValidateService, "", true},
+		"alias without":           {model.StepUpdateAlias, "", false},
+		"field without":           {model.StepUpdateUnpublishedField, "", false},
+		"preflight without":       {model.StepPreflight, "", false},
+		"validate without":        {model.StepValidateService, "", false},
+		"validate stage without":  {model.StepValidateStage, "", false},
 		"triggers without":        {model.StepSyncTriggers, "", true},
 		"iam global":              {model.StepEnsureIAM, "", true},
 		"http api global":         {model.StepReconcileHTTPAPI, "", true},
@@ -345,7 +346,7 @@ func TestLastAfterConfirmedAndTwoTakeoverRowsInARow(t *testing.T) {
 		t.Fatalf("Last = %+v (%t), Next = %d", last, ok, en.Next())
 	}
 	var pe *engine.PreviousNotConfirmedError
-	if _, err := en.Run(t.Context(), okSpec(fnName, `{"n":3}`)); !errors.As(err, &pe) || pe.Seq != 2 {
+	if _, err := en.Run(t.Context(), okSpec(otherFn, `{"n":3}`)); !errors.As(err, &pe) || pe.Seq != 2 {
 		t.Fatalf("Run = %v", err)
 	}
 	if _, err := en.Resolve(t.Context(), engine.ResolveSpec{Verify: applied}); err != nil {

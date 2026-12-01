@@ -178,11 +178,11 @@ func annotateDB(ctx context.Context, info store.WriteInfo, err error) {
 	telemetry.Annotate(ctx, telemetry.DBInfo{ConditionFailed: failed, OwnWrite: info.OwnReplay, TransactionItems: int64(info.Items)})
 }
 
-// close moves the last step to status (INTENT or UNKNOWN to UNKNOWN, CONFIRMED or
+// close moves the step of st (the last one of its lane) to status (INTENT or UNKNOWN to UNKNOWN, CONFIRMED or
 // FAILED). The condition "status is still what we read" keeps a closed step from
 // ever being modified.
 func (e *Engine) close(sctx context.Context, st *stepState, status model.StepStatus, result string) error {
-	cur := *e.last
+	cur := st.row
 	if !cur.Status.CanTransitionTo(status) {
 		return fmt.Errorf("%w: step %d cannot go from %s to %s", ErrInvalidSpec, st.seq, cur.Status, status)
 	}
@@ -198,7 +198,8 @@ func (e *Engine) close(sctx context.Context, st *stepState, status model.StepSta
 	if result != "" {
 		cur.Result = result
 	}
-	e.last = &cur
+	st.row = cur
+	e.record(cur, st.seq)
 	st.res.Status, st.res.Result = status, cur.Result
 	return nil
 }
