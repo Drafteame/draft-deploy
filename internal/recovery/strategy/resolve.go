@@ -27,7 +27,7 @@ const FinalPings = 3
 // Relaxed limits of dev and feature (PLAN-mvp1 2.2).
 const (
 	RelaxedMaxWait  = 60 * time.Second
-	RelaxedMaxTotal = 120 * time.Second
+	RelaxedMaxTotal = 240 * time.Second
 	// StrictMinWindow is the shortest evaluation window and metrics delay of a strict stage.
 	StrictMinWindow = 60 * time.Second
 )

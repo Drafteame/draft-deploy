@@ -121,7 +121,7 @@ func TestResolveErrors(t *testing.T) {
 		{"prod bake short", "prod", nil, Flags{Strategy: "gradual", BakeSeconds: ip(60)}, "bake"},
 		{"dev watch over the wait limit", "dev", nil, Flags{WatchSeconds: ip(61)}, "no wait may exceed"},
 		{"dev wait over 60", "dev", nil, Flags{Strategy: "canary", StepSeconds: ip(90), EvaluationSeconds: ip(30), MetricsDelaySeconds: ip(30)}, "no wait may exceed"},
-		{"dev total over 120", "dev", nil, Flags{Strategy: "gradual", Steps: []int{10, 20, 50}, StepSeconds: ip(60), EvaluationSeconds: ip(30), MetricsDelaySeconds: ip(30)}, "in total"},
+		{"dev total over 240", "dev", nil, Flags{Strategy: "gradual", Steps: []int{10, 20, 50, 75, 90}, StepSeconds: ip(60), EvaluationSeconds: ip(30), MetricsDelaySeconds: ip(30)}, "in total"},
 		{"dev window 0", "dev", nil, Flags{Strategy: "canary", EvaluationSeconds: ip(0), StepSeconds: ip(30), MetricsDelaySeconds: ip(30)}, "evaluation window"},
 		{"negative", "dev", nil, Flags{WatchSeconds: ip(-1)}, "cannot be negative"},
 		{"threshold", "dev", nil, Flags{ErrorThreshold: fp(2)}, "error threshold"},
@@ -130,6 +130,24 @@ func TestResolveErrors(t *testing.T) {
 		_, err := Resolve(c.stage, c.pkl, c.flags)
 		if err == nil || !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: err = %v, want containing %q", c.name, err, c.want)
+		}
+	}
+}
+
+// The 5-stage plan of prod (steps 5, 20, 50, 75 with a 45 s hold = 180 s) fits the total of dev and feature (240 s), and so does
+// the limit itself; every single wait stays at 60 s at most.
+func TestResolveDevAllowsTheFiveStagePlan(t *testing.T) {
+	for _, stage := range []string{"dev", "feature"} {
+		r, err := Resolve(stage, nil, Flags{Strategy: "gradual", Steps: []int{5, 20, 50, 75}, StepSeconds: ip(45)})
+		if err != nil || len(r.Steps) != 4 || r.Step != sec(45) {
+			t.Fatalf("%s 5-stage plan: %+v %v", stage, r, err)
+		}
+		// exactly the total limit (4 x 60 s) passes; one more stage does not
+		if _, err = Resolve(stage, nil, Flags{Strategy: "gradual", Steps: []int{5, 20, 50, 75}, StepSeconds: ip(60)}); err != nil {
+			t.Fatalf("%s total at the limit: %v", stage, err)
+		}
+		if _, err = Resolve(stage, nil, Flags{Strategy: "gradual", Steps: []int{5, 20, 50, 75, 90}, StepSeconds: ip(60)}); err == nil || !strings.Contains(err.Error(), "in total") {
+			t.Fatalf("%s over the total: %v", stage, err)
 		}
 	}
 }
