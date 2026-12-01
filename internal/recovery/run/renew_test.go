@@ -117,12 +117,7 @@ func TestRunCancelsWorkWhenTheLeaseCannotBeRenewed(t *testing.T) {
 	s := mustRun(t, e, e.input(h, "x1"))
 	e.flaky.setFail(errors.New("dynamodb: throttled"))
 	// The renewer follows the virtual clock: the test moves it a second at a time until the margin is reached.
-	for i := 0; s.Ctx.Err() == nil; i++ {
-		if i >= int(store.LeaseDuration/time.Second) {
-			t.Fatal("the work context was never canceled")
-		}
-		e.clk.Advance(time.Second)
-	}
+	e.clk.advanceUntil(t, time.Second, "the cancellation of the work context", func() bool { return s.Ctx.Err() != nil })
 	if !errors.Is(context.Cause(s.Ctx), ErrRenewalFailed) {
 		t.Fatalf("cause = %v", context.Cause(s.Ctx))
 	}

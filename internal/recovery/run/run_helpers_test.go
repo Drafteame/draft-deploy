@@ -117,6 +117,40 @@ func (c *vclock) Sleep(ctx context.Context, d time.Duration) error {
 	return nil
 }
 
+// parked reports whether a renewer is waiting for the virtual time to pass.
+func (c *vclock) parked() bool { c.mu.Lock(); defer c.mu.Unlock(); return len(c.waiters) > 0 }
+
+// waitParked waits, in real time (bounded), until a renewer is parked in its sleep. The renewer starts in its own goroutine:
+// a clock moved before it parked would be moved past the minute it is going to wait for, and it would never fall due.
+func (c *vclock) waitParked(t *testing.T) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); !c.parked(); {
+		if time.Now().After(deadline) {
+			t.Fatal("no lease renewer is waiting on the virtual clock")
+		}
+		time.Sleep(50 * time.Microsecond)
+	}
+}
+
+// advanceUntil moves the clock step by step, each time with the renewer parked (so every step reaches it), until cond holds.
+// It is bounded by real time, not by a number of steps; cond also holds when the renewer ended (it canceled the work).
+func (c *vclock) advanceUntil(t *testing.T, step time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s did not happen after the clock moved %s", what, c.Now().Sub(newVClock().t))
+		}
+		for !c.parked() && !cond() && time.Now().Before(deadline) {
+			time.Sleep(50 * time.Microsecond)
+		}
+		if cond() {
+			return
+		}
+		c.Advance(step)
+	}
+}
+
 // renewSleep is Deps.RenewSleep in the tests: it returns when the virtual clock has moved d.
 func (c *vclock) renewSleep(ctx context.Context, d time.Duration) error {
 	if err := ctx.Err(); err != nil {
