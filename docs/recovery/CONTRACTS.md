@@ -130,7 +130,7 @@ shows it (R6); R1 only refuses with a clear message.
   Verify. One per service.
 - **AfterFailed:** only on rollback steps OR on the explicit retry of a step that verify found not applied (X1 `engine.go`). State-machine exception: only FAILED is skipped, never INTENT/UNKNOWN.
   Additionally, ONLY in `resume` (R3), through `engine.AllowAfterFailed(ctx)` with an engine built with `Config.Resume`: the FIRST step of the
-  resume, when it is of the SAME kind as the FAILED step immediately before it in the ledger, and only for the kinds with no effect on AWS
+  resume (contract-15: the first step OF EACH LANE), when it is of the SAME kind as the FAILED step immediately before it in the ledger, and only for the kinds with no effect on AWS
   (PREFLIGHT, VALIDATE_STAGE, VALIDATE_SERVICE). Any other kind, a non-resume engine, a step that is not the first or is not of the kind of the
   FAILED row is refused with `ErrInvalidSpec`. The permission is spent by the first `Run` that sees the context; a later `Run` with the same
   context gets nothing from it and meets the ordinary gate. It exists because the alias controller (X6) has no retry flag.
@@ -426,7 +426,8 @@ blocking, so the ledger says it.
   function kinds and finds it empty MUST block (it cannot be resolved), never derive it from `Desired`.
 - **Engine validation (X1, `Spec.validate`)**: `Spec.Function` must be a PLAIN name: a value with `:` or `/` (an ARN, `name:alias`, a path) is
   `ErrInvalidSpec`, whatever the kind, before anything is written. It is REQUIRED (non-empty) only for `CREATE_FUNCTION`, `UPDATE_CODE`,
-  `UPDATE_PUBLISHED_CONFIG`, `PUBLISH_VERSION` and `DELETE_FUNCTION`; the other function kinds may leave it empty without ambiguity.
+  `UPDATE_PUBLISHED_CONFIG`, `PUBLISH_VERSION` and `DELETE_FUNCTION`; the other function kinds may leave it empty without ambiguity
+  (SUPERSEDED by contract-15: with lanes, an empty function means the exclusive global lane, so every kind that runs in a lane now requires it).
   Checked against every constructor in origin/rd/* that uses the engine (see the merge tests in the PR); none passes an empty or
   qualified Function for those kinds.
 - **Integration note**: merging the contract chain (contract-13, fbd3179) with the X1 base (8cb15a5) conflicts in `model/model_test.go`
@@ -643,8 +644,8 @@ Secrets are never stored: only references (name and version in SSM or Secrets Ma
 | packageRef | S3 link to the package | every retry uses exactly the same package, no rebuild | s3://.../manifest.json |
 | releaseSha | (contract-14) the commit (`GITHUB_SHA`) of the checkout that created the op; written once at creation, never modified; empty in an op from before the field | `resume` runs only from that same SHA, because the policy (IAM, HTTP API, healthchecks, rollout flags) comes from the checkout and not from the package | 0123456789abcdef0123456789abcdef01234567 |
 | blockReason | why it blocked, as a code | Slack and status translate it to words and a suggested command | AWS_RESULT_UNKNOWN |
-| blockedStep | step where it blocked | leads straight to the doubtful step | 2 |
-| failReason / failedStep | only if it ended FAILED: why (`VERIFIED_NOT_APPLIED`) and the ledger step to blame | tells `status` and CI why the deploy failed without changing anything; a FAILED op has no `closedGeneration` | VERIFIED_NOT_APPLIED / 9 |
+| blockedStep | step where it blocked (contract-15: with several open steps, the one with the LOWEST seq) | leads straight to the doubtful step | 2 |
+| failReason / failedStep | only if it ended FAILED: why (`VERIFIED_NOT_APPLIED`) and the ledger step to blame (contract-15: with several failures, the LOWEST seq; the others are warnings) | tells `status` and CI why the deploy failed without changing anything; a FAILED op has no `closedGeneration` | VERIFIED_NOT_APPLIED / 9 |
 | closedGeneration | generation left at close | ties each deploy to the baseline it produced, for audit | 13 |
 | blockedAt | when it blocked, epoch milliseconds (UTC), written with blockReason; absent in rows from before the field (`status --blocked` shows it as `since`) | tells how long a service has been blocked (C4 alert age) | 1700000000123 |
 | cancelActor / cancelReason | who canceled and why; only if it ended CANCELLED. The actor is a hash or a role, never a name or email; the reason is short and without PII | cancel signs the closure for audit (R6); written in the same fenced transaction that closes the op as CANCELLED, never on a refusal | sha256:0123456789abcdef / stuck deploy |
@@ -664,7 +665,7 @@ ONBOARD ops additionally carry `observedRef` (`s3://.../observed-op-0.json`, the
 |---|---|---|---|
 | kind | what the step does (update code, update config, move alias, validate, take over, adopt...) | on resume it says what to ask AWS to know if it was applied; an UPDATE_ALIAS is verified by reading the alias | UPDATE_ALIAS |
 | desired | what AWS was asked | compared with what AWS has now: if equal, the step was applied even if nobody confirmed | live: v42 100% |
-| status | INTENT (recorded before calling AWS), UNKNOWN (not known if AWS applied it), CONFIRMED (applied and verified), FAILED (AWS rejected) | the ledger; INTENT is written before the call so any cut leaves a trace; never start a step without the previous CONFIRMED | INTENT |
+| status | INTENT (recorded before calling AWS), UNKNOWN (not known if AWS applied it), CONFIRMED (applied and verified), FAILED (AWS rejected) | the ledger; INTENT is written before the call so any cut leaves a trace; never start a step without the previous CONFIRMED (of its lane, contract-15) | INTENT |
 | function | (contract-14) the plain name of the Lambda function the step is about; empty for a global step | R3/R4 match a pending step with its function by this field, never by guessing from `desired` (two functions can share the same desired) | api |
 | executionId | which process did the step | after a takeover, separates what each process did | exec-1 |
 | result | what a validation measured | shows with numbers why it passed or rolled back | errores v42 0.0% |
@@ -705,7 +706,8 @@ None of them is a Lambda version.
   (UTC) as `int64`** for every time compared in a condition. `STATE.leaseExpiresAt` is `int64` (omitted when zero).
   Never `time.Time` (attributevalue would encode it as an RFC3339 string and zero values are not omitted).
 - **Step numbers**: `n` is `int64` starting at **1**; step 0 does not exist. The step engine (X1) assigns them,
-  sequentially per OP. Hence `OP.blockedStep` and `OP.closedGeneration` with `omitempty` are valid (0 means unset).
+  sequentially per OP (contract-15: one global sequence with no gaps, allocated in-process under the write gate and the lease, even when
+  lanes run in parallel). Hence `OP.blockedStep` and `OP.closedGeneration` with `omitempty` are valid (0 means unset).
 - **`Step.Desired` / `Step.Result`**: canonical JSON (object keys sorted, no insignificant whitespace) so X2 compares
   desired against AWS in a stable way. Integers are written without decimals or exponent (`100`, not `100.0`);
   slices keep an order defined by the emitter (the emitter must sort anything that is semantically a set, such as
@@ -747,7 +749,8 @@ INTENT --(no answer)--> UNKNOWN --(read AWS: applied)--> CONFIRMED
 
 - INTENT is written before calling AWS; the result is written after.
 - CONFIRMED and FAILED are closed: the step is never modified again; a retry is a new step.
-- A step never starts without the previous step CONFIRMED.
+- A step never starts without the previous step OF ITS LANE CONFIRMED (contract-15: a lane is `Step.function`; a global step, with empty function,
+  needs every lane closed; see "Contract adjustment (contract-15)"). With one function, or with `--concurrency 1`, the lane is the whole operation and this is the old rule.
 - `model.StepStatus.CanTransitionTo` encodes it. If the process dies, the step stays INTENT and the lease expires by itself.
 
 ## DynamoDB writes: retry and block reasons
@@ -1263,3 +1266,130 @@ Additive. The recoverable deploy now applies `logRetentionDays`, as the non-reco
 `cancel` semantics (unchanged, now reachable): with the turn held it closes the open operation as CANCELLED and frees the service (AVAILABLE, no `activeOperationId`, lease removed, generation unchanged) in one fenced transaction, only if no step of kind other than PREFLIGHT exists. It works on BUSY with an expired lease, BLOCKED (expired or no lease) and AVAILABLE with an open operation. It refuses, writing nothing but the turn taken and given back: a live lease of another process (`ErrCancelBusy`), an operation with any non-PREFLIGHT step (`ErrCannotCancel`, even INTENT), an operation rolling back (`ErrCannotCancel`), a final operation or a service with no open operation (`ErrNothingToCancel`). On every error after taking the turn it gives it back with a context detached from the caller's (15 s bound), so a cancelled context does not leave the lease held; if even that fails, the lease expires on its own in `LeaseDuration` and is takeable.
 
 Cancel audit fields (additive; no existing signature or behavior changes). `cancel` now writes `cancelReason` and `cancelActor` in the same fenced transaction that closes the op as CANCELLED (no extra write); a refusal or an invalid request writes neither. `recover.CancelRequest` and `recover.CancelOptions` gain `Actor telemetry.Actor` (the type only builds a hash or a role; the zero value writes no `cancelActor`), and `recover.CancelActorFromEnv(getenv)` derives it: `telemetry.ActorHash` of `GITHUB_TRIGGERING_ACTOR`, else `GITHUB_ACTOR` (the same sources adopt reads), else `role:operator` (a laptop). The login is never stored. `--reason` stays required and now goes through `ValidateAdoptReason` (one plain line, at most `MaxAdoptReasonBytes` = 512 bytes) before the turn is taken, so an invalid reason writes nothing, not even the turn; the error still wraps `ErrCancelInput` (and, because it comes from that validator, `ErrAdoptInput`). The reason and the actor reach the OP row only: `recovery.run` and `recovery.cancel` carry neither (a test captures spans and logs with an email-like and a name-like identity and a recognizable reason).
+
+## Contract adjustment (contract-15): parallel functions inside one operation
+Decision D16 of the M1-1 design (decisions D1-D17 confirmed by the owner). The functions of ONE service operation may now be deployed in
+parallel. This section is the contract; the Go code follows it in later branches. Docs only: no schema, enum, key or exit code changes.
+Everything in this document that says "one open step", "steps run one at a time", "the previous step" or "the first step" means, from
+contract-15 on, "per lane" (the places were updated in the text; this section wins in any doubt).
+
+### Ledger model
+- **One global STEP sequence.** The key schema is unchanged: `OP#<id>#STEP#<%012d>`. The number is allocated IN-PROCESS by the engine, at write time,
+  under the in-process write gate and while the lease is held (the lease already guarantees one writer process per OP, so no DynamoDB counter
+  exists). The INTENT `Create` keeps `attribute_not_exists`. The number is taken only when the INTENT write is about to be sent, so a failed
+  write leaves NO gap: the sequence stays contiguous (1, 2, 3...) as before. Order of INTENT writes is a total order of the operation.
+- **Lanes.** A lane is the sequence of steps of one function: `Step.function` (contract-14), which the engine copies from `Spec.Function`.
+  Steps with an empty function (`ENSURE_IAM`, `RECONCILE_HTTP_API`, `TAKEOVER`, `ADOPT`) are the GLOBAL lane.
+- **Invariant (replaces "one open step per operation").**
+  1. At most ONE open (INTENT or UNKNOWN) step per lane. Several INTENT can be open at once, each in a different lane.
+  2. A global step starts only when NO lane has an open step, and no lane step starts while a global step runs (lane steps share, a global step
+     is exclusive).
+  3. A closed step is never modified; a retry is a new step (unchanged).
+  4. A lane step starts only when the previous step OF ITS LANE is CONFIRMED (FAILED only with `AfterFailed` / `AllowAfterFailed`, per lane).
+  5. A cut can leave at most C open steps (C = concurrency), at most one per lane.
+- Rows of different lanes interleave in the sequence; each lane keeps its own order. Nothing else about the rows changes: same fields, same
+  `Desired` and `Result` shapes, same fenced `TransactWriteItems` (Check on STATE + Put/Update of the STEP row).
+- **TAKEOVER.** R2 still writes ONE TAKEOVER row after the last INTENT the dead process left; the engine keeps skipping it (it is not a lane step).
+
+### The three semantic relaxations
+1. **Gate per lane.** "A step never starts without the previous step CONFIRMED" becomes "...the previous step of its lane"; a global step needs every
+   lane closed. Text and `engine.gate` change; no schema change.
+2. **`AllowAfterFailed` per lane.** The permission of `resume` ("only the FIRST step the engine runs, same kind as the FAILED step right before it")
+   is granted once PER LANE: the first step of each lane, same kind as the FAILED row right before it in THAT lane, only for PREFLIGHT,
+   VALIDATE_STAGE and VALIDATE_SERVICE. A superseded FAILED row of lane A never blocks lane B. All other rules of `AfterFailed` stay.
+3. **Several pending steps in resume and rollback.** Today more than one pending (INTENT/UNKNOWN) step blocks with `MANUAL_INTERVENTION`. From
+   contract-15: at most one pending step per lane is allowed, and each pending step is resolved by its own `Step.function` (the verifiers are
+   unchanged). Two pending steps in the SAME lane, or two pending global steps, still block `MANUAL_INTERVENTION` exactly as today. In rollback
+   the check "the pending step is the last row" becomes "each pending step is the last row of its lane". Resolutions run in a bounded pool.
+
+### `Spec.Function` is mandatory for lane steps (additive validation)
+Contract-14 required the function only for CREATE_FUNCTION, UPDATE_CODE, UPDATE_PUBLISHED_CONFIG, PUBLISH_VERSION and DELETE_FUNCTION, because
+an empty one was not ambiguous with one open step. With lanes an empty function means "global, exclusive", so `Spec.validate` now also requires a
+non-empty plain `Spec.Function` for UPDATE_ALIAS, PREFLIGHT, VALIDATE_STAGE, VALIDATE_SERVICE and UPDATE_UNPUBLISHED_FIELD (and for SYNC_TRIGGERS
+when it runs per function). Only ENSURE_IAM, RECONCILE_HTTP_API, TAKEOVER and ADOPT stay empty. Additive: the step types already set it, and "empty
+means a row from before the field" stays true for old rows, which have no lanes (a reader that needs the function of a lane kind and finds it
+empty still MUST block).
+
+### `blockedStep` and `failedStep` with several candidates
+The type does not change (one int, `omitempty`). With several candidates: `blockedStep` is the LOWEST seq among the open steps; `failedStep` is the
+LOWEST seq among the FAILED rows that caused the close, ignoring rows aborted by the stop (below). The other failures are joined into the error
+and listed in `Result.Warnings` and in `status` (function names only, no values).
+
+### Cooperative stop (fail-fast) versus lease loss
+- When a lane fails, the run sets ONE stop flag (the first cause wins; later failures are appended as warnings). It is NOT a context cancel.
+- The flag is checked: before the next function starts, between the steps of each lane, in `Engine.Run` BEFORE the INTENT is written (the call
+  returns `ErrStopped`, no row), and inside NON-MUTATING waits (canary hold, health ping sleeps, spaced final pings, settle rounds, the judging of a
+  VALIDATE_STAGE). An aborted wait closes its step FAILED with result `{"aborted":"stop"}` (no effect on AWS); `failedStep` ignores such rows when
+  choosing the cause.
+- A MUTATING call already in flight (UPDATE_CODE with its wait for ACTIVE, PUBLISH_VERSION, UPDATE_ALIAS, field, configuration, tag, CREATE and
+  DELETE) is finished normally: guarded call, then CONFIRMED, FAILED or UNKNOWN plus verify. The stop does not shorten it. The failure itself
+  leaves no INTENT open. The renewer keeps running until the close.
+- The outcome is decided only after every worker has stopped (quiescent ledger).
+- **Lease lost, renewal failing, SIGINT or context cancel is a different path** (unchanged): the work context is canceled with a cause, in-flight
+  calls are aborted client side, their rows stay INTENT (one per lane at most), the run is BLOCKED `LEASE_LOST` (or `AWS_RESULT_UNKNOWN`) and
+  `resume`/`rollback` decides from the ledger and AWS. Never a blind write.
+
+### Close table (ordered; the first rule that matches decides; outcomes unchanged)
+| Order | Condition (decided after the workers stopped) | Outcome |
+|---|---|---|
+| 1 | lease lost or context canceled | BLOCKED `LEASE_LOST`; no restore is attempted |
+| 2 | some lane row is still INTENT or UNKNOWN after verify | BLOCKED `AWS_RESULT_UNKNOWN`, `blockedStep` = lowest open seq; resume/rollback decides |
+| 3 | no alias serves the new version in AWS (read per function) and the cause is definite (rejected, verified not applied, definite validation failure before any move) | FAILED (`CloseFailed`: released, AVAILABLE, generation and baseline unchanged) |
+| 4 | no alias moved but the cause is uncertain | BLOCKED |
+| 5 | at least one alias served the new version: restore every such alias (bounded pool); EVERY restore proven by reading the alias, the cause verified not applied and no irreversible step confirmed | ROLLED_BACK (`writeOpDir RollingBack`, then close with direction ROLLBACK, generation + 1, baseline = observed state) |
+| 6 | at least one restore uncertain or unproven, or an irreversible step confirmed (DELETE_FUNCTION, HTTP API promoted, trigger apply) | BLOCKED with the per-function detail |
+
+Failure policy is `atomic` and only `atomic` in MVP 1: the service is the unit; any failure after any alias moved restores ALL aliases that serve
+the new version (judged from AWS, not memory: a function at 10 percent, at 100 percent or with a move left INTENT and resolved are treated the
+same). Functions not moved are untouched. The restore reports in reverse order of the first UPDATE_ALIAS INTENT seq (cosmetic; restores are
+independent). Same honest limit as before: only TRAFFIC is restored; code, published configuration and out-of-version fields already written are
+not reverted. `independent` (each function succeeds or rolls back alone) needs a new OP outcome and is NOT in MVP 1.
+
+### What does NOT change
+OP, STATE, REQUEST, FUNCTION and STEP schemas and key formats; every enum (status, phase, block and fail reasons, class, step kinds); `Desired` and
+`Result` shapes; the exit code table; lease duration, renewal and fence; the race rules; one OP per deploy; one generation per operation; one
+baseline per close; idempotency per request; the legacy (no `--state-table`) path. Barriers between phases are NOT ledger steps (B1: "every function
+built and preflighted, nobody moved"; in canary also B2: "every alias at the stage, one hold, one metrics read"); both are derived on resume from rows
+plus AWS, and a cut during a hold re-runs the hold in full. Planner order (build all, B1, release) is not frozen by this contract.
+
+### `--function` scope (recoverable `deploy`)
+Exact parity with main (decision D11; main rejects `--function` when the service has HTTP API routes, `actions/deploy/deploy.go:122-128`).
+- With HTTP API routes in the service, `--function` is REJECTED before anything is written, as main does. Improving this is deferred.
+- Functions not selected are OUT OF SCOPE: they are not read, not built, not touched, get no FUNCTION row and no steps, and drift outside the scope
+  is ignored.
+- No deletes (a function absent from the one-function manifest never reaches `ClassDelete`), no `RemoveStale`, no touching of orphan triggers.
+- The ledger has exactly the lane of the selected function(s) plus the global steps that apply. Strategy (direct/canary) applies to the selected
+  function(s). The lease is still per service: a `--function` deploy blocks any other deploy of the same service.
+- Baseline: rewritten at close with the selected function(s) as deployed and the rest CARRIED from the previous baseline (not re-observed);
+  generation + 1 as any close. Untouched functions are therefore not validated by this operation.
+- Rollback of the operation restores only the moved aliases of the selected lanes.
+
+### Concurrency configuration and rate limit
+- `rollout.concurrency` in `service.pkl` (additive, optional) and `--concurrency` on `deploy`, `resume` and `rollback` (recoverable only; `resume`
+  must repeat it like the other rollout flags). Integer, default 10, valid 1 to 25 (outside: input error before anything is written). `1` reproduces
+  the serial order inside each phase.
+- A single rate limiter, shared by ALL workers of the process, wraps the Lambda control-plane calls (the ones that mutate and the alias/config
+  reads); `GetFunction` and `GetPolicy` have their own, separate buckets. Waiting is context aware.
+- The per-process rate is DERIVED from the number of deploys running in parallel in the account (the quota is per ACCOUNT, not per process).
+  It is adaptive (AIMD): it drops at the first throttle and honors `Retry-After` (`retryAfterSeconds` of `TooManyRequestsException`) as the
+  minimum wait. There is a mandatory floor: it never goes to zero. AWS throttle retries in parallel mode use more attempts than the default 6
+  (the DynamoDB write policy keeps 6).
+- The account-level Lambda control-plane quota (measured in dev: 15 req/s across all APIs, not adjustable; `GetFunction` 100 req/s; `GetPolicy`
+  15 req/s) is NOT adjustable by us and is the FLOOR of a release's wall-clock time: `N functions * calls per function / rate`. No setting can go
+  under it.
+
+### Complete list of CONTRACTS.md items that change
+| # | Item | Change | Kind |
+|---|---|---|---|
+| 1 | "Step state machine": a step never starts without the previous step CONFIRMED | per lane; a global step needs all lanes closed | Semantic relaxation (text and `engine.gate`; no schema) |
+| 2 | `engine` package doc and Engine comment: "Steps run one at a time (Run and Resolve are serialized)" | one at a time per lane; the write gate is short and never held across the AWS call | Semantic relaxation (text) |
+| 3 | "Step function (contract-14)": function required only for five kinds | also required for UPDATE_ALIAS, PREFLIGHT, VALIDATE_STAGE, VALIDATE_SERVICE, UPDATE_UNPUBLISHED_FIELD (per-function SYNC_TRIGGERS) | Additive validation |
+| 4 | `AllowAfterFailed`: only the first step the engine runs | the first step of each lane | Semantic relaxation (text, internal) |
+| 5 | TAKEOVER: written after the step a dead process left open | one TAKEOVER row after the last INTENT; engine skips it | Clarification (additive) |
+| 6 | Resume/rollback precondition: exactly one pending step | at most one pending per lane; two in one lane or two global still `MANUAL_INTERVENTION` | Semantic relaxation (code) |
+| 7 | `OP.blockedStep` / `failedStep` | lowest seq; the others to warnings and `status` | Clarification (type unchanged) |
+| 8 | "Step numbers": sequential per OP | unchanged: allocated under the write gate, no gaps | None |
+| 9 | Planner step order (build all, B1, release) | not a contract item; tests pin it | None |
+| 10 | Telemetry catalog (`tracing.md`) | attributes `lane`, `concurrency`, `limiter.wait_ms`; the barrier hold needs a span outside a step | Additive (needs O0) |
+| 11 | Config and CLI | `--concurrency`, `--function` in recoverable mode (parity rules above), `service.pkl` `rollout.concurrency` | Additive |
+| 12 | STATE, OP, FUNCTION fields, enums, step kinds, Desired/Result shapes, lease, fence, race rules | none | None |
