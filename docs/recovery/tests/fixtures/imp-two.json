@@ -1,0 +1,16 @@
+[
+  {
+    "ResourceType": "AWS::IAM::Role",
+    "LogicalResourceId": "A",
+    "ResourceIdentifier": {
+      "RoleName": "r"
+    }
+  },
+  {
+    "ResourceType": "AWS::SQS::Queue",
+    "LogicalResourceId": "B",
+    "ResourceIdentifier": {
+      "QueueUrl": "u"
+    }
+  }
+]
