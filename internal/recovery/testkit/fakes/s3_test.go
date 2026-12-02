@@ -152,3 +152,24 @@ func TestS3UsesInjectedClock(t *testing.T) {
 		t.Fatalf("LastModified = %v", head.LastModified)
 	}
 }
+
+func TestS3ListObjectsV2ByPrefix(t *testing.T) {
+	t.Parallel()
+	s := fakes.NewS3(nil)
+	s.CreateBucket(bucket, true)
+	for _, k := range []string{"baselines/svc/dev/5-aa.json", "baselines/svc/dev/50-bb.json", "baselines/svc/prod/5-cc.json"} {
+		if _, err := putS3(t, s, k, "x", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := putS3(t, s, "baselines/svc/dev/5-aa.json", "y", nil); err != nil { // a second version of a key is still one key
+		t.Fatal(err)
+	}
+	out, err := s.ListObjectsV2(t.Context(), &s3.ListObjectsV2Input{Bucket: aws.String(bucket), Prefix: aws.String("baselines/svc/dev/5-")})
+	if err != nil || len(out.Contents) != 1 || aws.ToString(out.Contents[0].Key) != "baselines/svc/dev/5-aa.json" {
+		t.Fatalf("list = %+v, %v, want only the 5- key of dev", out, err)
+	}
+	if _, err := s.ListObjectsV2(t.Context(), &s3.ListObjectsV2Input{Bucket: aws.String("nope")}); err == nil {
+		t.Fatal("a bucket that does not exist must fail")
+	}
+}

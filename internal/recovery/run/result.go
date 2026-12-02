@@ -79,6 +79,12 @@ type Report struct {
 	TraceID          string   `json:"traceId,omitempty"`
 	ClosedGeneration int64    `json:"closedGeneration,omitempty"`
 	Warnings         []string `json:"warnings,omitempty"`
+	// FromGeneration, ToGeneration and RevertedFunctions are written by `revert` only (additive, omitempty; schemaVersion
+	// stays 1): the generation the service was at before the revert, the generation whose versions the aliases went back
+	// to, and the functions put on them (moved by this run or already there).
+	FromGeneration    int64    `json:"fromGeneration,omitempty"`
+	ToGeneration      int64    `json:"toGeneration,omitempty"`
+	RevertedFunctions []string `json:"revertedFunctions,omitempty"`
 	// Measurements are the stage-metrics lines (CloudWatch ingestion latency study), see Result.Measurements.
 	Measurements []string `json:"measurements,omitempty"`
 	// ExitCode is what the process should exit with. Not part of the file.

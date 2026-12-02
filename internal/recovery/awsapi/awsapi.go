@@ -64,6 +64,15 @@ type S3 interface {
 	HeadObject(ctx context.Context, in *s3.HeadObjectInput, opts ...func(*s3.Options)) (*s3.HeadObjectOutput, error)
 }
 
+// S3Lister is the listing call that finds the baseline of a generation by its key
+// prefix (`revert`). It is separate from S3 so every other consumer of S3 keeps its
+// narrow interface; *s3.Client satisfies it (the role needs s3:ListBucket).
+type S3Lister interface {
+	ListObjectsV2(ctx context.Context, in *s3.ListObjectsV2Input, opts ...func(*s3.Options)) (*s3.ListObjectsV2Output, error)
+}
+
+var _ S3Lister = (*s3.Client)(nil)
+
 // LambdaReader is the read-only Lambda surface used to observe AWS (L1) and to
 // verify unknown steps (X2). Takeover and status only ever need this.
 type LambdaReader interface {
