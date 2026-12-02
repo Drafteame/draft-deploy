@@ -111,7 +111,7 @@ func (r *rollbacker) observeSettled(targets []observe.Target) (model.Snapshot, e
 	pendingTries, provisionedReads := 0, 0
 	reobserve := false // the observation that first saw READY read the versions before it: read again
 	for {
-		snap, err := observe.Observe(r.work, r.d.Clients.reader(), r.in.aliasName(), targets)
+		snap, err := r.d.observeFn()(r.work, r.in.aliasName(), targets)
 		if err != nil {
 			return snap, err
 		}
