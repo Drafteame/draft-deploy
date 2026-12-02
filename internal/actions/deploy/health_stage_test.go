@@ -57,3 +57,35 @@ func TestHealthcheckRequirementPerStageAndStrategy(t *testing.T) {
 		}
 	}
 }
+
+// A function the stage disables needs no healthcheck there: prod still refuses it where it is enabled
+// and the strict rules for the functions that stay are unchanged.
+func TestStrictStageDoesNotAskAHealthcheckOfADisabledFunction(t *testing.T) {
+	dir, base := healthService(t)
+	cron := base.Functions["cron"]
+	for stage, wantRefused := range map[string]bool{"prod": false, "dev": true} {
+		cfg := *base
+		cfg.Stage = stage
+		cfg.Functions = map[string]config.FunctionConfig{"cron": cron}
+		cfg.Skipped = nil
+		if !wantRefused {
+			cfg.Functions = map[string]config.FunctionConfig{}
+			cfg.Skipped = []string{"cron"}
+		}
+		ro, err := strategy.Resolve(stage, &config.RolloutSettings{Strategy: "canary"}, strategy.Flags{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pol := ro.Policy()
+		r := &Recovery{Getenv: func(string) string { return "" }}
+		var funcs []string
+		for k := range cfg.Functions {
+			funcs = append(funcs, k)
+		}
+		rr := recoveryRun{svcCfg: &cfg, serviceDir: dir, funcs: funcs, policy: &pol, rollout: ro}
+		_, err = r.input(t.Context(), rr, store.Owner{Name: "1/1/x", RunID: "1/1"}, 1, "req")
+		if (err != nil) != wantRefused {
+			t.Errorf("%s: err = %v, refused want %v", stage, err, wantRefused)
+		}
+	}
+}

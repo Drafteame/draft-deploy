@@ -220,6 +220,12 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 		deploy = run.Deploy
 	}
 	rep, err := deploy(ctx, deps, in)
+	if rr.svcCfg != nil && rr.opts.Function == "" {
+		rep.SkippedFunctions = rr.svcCfg.Skipped
+		if len(rep.SkippedFunctions) > 0 {
+			log.Infof("recoverable deploy: skipped (disabled for stage %s): %s", in.Stage, strings.Join(rep.SkippedFunctions, ", "))
+		}
+	}
 	for _, m := range rep.Measurements {
 		log.Info(m)
 	}
