@@ -70,16 +70,11 @@ func (c *Controller) ReadWindow(ctx context.Context, aliasName string, qs []Wind
 	return c.readRange(ctx, aliasName, qs, end.Add(-window), end, max(int32(window/time.Second), 60), time.Time{})
 }
 
-// ReadSince is the poll of the canary hold: the Errors and Invocations of the new version of every function from
-// `since` (the alias move) to `now`, with ONE GetMetricData for up to MaxFunctionsPerCall functions. No metrics delay is
-// subtracted: the point of polling is to see the datapoints as soon as CloudWatch ingests them, whatever its latency. The
-// start is floored to the minute (the granularity of Lambda metrics). A Metrics without GetMetricData falls back to
-// ReadWindow's per-function read.
-func (c *Controller) ReadSince(ctx context.Context, aliasName string, qs []WindowQuery, since, now time.Time) (map[string]WindowRead, error) {
-	return c.readRange(ctx, aliasName, qs, since.UTC().Truncate(time.Minute), now.UTC(), 60, time.Time{})
-}
-
-// ReadCumulative is ReadSince for the cumulative judgment of a progressive plan: besides the totals it splits out the
+// ReadCumulative is the poll of a stage hold of a progressive plan: the Errors and Invocations of the new version of every
+// function (and of the old one, when the query names it) from `since` (the first stage's move) to `now`, with ONE
+// GetMetricData for up to MaxFunctionsPerCall functions. No metrics delay is subtracted: the point of polling is to see the
+// datapoints as soon as CloudWatch ingests them. The start is floored to the minute (the granularity of Lambda metrics). A
+// Metrics without GetMetricData falls back to ReadWindow's per-function read. Besides the totals it splits out the
 // buckets that are complete, those that START at or before completeThrough (the ingestion latency of a complete bucket
 // before now). A zero completeThrough counts every bucket as complete (the relaxed stages). A Metrics without
 // GetMetricData has no timestamps here: its read counts as complete.

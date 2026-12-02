@@ -113,11 +113,11 @@ func (e *env) lamState(t *testing.T, n int) string {
 }
 
 // serviceFor builds the scenario: n functions with new code, the strategy and the pool size.
-func serviceFor(t *testing.T, canary bool, n, pool int) (*env, Input, Deps) {
+func serviceFor(t *testing.T, staged bool, n, pool int) (*env, Input, Deps) {
 	t.Helper()
-	if canary {
+	if staged {
 		cw := &cwBatch{traffic: func(string) bool { return true }, green: func(string) float64 { return 0 }}
-		e, in, _, d := stratService(t, n, pool, "canary", cw)
+		e, in, _, d := stratService(t, n, pool, "gradual", cw)
 		return e, in, d
 	}
 	e, in, _, d := parService(t, n, pool)
@@ -125,15 +125,15 @@ func serviceFor(t *testing.T, canary bool, n, pool int) (*env, Input, Deps) {
 }
 
 // A fault-free run and a run in which the first N calls of every Lambda operation are throttled end the
-// same way (SUCCEEDED, every step CONFIRMED) and leave AWS in the same state, for the direct and the canary
+// same way (SUCCEEDED, every step CONFIRMED) and leave AWS in the same state, for the direct and the one-step gradual
 // strategy, one lane at a time and in the pool.
 func TestEveryLambdaOperationThrottledNTimesStillDeploysCleanly(t *testing.T) {
 	const functions = 3
-	for _, canary := range []bool{false, true} {
+	for _, staged := range []bool{false, true} {
 		for _, pool := range []int{1, 3} {
-			name := fmt.Sprintf("canary=%t/pool=%d", canary, pool)
+			name := fmt.Sprintf("staged=%t/pool=%d", staged, pool)
 			t.Run(name, func(t *testing.T) {
-				ref, rin, rd := serviceFor(t, canary, functions, pool)
+				ref, rin, rd := serviceFor(t, staged, functions, pool)
 				rrep, err := Deploy(t.Context(), rd, rin)
 				if err != nil || rrep.Result != string(model.OpSucceeded) {
 					t.Fatalf("fault-free run: %v %+v", err, rrep)
@@ -142,7 +142,7 @@ func TestEveryLambdaOperationThrottledNTimesStillDeploysCleanly(t *testing.T) {
 
 				for _, n := range []int{3, 11} {
 					t.Run(fmt.Sprintf("first %d calls of each operation", n), func(t *testing.T) {
-						e, in, d := serviceFor(t, canary, functions, pool)
+						e, in, d := serviceFor(t, staged, functions, pool)
 						d, _ = e.retryingClients(t, d)
 						throttleFirst(e.lam, n)
 						rep, err := Deploy(t.Context(), d, in)

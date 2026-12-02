@@ -80,7 +80,7 @@ func TestUpdateAliasSequenceMatchesControllerRollout(t *testing.T) {
 	}{
 		"gradual":         {"", []int{10, 50, 100}, []string{"", "stage1", "stage2", "bake"}},
 		"gradual 2 steps": {"", []int{50, 100}, []string{"", "stage1", "bake"}},
-		"canary":          {deployer.RolloutStrategyCanary, []int{5, 25, 100}, []string{"", "stage1", "stage2", "bake"}},
+		"gradual 5/25":    {deployer.RolloutStrategyGradual, []int{5, 25, 100}, []string{"", "stage1", "stage2", "bake"}},
 		"direct":          {deployer.RolloutStrategyDirect, []int{10, 50, 100}, []string{"", "bake"}},
 	} {
 		for _, at := range tc.fails {

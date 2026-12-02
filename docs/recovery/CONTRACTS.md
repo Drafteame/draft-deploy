@@ -1270,10 +1270,9 @@ Additive. The recoverable deploy now applies `logRetentionDays`, as the non-reco
 Cancel audit fields (additive; no existing signature or behavior changes). `cancel` now writes `cancelReason` and `cancelActor` in the same fenced transaction that closes the op as CANCELLED (no extra write); a refusal or an invalid request writes neither. `recover.CancelRequest` and `recover.CancelOptions` gain `Actor telemetry.Actor` (the type only builds a hash or a role; the zero value writes no `cancelActor`), and `recover.CancelActorFromEnv(getenv)` derives it: `telemetry.ActorHash` of `GITHUB_TRIGGERING_ACTOR`, else `GITHUB_ACTOR` (the same sources adopt reads), else `role:operator` (a laptop). The login is never stored. `--reason` stays required and now goes through `ValidateAdoptReason` (one plain line, at most `MaxAdoptReasonBytes` = 512 bytes) before the turn is taken, so an invalid reason writes nothing, not even the turn; the error still wraps `ErrCancelInput` (and, because it comes from that validator, `ErrAdoptInput`). The reason and the actor reach the OP row only: `recovery.run` and `recovery.cancel` carry neither (a test captures spans and logs with an email-like and a name-like identity and a recognizable reason).
 
 ## Contract adjustment (contract-15): parallel functions inside one operation
-Note (stage hold, owner decision): the shared hold of a canary or gradual stage is a CAP, not a fixed wait. It polls one batched `GetMetricData` every
-`pollSeconds` and ends as soon as every function with traffic has `minInvocations` of the new version; at the cap a function without enough data fails
-closed in prod and is "inconclusive" (pings only, warning) in dev and feature. No ledger change: still one VALIDATE_STAGE row per function. See
-STRATEGIES.md, "Early decision of a stage hold".
+Note (stage hold, owner decision): the shared hold of a gradual stage dwells its whole hold and judges cumulatively: it polls one batched `GetMetricData` every
+`pollSeconds` from the move of the first stage and a bad read ends the hold at once; having no data is not a failure. No ledger change: still one VALIDATE_STAGE row per function.
+The ledger records no strategy (the retired `canary` left nothing in it). See STRATEGIES.md, "Progressive plan" and "The retired `canary`".
 Decision D16 of the M1-1 design (decisions D1-D17 confirmed by the owner). The functions of ONE service operation may now be deployed in
 parallel. This section is the contract; the Go code follows it in later branches. Docs only: no schema, enum, key or exit code changes.
 Everything in this document that says "one open step", "steps run one at a time", "the previous step" or "the first step" means, from
@@ -1324,7 +1323,7 @@ and listed in `Result.Warnings` and in `status` (function names only, no values)
 ### Cooperative stop (fail-fast) versus lease loss
 - When a lane fails, the run sets ONE stop flag (the first cause wins; later failures are appended as warnings). It is NOT a context cancel.
 - The flag is checked: before the next function starts, between the steps of each lane, in `Engine.Run` BEFORE the INTENT is written (the call
-  returns `ErrStopped`, no row), and inside NON-MUTATING waits (canary hold, health ping sleeps, spaced final pings, settle rounds, the judging of a
+  returns `ErrStopped`, no row), and inside NON-MUTATING waits (stage hold, health ping sleeps, spaced final pings, settle rounds, the judging of a
   VALIDATE_STAGE). An aborted wait closes its step FAILED with result `{"aborted":"stop"}` (no effect on AWS); `failedStep` ignores such rows when
   choosing the cause.
 - A MUTATING call already in flight (UPDATE_CODE with its wait for ACTIVE, PUBLISH_VERSION, UPDATE_ALIAS, field, configuration, tag, CREATE and
@@ -1355,7 +1354,7 @@ not reverted. `independent` (each function succeeds or rolls back alone) needs a
 OP, STATE, REQUEST, FUNCTION and STEP schemas and key formats; every enum (status, phase, block and fail reasons, class, step kinds); `Desired` and
 `Result` shapes; the exit code table; lease duration, renewal and fence; the race rules; one OP per deploy; one generation per operation; one
 baseline per close; idempotency per request; the legacy (no `--state-table`) path. Barriers between phases are NOT ledger steps (B1: "every function
-built and preflighted, nobody moved"; in canary also B2: "every alias at the stage, one hold, one metrics read"); both are derived on resume from rows
+built and preflighted, nobody moved"; in a gradual rollout also B2: "every alias at the stage, one hold, one metrics read"); both are derived on resume from rows
 plus AWS, and a cut during a hold re-runs the hold in full. Planner order (build all, B1, release) is not frozen by this contract.
 
 ### `--function` scope (recoverable `deploy`)
@@ -1364,7 +1363,7 @@ Exact parity with main (decision D11; main rejects `--function` when the service
 - Functions not selected are OUT OF SCOPE: they are not read, not built, not touched, get no FUNCTION row and no steps, and drift outside the scope
   is ignored.
 - No deletes (a function absent from the one-function manifest never reaches `ClassDelete`), no `RemoveStale`, no touching of orphan triggers.
-- The ledger has exactly the lane of the selected function(s) plus the global steps that apply. Strategy (direct/canary) applies to the selected
+- The ledger has exactly the lane of the selected function(s) plus the global steps that apply. Strategy (direct/gradual) applies to the selected
   function(s). The lease is still per service: a `--function` deploy blocks any other deploy of the same service.
 - Baseline: rewritten at close with the selected function(s) as deployed and the rest CARRIED from the previous baseline (not re-observed);
   generation + 1 as any close. Untouched functions are therefore not validated by this operation.
@@ -1412,7 +1411,7 @@ Exact parity with main (decision D11; main rejects `--function` when the service
 - **Lenient validation after a restore.** The VALIDATE_STAGE-free VALIDATE_SERVICE that follows a restore treats a non-2xx HTTP status or a
   non-HTTP answer of the restored (old) version as `unverifiable`: CONFIRMED with `{"healthcheck":"unverifiable","status":N}`. A function
   error, a failed invocation or a timeout still fail. An unverifiable row is not a passed healthcheck (X5 and X8 never delete behind it).
-- **Barrier B2 (canary/gradual).** All aliases at the stage percentage, one shared hold, one batched metrics read, one VALIDATE_STAGE row per
+- **Barrier B2 (gradual).** All aliases at the stage percentage, one shared hold, one batched metrics read, one VALIDATE_STAGE row per
   function and stage (`ValidateStageFromWindow`: pings to the new version by qualifier plus the judgment of the shared window; a function
   judged by the healthcheck only has no metrics). Not a ledger step; see STRATEGIES.md.
 

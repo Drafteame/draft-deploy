@@ -333,12 +333,12 @@ func TestCallDietPruneListsAliasesOnlyWhenThereIsSomethingToDelete(t *testing.T)
 	}
 }
 
-// Cut (b): the second step of a canary starts from the answer of the first UpdateAlias (no GetAlias), and if someone
+// Cut (b): the second step of a rollout starts from the answer of the first UpdateAlias (no GetAlias), and if someone
 // else moved the alias during the hold the RevisionId guard refuses the second move: it never writes over a foreign change.
-func TestCallDietCanarySecondMoveUsesTheUpdateAliasAnswerAndNeverOverwritesAForeignMove(t *testing.T) {
-	canary := func(e *env, h string) Input {
+func TestCallDietSecondMoveUsesTheUpdateAliasAnswerAndNeverOverwritesAForeignMove(t *testing.T) {
+	twoStep := func(e *env, h string) Input {
 		in := e.execInput(h, "x1")
-		in.Strategy = deployer.RolloutStrategyCanary
+		in.Strategy = deployer.RolloutStrategyGradual
 		in.Rollout.Steps = []int{10, 100}
 		return in
 	}
@@ -349,7 +349,7 @@ func TestCallDietCanarySecondMoveUsesTheUpdateAliasAnswerAndNeverOverwritesAFore
 		e.seedService()
 		h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
 		before := e.lam.CallCount("GetAlias")
-		runWith(t, e, profileDeps(e), canary(e, h))
+		runWith(t, e, profileDeps(e), twoStep(e, h))
 		// the plan's observation, the first move and the close: 3 (the second move and the baseline read none)
 		if got := e.lam.CallCount("GetAlias") - before; got != 3 {
 			t.Errorf("%d GetAlias calls, want 3", got)
@@ -370,7 +370,7 @@ func TestCallDietCanarySecondMoveUsesTheUpdateAliasAnswerAndNeverOverwritesAFore
 				}
 			}
 		}}
-		rep, err := Deploy(t.Context(), d, canary(e, h))
+		rep, err := Deploy(t.Context(), d, twoStep(e, h))
 		if err == nil && rep.ExitCode == ExitOK {
 			t.Fatalf("the deploy ended OK over a foreign move: %+v", rep)
 		}
