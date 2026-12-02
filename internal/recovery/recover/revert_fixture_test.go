@@ -31,8 +31,9 @@ var (
 type rvRelease struct {
 	op, sha string
 	keys    []string // functions it publishes (default: all of the fixture)
-	// triggers and api add the steps of a trigger synchronization and an HTTP API reconcile.
-	triggers, api bool
+	// triggers, apiHash and iam add the steps of a trigger synchronization (the digest of the desired events), an HTTP
+	// API reconcile (the hash of the compiled API) and an IAM ensure (its desired value), as the step packages write them.
+	triggers, apiHash, iam string
 	// reserved sets the reserved concurrency of the first function (outside the version).
 	reserved *int32
 	// newFn creates a function (version 1 and its alias) that the baseline then holds.
@@ -90,12 +91,15 @@ func (f *rbFx) release(r rvRelease) int64 {
 			f.t.Fatal(err)
 		}
 		step(model.StepUpdateAlias, name, map[string]any{"alias": "live", "blue": "", "from": from, "function": name, "greenPercent": 100, "version": aws.ToString(pub.Version)})
-		if r.triggers {
-			step(model.StepSyncTriggers, name, map[string]any{"mode": "apply", "function": name})
+		if r.triggers != "" {
+			step(model.StepSyncTriggers, name, map[string]any{"mode": "apply", "function": name, "events": 1, "eventsDigest": r.triggers})
 		}
 	}
-	if r.api {
-		step(model.StepReconcileHTTPAPI, "", map[string]any{"action": "reconcile", "apiId": "api1", "name": "svc-api", "previousDeployment": "dep-1"})
+	if r.apiHash != "" {
+		step(model.StepReconcileHTTPAPI, "", map[string]any{"action": "reconcile", "apiId": "api1", "name": "svc-api", "openapiHash": r.apiHash, "revision": r.sha, "previousDeployment": "dep-" + r.op})
+	}
+	if r.iam != "" {
+		step(model.StepEnsureIAM, "", map[string]any{"role": "svc-role", "policies": map[string]string{"p": r.iam}})
 	}
 	if r.reserved != nil {
 		f.setReserved(f.keys[0], r.reserved)

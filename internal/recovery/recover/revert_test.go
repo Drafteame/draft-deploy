@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	ddbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 
@@ -364,7 +366,7 @@ func TestRevertHealthcheckFailureClosesAndNamesTheFunction(t *testing.T) {
 func TestRevertWarnsAboutWhatItDoesNotRevert(t *testing.T) {
 	f := newRBFx(t, "a", "b")
 	two := int32(20)
-	f.release(rvRelease{op: "op-B", sha: rvSHA1, triggers: true, api: true, reserved: &two})
+	f.release(rvRelease{op: "op-B", sha: rvSHA1, triggers: "sha256:d1", apiHash: "h1", reserved: &two})
 	f.release(rvRelease{op: "op-C", sha: rvSHA2, newFn: "c"})
 	res, err := f.revert(func(in *RevertInput) { in.ToGeneration = 1 })
 	if err != nil {
@@ -372,8 +374,9 @@ func TestRevertWarnsAboutWhatItDoesNotRevert(t *testing.T) {
 	}
 	f.requireReverted(t, res, res.OpID, 3, 1) // exit code 0: a warning is not a failure
 	for name, parts := range map[string][]string{
-		"triggers of generation 2":  {"generation 2", "op-B", "synchronized the triggers", rbName("a"), rbName("b"), "event source mappings, filters and batch sizes"},
-		"the HTTP API":              {"generation 2", "reconciled the HTTP API svc-api", "routes, integrations and stage"},
+		"triggers of a":             {"generation 2", "op-B", "changed the desired triggers of " + rbName("a") + " since generation 1", "event source mappings, filters and batch sizes"},
+		"triggers of b":             {"generation 2", "changed the desired triggers of " + rbName("b")},
+		"the HTTP API":              {"generation 2", "changed the desired routes and integrations of the HTTP API svc-api", "routes, integrations and stage"},
 		"reserved concurrency":      {"function " + rbName("a"), "reserved concurrency was no limit at generation 1 and is 20 now"},
 		"a function created later":  {"generation 3", "created function(s) " + rbName("c")},
 		"carried over, not touched": {rbName("c"), "did not exist at generation 1"},
@@ -382,8 +385,8 @@ func TestRevertWarnsAboutWhatItDoesNotRevert(t *testing.T) {
 			t.Errorf("no warning for %s (%v) in %q", name, parts, res.Warnings)
 		}
 	}
-	if !hasWarning(res.Notes, "could NOT be compared", "triggers, the HTTP API or IAM", "triggers synchronized by 1 operation(s), the HTTP API reconciled by 1") {
-		t.Fatalf("notes = %v: it must say what could not be compared with AWS and what the ledger recorded", res.Notes)
+	if len(res.Notes) != 0 {
+		t.Fatalf("notes = %v: the comparison was possible, so there is nothing to note", res.Notes)
 	}
 	// c was not touched and is in the new baseline as it was.
 	if _, ok := f.currentBaseline().Snapshot.Functions["c"]; !ok || f.alias("c") != "1" {
@@ -402,8 +405,8 @@ func TestRevertQuietWhenNothingElseChanged(t *testing.T) {
 			t.Fatalf("unexpected warning %q", w)
 		}
 	}
-	if !hasWarning(res.Notes, "triggers synchronized by 0 operation(s), the HTTP API reconciled by 0, IAM changed by 0") {
-		t.Fatalf("notes = %v", res.Notes)
+	if len(res.Notes) != 0 {
+		t.Fatalf("notes = %v, want none", res.Notes)
 	}
 }
 
@@ -568,5 +571,97 @@ func TestCloseRecordsTheBaselineInTheOPRow(t *testing.T) {
 		if id == res.OpID && (op.BaselineRef != st.BaselineRef || op.BaselineSHA256 != st.BaselineSHA256) {
 			t.Fatalf("the OP of the last close records %s, STATE has %s", op.BaselineRef, st.BaselineRef)
 		}
+	}
+}
+
+// The warning exists only when the DESIRED configuration changed between the target generation and the current one: a
+// deploy that ran the trigger, API and IAM steps again with the same desired values changed nothing.
+func TestRevertSaysNothingAboutTriggersAPIOrIAMThatDidNotChange(t *testing.T) {
+	f := newRBFx(t, "a", "b")
+	f.release(rvRelease{op: "op-B", sha: rvSHA1, triggers: "sha256:d1", apiHash: "h1", iam: "i1"})
+	f.release(rvRelease{op: "op-C", sha: rvSHA2, triggers: "sha256:d1", apiHash: "h1", iam: "i1"}) // the steps ran, the config is the same
+	res, err := f.revert(func(in *RevertInput) { in.ToGeneration = 2 })
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.requireReverted(t, res, res.OpID, 3, 2)
+	for _, w := range res.Warnings {
+		if !strings.Contains(w, "healthcheck") {
+			t.Fatalf("unexpected warning %q: nothing changed in triggers, routes or IAM", w)
+		}
+	}
+	if len(res.Notes) != 0 {
+		t.Fatalf("notes = %v, want none: the comparison was possible", res.Notes)
+	}
+}
+
+func TestRevertWarnsOnlyForWhatChanged(t *testing.T) {
+	for name, tc := range map[string]struct {
+		c          rvRelease
+		want, deny []string
+	}{
+		"triggers only": {rvRelease{triggers: "sha256:d2", apiHash: "h1", iam: "i1"}, []string{"desired triggers of " + rbName("a")}, []string{"HTTP API", "IAM"}},
+		"routes only":   {rvRelease{triggers: "sha256:d1", apiHash: "h2", iam: "i1"}, []string{"desired routes and integrations of the HTTP API svc-api"}, []string{"desired triggers", "IAM"}},
+		"iam only":      {rvRelease{triggers: "sha256:d1", apiHash: "h1", iam: "i2"}, []string{"desired IAM permissions"}, []string{"desired triggers", "HTTP API"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newRBFx(t, "a", "b")
+			f.release(rvRelease{op: "op-B", sha: rvSHA1, triggers: "sha256:d1", apiHash: "h1", iam: "i1"})
+			tc.c.op, tc.c.sha = "op-C", rvSHA2
+			f.release(tc.c)
+			res, err := f.revert(func(in *RevertInput) { in.ToGeneration = 2 })
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, w := range tc.want {
+				if !hasWarning(res.Warnings, "generation 3", "op-C", w, "since generation 2") {
+					t.Errorf("no warning for %q in %q", w, res.Warnings)
+				}
+			}
+			for _, d := range tc.deny {
+				if hasWarning(res.Warnings, d) {
+					t.Errorf("a warning about %q although it did not change: %q", d, res.Warnings)
+				}
+			}
+			if len(res.Notes) != 0 {
+				t.Fatalf("notes = %v", res.Notes)
+			}
+		})
+	}
+}
+
+// With --function only the triggers of that function count.
+func TestRevertFunctionScopeIgnoresTheTriggersOfOtherFunctions(t *testing.T) {
+	f := newRBFx(t, "a", "b")
+	f.release(rvRelease{op: "op-B", sha: rvSHA1, triggers: "sha256:d1"})
+	f.release(rvRelease{op: "op-C", sha: rvSHA2, keys: []string{"b"}, triggers: "sha256:d2"}) // only b changed
+	res, err := f.revert(func(in *RevertInput) { in.ToGeneration = 2; in.Function = "a" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasWarning(res.Warnings, "desired triggers") {
+		t.Fatalf("warnings = %q: a did not change", res.Warnings)
+	}
+}
+
+// A generation whose operation cannot be read from the ledger: the comparison is not possible, and ONLY then a Note says so.
+func TestRevertNotesWhenTheLedgerCannotTellWhetherConfigChanged(t *testing.T) {
+	f := newRBFx(t, "a", "b")
+	f.release(rvRelease{op: "op-B", sha: rvSHA1})
+	f.release(rvRelease{op: "op-C", sha: rvSHA2, triggers: "sha256:d1"}) // triggers appear after the target: was there none, or no record?
+	// The operation that closed generation 2 (the target) is gone from the ledger.
+	if _, err := f.db.DeleteItem(t.Context(), &dynamodb.DeleteItemInput{TableName: aws.String(testTable), Key: map[string]ddbtypes.AttributeValue{
+		"PK": &ddbtypes.AttributeValueMemberS{Value: rbPK}, "SK": &ddbtypes.AttributeValueMemberS{Value: model.OpSK("op-B")}}}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := f.revert(func(in *RevertInput) { in.ToGeneration = 2 })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasWarning(res.Notes, "could not compare", "generation 2", "not in the ledger") {
+		t.Fatalf("notes = %v, want one that says generation 2 cannot be read", res.Notes)
+	}
+	if hasWarning(res.Warnings, "desired triggers") {
+		t.Fatalf("warnings = %q: with no record at the target nothing may be claimed", res.Warnings)
 	}
 }
