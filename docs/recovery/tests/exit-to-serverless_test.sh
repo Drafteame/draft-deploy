@@ -112,9 +112,12 @@ mkdir -p "$TMP/t"
 printf 'P\tinventory\t100\t112\tok\nP\ttemplate\t120\t125\tok\nM\tcut-start\t90\nM\tcut-end\t400\n' >"$TMP/t/timings.tsv"
 out="$(bash "$SCRIPT" timings --service platform-test --dir "$TMP/t")"
 check "timings: phase durations" bash -c "echo '$out' | grep -q 'inventory *12s'"
-check "timings: service cut" bash -c "echo '$out' | grep -q 'SERVICE CUT *310s'"
-bash "$SCRIPT" cut-start --service platform-test --dir "$TMP/t2" >/dev/null; bash "$SCRIPT" cut-end --service platform-test --dir "$TMP/t2" >"$TMP/t2.out"
-check "timings: cut-start and cut-end markers produce a cut" grep -q 'SERVICE CUT' "$TMP/t2.out"
+check "timings: the freeze window is measured (and says it is not a traffic downtime)" bash -c "echo '$out' | grep 'DEPLOY FREEZE WINDOW *310s' | grep -q 'NOT a traffic downtime'"
+bash "$SCRIPT" freeze-start --service platform-test --dir "$TMP/t2" >/dev/null; bash "$SCRIPT" freeze-end --service platform-test --dir "$TMP/t2" >"$TMP/t2.out"
+check "timings: freeze-start and freeze-end markers produce the freeze window" grep -q 'DEPLOY FREEZE WINDOW' "$TMP/t2.out"
+bash "$SCRIPT" cut-start --service platform-test --dir "$TMP/t3" >/dev/null; bash "$SCRIPT" cut-end --service platform-test --dir "$TMP/t3" >"$TMP/t3.out"
+check "timings: the old names cut-start and cut-end still work" grep -q 'DEPLOY FREEZE WINDOW' "$TMP/t3.out"
+check "timings: the word downtime is not used for the freeze window" bash -c "! grep -qi 'SERVICE CUT' '$TMP/t2.out'"
 
 # 9. platform-test: the template for the rehearsal comes out with 23 importable resources, by rule
 PT="$FX/platform-test"
@@ -475,6 +478,24 @@ mkdir -p "$TMP/k6"; cp "$TMP/u1/import-template.json" "$TMP/u1/resources-to-impo
 jq '[.[] | {ResourceType, LogicalResourceIds: [.LogicalResourceId], ResourceIdentifiers: (if .ResourceType == "AWS::Events::Rule" then ["Arn","RuleName"] else [(.ResourceIdentifier | keys | join(","))] end)}]' "$TMP/k6/resources-to-import.json" >"$TMP/k6.summary.json"
 refuse "identifiers: composite keys joined with a comma (as the real summary returns them) pass the check (stops at --yes)" env FAKE_SUMMARY="$TMP/k6.summary.json" PATH="$TMP/fakebin:$PATH" FAKE_RAW="$UT/raw" FAKE_ACCOUNT=111111111111 FAKE_STACK=NONE EXIT_ALLOW_PROD= bash "$SCRIPT" changeset --service usertracking --region us-east-2 --dir "$TMP/k6"
 check "identifiers: the comma-joined composite is not reported as a mismatch" bash -c "env FAKE_SUMMARY='$TMP/k6.summary.json' PATH='$TMP/fakebin:$PATH' FAKE_RAW='$UT/raw' FAKE_ACCOUNT=111111111111 FAKE_STACK=NONE EXIT_ALLOW_PROD= bash '$SCRIPT' changeset --service usertracking --region us-east-2 --dir '$TMP/k6' 2>&1 | grep -q 'Refusing to run without --yes'"
+
+# scrub searches by CONTENT, not by file name
+mkdir -p "$TMP/sc2/raw"
+jq -n '{StackResourceDrifts:[{LogicalResourceId:"F",ActualProperties:"{\"Environment\":{\"Variables\":{\"DD_API_KEY\":\"abcdef0123456789abcdef0123456789\",\"STAGE\":\"dev\"}}}"}]}' >"$TMP/sc2/drift.json"
+printf 'token = ghp_abcdefghijklmnop1234\n' >"$TMP/sc2/notes.txt"
+echo '{"Environment":{"Variables":{"DD_API_KEY":"<redacted>"}}}' >"$TMP/sc2/redacted.json"
+echo '{"DD_API_KEY":"ssm:/service/datadog/dev/API_KEY"}' >"$TMP/sc2/ssmref.json"
+echo 'To import (3): AWS::Lambda::Function  F' >"$TMP/sc2/template-report.txt"
+echo '{"canonicalId":"9ce2421208980637095885f215eaa88b000f0357cf4c9"}' >"$TMP/sc2/buckets.json"
+printf 'M\tfreeze-start\t90\n' >"$TMP/sc2/timings.tsv"
+refuse "scrub by content: refuses without --yes" bash "$SCRIPT" scrub --service platform-test --dir "$TMP/sc2"
+check "scrub by content: a file with a resolved key under an unknown name (drift.json) is listed" bash -c "bash '$SCRIPT' scrub --service platform-test --dir '$TMP/sc2' 2>&1 | grep -q 'drift.json'"
+check "scrub by content: with --yes" bash "$SCRIPT" scrub --service platform-test --dir "$TMP/sc2" --yes
+check "scrub by content: drift.json and the file with a token are gone" bash -c "! ls '$TMP/sc2/drift.json' '$TMP/sc2/notes.txt' 2>/dev/null | grep -q ."
+check "scrub by content: placeholders, ssm references, the report, the bucket list and the timings are kept" bash -c "test -f '$TMP/sc2/redacted.json' && test -f '$TMP/sc2/ssmref.json' && test -f '$TMP/sc2/template-report.txt' && test -f '$TMP/sc2/buckets.json' && test -f '$TMP/sc2/timings.tsv'"
+
+# retries: the AWS calls run with backoff unless the caller chose otherwise
+check "retries: the script sets AWS_MAX_ATTEMPTS and AWS_RETRY_MODE by default" bash -c "grep -q 'AWS_MAX_ATTEMPTS=\"\${AWS_MAX_ATTEMPTS:-12}\" AWS_RETRY_MODE=\"\${AWS_RETRY_MODE:-adaptive}\"' '$SCRIPT'"
 
 # cleanup: the eb- statement goes, the Serverless one, the rule and its target never
 mkdir -p "$TMP/e1"; cp -R "$UT/raw" "$TMP/e1/raw"

@@ -62,8 +62,11 @@
 #   verify       READ. Stack status, every imported resource present, alias versions, each imported EventBridge rule (state
 #                ENABLED, exactly one target to its alias, exactly one permission statement for it on the alias; the counts
 #                are printed), optional --url health check.
-#   cut-start    Marker: the service is frozen (start of the service cut).
-#   cut-end      Marker: first healthy request after the import AND the first Serverless deploy. Prints the cut time.
+#   freeze-start Marker: the service is frozen: from now on no deploy of it is possible, by draft-deploy or by Serverless.
+#                (`cut-start` is the old name, still accepted.)
+#   freeze-end   Marker: first healthy request after the import AND the first Serverless deploy. Prints the length of the freeze
+#                window. It is the time in which the service could not be deployed, NOT a traffic downtime: the traffic keeps
+#                running through the import. (`cut-end` is the old name.)
 #   timings      Prints the table of phase durations and the cut time.
 #
 # Options:
@@ -106,7 +109,7 @@ phase_end() {
 }
 marker() { printf 'M\t%s\t%s\n' "$1" "$(date +%s)" >>"$TIMINGS"; }
 
-# Table of durations. Markers keep their latest value; the cut is cut-start to cut-end.
+# Table of durations. Markers keep their latest value; the freeze window is freeze-start to freeze-end (old names cut-start and cut-end).
 report_timings() {
   [ -f "$TIMINGS" ] || { echo "no timings yet ($TIMINGS)"; return 0; }
   echo
@@ -116,8 +119,10 @@ report_timings() {
     $1=="M" { m[$2] = $3 }
     END {
       printf "  %-24s %6ds\n", "phases total", total
-      if (m["cut-start"] != "" && m["cut-end"] != "" && m["cut-end"] >= m["cut-start"])
-        printf "  %-24s %6ds  (cut-start to cut-end)\n", "SERVICE CUT", m["cut-end"]-m["cut-start"]
+      fs = (m["freeze-start"] != "") ? m["freeze-start"] : m["cut-start"]
+      fe = (m["freeze-end"] != "") ? m["freeze-end"] : m["cut-end"]
+      if (fs != "" && fe != "" && fe >= fs)
+        printf "  %-24s %6ds  (freeze-start to freeze-end: no deploy of the service was possible; NOT a traffic downtime)\n", "DEPLOY FREEZE WINDOW", fe-fs
     }' "$TIMINGS"
 }
 
@@ -954,12 +959,34 @@ cmd_cleanup() {
   echo "cleanup done: $n_int integration(s) and $n_perm permission statement(s) deleted."
 }
 
+# A file holds a resolved value when, read as text (JSON is flattened first, so values embedded in strings show up), a name that
+# looks like a credential (KEY, SECRET, TOKEN, PASSWORD, DSN in capitals, or token, secret, password, apikey, dsn as a word) is followed by a value of 8 or more characters that is neither a
+# placeholder ("<redacted>") nor an ssm: reference. It is a search by CONTENT, not by file name: a new file with resolved values is
+# caught without knowing its name.
+holds_resolved_values() {
+  local f="$1" text
+  text="$( { jq -c . "$f" 2>/dev/null || cat "$f"; } | tr '\n' ' ')"
+  printf '%s' "$text" \
+    | grep -oE '((^|[^A-Za-z])(token|secret|password|passwd|apikey|api_key|dsn)|(KEY|SECRET|TOKEN|PASSWORD|DSN))[A-Za-z0-9_]*[\\"]*[[:space:]]*[:=][[:space:]]*[\\"]*[^"\\<[:space:],}]{8,}' \
+    | grep -viE '[:=][[:space:]]*[\\"]*(ssm:|<)' | grep -q .
+}
+
+# Files that can hold resolved values: the known names, plus any other file of the work dir whose content does.
+scrub_candidates() {
+  find "$DIR" -type f \( -name 'import-template*.json' -o -name '*.from-script.json' -o -name 'cloudformation-template*.json' \
+    -o -name 'serverless-state.json' -o -name 'template-result.json' \) -print
+  find "$DIR" -type f ! -name 'timings.tsv' ! -name 'import-template*.json' ! -name '*.from-script.json' ! -name 'cloudformation-template*.json' \
+    ! -name 'serverless-state.json' ! -name 'template-result.json' -print | while IFS= read -r f; do
+    holds_resolved_values "$f" && echo "$f"
+  done
+  return 0
+}
+
 # Deletes the files of the work dir that can hold resolved values (function environment values, secrets).
 cmd_scrub() {
   [ -d "$DIR" ] || die "no such directory: $DIR"
   local files n
-  files="$(find "$DIR" -type f \( -name 'import-template*.json' -o -name '*.from-script.json' -o -name 'cloudformation-template*.json' \
-    -o -name 'serverless-state.json' -o -name 'template-result.json' \) -print)"
+  files="$(scrub_candidates)"
   echo "Files that can hold resolved values in $DIR:"
   if [ -n "$files" ]; then printf '%s\n' "$files" | while IFS= read -r f; do echo "  $f"; done; else echo "  (none)"; fi
   if [ "$YES" != 1 ]; then
@@ -967,8 +994,7 @@ cmd_scrub() {
     exit 2
   fi
   n="$(printf '%s\n' "$files" | grep -c . || true)"
-  find "$DIR" -type f \( -name 'import-template*.json' -o -name '*.from-script.json' -o -name 'cloudformation-template*.json' \
-    -o -name 'serverless-state.json' -o -name 'template-result.json' \) -exec rm -f {} +
+  printf '%s\n' "$files" | while IFS= read -r f; do [ -z "$f" ] || rm -f "$f"; done
   if [ -f "$DIR/raw/functions.json" ]; then
     run_jq jq_redact_env <"$DIR/raw/functions.json" >"$DIR/raw/.functions.tmp" && mv "$DIR/raw/.functions.tmp" "$DIR/raw/functions.json"
   fi
@@ -1018,6 +1044,9 @@ main() {
   [ "$cmd" = scrub ] || mkdir -p "$DIR"
   TIMINGS="$DIR/timings.tsv"
   export AWS_PAGER=""
+  # Another deploy can use up the Lambda control plane quota (15 requests per second per account): the reads of inventory and verify
+  # are throttled (seen in the rehearsal: ListFunctions, TooManyRequestsException). Retry with backoff unless the caller chose otherwise.
+  export AWS_MAX_ATTEMPTS="${AWS_MAX_ATTEMPTS:-12}" AWS_RETRY_MODE="${AWS_RETRY_MODE:-adaptive}"
   AWS=(aws)
   [ -z "$REGION" ] || AWS+=(--region "$REGION")
   [ -z "$PROFILE" ] || AWS+=(--profile "$PROFILE")
@@ -1034,8 +1063,8 @@ main() {
     verify) SHOW_TIMINGS=1; cmd_verify ;;
     cleanup) SHOW_TIMINGS=1; cmd_cleanup ;;
     scrub) cmd_scrub ;;
-    cut-start) marker cut-start; say "cut-start recorded: the service is frozen" ;;
-    cut-end) marker cut-end; SHOW_TIMINGS=1; say "cut-end recorded" ;;
+    freeze-start | cut-start) marker freeze-start; say "freeze-start recorded: no deploy of the service is possible from now on (this is not a traffic downtime marker)" ;;
+    freeze-end | cut-end) marker freeze-end; SHOW_TIMINGS=1; say "freeze-end recorded" ;;
     timings) SHOW_TIMINGS=1 ;;
     *) die "unknown command: $cmd (see --help)" ;;
   esac

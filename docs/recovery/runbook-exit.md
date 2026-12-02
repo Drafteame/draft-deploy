@@ -234,7 +234,7 @@ back, compare `resources.yml` with the live role and queue and fix whichever is 
   API id and drops queued messages, which is not acceptable with traffic.
 - **dev and test services (`platform-test`): either**. Import is what gets rehearsed, because it is the only way out that
   keeps a production service alive. Recreate (4.9) is the fallback when an import stops on one of the stop conditions (4.8).
-- Final wording after the rehearsal: TO FILL AFTER THE REHEARSAL (which way was recommended, with the measured cut time and the
+- Final wording after the rehearsal: TO FILL AFTER THE REHEARSAL (which way was recommended, with the measured freeze window and the
   problems that decided it).
 
 ### 4.5 Way A with the script: `docs/recovery/exit-to-serverless.sh`
@@ -251,7 +251,7 @@ when the rehearsal is over.
 export AWS_PROFILE=draftea-dev AWS_REGION=us-east-2 SERVICE=platform-test STAGE=dev
 X=docs/recovery/exit-to-serverless.sh
 
-$X cut-start --service $SERVICE                       # the service is frozen NOW (CI frozen, nobody deploys it)
+$X freeze-start --service $SERVICE                    # the service is frozen NOW (CI frozen, nobody deploys it)
 $X inventory --service $SERVICE                       # READ: inventory.json + raw answers
 #   by hand, in the api repo at the deployed commit:  sls package --stage dev   (needs SSM; see 4.7, step H1)
 $X template  --service $SERVICE --sls-template services/$SERVICE/.serverless/cloudformation-template-update-stack.json
@@ -261,7 +261,7 @@ $X execute   --service $SERVICE --yes                 # the import; waits for IM
 $X drift     --service $SERVICE                       # what the first sls deploy will change
 $X verify    --service $SERVICE --url "$SERVICE_URL"  # stack, resources, aliases, one healthy request
 #   by hand: first sls deploy (4.7, step H4), then verify again
-$X cut-end   --service $SERVICE                       # first healthy request after import AND first sls deploy: prints the cut time
+$X freeze-end --service $SERVICE                      # first healthy request after import AND first sls deploy: prints the freeze window
 $X cleanup   --service $SERVICE                       # READ + prints the plan; refuses without the two confirmations below
 $X cleanup   --service $SERVICE --yes --confirm cleanup-$SERVICE-$STAGE   # deletes the unused draft-deploy leftovers
 $X scrub     --service $SERVICE --yes                 # deletes every file of the work dir that can hold resolved values
@@ -279,7 +279,7 @@ What each command does:
 | `verify` | read only | Stack status, every imported logical id present, `live` aliases exist (prints the version then and now), each imported EventBridge rule (state `ENABLED`, exactly one target, the function alias it had, exactly one permission statement for that rule on the alias; it prints the counts), optional `--url` answers 2xx. Exit 1 on any failure. |
 | `cleanup` | DELETES (after the first sls deploy) | Needs the stack in `UPDATE_COMPLETE`. Reads the API, routes, integrations and function policies again from AWS (not from the old inventory) and prints exactly what it will delete and what it keeps, with the reason. Deletes only: an integration that no route references and whose function has another integration that a route does reference (`aws apigatewayv2 delete-integration`); a statement whose sid starts with `draft-deploy-` when a Serverless statement covers the same function, alias, principal and API (`aws lambda remove-permission --qualifier`); a statement `eb-<rule>` of the `events.amazonaws.com` principal when a Serverless statement covers the same function, alias and rule ARN. It never deletes a rule or a target. A service without an HTTP API (usertracking) works: the integration part is empty. Reads the routes once more right before deleting and stops if a planned integration is referenced now; it also reads the policy of each function alias again and stops if an `eb-` statement or its Serverless twin is not there for the same rule. Needs `--yes` AND `--confirm cleanup-<service>-<stage>` (a typo or a copied command deletes nothing). Dev only: other stages need `--allow-stage`, prod also `EXIT_ALLOW_PROD=1`, and the prod account is refused like in the other commands. Every deletion is a phase in the timings. |
 | `scrub` | no (local files) | Needs `--yes`. Deletes from the work dir `import-template*.json`, `*.from-script.json`, `cloudformation-template*.json` (any depth), `serverless-state.json` and `template-result.json`, and rewrites `raw/functions.json` with every environment value replaced by `<redacted>`. If the import template was uploaded with `--template-bucket`, it prints the S3 object to delete by hand. |
-| `cut-start`, `cut-end`, `timings` | no | Markers and the table of phase durations. The cut is `cut-start` to `cut-end`. Every command also prints the table at its end. |
+| `freeze-start`, `freeze-end`, `timings` | no | Markers and the table of phase durations. The freeze window is `freeze-start` to `freeze-end` (`cut-start` and `cut-end` are the old names, still accepted). Every command also prints the table at its end. |
 
 #### What draft-deploy leaves behind (and the rule)
 
@@ -395,7 +395,7 @@ with its confirmation) and the deletion of the files that hold resolved values (
 
 What remains manual: producing the Serverless template (H1); reading the report and deciding on every line under "NOT imported",
 "Dropped" and "Live resources with NO template resource" (H2); the event source mapping that targets the unqualified function
-(H3); the first `sls deploy` and reading its change set (H4); freezing and unfreezing the service (H5); judging the measured cut
+(H3); the first `sls deploy` and reading its change set (H4); freezing and unfreezing the service (H5); judging the measured freeze window
 and any traffic interruption (H6); recording what did not work (H7). Also by hand: deleting the S3 object of an uploaded template,
 and running `scrub`. For a service with EventBridge rules: the custom event bus and the destination queue of the invoke config are not in
 the stack, so they must exist and be left alone; a draft-deploy rule (`-eb-`, `-schedule-`) listed under "Left live and unmanaged" is
@@ -410,24 +410,35 @@ placeholders DEV-905 has to complete with what really happened, the time each to
   `sls package --config serverless.generated.yml --stage <stage> --param=pklConfigUpload=disabled` (the param stops
   serverless-plugin-pkl from writing the app config to S3 while packaging). It needs SSM and the AWS credentials of the stage, so
   it is a decision for the owner, and it does not deploy. The output is `.serverless/cloudformation-template-update-stack.json`.
-  Time: TO FILL AFTER THE REHEARSAL. Problems: TO FILL AFTER THE REHEARSAL.
+  Rehearsal (usertracking, dev, 2026-12-02): `mage sls:package usertracking generated` with a read-only role, 7 s of packaging plus the Go build (about a minute
+  in all); 14 CloudFormation resources. No problems.
 - **H2. Read the template report.** Check "Resolved by rule" (each choice is the one you expect) and, for every line under "NOT
   imported", "Dropped", and "Live resources with NO template resource", decide by hand and write the decision down. Anything that stays outside the stack must be something the first
-  `sls deploy` can safely create or that you accept to leave alone. Time and decisions: TO FILL AFTER THE REHEARSAL.
+  `sls deploy` can safely create or that you accept to leave alone. Rehearsal: 11 resources to import, none resolved by rule, Left live: the two shared layers (Datadog
+  extension and the collector from another account) and the two log groups, all left as they are. Reading the report took a minute.
 - **H3. Event source mappings.** If the retained mapping targets the unqualified function (no `:live`), the script does not match
   it, and the first deploy will create a second mapping on the alias: two consumers on one queue. Delete the old one by hand
   right before the first deploy (`aws lambda delete-event-source-mapping --uuid ...`), as the onboarding runbook does in
-  reverse. Whether it happened in the rehearsal: TO FILL AFTER THE REHEARSAL.
+  reverse. Rehearsal: the mapping targeted `:live`, nothing to do.
 - **H4. The first `sls deploy`.** By hand, with `--config serverless.generated.yml` and WITHOUT `pklConfigUpload=disabled` (a real deploy must upload the app config), on a branch with no code change, reading its change set before it executes. Expect the
-  items listed in 4.6; stop on any replacement of a Lambda or of the API. Time, what changed, whether traffic was interrupted:
-  TO FILL AFTER THE REHEARSAL.
-- **H5. Freeze and unfreeze.** Freeze the service in CI and in draft-deploy before `cut-start`, and put `type: serverless-go`
+  items listed in 4.6; stop on any replacement of a Lambda or of the API. Rehearsal: `mage sls:deploy usertracking deploy-usertracking-dev` (it checks that the app config it
+  uploads is the live one, then deploys), 123 s. It published a new collector layer version and new function versions, and left the rule, its single target and
+  its single permission as they were. Traffic was not interrupted (H6).
+- **H5. Freeze and unfreeze.** Freeze the service in CI and in draft-deploy before `freeze-start`, and put `type: serverless-go`
   back in the service's `deploy.yml` (and remove the draft-deploy-only plugin or freeze) before the first deploy. Who did it and
-  how long: TO FILL AFTER THE REHEARSAL.
-- **H6. Measured cut.** `SERVICE CUT` from the timings table (`cut-start` to `cut-end`): TO FILL AFTER THE REHEARSAL. Was traffic
-  interrupted at any moment: TO FILL AFTER THE REHEARSAL.
+  how long. Rehearsal: dev could not be frozen in CI; a merge to main started a Serverless deploy of the service right after the stack was deleted: it
+  failed before touching any resource and left a stray stack that had to be emptied and deleted before the next step. Freeze for real.
+- **H6. Measured freeze window.** `DEPLOY FREEZE WINDOW` from the timings table (`freeze-start` to `freeze-end`) is the time in which no deploy of the
+  service was possible. It is NOT a traffic downtime: traffic keeps running through the import. Rehearsal: 718 s, of which about 4 minutes went into three bugs
+  of this script (H7). Whether traffic was interrupted is measured apart, with a probe that sends one test event every 10 s and compares it with the invocations
+  of the alias per minute: 271 events sent over 45 minutes spanning the stack deletion, the onboarding and this whole exit, 0 put-events failures, 0 failed
+  invocations of the rule, the alias received at least as many invocations as events sent at every minute of the run (cumulative), no 3-minute window with fewer
+  invocations than events, and nothing reached the dead queue or was dropped.
 - **H7. Anything that did not work as written** in the script or in this section (identifier formats, matching, size limits,
-  permissions needed): TO FILL AFTER THE REHEARSAL.
+  permissions needed). Rehearsal: (1) `get-template-summary` returns a composite identifier as one comma-joined string; (2) `AWS::Events::Rule` takes `Arn` OR
+  `RuleName`, not both; (3) an IMPORT change set cannot carry Outputs; (4) `scrub` missed a file with a resolved key (it now searches by content); (5) `inventory` is
+  throttled when other deploys use the Lambda control plane quota (retries with backoff are now the default). The rule on a custom bus and the permission with the
+  events principal imported as written.
 
 ### 4.8 Stop conditions
 
