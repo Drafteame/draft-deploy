@@ -130,6 +130,13 @@ func productionClients(cfg awssdk.Config, account string) recoverpkg.RollbackCli
 	}
 }
 
+// ProductionClients is the set of AWS clients of the steps of a rollback, for the commands that
+// reuse its restore path (`revert`): one Lambda client through the process Limiter, reads retried
+// and writes with one attempt, every client from the same aws.Config.
+func ProductionClients(cfg awssdk.Config, account string) recoverpkg.RollbackClients {
+	return productionClients(cfg, account)
+}
+
 func firstNonEmpty(vs ...string) string {
 	for _, v := range vs {
 		if strings.TrimSpace(v) != "" {
