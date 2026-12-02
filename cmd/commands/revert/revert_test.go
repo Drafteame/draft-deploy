@@ -14,7 +14,6 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	recoverpkg "github.com/Drafteame/draft-deploy/internal/recovery/recover"
 	g1run "github.com/Drafteame/draft-deploy/internal/recovery/run"
-	runpkg "github.com/Drafteame/draft-deploy/internal/recovery/run"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 )
@@ -290,7 +289,7 @@ func runWithResultFile(t *testing.T, res recoverpkg.RevertResult, rerr error, st
 			t.Fatal(err)
 		}
 	}
-	t.Setenv(runpkg.EnvResultFile, path)
+	t.Setenv(g1run.EnvResultFile, path)
 	for _, k := range []string{"GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"} {
 		t.Setenv(k, ciEnv[k])
 	}
@@ -395,7 +394,7 @@ func TestRevertWritesNoResultFileWithoutTheEnvironmentVariable(t *testing.T) {
 	t.Chdir(dir)
 	runWithResultFileEnvUnset(t)
 	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
-		t.Fatalf("files written without %s: %v", runpkg.EnvResultFile, entries)
+		t.Fatalf("files written without %s: %v", g1run.EnvResultFile, entries)
 	}
 }
 
@@ -406,7 +405,7 @@ func runWithResultFileEnvUnset(t *testing.T) {
 	revertFn = func(context.Context, recoverpkg.RevertDeps, recoverpkg.RevertInput) (recoverpkg.RevertResult, error) {
 		return recoverpkg.RevertResult{OpID: "op", Status: model.OpSucceeded}, nil
 	}
-	t.Setenv(runpkg.EnvResultFile, "")
+	t.Setenv(g1run.EnvResultFile, "")
 	for _, k := range []string{"GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"} {
 		t.Setenv(k, ciEnv[k])
 	}
