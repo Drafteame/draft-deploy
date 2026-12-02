@@ -105,30 +105,36 @@ func CheckManifestGeneration(m model.Manifest, current int64) (int64, error) {
 	return base, CheckGeneration(base, current)
 }
 
-// IsRerunAfterRollback is the one exception to the stale-package rule: a package
-// prepared against generation base is accepted at generation current when ALL of
-// these hold (they are the facts the caller read from STATE and from the OP row
-// that closed the service into current):
+// IsRerunOfLastRelease is the one exception to the stale-package rule: a package
+// prepared against generation base is accepted at generation current > base when the
+// facts the caller read from STATE and from the OP row that closed the service into
+// current say that the package is the last release of the service:
 //
-//   - current == base+1: exactly one close happened since the package was prepared;
 //   - last is the OP that closed generation current (last.ClosedGeneration == current);
-//   - last.Status is ROLLED_BACK: that close put the traffic back on the previous
-//     versions, so the live state equals the content of generation base;
 //   - last.PackageRef equals packageRef: the close came from the very same package
-//     (same manifest URI, which carries the package hash), so no other deploy changed
-//     the service in between.
+//     (same manifest URI, which carries the package hash);
+//   - and one of:
+//     SUCCEEDED, at any distance: this package is the last real release, so running it
+//     again is a redeploy of what is live. The plan decides what is left to do: all NOOP
+//     closes without a new generation (store.CloseNoop), a difference is reconciled and
+//     closes generation current+1.
+//     ROLLED_BACK with current == base+1: that close put the traffic back on the previous
+//     versions, so the live state equals the content of generation base.
 //
-// Anything else (another package, SUCCEEDED/ADOPTED, two closes, a missing OP)
-// stays stale. Safety: after ROLLED_BACK the alias serves the old versions and the
-// baseline of generation current was written with that old content, so the package's
-// assumption ("the service looks like generation base") still holds. The plan is NOT
-// taken from the package: run.plan reads the CURRENT baseline (STATE.baselineRef),
-// observes AWS, and the new OP is created with baseGeneration = current (the close
-// then yields current+1), so nothing is diffed against the old baseline.
-func IsRerunAfterRollback(base, current int64, last *model.Op, packageRef string) bool {
-	return current == base+1 &&
-		last != nil &&
-		last.ClosedGeneration == current &&
-		last.Status == model.OpRolledBack &&
-		packageRef != "" && last.PackageRef == packageRef
+// Anything else (another package, ADOPTED, two rollbacks, a missing OP) stays stale. In
+// particular A, then B, then A again is stale: the last close is B's, and A would put old
+// code over B (reauthorize or revert). The plan is NOT taken from the package: run.plan
+// reads the CURRENT baseline (STATE.baselineRef), observes AWS, and the new OP is created
+// with baseGeneration = current, so nothing is diffed against the old baseline.
+func IsRerunOfLastRelease(base, current int64, last *model.Op, packageRef string) bool {
+	if current <= base || last == nil || last.ClosedGeneration != current || packageRef == "" || last.PackageRef != packageRef {
+		return false
+	}
+	switch last.Status {
+	case model.OpSucceeded:
+		return true
+	case model.OpRolledBack:
+		return current == base+1
+	}
+	return false
 }

@@ -1,6 +1,6 @@
 package run
 
-// Re-run of a package after its own ROLLED_BACK (planner.IsRerunAfterRollback). The package was
+// Re-run of a package after its own ROLLED_BACK (planner.IsRerunOfLastRelease). The package was
 // prepared against generation N; the rollback closed N -> N+1 with the previous content live. The same
 // package is accepted at N+1 only when the operation that closed N+1 is ROLLED_BACK and ran the same
 // package; every other generation jump stays ErrStalePackage. The tests go through the whole deploy on
@@ -153,20 +153,6 @@ func TestRerunAfterRollback_TwoConsecutiveRollbacksStaysStale(t *testing.T) {
 	rarRequireStale(t, e, rep, err, mutations, rows, 3)
 }
 
-// (4) The same package after a SUCCEEDED of itself: generation N+1 but the close was not a rollback, so the
-// package is stale (it is already deployed; deploying it again needs reauthorize or a new package).
-func TestRerunAfterRollback_SamePackageAfterSucceededStaysStale(t *testing.T) {
-	e, h := cbvService(t)
-	rep, err := rarDeploy(t, e, h, "req-1", 0)
-	if err != nil || rep.ExitCode != ExitOK {
-		t.Fatalf("first deploy: %v, %+v", err, rep)
-	}
-	mutations, rows := e.mutations(), e.ddb.Len()
-
-	rep, err = rarDeploy(t, e, h, "req-2", 0)
-	rarRequireStale(t, e, rep, err, mutations, rows, 2)
-}
-
 // A FAILED close leaves the generation alone, so the package is not stale and the re-run proceeds as before
 // (no rule involved).
 func TestRerunAfterRollback_FailedCloseIsNotStale(t *testing.T) {
@@ -188,7 +174,7 @@ func TestRerunAfterRollback_FailedCloseIsNotStale(t *testing.T) {
 }
 
 // The pure rule, one case per condition and per status that is not ROLLED_BACK.
-func TestIsRerunAfterRollback_Table(t *testing.T) {
+func TestIsRerunOfLastRelease_Table(t *testing.T) {
 	const ref = "s3://bucket/packages/svc/stage/h1/manifest.json"
 	closed := func(status model.OpStatus, gen int64, pkg string) *model.Op {
 		return &model.Op{Status: status, ClosedGeneration: gen, PackageRef: pkg}
@@ -203,7 +189,9 @@ func TestIsRerunAfterRollback_Table(t *testing.T) {
 		{"no op found", 1, 2, nil, false},
 		{"other package rolled back", 1, 2, closed(model.OpRolledBack, 2, ref+".other"), false},
 		{"empty package ref", 1, 2, closed(model.OpRolledBack, 2, ""), false},
-		{"succeeded", 1, 2, closed(model.OpSucceeded, 2, ref), false},
+		{"succeeded, one ahead", 1, 2, closed(model.OpSucceeded, 2, ref), true},
+		{"succeeded, two ahead (the package is still the last release)", 1, 3, closed(model.OpSucceeded, 3, ref), true},
+		{"succeeded, other package", 1, 2, closed(model.OpSucceeded, 2, ref+".other"), false},
 		{"adopted", 1, 2, closed(model.OpAdopted, 2, ref), false},
 		{"failed", 1, 2, closed(model.OpFailed, 2, ref), false},
 		{"cancelled", 1, 2, closed(model.OpCancelled, 2, ref), false},
@@ -213,7 +201,7 @@ func TestIsRerunAfterRollback_Table(t *testing.T) {
 		{"behind the package", 3, 2, closed(model.OpRolledBack, 2, ref), false},
 	}
 	for _, c := range cases {
-		if got := planner.IsRerunAfterRollback(c.base, c.current, c.last, ref); got != c.want {
+		if got := planner.IsRerunOfLastRelease(c.base, c.current, c.last, ref); got != c.want {
 			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
 		}
 	}
@@ -221,9 +209,9 @@ func TestIsRerunAfterRollback_Table(t *testing.T) {
 
 // Re-prepare path: preparing the same code again after the rollback (now against generation 2) gives the SAME
 // package hash (BaseGeneration is not part of the hash) and keeps the manifest of the first upload (base 1),
-// so the package identity is stable and the re-run proceeds. Once that re-run SUCCEEDED (generation 3), the
-// same package is stale again: the last close is no longer a rollback and it is two generations behind.
-func TestRerunAfterRollback_RePreparedSamePackageProceedsThenIsStale(t *testing.T) {
+// so the package identity is stable and the re-run proceeds. Once that re-run SUCCEEDED (generation 3) the
+// package is the last release, so it is not stale at any distance (see planner.IsRerunOfLastRelease).
+func TestRerunAfterRollback_RePreparedSamePackageProceedsThenIsTheLastRelease(t *testing.T) {
 	e, h := cbvService(t)
 	rep, err := rarDeploy(t, e, h, "req-1", 100)
 	rarRequireRolledBack(t, rep, err)
@@ -242,15 +230,16 @@ func TestRerunAfterRollback_RePreparedSamePackageProceedsThenIsStale(t *testing.
 		t.Fatalf("deploy of the re-prepared package: %v, %+v", err, rep)
 	}
 	requireFree(t, e.cbvState(t), 3)
-	mutations, rows := e.mutations(), e.ddb.Len()
 
-	rep, err = rarDeploy(t, e, h2, "req-3", 0)
-	rarRequireStale(t, e, rep, err, mutations, rows, 3)
+	_, err = rarDeploy(t, e, h2, "req-3", 0)
+	if errors.Is(err, planner.ErrStalePackage) {
+		t.Fatalf("the last release was refused as stale: %v", err)
+	}
 }
 
 // An empty package reference never matches, even against an OP row that has none.
-func TestIsRerunAfterRollback_EmptyRefNeverMatches(t *testing.T) {
-	if planner.IsRerunAfterRollback(1, 2, &model.Op{Status: model.OpRolledBack, ClosedGeneration: 2}, "") {
+func TestIsRerunOfLastRelease_EmptyRefNeverMatches(t *testing.T) {
+	if planner.IsRerunOfLastRelease(1, 2, &model.Op{Status: model.OpRolledBack, ClosedGeneration: 2}, "") {
 		t.Fatal("an empty package reference matched an OP without one")
 	}
 }
