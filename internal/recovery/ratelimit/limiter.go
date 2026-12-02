@@ -145,7 +145,7 @@ type Config struct {
 	Burst float64
 	// MinUtilization is the fraction of the current rate the process must have
 	// used during the quiet period for the rate to grow: a process that is not
-	// limited (idle, or waiting in a canary hold) does not prove anything about
+	// limited (idle, or waiting in a stage hold) does not prove anything about
 	// the quota. Default 0.5; negative disables the check.
 	MinUtilization float64
 	// MaxHold caps a Retry-After pause. Default 30 s.

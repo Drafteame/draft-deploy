@@ -12,12 +12,12 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 )
 
-// Rule: an alias that splits traffic (a canary at 90/10) is not adopted: a future
+// Rule: an alias that splits traffic (a stage at 90/10) is not adopted: a future
 // rollback would restore that split.
 func TestAdoptRefusesAWeightedAlias(t *testing.T) {
 	t.Parallel()
 	for name, routing := range map[string]map[string]float64{
-		"canary 90/10":    {"8": 0.9, "7": 0.1},
+		"stage 90/10":     {"8": 0.9, "7": 0.1},
 		"single, partial": {"8": 0.5},
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -58,7 +58,7 @@ type Recovery struct {
 	// Deploy runs the recoverable deploy (run.Deploy); tests replace it.
 	Deploy func(ctx context.Context, d run.Deps, in run.Input) (run.Report, error)
 	// DeferSplitAlias is set by resume: an alias that splits traffic does not stop it in the preflight when the operation it takes
-	// over split it itself (a canary or gradual stage the dead process left). run.CheckSplitAliases decides with the ledger, and
+	// over split it itself (a gradual stage the dead process left). run.CheckSplitAliases decides with the ledger, and
 	// refuses any other split with the same error the preflight gives.
 	DeferSplitAlias bool
 	// AdoptDrift adopts what AWS holds when it differs from the baseline
@@ -325,7 +325,7 @@ func (r *Recovery) input(ctx context.Context, rr recoveryRun, owner store.Owner,
 		}
 		// In prod (and any strict stage) every function needs a healthcheck, even with `direct`
 		// (the final pings are the only judge there). dev and feature keep today's rule: only
-		// canary and gradual need it (validateHealthPolicy). allowUnsafeDeploy is the same exception.
+		// gradual needs it (validateHealthPolicy). allowUnsafeDeploy is the same exception.
 		if strategy.IsStrict(svc.Stage) && !h.Enabled && !resolved.AllowUnsafeDeploy {
 			return run.Input{}, fmt.Errorf("[%s] stage %q requires a healthcheck for every function; set allowUnsafeDeploy: true to acknowledge an exception", key, svc.Stage)
 		}

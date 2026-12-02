@@ -10,7 +10,7 @@ import (
 )
 
 // The healthcheck rule of the recoverable deploy, as the code does it: dev and feature need none with
-// direct; canary and gradual need one at any stage (validateHealthPolicy, today's rule); prod (and any
+// direct; gradual needs one at any stage (validateHealthPolicy, today's rule); prod (and any
 // strict stage) needs one for EVERY strategy. allowUnsafeDeploy is the exception at all of them. It is an
 // input error: it comes out of input(), before prepare and before any client or AWS call.
 func TestHealthcheckRequirementPerStageAndStrategy(t *testing.T) {
@@ -22,11 +22,9 @@ func TestHealthcheckRequirementPerStageAndStrategy(t *testing.T) {
 	}{
 		{"dev", "direct", false, false},
 		{"feature", "direct", false, false},
-		{"dev", "canary", false, true},
 		{"dev", "gradual", false, true},
-		{"dev", "canary", true, false},
+		{"dev", "gradual", true, false},
 		{"prod", "direct", false, true},
-		{"prod", "canary", false, true},
 		{"prod", "gradual", false, true},
 		{"prod", "direct", true, false},
 		{"staging", "direct", false, true},
@@ -72,7 +70,7 @@ func TestStrictStageDoesNotAskAHealthcheckOfADisabledFunction(t *testing.T) {
 			cfg.Functions = map[string]config.FunctionConfig{}
 			cfg.Skipped = []string{"cron"}
 		}
-		ro, err := strategy.Resolve(stage, &config.RolloutSettings{Strategy: "canary"}, strategy.Flags{})
+		ro, err := strategy.Resolve(stage, nil, strategy.Flags{Strategy: "gradual", Steps: []int{10}})
 		if err != nil {
 			t.Fatal(err)
 		}

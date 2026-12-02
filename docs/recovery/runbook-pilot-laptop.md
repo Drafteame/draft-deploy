@@ -619,7 +619,7 @@ The marker is `RoutingConfig.AdditionalVersionWeights` showing `0.1` (step 10%) 
 (A harmless edit to `tracehttp` is needed so that there is something to roll out.)
 
 Expected after Ctrl-C: terminal 1 ends `exit=2`, `result=BLOCKED reason=MANUAL_INTERVENTION` (or `AWS_RESULT_UNKNOWN`). `st`: `BLOCKED`,
-`Reservation: ... expires at <future>`; the alias is still split (canary). Do not move the alias by hand.
+`Reservation: ... expires at <future>`; the alias is still split (a rollout stage). Do not move the alias by hand.
 
 Wait until `st` says `expired at` (5 minutes), then choose:
 
