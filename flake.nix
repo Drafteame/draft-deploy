@@ -21,7 +21,7 @@
       let
         pkgs = nixpkgs.legacyPackages.${system};
         # Kept in sync with .cz.toml by update-nix-hashes.sh during release.
-        draftDeployVersion = "0.4.0";
+        draftDeployVersion = "0.5.0";
       in
       {
         packages.default = pkgs.buildGoModule {
@@ -40,7 +40,7 @@
           env.CGO_ENABLED = false;
 
           # Recomputed by update-nix-hashes.sh on every release.
-          vendorHash = "sha256-isglQdKmKqe1Y+vaHFewK5NYcWtXJCT0xA3U/BKKNoo=";
+          vendorHash = "sha256-untSoVXN5dA2lfJv7rNN+ZMv+QB+Snjs4gXYdISeUss=";
 
           meta = {
             description = "Deploys Draftea Lambda services from their PKL configuration";
