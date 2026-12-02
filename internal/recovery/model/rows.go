@@ -85,6 +85,12 @@ type Op struct {
 	// run of this operation. The first run stores it; every later run (resume,
 	// takeover, re-run) links its recovery.run span to it (O0, telemetry).
 	TraceParent string `dynamodbav:"traceParent,omitempty"`
+	// RevertToGeneration and RevertFunction are the target of a REVERT, written once
+	// when the operation is created: the generation whose baseline the aliases go back
+	// to and the function key it was limited to ("" = the whole service). A revert that
+	// was cut and is run again continues THIS target, whatever the flags of the new run say.
+	RevertToGeneration int64  `dynamodbav:"revertToGeneration,omitempty"`
+	RevertFunction     string `dynamodbav:"revertFunction,omitempty"`
 }
 
 // FunctionRow is the OP#<id>#FUNCTION#<fn> row: one function of one op.
