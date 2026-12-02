@@ -1,0 +1,5 @@
+{
+  "QueueUrls": [
+    "https://sqs.us-east-2.amazonaws.com/111111111111/platform-test-trace-consumer-dev"
+  ]
+}

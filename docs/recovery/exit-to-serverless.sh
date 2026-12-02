@@ -3,8 +3,8 @@
 #
 # What it is: a script for ONE service, run by ONE person, to move that service from draft-deploy back under a
 # CloudFormation stack that Serverless can deploy, by CloudFormation resource import. It is not a product: there
-# is no reusable workflow and no generic template cutting. Every step that needs judgement is listed in the runbook
-# under "What had to be done by hand". Nothing here is run by CI or an agent.
+# is no reusable workflow and no generic template cutting. The steps that still need judgement are listed in the
+# runbook (section 4.7). Nothing here is run by CI or an agent.
 #
 # Usage:
 #   exit-to-serverless.sh <command> --service S [--stage dev] [--region R] [--profile P] [--dir D] [options]
@@ -16,10 +16,32 @@
 #                resources that exist: DeletionPolicy Retain, Alias FunctionVersion = the live literal version,
 #                Version resources dropped. Writes <dir>/import-template.json, <dir>/resources-to-import.json and
 #                <dir>/template-report.txt. Add --strict to fail when an importable resource could not be matched.
+#                Two cases that draft-deploy makes ambiguous are resolved by rule (listed under "Resolved by rule" in the
+#                report, with what stays live under "Left live and unmanaged"):
+#                  - ApiGatewayV2::Integration: draft-deploy creates ONE integration PER ROUTE, Serverless ONE per
+#                    function. When several live integrations point at the same function (and alias), the one targeted
+#                    by the route that sorts FIRST by RouteKey is imported (ties: the lowest integration id). The
+#                    others stay live and unmanaged; the routes keep their Target Ref to the template integration and
+#                    the first sls deploy points them at the imported one.
+#                  - Lambda::Permission: statements whose sid starts with `draft-deploy-` are never imported. If
+#                    exactly one other statement matches (function, alias, principal), it is imported; two or more
+#                    stay ambiguous, as for every other resource type.
+#                Every other ambiguous case is NOT resolved: it is reported and, when something points at it, the
+#                command stops. The import template keeps the properties as `sls package` produced them, including
+#                function environment values: it holds resolved values (see scrub).
 #   changeset    MUTATES (creates a stack in REVIEW_IN_PROGRESS and an IMPORT change set; no resource changes).
 #                Needs --yes. Then describes the change set and FAILS if any change is not `Import`.
 #   execute      MUTATES (the import). Needs --yes. Re-checks the change set, executes it, waits for IMPORT_COMPLETE.
 #   drift        Starts a stack drift detection (no resource changes) and prints what differs.
+#   scrub        LOCAL. Deletes from <dir> every file that can hold resolved values (import-template*.json,
+#                *.from-script.json, cloudformation-template*.json, serverless-state.json, template-result.json) and
+#                redacts raw/functions.json. Needs --yes. Run it when the rehearsal is over.
+#   cleanup      MUTATES (deletes). Run AFTER the first sls deploy (stack UPDATE_COMPLETE). Reads the API, routes,
+#                integrations and policies again from AWS and deletes only what draft-deploy left unused: an
+#                integration that NO route references and whose function has another integration that a route does
+#                reference; a `draft-deploy-` permission statement whose function, alias, principal and API are also
+#                covered by a Serverless statement. Prints what it will delete. Needs --yes AND
+#                --confirm cleanup-<service>-<stage>. Writes each step to the timings.
 #   verify       READ. Stack status, every imported resource present, alias versions, optional --url health check.
 #   cut-start    Marker: the service is frozen (start of the service cut).
 #   cut-end      Marker: first healthy request after the import AND the first Serverless deploy. Prints the cut time.
@@ -34,17 +56,19 @@
 #   --url URL            (verify) a URL that must answer 2xx.
 #   --template-bucket B  (changeset) S3 bucket for templates over 51200 bytes (env EXIT_TEMPLATE_BUCKET).
 #   --strict             (template) see above.
+#   --confirm TEXT       (cleanup) must be exactly cleanup-<service>-<stage>.
 # Environment: AWS_PROFILE, AWS_REGION / AWS_DEFAULT_REGION / REGION, EXIT_SERVICE, EXIT_STAGE, EXIT_DIR,
 #   EXIT_ALLOW_PROD, EXIT_TEMPLATE_BUCKET.
 #
 # Written for bash 3.2 (macOS) and the jq of the CI image: no mapfile, no associative arrays, no sed -i, no _nwise.
-# Not run against AWS at the time of writing: the rehearsal (DEV-905) is what proves it.
+# The tests (docs/recovery/tests) use a fake `aws`; the rehearsal (DEV-905) is what proves it against AWS.
 
 set -euo pipefail
 
 PROD_ACCOUNT_ID="632258128187"
 MAX_INLINE_TEMPLATE=51200
 
+reminder() { echo "Reminder: the work dir holds resolved values: run scrub when the rehearsal is over ($0 scrub --service <service> --yes)."; }
 die() { echo "ERROR: $*" >&2; exit 1; }
 say() { echo "[$(date -u +%H:%M:%S)] $*"; }
 
@@ -175,7 +199,8 @@ jq_template() {
   cat <<'JQ'
 def refid: if type == "object" then (.Ref // (.["Fn::GetAtt"] | if type == "array" then .[0]
              elif type == "string" then split(".")[0] else null end)) else null end;
-def anyref: [.. | objects | select(has("Ref") or has("Fn::GetAtt")) | refid] | .[0];
+# The first reference to a resource of the template (pseudo parameters such as AWS::Partition are skipped).
+def anyref($R): [.. | objects | select(has("Ref") or has("Fn::GetAtt")) | refid | select(. != null and $R[.] != null)] | .[0];
 def refs: [.. | objects
             | (if has("Ref") then .Ref else empty end),
               (if has("Fn::GetAtt") then (.["Fn::GetAtt"] | if type == "array" then .[0] else split(".")[0] end) else empty end),
@@ -207,7 +232,8 @@ def cands($inv; $R): . as $r | ($r.Properties // {}) as $p
     elif $r.Type == "AWS::Lambda::Permission" then
       ($p.FunctionName | target($R)) as $t
       | [$inv.permissions[] | select(.function == $t.fn and .qualifier == $t.qual and .principal == $p.Principal)
-         | {identifier: {FunctionName: (if .qualifier == "" then .function else (.function + ":" + .qualifier) end), Id: .sid}}]
+         | {identifier: {FunctionName: (if .qualifier == "" then .function else (.function + ":" + .qualifier) end), Id: .sid},
+            sid: .sid, draft: (.sid | startswith("draft-deploy-"))}]
     elif $r.Type == "AWS::Lambda::EventSourceMapping" then
       ($p.FunctionName | target($R)) as $t
       | ($p.EventSourceArn | refid) as $q
@@ -232,9 +258,11 @@ def cands($inv; $R): . as $r | ($r.Properties // {}) as $p
     elif $r.Type == "AWS::ApiGatewayV2::Stage" then
       (if ($p.ApiId | apiok($R; $inv)) then [$inv.api.stages[] | select(.name == $p.StageName) | {identifier: {ApiId: $inv.api.id, StageName: .name}}] else [] end)
     elif $r.Type == "AWS::ApiGatewayV2::Integration" then
-      ({Ref: ($p.IntegrationUri | anyref)} | target($R)) as $t
+      ({Ref: ($p.IntegrationUri | anyref($R))} | target($R)) as $t
       | (if ($p.ApiId | apiok($R; $inv))
-         then [$inv.api.integrations[] | select(.function == $t.fn and .qualifier == $t.qual) | {identifier: {ApiId: $inv.api.id, IntegrationId: .id}}]
+         then [$inv.api.integrations[] | select(.function == $t.fn and .qualifier == $t.qual) | . as $i
+               | {identifier: {ApiId: $inv.api.id, IntegrationId: .id}, id: .id, fn: .function,
+                  rk: ([$inv.api.routes[] | select(.target == ("integrations/" + $i.id)) | .key] | sort | .[0])}]
          else [] end)
     elif $r.Type == "AWS::ApiGatewayV2::Route" then
       (if ($p.ApiId | apiok($R; $inv))
@@ -246,7 +274,7 @@ def cands($inv; $R): . as $r | ($r.Properties // {}) as $p
 def liveAll($inv):
   [$inv.functions[] | {type: "AWS::Lambda::Function", label: .name, identifier: {FunctionName: .name}}]
   + [$inv.aliases[] | {type: "AWS::Lambda::Alias", label: (.function + ":" + .name), identifier: {AliasArn: .arn}}]
-  + [$inv.permissions[] | {type: "AWS::Lambda::Permission", label: (.function + ":" + .qualifier + " " + .sid),
+  + [$inv.permissions[] | {type: "AWS::Lambda::Permission", label: (.function + ":" + .qualifier + " " + .sid), draft: (.sid | startswith("draft-deploy-")),
       identifier: {FunctionName: (if .qualifier == "" then .function else (.function + ":" + .qualifier) end), Id: .sid}}]
   + [$inv.eventSourceMappings[] | {type: "AWS::Lambda::EventSourceMapping", label: (.function + ":" + .qualifier + " <- " + .queueName), identifier: {Id: .uuid}}]
   + [$inv.eventInvokeConfigs[] | {type: "AWS::Lambda::EventInvokeConfig", label: (.function + ":" + .qualifier), identifier: {FunctionName: .function, Qualifier: .qualifier}}]
@@ -258,7 +286,7 @@ def liveAll($inv):
   + (if $inv.api == null then [] else
       [{type: "AWS::ApiGatewayV2::Api", label: $inv.api.name, identifier: {ApiId: $inv.api.id}}]
       + [$inv.api.stages[] | {type: "AWS::ApiGatewayV2::Stage", label: .name, identifier: {ApiId: $inv.api.id, StageName: .name}}]
-      + [$inv.api.integrations[] | {type: "AWS::ApiGatewayV2::Integration", label: (.function // "?"), identifier: {ApiId: $inv.api.id, IntegrationId: .id}}]
+      + [$inv.api.integrations[] | {type: "AWS::ApiGatewayV2::Integration", label: ((.function // "?") + " " + .id), identifier: {ApiId: $inv.api.id, IntegrationId: .id}}]
       + [$inv.api.routes[] | {type: "AWS::ApiGatewayV2::Route", label: .key, identifier: {ApiId: $inv.api.id, RouteId: .id}}]
     end);
 
@@ -266,10 +294,23 @@ def liveAll($inv):
 | $inv[0] as $inv
 | ($T.Resources // {}) as $R
 | ($R | to_entries | map(. as $e | {id: $e.key, type: $e.value.Type,
-     cands: (if $e.value.Type == "AWS::Lambda::Version" then "version" else ($e.value | cands($inv; $R)) end)})) as $all
+     cands: (if $e.value.Type == "AWS::Lambda::Version" then "version" else ($e.value | cands($inv; $R)) end)})) as $all0
+# The two cases draft-deploy makes ambiguous are resolved here; every other ambiguity is left as it is.
+| ($all0 | map(
+    if (.cands | type) == "array" and .type == "AWS::ApiGatewayV2::Integration" and (.cands | length) > 1 then
+      (.cands | sort_by([(.rk == null), (.rk // ""), .id])) as $s
+      | .cands = [$s[0]]
+      | .rule = {kind: "integration", function: $s[0].fn, chosen: $s[0].id, routeKey: $s[0].rk, live: ($s | length), left: [$s[1:][] | .id]}
+    elif (.cands | type) == "array" and .type == "AWS::Lambda::Permission" and any(.cands[]; .draft) then
+      (.cands | map(select(.draft | not))) as $nd
+      | (.cands | map(select(.draft) | .sid)) as $dr
+      | .cands = $nd
+      | (if ($nd | length) == 1 then .rule = {kind: "permission", chosen: $nd[0].sid, left: $dr} else . end)
+    else . end)) as $all
 | ($all | map(select((.cands | type) == "array" and (.cands | length) == 1)
      | {id, type, identifier: .cands[0].identifier, version: .cands[0].version})) as $matched
 | ($matched | map(.id)) as $keep
+| ([$all[] | select(.rule != null and (.cands | length) == 1) | {id, type} + .rule]) as $rules
 | ($all | map(select((.cands | type) == "array" and (.cands | length) != 1)
      | {id, type, reason: (if (.cands | length) == 0 then "no live resource" else "ambiguous (\(.cands | length) live candidates)" end)})) as $notImported
 | ($all | map(select(.cands == "version") | {id, type, reason: "Lambda Version: dropped, the first sls deploy creates its own"})
@@ -289,13 +330,18 @@ def liveAll($inv):
      | map(select([.value | refs[] | select(. as $x | (any($keep[]; . == $x) | not) and (startswith("AWS::") | not))] | length == 0))
      | from_entries) as $outs
 | liveAll($inv) as $live
+| ([$live[] | . as $l | select(any($matched[]; (.identifier | tojson) == ($l.identifier | tojson)) | not)]) as $unmatched
+| ($unmatched | map(select(.type == "AWS::ApiGatewayV2::Integration" or .type == "AWS::Lambda::Function"
+                          or (.type == "AWS::Lambda::Permission" and .draft == true)))) as $left
 | {
     template: (($T | del(.Resources) | del(.Outputs)) + {Resources: $newRes} + (if ($outs | length) > 0 then {Outputs: $outs} else {} end)),
     toImport: ($matched | map({ResourceType: .type, LogicalResourceId: .id, ResourceIdentifier: .identifier})),
     dangling: $dangling,
     notImported: $notImported,
     dropped: $dropped,
-    liveNotImported: [$live[] | . as $l | select(any($matched[]; (.identifier | tojson) == ($l.identifier | tojson)) | not)]
+    rules: $rules,
+    leftLive: $left,
+    liveNotImported: [$unmatched[] | . as $l | select(any($left[]; (.identifier | tojson) == ($l.identifier | tojson)) | not)]
   }
 JQ
 }
@@ -323,6 +369,47 @@ jq_identifier_check() {
   | ($i.ResourceIdentifier | keys | sort) as $have
   | select($s == null or (($s.ResourceIdentifiers | sort) != $have))
   | {logical: $i.LogicalResourceId, type: $i.ResourceType, have: $have, expected: ($s.ResourceIdentifiers // null)}]
+JQ
+}
+
+# Stdin: a list of Lambda function configurations. Replaces every environment variable value, so that no file this
+# script writes holds one.
+jq_redact_env() {
+  cat <<'JQ'
+map(if (.Environment.Variables? // null) != null then .Environment.Variables |= map_values("<redacted>") else . end)
+JQ
+}
+
+# Stdin: nothing. Arg: --slurpfile live (an inventory built from fresh answers). The plan of cleanup: what to delete and
+# what is kept (with the reason).
+jq_cleanup_plan() {
+  cat <<'JQ'
+def apiof: (.sourceArn // "") | split("/")[0];
+def isdraft: (.sid // "") | startswith("draft-deploy-");
+$live[0] as $v
+| ($v.api) as $api
+| if $api == null then {api: null, integrations: [], permissions: []} else
+  ([$api.routes[] | (.target // "") | select(startswith("integrations/")) | ltrimstr("integrations/")]) as $ref
+  | {
+      api: $api.id,
+      integrations: [$api.integrations[] | select(.function != null) | . as $i
+        | if ($ref | index($i.id)) != null
+          then {id: $i.id, function: $i.function, qualifier: $i.qualifier, action: "keep", why: "a route still references it"}
+          else ([$api.integrations[] | select(.function == $i.function and .qualifier == $i.qualifier) | select(. as $j | ($ref | index($j.id)) != null) | .id]) as $tw
+            | if ($tw | length) > 0
+              then {id: $i.id, function: $i.function, qualifier: $i.qualifier, action: "delete", replacedBy: $tw[0]}
+              else {id: $i.id, function: $i.function, qualifier: $i.qualifier, action: "keep", why: "no integration of the same function is referenced by a route"}
+              end
+          end],
+      permissions: [$v.permissions[] | select(isdraft) | . as $p
+        | ([$v.permissions[] | select(.function == $p.function and .qualifier == $p.qualifier and .principal == $p.principal
+              and (isdraft | not) and (apiof == ($p | apiof))) | .sid]) as $tw
+        | if ($tw | length) > 0
+          then {function: $p.function, qualifier: $p.qualifier, sid: $p.sid, action: "delete", replacedBy: $tw[0]}
+          else {function: $p.function, qualifier: $p.qualifier, sid: $p.sid, action: "keep", why: "no Serverless statement covers the same function, alias, principal and API"}
+          end]
+    }
+  end
 JQ
 }
 
@@ -365,16 +452,15 @@ build_inventory() {
 
 # ---------------------------------------------------------------- commands
 
-cmd_inventory() {
-  guard_account
-  phase_begin inventory
-  local raw="$DIR/raw" fn al id tmp prefix="$SERVICE-$STAGE-"
+# READ: the raw answers of AWS for the service into <rawdir>. Function environment values are redacted as they are written.
+collect_raw() {
+  local raw="$1" fn al id tmp prefix="$SERVICE-$STAGE-"
   rm -rf "$raw"; mkdir -p "$raw"
   tmp="$raw/.tmp.json"
   : >"$raw/aliases.jsonl"; : >"$raw/policies.jsonl"; : >"$raw/invokecfg.jsonl"
   : >"$raw/api-stages.jsonl"; : >"$raw/api-integrations.jsonl"; : >"$raw/api-routes.jsonl"
   "${AWS[@]}" sts get-caller-identity --output json >"$raw/identity.json"
-  "${AWS[@]}" lambda list-functions --query "Functions[?starts_with(FunctionName, '$prefix')]" --output json >"$raw/functions.json"
+  "${AWS[@]}" lambda list-functions --query "Functions[?starts_with(FunctionName, '$prefix')]" --output json | run_jq jq_redact_env >"$raw/functions.json"
   "${AWS[@]}" lambda list-event-source-mappings --query EventSourceMappings --output json >"$raw/esm.json"
   for fn in $(jq -r '.[].FunctionName' "$raw/functions.json"); do
     "${AWS[@]}" lambda list-aliases --function-name "$fn" --output json >"$tmp"
@@ -403,6 +489,13 @@ cmd_inventory() {
   "${AWS[@]}" logs describe-log-groups --log-group-name-prefix "/aws/lambda/$prefix" --output json >"$raw/loggroups.json"
   "${AWS[@]}" s3api list-buckets --output json >"$raw/buckets.json"
   rm -f "$tmp"
+}
+
+cmd_inventory() {
+  guard_account
+  phase_begin inventory
+  local raw="$DIR/raw"
+  collect_raw "$raw"
   build_inventory "$raw" >"$DIR/inventory.json"
   phase_end
   echo "Inventory written to $DIR/inventory.json (raw answers in $raw)"
@@ -418,8 +511,10 @@ cmd_template() {
   [ -f "$INVENTORY" ] || die "not found: $INVENTORY (run inventory first)"
   phase_begin template
   local res="$DIR/template-result.json" rep="$DIR/template-report.txt" n_dangling n_unmatched
-  run_jq jq_template --slurpfile inv "$INVENTORY" "$SLS_TEMPLATE" >"$res"
-  jq -c '.template' "$res" >"$DIR/import-template.json"
+  run_jq jq_template --slurpfile inv "$INVENTORY" "$SLS_TEMPLATE" >"$DIR/.template-result.tmp"
+  jq -c '.template' "$DIR/.template-result.tmp" >"$DIR/import-template.json"
+  jq 'del(.template)' "$DIR/.template-result.tmp" >"$res"
+  rm -f "$DIR/.template-result.tmp"
   jq '.toImport' "$res" >"$DIR/resources-to-import.json"
   {
     echo "Template report for $SERVICE-$STAGE"
@@ -427,11 +522,19 @@ cmd_template() {
     echo "To import ($(jq '.toImport | length' "$res")):"
     jq -r '.toImport[] | "  \(.ResourceType)  \(.LogicalResourceId)  \(.ResourceIdentifier | tojson)"' "$res"
     echo
+    echo "Resolved by rule ($(jq '.rules | length' "$res")):"
+    jq -r '.rules[] | if .kind == "integration"
+        then "  \(.id)  imported integration \(.chosen) of \(.function): targeted by the route \(.routeKey // "(none)"), first by RouteKey among \(.live) live integrations; left live, unmanaged: \(.left | join(", "))"
+        else "  \(.id)  imported statement \(.chosen): the draft-deploy- statements are never imported; left live, unmanaged: \(.left | join(", "))" end' "$res"
+    echo
     echo "Importable type but NOT imported (the first sls deploy will create these; read each one):"
     jq -r '.notImported[] | "  \(.type)  \(.id)  \(.reason)"' "$res"
     echo
     echo "Dropped from the template (not importable, created by the first sls deploy):"
     jq -r '.dropped[] | "  \(.type)  \(.id)  \(.reason)"' "$res"
+    echo
+    echo "Left live and unmanaged (draft-deploy integrations and permissions, functions without a template resource; cleanup removes the unused integrations and permissions after the first sls deploy):"
+    jq -r '.leftLive[] | "  \(.type)  \(.label)"' "$res"
     echo
     echo "Live resources with NO template resource (they stay as they are; decide by hand):"
     jq -r '.liveNotImported[] | "  \(.type)  \(.label)"' "$res"
@@ -443,6 +546,7 @@ cmd_template() {
   cat "$rep"
   echo
   echo "Wrote $DIR/import-template.json ($(wc -c <"$DIR/import-template.json" | tr -d ' ') bytes) and $DIR/resources-to-import.json"
+  reminder
   n_dangling="$(jq '.dangling | length' "$res")"
   n_unmatched="$(jq '.notImported | length' "$res")"
   [ "$n_dangling" = 0 ] || die "dangling references: the import template would not validate. Stop and fix by hand."
@@ -469,6 +573,7 @@ template_args() {
     local key="exit-to-serverless/$STACK/import-template.json"
     say "uploading template to s3://$TEMPLATE_BUCKET/$key"
     "${AWS[@]}" s3 cp "$DIR/import-template.json" "s3://$TEMPLATE_BUCKET/$key" >/dev/null
+    echo "s3://$TEMPLATE_BUCKET/$key" >"$DIR/template-s3.txt"
     TEMPLATE_ARGS=(--template-url "https://$TEMPLATE_BUCKET.s3.$REGION.amazonaws.com/$key")
   fi
 }
@@ -536,7 +641,8 @@ cmd_execute() {
   "${AWS[@]}" cloudformation wait stack-import-complete --stack-name "$STACK"
   phase_end
   [ "$(stack_status)" = "IMPORT_COMPLETE" ] || die "stack is not IMPORT_COMPLETE"
-  echo "IMPORT_COMPLETE. Next: $0 drift, then $0 verify, then the first sls deploy (by hand, reading its change set first)."
+  echo "IMPORT_COMPLETE. Next: $0 drift, then $0 verify, then the first sls deploy (by hand, reading its change set first), then $0 cleanup."
+  reminder
 }
 
 cmd_drift() {
@@ -593,6 +699,85 @@ cmd_verify() {
   echo "verify: all checks passed"
 }
 
+cmd_cleanup() {
+  guard_account
+  local st plan live="$DIR/cleanup-live.json" want="cleanup-$SERVICE-$STAGE" api id n_int n_perm f q sid tmp
+  st="$(stack_status)"
+  [ "$st" = "UPDATE_COMPLETE" ] || die "stack $STACK is $st: cleanup runs after the first sls deploy (UPDATE_COMPLETE)."
+  phase_begin cleanup-plan
+  collect_raw "$DIR/cleanup-raw"
+  build_inventory "$DIR/cleanup-raw" >"$live"
+  plan="$DIR/cleanup-plan.json"
+  run_jq jq_cleanup_plan -n --slurpfile live "$live" >"$plan"
+  phase_end
+  api="$(jq -r '.api // empty' "$plan")"
+  [ -n "$api" ] || die "no HTTP API named $STAGE-$SERVICE found: nothing to clean."
+  n_int="$(jq '[.integrations[] | select(.action == "delete")] | length' "$plan")"
+  n_perm="$(jq '[.permissions[] | select(.action == "delete")] | length' "$plan")"
+  echo "Cleanup plan for $STACK (API $api, read from AWS just now):"
+  echo "Will delete $n_int integration(s):"
+  jq -r '.integrations[] | select(.action == "delete") | "  integration \(.id)  function \(.function):\(.qualifier)  (replaced by \(.replacedBy), referenced by routes)"' "$plan"
+  echo "Will delete $n_perm permission statement(s):"
+  jq -r '.permissions[] | select(.action == "delete") | "  permission  \(.function):\(.qualifier)  sid \(.sid)  (replaced by \(.replacedBy))"' "$plan"
+  echo "Kept:"
+  jq -r '(.integrations[] | select(.action == "keep") | "  integration \(.id)  function \(.function):\(.qualifier)  \(.why)"),
+         (.permissions[] | select(.action == "keep") | "  permission  \(.function):\(.qualifier)  sid \(.sid)  \(.why)")' "$plan"
+  if [ $((n_int + n_perm)) = 0 ]; then echo "Nothing to delete."; return 0; fi
+  require_yes "delete $n_int unused integration(s) and $n_perm draft-deploy permission statement(s) listed above (apigatewayv2 delete-integration, lambda remove-permission)" \
+    "Serverless statements and every integration a route references are never touched"
+  if [ "$CONFIRM" != "$want" ]; then
+    echo "Refusing to run without --confirm $want" >&2
+    exit 2
+  fi
+  # the routes are read once more right before deleting: an integration a route points at now is never deleted
+  tmp="$DIR/cleanup-routes.json"
+  "${AWS[@]}" apigatewayv2 get-routes --api-id "$api" --output json >"$tmp"
+  for id in $(jq -r '.integrations[] | select(.action == "delete") | .id' "$plan"); do
+    if jq -e --arg id "$id" '[(.Items // [])[] | .Target] | any(. == ("integrations/" + $id))' "$tmp" >/dev/null; then
+      die "integration $id is referenced by a route now. Nothing was deleted; run cleanup again."
+    fi
+  done
+  for id in $(jq -r '.integrations[] | select(.action == "delete") | .id' "$plan"); do
+    phase_begin "cleanup-delete-integration-$id"
+    "${AWS[@]}" apigatewayv2 delete-integration --api-id "$api" --integration-id "$id" </dev/null
+    phase_end
+  done
+  while IFS=$'\t' read -r f q sid; do
+    phase_begin "cleanup-remove-permission-$f-$sid"
+    if [ -n "$q" ]; then
+      "${AWS[@]}" lambda remove-permission --function-name "$f" --statement-id "$sid" --qualifier "$q" </dev/null
+    else
+      "${AWS[@]}" lambda remove-permission --function-name "$f" --statement-id "$sid" </dev/null
+    fi
+    phase_end
+  done < <(jq -r '.permissions[] | select(.action == "delete") | [.function, .qualifier, .sid] | @tsv' "$plan")
+  echo "cleanup done: $n_int integration(s) and $n_perm permission statement(s) deleted."
+}
+
+# Deletes the files of the work dir that can hold resolved values (function environment values, secrets).
+cmd_scrub() {
+  [ -d "$DIR" ] || die "no such directory: $DIR"
+  local files n
+  files="$(find "$DIR" -type f \( -name 'import-template*.json' -o -name '*.from-script.json' -o -name 'cloudformation-template*.json' \
+    -o -name 'serverless-state.json' -o -name 'template-result.json' \) -print)"
+  echo "Files that can hold resolved values in $DIR:"
+  if [ -n "$files" ]; then printf '%s\n' "$files" | while IFS= read -r f; do echo "  $f"; done; else echo "  (none)"; fi
+  if [ "$YES" != 1 ]; then
+    echo "Refusing to run without --yes." >&2
+    exit 2
+  fi
+  n="$(printf '%s\n' "$files" | grep -c . || true)"
+  find "$DIR" -type f \( -name 'import-template*.json' -o -name '*.from-script.json' -o -name 'cloudformation-template*.json' \
+    -o -name 'serverless-state.json' -o -name 'template-result.json' \) -exec rm -f {} +
+  if [ -f "$DIR/raw/functions.json" ]; then
+    run_jq jq_redact_env <"$DIR/raw/functions.json" >"$DIR/raw/.functions.tmp" && mv "$DIR/raw/.functions.tmp" "$DIR/raw/functions.json"
+  fi
+  echo "scrub: $n file(s) deleted, raw/functions.json redacted."
+  if [ -f "$DIR/template-s3.txt" ]; then
+    echo "The import template was also uploaded to $(cat "$DIR/template-s3.txt"): delete that object by hand."
+  fi
+}
+
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
 
 # ---------------------------------------------------------------- main
@@ -603,7 +788,7 @@ main() {
   SERVICE="${EXIT_SERVICE:-}"; STAGE="${EXIT_STAGE:-dev}"; PROFILE="${AWS_PROFILE:-}"
   REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-${REGION:-}}}"
   DIR="${EXIT_DIR:-}"; YES=0; ALLOW_STAGE=""; SLS_TEMPLATE=""; INVENTORY=""; STACK=""; URL=""
-  TEMPLATE_BUCKET="${EXIT_TEMPLATE_BUCKET:-}"; STRICT=0
+  TEMPLATE_BUCKET="${EXIT_TEMPLATE_BUCKET:-}"; STRICT=0; CONFIRM=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --service) SERVICE="${2:?}"; shift 2 ;;
@@ -619,24 +804,25 @@ main() {
       --url) URL="${2:?}"; shift 2 ;;
       --template-bucket) TEMPLATE_BUCKET="${2:?}"; shift 2 ;;
       --strict) STRICT=1; shift ;;
+      --confirm) CONFIRM="${2:?}"; shift 2 ;;
       *) die "unknown option: $1" ;;
     esac
   done
   case "$cmd" in help | -h | --help) usage; return 0 ;; esac
   [ -n "$SERVICE" ] || die "--service (or EXIT_SERVICE) is required"
   case "$cmd" in
-    inventory | changeset | execute | drift | verify) guard_stage ;;
+    inventory | changeset | execute | drift | verify | cleanup) guard_stage ;;
   esac
   [ -n "$STACK" ] || STACK="$SERVICE-$STAGE"
   [ -n "$DIR" ] || DIR="./exit-$SERVICE-$STAGE"
-  mkdir -p "$DIR"
+  [ "$cmd" = scrub ] || mkdir -p "$DIR"
   TIMINGS="$DIR/timings.tsv"
   export AWS_PAGER=""
   AWS=(aws)
   [ -z "$REGION" ] || AWS+=(--region "$REGION")
   [ -z "$PROFILE" ] || AWS+=(--profile "$PROFILE")
   case "$cmd" in
-    inventory | changeset | execute | drift | verify) [ -n "$REGION" ] || die "--region (or AWS_REGION) is required" ;;
+    inventory | changeset | execute | drift | verify | cleanup) [ -n "$REGION" ] || die "--region (or AWS_REGION) is required" ;;
   esac
   trap on_exit EXIT
   case "$cmd" in
@@ -646,6 +832,8 @@ main() {
     execute) SHOW_TIMINGS=1; cmd_execute ;;
     drift) SHOW_TIMINGS=1; cmd_drift ;;
     verify) SHOW_TIMINGS=1; cmd_verify ;;
+    cleanup) SHOW_TIMINGS=1; cmd_cleanup ;;
+    scrub) cmd_scrub ;;
     cut-start) marker cut-start; say "cut-start recorded: the service is frozen" ;;
     cut-end) marker cut-end; SHOW_TIMINGS=1; say "cut-end recorded" ;;
     timings) SHOW_TIMINGS=1 ;;
