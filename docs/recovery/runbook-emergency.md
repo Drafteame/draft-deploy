@@ -305,7 +305,7 @@ From a laptop there is no CI run, but the run id is **not** free text. For a BLO
 - Use a **real, COMPLETED** run id of the **same** `GITHUB_REPOSITORY`, different from the blocked run (for example a finished
   `workflow_dispatch` run). An invented id fails with `cannot confirm that the previous run ended: run attempt not found`; the
   blocked run's own id fails with `the lease belongs to this same run attempt`.
-- **A failure after the takeover costs time.** If anything fails later (a canary not cleared, a function `Failed`, unstable AWS,
+- **A failure after the takeover costs time.** If anything fails later (a stage not cleared, a function `Failed`, unstable AWS,
   an orphan baseline) the service stays BLOCKED and the reservation stays in the name of **your** run id for 5 minutes. An
   immediate retry exits 3 with `lease has not expired yet`; after 5 minutes the same run id exits 3 with `the lease belongs to
   this same run attempt` **forever**. Every retry needs **another** real, completed run id.
@@ -508,7 +508,7 @@ The exception is narrow. A package prepared against `N` is accepted at `N+1` onl
 package, when the last close was `SUCCEEDED` or `ADOPTED`, or when the service is two or more generations ahead (two rollbacks in a
 row). Re-running with the **same request id** is unchanged: it answers with the stored `ROLLED_BACK` result (exit 3) and does not run.
 
-**When a cut leaves the alias splitting traffic (a canary).** If the run was cut while an alias still sends part of the traffic to
+**When a cut leaves the alias splitting traffic (a rollout stage).** If the run was cut while an alias still sends part of the traffic to
 the new version, `adopt` is refused with `ErrAdoptIncomplete` (the observation cannot become a baseline, because the alias does not
 serve one version). The only way out is `rollback`, which moves every alias back to 100% on the baseline version. Do not try to
 `adopt` until the alias serves a single version.

@@ -9,10 +9,21 @@ recoverable mode off keeps working for a service that declares its strategy.
 | Strategy | What runs | Default |
 |---|---|---|
 | `direct` | preflight, alias 100%, final pings (3, 3 s apart), then a WATCH: dev and feature default 60 s with a healthcheck of the new version every 20 s (`pingIntervalSeconds`, default 20 s there). `--rollout-watch-seconds 0` turns it off. Refused in prod and every strict stage whatever its origin (`--rollout direct` or `rollout.strategy = "direct"` in service.pkl), before anything is deployed (see "Progressive plan"). | dev, feature |
-| `canary` | preflight, ONE step (`[10]`), ONE shared stage that ends at the early decision, 100%. Hold = metrics delay + window = 120 s in prod, bake 0. | explicit only (`--rollout canary`) |
 | `gradual` | the PROGRESSIVE plan: preflight, steps `[5, 20, 50, 75]` then 100%, a 45 s hold per stage, healthcheck and cumulative judgment (see "Progressive plan"). No bake by default. Dev default when explicit: steps `[10, 50]`, step 45 s. | prod and every other stage |
 
 An unknown strategy (flag or pkl) is an ERROR (it used to run `gradual` silently).
+
+### The retired `canary`
+
+`canary` (one step, one shared stage that ended at an early decision) was retired. `--rollout canary` and `rollout.strategy = "canary"` are refused before anything is deployed:
+
+    the canary strategy was retired: use gradual (a one-step gradual replaces it: --rollout gradual --rollout-steps 10); to abandon a deploy that began as canary, run rollback
+
+A one-step `gradual` (`--rollout gradual --rollout-steps 10`, or `strategy = "gradual"` with `steps = [10]`) replaces it; it dwells its hold, judges cumulatively and compares with the old version like every `gradual` plan. What changes for a service that used `canary`: the stage no longer ends at an early decision, the hold is `stepSeconds` (45 s by default, not delay + window), and not having enough data at the end of the hold is not a failure (see "Progressive plan").
+
+Operations that began as canary: the ledger never recorded the strategy of an operation (OP and STEP rows have no such field), so an old row decodes exactly as before and `status`, `rollback`, `revert` and `adopt` do not read it. `resume` takes the strategy from the command and from the `service.pkl` of the release checkout (`GITHUB_SHA` of the operation), never from the ledger: when either still says `canary` the resume is refused with the message above before it touches AWS, and the way out is `rollback` (it restores the aliases the same way for every strategy). Resuming with `--rollout gradual` instead is possible: the stage is derived from AWS (an alias left at 10% resumes at the first plan stage at or above 10%), but it is a different plan from the one the deploy started with, so the safe choice is `rollback`.
+
+The classic path (no recoverable mode) does not use these rules and still accepts `--rollout canary` as before.
 
 ## Configuration and precedence
 
@@ -20,32 +31,32 @@ An unknown strategy (flag or pkl) is an ERROR (it used to run `gradual` silently
 
 | `service.pkl` `rollout.` | Flag | Notes |
 |---|---|---|
-| `strategy` | `--rollout direct\|canary\|gradual` | |
-| `steps` | `--rollout-steps` | canary: exactly one; a trailing 100 is implicit; gradual needs at least one step below 100 |
-| `stepSeconds` | `--rollout-step-seconds` | hold of each step (canary: the shared hold; gradual in a strict stage: at least 30 s) |
+| `strategy` | `--rollout direct\|gradual` | `canary` is retired and refused (see above) |
+| `steps` | `--rollout-steps` | a trailing 100 is implicit; gradual needs at least one step below 100 (one step is a valid plan) |
+| `stepSeconds` | `--rollout-step-seconds` | dwell of each step (gradual in a strict stage: at least 30 s) |
 | `bakeSeconds` | `--rollout-bake-seconds` | gradual only (default 0: the 100% step is the end of the plan) |
 | `watchSeconds` | `--rollout-watch-seconds` | direct only (`direct + watch`; default 60 s in dev and feature, 0 elsewhere) |
 | `evaluationSeconds`, `metricsDelaySeconds` | `--rollout-evaluation-seconds`, `--rollout-metrics-delay-seconds` | |
 | `pingIntervalSeconds`, `pingSpacingSeconds` | | hold/watch pings (20 s in dev and feature, 30 s in strict stages); direct final pings (3 s) |
-| `trafficLookbackSeconds` | `--rollout-traffic-lookback-seconds` | canary/gradual only: lookback of the baseline traffic classification (default 300 s, minimum 180 s); a read, not a wait, so the dev limits of the waits do not count it. Recoverable mode only (F15) |
-| `pollSeconds` | | canary/gradual: how often a stage hold reads CloudWatch (default 15 s, >= 1 s) |
+| `trafficLookbackSeconds` | `--rollout-traffic-lookback-seconds` | gradual only: lookback of the baseline traffic classification (default 300 s, minimum 180 s); a read, not a wait, so the dev limits of the waits do not count it. Recoverable mode only (F15) |
+| `pollSeconds` | | gradual: how often a stage hold reads CloudWatch (default 15 s, >= 1 s) |
 | `errorThreshold`, `minInvocations` | `--rollout-error-threshold`, `--rollout-min-invocations` | |
 | `concurrency` | `--concurrency` | 1..25, default 10 |
 | `parallelDeploys` | `--parallel-deploys` | rate limiter, see RATE-LIMIT.md |
 
-A setting that does not apply to the strategy (steps with `direct`, bake with `canary`) is an error. A pkl value meant for another strategy is ignored when `--rollout` overrides the pkl strategy.
+A setting that does not apply to the strategy (steps with `direct`, bake with `direct`) is an error. A pkl value meant for another strategy is ignored when `--rollout` overrides the pkl strategy.
 
 ## Minimums per stage
 
 Refused before anything is deployed (the deploy stops with a clear error):
 
-- prod (and any stage that is not `dev` or `feature`), strict: `direct` is refused, from the flag AND from the pkl `strategy` (the check runs on the resolved strategy); evaluation window >= 60 s, metrics delay >= 60 s; a `gradual` plan needs at least one step below 100 and a hold of at least 30 s (and one poll interval); a `canary` hold >= delay + window; bake zero or >= delay + window. The direct watch has no such rule: any value >= 0 is accepted (0 disables it) in every stage; where `direct` exists (dev and feature) the relaxed limits below still apply, so a watch above 60 s is rejected there by the "no wait above 60 s" rule.
-- The rule `hold >= delay + window` now applies to `canary` only. A `gradual` stage is judged from polled, cumulative reads, not from a window of its own, so its hold only has to cover a poll (and the 30 s floor in strict stages); the delay and the window belong to the bake. This is what lets the 45 s hold exist.
-- dev and feature, relaxed: window >= 1 s, no single wait above 60 s and at most 240 s of checks in total (steps x hold + bake + watch; the 5-stage plan of prod, 4 x 45 s, fits). The default `direct` + 60 s watch fits (60 s). `canary` IS allowed there (hold <= 60 s) so its path can be tested. Dev defaults: canary delay 30 s + window 30 s (hold 60 s); gradual step 45 s.
+- prod (and any stage that is not `dev` or `feature`), strict: `direct` is refused, from the flag AND from the pkl `strategy` (the check runs on the resolved strategy); evaluation window >= 60 s, metrics delay >= 60 s; a `gradual` plan needs at least one step below 100 and a hold of at least 30 s (and one poll interval); bake zero or >= delay + window. The direct watch has no such rule: any value >= 0 is accepted (0 disables it) in every stage; where `direct` exists (dev and feature) the relaxed limits below still apply, so a watch above 60 s is rejected there by the "no wait above 60 s" rule.
+- There is no `hold >= delay + window` rule (it only applied to the retired `canary`). A `gradual` stage is judged from polled, cumulative reads, not from a window of its own, so its hold only has to cover a poll (and the 30 s floor in strict stages); the delay and the window belong to the bake. This is what lets the 45 s hold exist.
+- dev and feature, relaxed: window >= 1 s, no single wait above 60 s and at most 240 s of checks in total (steps x hold + bake + watch; the 5-stage plan of prod, 4 x 45 s, fits). The default `direct` + 60 s watch fits (60 s). Dev defaults: gradual steps `[10, 50]`, step 45 s, delay 20 s, window 20 s.
 
 ## Progressive plan (`gradual`, the prod default)
 
-Prod rolls out 5, 20, 50, 75 and 100 percent. Every stage holds 45 s (polled every 15 s) and the 100% move is the end of the plan: no bake by default (`bakeSeconds` is opt-in, >= delay + window). Every stage runs the healthcheck (a ping of the NEW version by number every `pingIntervalSeconds`, and the VALIDATE_STAGE row) and reads the new version's metrics. The stage holds its whole time (no early end; `canary`, one shared stage, still ends at the early decision).
+Prod rolls out 5, 20, 50, 75 and 100 percent. Every stage holds 45 s (polled every 15 s) and the 100% move is the end of the plan: no bake by default (`bakeSeconds` is opt-in, >= delay + window). Every stage runs the healthcheck (a ping of the NEW version by number every `pingIntervalSeconds`, and the VALIDATE_STAGE row) and reads the new version's metrics. The stage holds its whole time (no early end).
 
 Judgment, cumulative across the stages (CloudWatch holds the counters: every poll reads the new version, one batched `GetMetricData` for the service, FROM THE MOVE OF THE FIRST STAGE):
 
@@ -55,35 +66,21 @@ Judgment, cumulative across the stages (CloudWatch holds the counters: every pol
 - Having no data is NOT a failure, not even in prod (a stage without data for a function with traffic is judged as low traffic); an error datapoint is. The deploy reverts when CloudWatch could not be read in ANY poll of a strict stage (real traffic is not approved blind); a failed poll that is followed by a good one in the same stage is tolerated.
 - `minInvocations` 50 is the minimum of cumulative invocations: with 5% of the traffic of a function that passed the classification (11.1 rps) the first stage alone gathers about 25 invocations in 45 s, 125 by the end of the second and about 750 over the plan, so the minimum is reached in the second stage (a function right at the threshold, with fewer, is judged as low traffic until it does); a smaller number would judge a rate on too few samples (one error in 20 is 5%).
 - The FIRST stage waits for the first datapoint. Evidence (real dev run): the 5% stage (45 s hold, polled every 15 s) saw no datapoint at all for the new version; CloudWatch showed the first datapoint of the new version series only about 65 s after the first alias move (a new `ExecutedVersion` series becomes visible later than an existing one, although the data already existed for the minute bucket), so a broken version was not detected at 5% and was reverted at 20%. Rule: when the hold of the first stage elapses, the stage does not advance until the first datapoint (`Datapoints > 0` on the new version's `Invocations`) has been seen for EVERY function judged by metrics (classified with traffic), with a maximum of `strategy.FirstDatapointMaxWait` = 90 s counted from the first alias move of that stage (not 90 s extra). After the maximum, "no data is not a failure" applies and the plan continues, the function being judged as low traffic for that stage (healthcheck and any error is rollback). A hold longer than 90 s dominates (a configured hold is never shortened). Only the first stage changes: later stages keep their normal hold, and functions judged by the healthcheck only (low traffic) never wait. It applies in every stage type (dev, feature and strict) because the delay is the metric's own latency. The 90 s is a fixed constant, NOT configurable. The poll that first sees data is judged before the stage can end, so an error in the first datapoint rolls back at the first stage (any error before the minimum) and no second move happens. With the numbers of that run (first datapoint at 65 s, polls at 15 s): the 5% stage polls at 15, 30, 45 and 60 s without data, the poll at 75 s sees it and is judged, and the stage ends there (75 s instead of 45 s); the other stages dwell 45 s. The extra polls are CloudWatch reads: the Lambda call budget does not change.
-- `canary` keeps the old judgment (strict: not enough data at the cap fails closed; dev: inconclusive).
 
 The classification does not follow the plan: the first stage (5%) and the 45 s hold are below the 64 s ingestion latency, so a rate derived from them would be infinite. It uses the fixed DEV-930 reference below.
 
 Resume of a hold in this plan: the stage is derived from AWS (the highest percentage an alias is at), the stage hold continues from its CONFIRMED move time (a hold inside the first stage applies the first-datapoint wait above, counted from that same confirmed time; if the first stage is already over nothing changes), and the cumulative reads start at the earliest CONFIRMED move of the first stage in the ledger (a fresh run starts them before the first move), so the counters are the ones the dead process was reading. Stages already passed are not repeated.
 
-Call budget of the 5-stage plan (code-only change, per function; measured by `TestProgressiveCallProfile`, which also pins it against `sim.MeasuredProfile(sim.Progressive)`): 4 more `UpdateAlias` (control plane) and 4 more `GetFunction` than `direct`; `GetAlias` is cached. Lambda quota classes: the control plane shares 15 req/s across every call EXCEPT `GetFunction` (own 100 req/s quota, not adjustable), `GetPolicy` (own 15 req/s) and `Invoke` (data plane); only control plane calls count against the 14 steady-state cap. Control plane per function: direct 10, canary [10] 11, progressive 14 (plus one `ListTags` per deploy). The budget (`maxControlCallsPerFunction`) is 14, raised from 12.6 because the progressive plan needs it (5 `UpdateAlias`); `TestProgressiveCallProfile` pins the plan at exactly the budget and `TestRateLimitProfile` keeps direct and canary under it. `GetFunction` per function: direct 13, canary 14, progressive 17 (against 100 req/s); `GetPolicy` 0. CloudWatch reads and healthchecks are not Lambda control plane calls.
+Call budget of the 5-stage plan (code-only change, per function; measured by `TestProgressiveCallProfile`, which also pins it against `sim.MeasuredProfile(sim.Progressive)`): 4 more `UpdateAlias` (control plane) and 4 more `GetFunction` than `direct`; `GetAlias` is cached. Lambda quota classes: the control plane shares 15 req/s across every call EXCEPT `GetFunction` (own 100 req/s quota, not adjustable), `GetPolicy` (own 15 req/s) and `Invoke` (data plane); only control plane calls count against the 14 steady-state cap. Control plane per function: direct 10, progressive 14 (plus one `ListTags` per deploy). The budget (`maxControlCallsPerFunction`) is 14, raised from 12.6 because the progressive plan needs it (5 `UpdateAlias`); `TestProgressiveCallProfile` pins the plan at exactly the budget and `TestRateLimitProfile` keeps direct and the progressive plan within it. `GetFunction` per function: direct 13, progressive 17 (against 100 req/s); `GetPolicy` 0. CloudWatch reads and healthchecks are not Lambda control plane calls.
 
-## Early decision of a stage hold (canary stages)
+## Classification of the blue version and the stage hold reads
 
 Evidence (real dev smoke): the CloudWatch metrics of the NEW version (dimension `ExecutedVersion`) arrive later than a fixed 30 s window, so
-`no invocation datapoints for green` rolled back a healthy deploy. The judge therefore does not wait a fixed time. After the alias move, every
-`pollSeconds` (default 15) the hold reads ONE batched `GetMetricData` for the whole service, from the move to now (no metrics delay), and
-decides each function with traffic as soon as its new version has accumulated `minInvocations` invocations (default 50):
+`no invocation datapoints for green` rolled back a healthy deploy. A stage hold therefore does not read one fixed window: every
+`pollSeconds` (default 15) it reads ONE batched `GetMetricData` for the whole service, from the move of the first stage to now (no metrics delay),
+and judges as described in "Progressive plan". The dev and feature limits (each wait <= 60 s, <= 240 s in total, so that the 5-stage plan can run in dev) apply.
 
-- error rate within `errorThreshold`: that function passes; above it: the service fails at once (atomic path, restore ALL, six close rules).
-- The hold ends as soon as EVERY function with traffic is decided (or one is bad), not at the cap.
-- The CAP is the hold of the step (`stepSeconds`; canary default = metrics delay + window: 60 s dev, 120 s prod; to be reviewed with the measured
-  latency). Dev and feature keep their limits (each wait <= 60 s, <= 240 s in total, raised from 120 s so that the 5-stage plan can run in dev).
-- When the cap expires and a function with traffic has fewer than `minInvocations` (or no datapoint):
-  - prod and every stage that is not dev/feature (strict): FAIL CLOSED, the deploy reverts (`ROLLED_BACK`).
-  - dev and feature: INCONCLUSIVE. The function is judged by the healthcheck pings only (they run against the new version by qualifier during
-    the whole hold), the result carries the warning `<function>: inconclusive: no metrics datapoints after the <cap> hold; judged by the healthcheck only`
-    (or `N of M minimum invocations` when there was some data) and the deploy continues.
-- Functions that never had traffic (low class) are never waited for: pings only, as before.
-- Caution: `minInvocations` now applies to the NEW version, which at 10% gets a tenth of the traffic. A function with, say, 100 invocations per
-  minute in the baseline reaches 50 on the new version only after several minutes, so a strict stage with a 120 s cap would fail closed. Review
-  `minInvocations` and the cap together with the measured data.
-- The blue rate required to enter canary or gradual, in strict stages only (prod and every stage that is not dev or feature; `Rollout.Strict`). It is computed with FIXED reference inputs (`strategy.ReferenceStagePct` 10, `strategy.ReferenceCap` 120 s) whatever the plan that runs: 3331 invocations in a 300 s lookback and 1999 in 180 s (`rps_95` 11.10), also for the progressive plan (5%, 45 s holds, which would give an infinite requirement). `minInvocations` is compared with the invocations of the NEW version, which at the stage percentage gets only that share of the traffic, so a function enters canary/gradual only if its blue version can reach it in time. In the traffic lookback the blue version must have gathered at least
+- The blue rate required to enter a gradual rollout, in strict stages only (prod and every stage that is not dev or feature; `Rollout.Strict`). It is computed with FIXED reference inputs (`strategy.ReferenceStagePct` 10, `strategy.ReferenceCap` 120 s) whatever the plan that runs: 3331 invocations in a 300 s lookback and 1999 in 180 s (`rps_95` 11.10), also for the progressive plan (5%, 45 s holds, which would give an infinite requirement). `minInvocations` is compared with the invocations of the NEW version, which at the stage percentage gets only that share of the traffic, so a function enters a gradual rollout only if its blue version can reach it in time. In the traffic lookback the blue version must have gathered at least
 
       required = max(minInvocations, ceil(rps_95 * lookbackSeconds))
 
@@ -91,54 +88,46 @@ decides each function with traffic as soon as its new version has accumulated `m
 
       P( Poisson(lambda * stagePct/100 * (cap - 64 s)) >= ceil(minInvocations) ) >= 0.95
 
-  - `cap` is the hold of the first stage (canary: `stepSeconds`, default delay + window; gradual: `stepSeconds`) and 64 s is the p95 ingestion latency of a complete 1-minute bucket of the new version (a bucket holding >= 50 invocations: p50 62 s, p95 64 s). Only complete buckets count, so the first-datapoint latency (p50 14 s, p95 18 s) would be optimistic. Whole-bucket granularity: with the 15 s polling, 1 whole bucket is visible by a 120 s cap and 2 by a 180 s hold, 60 s and 120 s of traffic, the same order as cap - 64 s (56 s and 116 s), which is what is used. For `minInvocations` 50 the Poisson mean needed is 62.17 (not 50); `rps_95 = 62.17 / (stagePct/100 * (cap - 64 s))`.
+  - `cap` is the hold of the first stage of the reference (the fixed 120 s above, not the plan that runs) and 64 s is the p95 ingestion latency of a complete 1-minute bucket of the new version (a bucket holding >= 50 invocations: p50 62 s, p95 64 s). Only complete buckets count, so the first-datapoint latency (p50 14 s, p95 18 s) would be optimistic. Whole-bucket granularity: with the 15 s polling, 1 whole bucket is visible by a 120 s cap and 2 by a 180 s hold, 60 s and 120 s of traffic, the same order as cap - 64 s (56 s and 116 s), which is what is used. For `minInvocations` 50 the Poisson mean needed is 62.17 (not 50); `rps_95 = 62.17 / (stagePct/100 * (cap - 64 s))`.
   - It is computed exactly in pure Go (`strategy.ReachableRPS95`, `strategy.RequiredBlueInvocations` in `internal/recovery/strategy/feasibility.go`): bisection on the Poisson tail. Unreachable cases (no share, or `cap <= 64 s`) give an infinite requirement: always low traffic. `minInvocations` 0 gives requirement 0. Without a lookback (classic path) the requirement is `minInvocations`.
   - Prod defaults (`minInvocations` 50, strict, fail closed unchanged):
 
     | prod plan | first stage | cap | rps_95 | invocations in 300 s | invocations in 180 s |
     |---|---|---|---|---|---|
-    | canary [10] | 10% | 120 s | 11.10 | 3331 | 1999 |
+    | reference stage (all strict plans) | 10% | 120 s | 11.10 | 3331 | 1999 |
     | gradual [10,50] | 10% (the binding one) | 180 s | 5.36 | 1608 | 965 |
     | gradual stage 50% alone | 50% | 180 s | 1.07 | 322 | 193 |
 
-    The deterministic mean-rate bound (`rps * pct * (cap - 64 s) >= 50`) is 8.93, 4.31 and 0.86 rps; the 95% Poisson margin raises it to 11.10, 5.36 and 1.07. A blue version at 5 rps (1500 in 300 s) is low traffic under a canary [10] with a 120 s cap, and a prod deploy of that function is judged by the healthcheck pings only instead of failing closed on every deploy. Pinned by `TestRequiredBlueInvocationsTable`, `TestClassificationRequiresARateThatCanBeFeasible`, `TestBaselineTrafficTotalOverTheLookback` and `TestCanaryClassificationRuleByStage`.
-  - dev and feature (relaxed) are unchanged and do not use this rule: the requirement is `minInvocations` (no `rps_95` term) because their caps are at most 60 s, below the 64 s ingestion latency, so the rule would give an infinite requirement and a dev canary or gradual could never classify with traffic. There a function with at least `minInvocations` blue invocations in the lookback enters the canary with the cap of at most 60 s, and when the new version does not reach the minimum the hold ends inconclusive with a warning. Pinned by `TestClassificationRuleAppliesToStrictStagesOnly` and `TestBaselineClassificationRuleByStage`. The classic non-recoverable deploy keeps its own rule (`minInvocations` over the evaluation window).
+    The deterministic mean-rate bound (`rps * pct * (cap - 64 s) >= 50`) is 8.93, 4.31 and 0.86 rps; the 95% Poisson margin raises it to 11.10, 5.36 and 1.07. A blue version at 5 rps (1500 in 300 s) is low traffic under the reference stage (10%, 120 s cap), and a prod deploy of that function is judged by the healthcheck pings only instead of failing closed on every deploy. Pinned by `TestRequiredBlueInvocationsTable`, `TestClassificationRequiresARateThatCanBeFeasible`, `TestBaselineTrafficTotalOverTheLookback` and `TestClassificationRuleByStage`.
+  - dev and feature (relaxed) are unchanged and do not use this rule: the requirement is `minInvocations` (no `rps_95` term) because their caps are at most 60 s, below the 64 s ingestion latency, so the rule would give an infinite requirement and a dev gradual could never classify with traffic. There a function with at least `minInvocations` blue invocations in the lookback enters the rollout with a hold of at most 60 s, and when the new version does not reach the minimum it is judged as low traffic (healthcheck and any error). Pinned by `TestClassificationRuleAppliesToStrictStagesOnly` and `TestBaselineClassificationRuleByStage`. The classic non-recoverable deploy keeps its own rule (`minInvocations` over the evaluation window).
   - Other options not taken: (a) scale the minimum of the new version by the stage percentage, which weakens the sample; (c) in prod, degrade to the healthcheck instead of failing closed when the minimum is not reached; (d) raise the prod cap (about 5 minutes at 10% lets 2 rps through) at the cost of a longer exposure.
 - Polling covers the stages. The bake after 100% and the `direct` watch keep the fixed evaluation window.
 
 Measurement (feeds the CloudWatch ingestion latency study, p50/p95): one line per function with traffic and stage, in `Report.Measurements`
 (result file key `measurements`) and in the deploy log:
 
-    canary-metrics function=<aws function name> firstDatapointAfterSec=<n|none> minInvocationsAfterSec=<n|none> invocations=<n> errors=<n> stage=<pct>
+    stage-metrics function=<aws function name> firstDatapointAfterSec=<n|none> minInvocationsAfterSec=<n|none> invocations=<n> errors=<n> stage=<pct>
 
 `firstDatapointAfterSec` and `minInvocationsAfterSec` are the seconds from the end of the alias moves to the poll that FIRST saw a datapoint and the
 minimum of invocations (so they have the resolution of `pollSeconds`); `none` when it never happened; `invocations`/`errors` are the last read.
 
-## Resume of a stage hold (prod and dev)
+## Resume of a stage hold
 
-When `resume` finds a canary/gradual stage whose hold was cut, it judges the stage immediately from the data accumulated since the moment the
-step was CONFIRMED (`Step.ConfirmedAt`, the UPDATE_ALIAS step of that stage), not from the resume time and not by waiting a new hold.
-
-- Enough data (every function with traffic has `minInvocations` on the new version, or one is above `errorThreshold`): decided as in the
-  early decision above.
-- Not enough data:
-  - prod and every stage that is not dev/feature (strict): FAIL CLOSED, the deploy reverts (`ROLLED_BACK`).
-  - dev and feature: INCONCLUSIVE; the result carries the warning and the deploy continues, judged by the healthcheck pings only.
-- A ledger written before `ConfirmedAt` existed has no confirmation time: the window restarts at the resume time.
+When `resume` finds a gradual stage whose hold was cut, it re-derives the stage from AWS and goes on with the same cumulative judgment, as described at the end of "Progressive plan": the stage hold continues from the CONFIRMED time of the move (`Step.ConfirmedAt`, the UPDATE_ALIAS step of that stage), the cumulative reads start at the earliest CONFIRMED move of the first stage, and nothing waits a new hold from zero. A ledger written before `ConfirmedAt` existed has no confirmation time: the hold restarts at the resume time. A resume whose strategy still resolves to the retired `canary` is refused (see "The retired `canary`").
 
 ## Healthcheck
 
-`direct` needs none in dev and feature. `canary` and `gradual` need one at any stage. In prod (and any other strict stage) EVERY function needs one, `direct` included. A function without one is an input error raised before `prepare` and before any AWS call. `allowUnsafeDeploy: true` on the function is the exception in all cases.
+`direct` needs none in dev and feature. `gradual` needs one at any stage. In prod (and any other strict stage) EVERY function needs one, `direct` included. A function without one is an input error raised before `prepare` and before any AWS call. `allowUnsafeDeploy: true` on the function is the exception in all cases.
 
 ## Low traffic
 
-In canary and gradual the baseline is classified over its OWN lookback (`trafficLookbackSeconds`, default 300 s, minimum 180 s), independent of `evaluationSeconds`, `metricsDelaySeconds` and `stepSeconds`: the Invocations Sum (period 60) of the blue version over the last lookback, ending 60 s before now (ingestion), summed over the lookback. Evidence: reading a ~30 s window through 1-minute buckets made the canary-vs-direct decision flaky (the same traffic degraded to direct in 5 of 8 smoke runs). `Baseline.Traffic/Invocations` are persisted as before and `WindowS` is now the lookback. Direct and the classic deploy keep the evaluation window.
+In gradual the baseline is classified over its OWN lookback (`trafficLookbackSeconds`, default 300 s, minimum 180 s), independent of `evaluationSeconds`, `metricsDelaySeconds` and `stepSeconds`: the Invocations Sum (period 60) of the blue version over the last lookback, ending 60 s before now (ingestion), summed over the lookback. Evidence: reading a ~30 s window through 1-minute buckets made the staged-vs-direct decision flaky (the same traffic degraded to direct in 5 of 8 smoke runs). `Baseline.Traffic/Invocations` are persisted as before and `WindowS` is now the lookback. Direct and the classic deploy keep the evaluation window.
 
-A function is LOW when its baseline has no datapoints or fewer invocations than the required count of the first stage (`max(minInvocations, ceil(rps_95 * lookback))`, see "The blue rate required to enter canary or gradual" above)
+A function is LOW when its baseline has no datapoints or fewer invocations than the required count of the first stage (`max(minInvocations, ceil(rps_95 * lookback))`, see "The blue rate required to enter a gradual rollout" above)
 (`strategy.ClassifyTraffic`, the rule `alias.Controller.Baseline` persists in `FunctionRow.TrafficClass`).
 A function with no recorded class (new alias) counts as low. `strategy.Build(rollout, traffic)` returns the `Plan`:
 
-- canary/gradual and EVERY function low (or none): the plan is `direct`, no window (`Degraded`, with a reason).
+- gradual and EVERY function low (or none): the plan is `direct`, no window (`Degraded`, with a reason).
 - at least one function with traffic: stages hold once for the service with a window; low functions are judged by the healthcheck only.
 - direct with watch: the window exists only if some function has traffic.
 
@@ -152,11 +141,11 @@ The executor (`run.executeParallel`, `Input.Concurrency > 1`) builds the `strate
 | Plan | Release |
 |---|---|
 | `direct` | every alias to 100% in the pool, then `FinalPings` rounds spaced `PingSpacing` that ping the NEW version by qualifier, then, if `Watch` is set, one shared hold (pings every `PingInterval`) and, when the plan has a metrics window, one evaluation. |
-| `canary` / `gradual` | barrier B2: every function with an alias moves to the stage percentage together (functions with provisioned concurrency or a new alias flip at 100%); ONE hold for the whole service that DOES NOT wait a fixed time (see "Early decision" below), pinging the new versions by qualifier every `PingInterval` (a non-mutating wait that gives way to the stop; the renewer keeps running and `GuardCall` runs before each ping); every `PollInterval` ONE batched `GetMetricData` (canary: 2 queries per function, up to 250 functions per call; gradual: 4 queries per function, the blue ones included, up to 125 functions per call; more are split) for the functions judged by `metrics` that are not decided yet; one VALIDATE_STAGE row per function per stage (functions judged by `healthcheck` only need their pings); then the next percentage, 100%, and the bake (one more shared window when `Bake > 0`). |
-| degraded (`Plan.Degraded`) | runs as `direct` (no stage, no window); the warning `rollout canary degraded to direct: <reason>` is in the result. |
+| `gradual` | barrier B2: every function with an alias moves to the stage percentage together (functions with provisioned concurrency or a new alias flip at 100%); ONE hold for the whole service that dwells its hold and judges cumulatively (see "Progressive plan"), pinging the new versions by qualifier every `PingInterval` (a non-mutating wait that gives way to the stop; the renewer keeps running and `GuardCall` runs before each ping); every `PollInterval` ONE batched `GetMetricData` (4 queries per function, the blue ones included, up to 125 functions per call; more are split) for every function of the stage; one VALIDATE_STAGE row per function per stage (functions judged by `healthcheck` only need their pings); then the next percentage, 100%, and the bake (one more shared window when `Bake > 0`). |
+| degraded (`Plan.Degraded`) | runs as `direct` (no stage, no window); the warning `rollout gradual degraded to direct: <reason>` is in the result. |
 
 Any function failing its ping or its judgment, or a window that cannot be read, takes the atomic path: stop, restore every moved alias,
 close by the six rules of CONTRACTS.md. B2 is not a ledger step: a cut in the hold leaves no open step and every alias at the stage
-percentage. `resume` of a canary/gradual operation re-derives the stage from AWS (aliases at the stage percentage; the highest stage any alias is at, `100` meaning every stage was passed), moves the stragglers to it in the pool (a move already done is not repeated), runs the SAME `stageHold` again (cap, polling, early decision, pings by qualifier) and continues to 100% and the tail as the uncut run. A plan degraded to direct, and direct, resume as before (sequential).
+percentage. `resume` of a gradual operation re-derives the stage from AWS (aliases at the stage percentage; the highest stage any alias is at, `100` meaning every stage was passed), moves the stragglers to it in the pool (a move already done is not repeated), runs the SAME `stageHold` again (dwell, cumulative polling, pings by qualifier) and continues to 100% and the tail as the uncut run. A plan degraded to direct, and direct, resume as before (sequential).
 A `Metrics` client that is not a `BatchMetrics` (no `GetMetricData`) is read function by function.
 The baseline classification still reads one function at a time at the start (not batched yet).

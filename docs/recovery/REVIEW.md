@@ -191,7 +191,7 @@ The independent mutation review of the MVP 1 delta (parallel executor, resume an
 - `exec.go` (`rollbackIfMoved`): removing the `x.parallel` guard in its default branch only changes the timing (restore inside the lane versus the pooled restore); accepted.
 - `exec_parallel.go`: skipping `enterPhase` of the release is not asserted, because the phase progression is not an outcome; accepted.
 - `exec_parallel.go`: failing `ENSURE_IAM` through `fail()` instead of `failStep()` ends in the same `BLOCKED` outcome, so no test can tell them apart; accepted.
-- `exec_parallel_strategy.go` (`sharedWindow`): no lease guard before the CloudWatch read of a window-judged hold (a canary stage without the window or a gradual bake); the read does not mutate anything; accepted.
+- `exec_parallel_strategy.go` (`sharedWindow`): no lease guard before the CloudWatch read of a window-judged hold (a gradual bake); the read does not mutate anything; accepted.
 - Design note, not fixed: `store.gateWrite` waits for the write gate without honoring the context, so a lease renewal queued behind a write that hangs is not bounded by `RenewTimeout`. The local `Guard` still protects every AWS call, so the exposure is a late renewal, not a late mutation.
 
 ## CI lines
