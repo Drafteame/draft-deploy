@@ -175,13 +175,15 @@ type fakeAWS struct {
 	revs         map[string]int
 	getPolicyFor []string
 	removedPerms []*lambda.RemovePermissionInput
-	next         int
-	created      []*lambda.CreateEventSourceMappingInput
-	updated      []*lambda.UpdateEventSourceMappingInput
-	puts         []*eventbridge.PutRuleInput
-	putTargets   []*eventbridge.PutTargetsInput
-	removed      []*eventbridge.RemoveTargetsInput
-	added        []*lambda.AddPermissionInput
+	// raw are statements written by someone else (Serverless): sid -> statement, per qualifier.
+	raw        map[string]map[string]map[string]any
+	next       int
+	created    []*lambda.CreateEventSourceMappingInput
+	updated    []*lambda.UpdateEventSourceMappingInput
+	puts       []*eventbridge.PutRuleInput
+	putTargets []*eventbridge.PutTargetsInput
+	removed    []*eventbridge.RemoveTargetsInput
+	added      []*lambda.AddPermissionInput
 }
 
 func newFakeAWS(log *eventLog) *fakeAWS {
@@ -226,7 +228,7 @@ func (f *fakeAWS) seedRule(name string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	arn := "arn:aws:events:us-east-1:123456789012:rule/" + name
-	f.rules[name] = &eventbridge.DescribeRuleOutput{Name: aws.String(name), State: ebtypes.RuleStateEnabled, ScheduleExpression: aws.String("rate(1 hour)")}
+	f.rules[name] = &eventbridge.DescribeRuleOutput{Name: aws.String(name), Arn: aws.String(arn), State: ebtypes.RuleStateEnabled, ScheduleExpression: aws.String("rate(1 hour)")}
 	f.targets[name] = []ebtypes.Target{{Id: aws.String(name + "-target"), Arn: aws.String(aliasARN)}}
 	f.stmts("live")["eb-"+name] = arn
 	f.revs["live"]++
@@ -339,12 +341,16 @@ func (f *fakeAWS) GetPolicy(_ context.Context, in *lambda.GetPolicyInput, _ ...f
 	q := aws.ToString(in.Qualifier)
 	f.getPolicyFor = append(f.getPolicyFor, q)
 	st := f.stmts(q)
-	if len(st) == 0 {
+	if len(st) == 0 && len(f.raw[q]) == 0 {
 		return nil, &lambdatypes.ResourceNotFoundException{Message: aws.String("no policy")}
 	}
 	var out []map[string]any
 	for sid, arn := range st {
-		out = append(out, map[string]any{"Sid": sid, "Condition": map[string]any{"ArnLike": map[string]any{"AWS:SourceArn": arn}}})
+		out = append(out, map[string]any{"Sid": sid, "Effect": "Allow", "Principal": map[string]any{"Service": "events.amazonaws.com"}, "Action": "lambda:InvokeFunction",
+			"Resource": aliasARN, "Condition": map[string]any{"ArnLike": map[string]any{"AWS:SourceArn": arn}}})
+	}
+	for _, stmt := range f.raw[q] {
+		out = append(out, stmt)
 	}
 	b, _ := json.Marshal(map[string]any{"Statement": out})
 	return &lambda.GetPolicyOutput{Policy: aws.String(string(b)), RevisionId: aws.String(f.policyRevision(q))}, nil
@@ -410,8 +416,9 @@ func (f *fakeAWS) PutRule(_ context.Context, in *eventbridge.PutRuleInput, opts 
 	defer f.mu.Unlock()
 	name := aws.ToString(in.Name)
 	f.puts = append(f.puts, in)
-	f.rules[name] = &eventbridge.DescribeRuleOutput{Name: in.Name, State: in.State, EventPattern: in.EventPattern, ScheduleExpression: in.ScheduleExpression}
-	return &eventbridge.PutRuleOutput{RuleArn: aws.String("arn:aws:events:us-east-1:123456789012:rule/" + name)}, nil
+	arn := "arn:aws:events:us-east-1:123456789012:rule/" + name
+	f.rules[name] = &eventbridge.DescribeRuleOutput{Name: in.Name, Arn: aws.String(arn), State: in.State, EventPattern: in.EventPattern, ScheduleExpression: in.ScheduleExpression}
+	return &eventbridge.PutRuleOutput{RuleArn: aws.String(arn)}, nil
 }
 
 func (f *fakeAWS) DescribeRule(_ context.Context, in *eventbridge.DescribeRuleInput, opts ...func(*eventbridge.Options)) (*eventbridge.DescribeRuleOutput, error) {
@@ -436,7 +443,18 @@ func (f *fakeAWS) PutTargets(_ context.Context, in *eventbridge.PutTargetsInput,
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.putTargets = append(f.putTargets, in)
-	f.targets[aws.ToString(in.Rule)] = in.Targets
+	rule := aws.ToString(in.Rule)
+	for _, t := range in.Targets {
+		replaced := false
+		for i := range f.targets[rule] {
+			if aws.ToString(f.targets[rule][i].Id) == aws.ToString(t.Id) {
+				f.targets[rule][i], replaced = t, true
+			}
+		}
+		if !replaced {
+			f.targets[rule] = append(f.targets[rule], t)
+		}
+	}
 	return &eventbridge.PutTargetsOutput{}, nil
 }
 
@@ -464,7 +482,13 @@ func (f *fakeAWS) RemoveTargets(_ context.Context, in *eventbridge.RemoveTargets
 		return nil, notFoundRule()
 	}
 	f.removed = append(f.removed, in)
-	delete(f.targets, aws.ToString(in.Rule))
+	var keep []ebtypes.Target
+	for _, t := range f.targets[aws.ToString(in.Rule)] {
+		if !slices.Contains(in.Ids, aws.ToString(t.Id)) {
+			keep = append(keep, t)
+		}
+	}
+	f.targets[aws.ToString(in.Rule)] = keep
 	return &eventbridge.RemoveTargetsOutput{}, nil
 }
 

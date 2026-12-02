@@ -84,6 +84,30 @@ func TestComputeHashIgnoresReleaseIDAndZipKey(t *testing.T) {
 	}
 }
 
+// The explicit ruleName of an event is part of the function config, so naming a
+// different rule is a different package.
+func TestComputeHashChangesWithAnEventRuleName(t *testing.T) {
+	t.Parallel()
+	hash := func(rule string) string {
+		ev := map[string]any{"name": "1", "rate": "rate(1 hour)"}
+		if rule != "" {
+			ev["ruleName"] = rule
+		}
+		m := manifest()
+		m.Functions["a"] = model.ManifestFunction{Name: "s-dev-a", ZipSHA256: "aa", Config: map[string]model.ManifestField{
+			"events": {Action: model.FieldSet, Value: []any{map[string]any{"schedule": ev}}}}}
+		h, err := pkgstore.ComputeHash(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	built, a, b := hash(""), hash("s-dev-a-rule-1"), hash("s-dev-a-rule-2")
+	if built == a || a == b || built == b || hash("s-dev-a-rule-1") != a {
+		t.Fatalf("the hash does not follow ruleName: %s %s %s", built, a, b)
+	}
+}
+
 func TestUploadRejectsMissingZip(t *testing.T) {
 	t.Parallel()
 	m := manifest()
