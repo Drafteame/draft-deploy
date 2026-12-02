@@ -204,6 +204,18 @@ it adds `DeletionPolicy: Retain` to every resource in `serverless.yml`, includin
 generate (Lambda functions, versions and aliases, IAM role, HTTP API, queue, mapping, deployment bucket and its policy;
 the PR uses a plugin for this so the generated ones are covered too).
 
+0. **Without a branch, a plugin or a Serverless deploy (DEV-966).** `migrate-to-draft-deploy.sh retain` does this
+   step directly on the deployed stack: it gets the deployed template, adds `DeletionPolicy: Retain` and
+   `UpdateReplacePolicy: Retain` to every resource, runs `update-stack` with that template, the same capabilities and
+   every parameter on `UsePreviousValue` (no resource is modified, so CloudFormation does not touch code or
+   configuration), and then verifies the physical ids, the policies and that nothing else changed in the template. It
+   refuses a stack that is not `CREATE/UPDATE_COMPLETE` (or `UPDATE_ROLLBACK_COMPLETE`), needs `--yes`, works on dev
+   only unless `--allow-stage` (prod also needs `MIGRATE_ALLOW_PROD=1`), and sends a template over 51200 bytes
+   through S3 (`--template-bucket`). The role needs `cloudformation:UpdateStack`. `check-retain` repeats only the read
+   check; run it right before deleting the stack. Not rehearsed against real AWS yet (tests use a fake `aws`:
+   `bash docs/recovery/tests/migrate-to-draft-deploy_test.sh`); the rehearsal goes with DEV-969. If you use it, skip
+   to step 2 of this section (the verification), which `check-retain` already does.
+
 1. Merge and deploy that change with the normal Serverless pipeline, one last time. **MUTATES**: this is a normal
    Serverless deploy, run by CI or by you, not by an agent.
 
