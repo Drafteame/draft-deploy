@@ -448,7 +448,7 @@ jq_identifier_check() {
 [$imp[0][] | . as $i
   | ([$summary[0][] | select(any(.LogicalResourceIds[]; . == $i.LogicalResourceId))] | .[0]) as $s
   | ($i.ResourceIdentifier | keys | sort) as $have
-  | select($s == null or (($s.ResourceIdentifiers | sort) != $have))
+  | select($s == null or ((($s.ResourceIdentifiers | map(split(",")) | add | unique) | sort) != $have))
   | {logical: $i.LogicalResourceId, type: $i.ResourceType, have: $have, expected: ($s.ResourceIdentifiers // null)}]
 JQ
 }

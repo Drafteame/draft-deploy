@@ -470,6 +470,12 @@ mksummary "$TMP/k5/resources-to-import.json" '["Arn","RuleName"]' | jq 'map(if .
 refuse "identifiers: a wrong key of another type still fails" env FAKE_SUMMARY="$TMP/k5.summary.json" PATH="$TMP/fakebin:$PATH" FAKE_RAW="$UT/raw" FAKE_ACCOUNT=111111111111 FAKE_STACK=NONE EXIT_ALLOW_PROD= bash "$SCRIPT" changeset --service usertracking --region us-east-2 --dir "$TMP/k5" --yes
 check "identifiers: and it is the Role that is named" bash -c "env FAKE_SUMMARY='$TMP/k5.summary.json' PATH='$TMP/fakebin:$PATH' FAKE_RAW='$UT/raw' FAKE_ACCOUNT=111111111111 FAKE_STACK=NONE EXIT_ALLOW_PROD= bash '$SCRIPT' changeset --service usertracking --region us-east-2 --dir '$TMP/k5' --yes 2>&1 | grep -q 'AWS::IAM::Role'"
 
+# the real get-template-summary returns a composite identifier as ONE comma-joined string ("FunctionName,Qualifier"), not as separate keys
+mkdir -p "$TMP/k6"; cp "$TMP/u1/import-template.json" "$TMP/u1/resources-to-import.json" "$TMP/u1/imported-rules.json" "$TMP/k6/"
+jq '[.[] | {ResourceType, LogicalResourceIds: [.LogicalResourceId], ResourceIdentifiers: (if .ResourceType == "AWS::Events::Rule" then ["Arn","RuleName"] else [(.ResourceIdentifier | keys | join(","))] end)}]' "$TMP/k6/resources-to-import.json" >"$TMP/k6.summary.json"
+refuse "identifiers: composite keys joined with a comma (as the real summary returns them) pass the check (stops at --yes)" env FAKE_SUMMARY="$TMP/k6.summary.json" PATH="$TMP/fakebin:$PATH" FAKE_RAW="$UT/raw" FAKE_ACCOUNT=111111111111 FAKE_STACK=NONE EXIT_ALLOW_PROD= bash "$SCRIPT" changeset --service usertracking --region us-east-2 --dir "$TMP/k6"
+check "identifiers: the comma-joined composite is not reported as a mismatch" bash -c "env FAKE_SUMMARY='$TMP/k6.summary.json' PATH='$TMP/fakebin:$PATH' FAKE_RAW='$UT/raw' FAKE_ACCOUNT=111111111111 FAKE_STACK=NONE EXIT_ALLOW_PROD= bash '$SCRIPT' changeset --service usertracking --region us-east-2 --dir '$TMP/k6' 2>&1 | grep -q 'Refusing to run without --yes'"
+
 # cleanup: the eb- statement goes, the Serverless one, the rule and its target never
 mkdir -p "$TMP/e1"; cp -R "$UT/raw" "$TMP/e1/raw"
 jq -c --arg sid "eb-$RULE" --arg arn "$RARN" 'if .function=="usertracking-dev-track-event" and .qualifier=="live" then .data={Policy:(.data.Policy|fromjson|.Statement+=[{Sid:$sid,Effect:"Allow",Principal:{Service:"events.amazonaws.com"},Action:"lambda:InvokeFunction",Resource:"x",Condition:{ArnLike:{"AWS:SourceArn":$arn}}}]|tojson)} else . end' "$UT/raw/policies.jsonl" >"$TMP/e1/raw/policies.jsonl"
