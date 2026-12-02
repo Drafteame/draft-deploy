@@ -8,8 +8,9 @@ Conventions:
 
 - "main" paths are on `origin/main`. "rec" paths are on the integration branch.
 - "classic" is the deploy without `--state-table` and `--package-bucket`. It is
-  byte-for-byte what main does (REG-1: `TestNoFlagsExecMatchesMain`,
-  `internal/recovery/regression/exec_test.go`). Only the recoverable mode can differ.
+  what main does. The comparison against goldens of main ran green on 5ac7bb0 and was retired because nobody uses draft-deploy. The guards that remain
+  (`internal/recovery/regression`: importers allowlist, default path without recovery,
+  disabled config, `Exec` signature) pin that the no-flags path does not reach the recovery code. Only the recoverable mode can differ.
 - Status: COVERED, DIFFERS (behaves differently, described), GAP (lost or refused),
   NEEDS_NICO (changed or lost without a product decision on record).
 - Tasks: M1-1 parallel functions, M1-2 strategies, M1-3 `--function`, M1-4 timing tests,
@@ -200,4 +201,4 @@ Mechanics of the workflows (verified):
 - Test names above were found by grep on the branch; none was run for this task except
   the docs package (see the commit).
 - Dry-run, `--working-dir`, stage handling and `--source` have no test that targets the
-  recoverable path; they are covered only by the classic golden (REG-1).
+  recoverable path; no test pins them for the classic path either since the goldens were retired. The comparison against goldens of main ran green on 5ac7bb0 and was retired because nobody uses draft-deploy.

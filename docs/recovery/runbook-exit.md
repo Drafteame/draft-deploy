@@ -5,7 +5,7 @@ typed by a human. Nothing here is run by an agent or by CI on its own.
 
 Legend: **READ** = reads only. **MUTATES** = changes AWS, DynamoDB or the service.
 
-Sources: `internal/actions/deploy/deploy.go` (the opt-in), `internal/recovery/regression/doc.go` (REG-1),
+Sources: `internal/actions/deploy/deploy.go` (the opt-in), `internal/recovery/regression/doc.go`,
 `internal/recovery/planner/drift.go` (what drift is), `docs/recovery/runbook-serverless-onboarding.md` (the migration this
 undoes), and the AWS CloudFormation import documentation (links in level 3). Level 3 was investigated from the code and the
 AWS documentation only; **it has not been run against AWS**. That is why it must be rehearsed (see "Production gate").
@@ -62,7 +62,7 @@ Lost: nothing.
 The recoverable mode is an opt-in made of two settings, `--state-table` and `--package-bucket` (or `DRAFT_DEPLOY_STATE_TABLE`
 and `DRAFT_DEPLOY_PACKAGE_BUCKET`). Both or none: only one of them fails hard
 (`recovery.ErrIncompleteConfig`). With neither, `deploy` runs the classic path: no DynamoDB or S3 client is created, there is no
-ledger, no package, no lease. REG-1 (`internal/recovery/regression`) pins that this path makes the same AWS calls as `main`.
+ledger, no package, no lease. The comparison against goldens of main ran green on 5ac7bb0 and was retired because nobody uses draft-deploy. `internal/recovery/regression` still pins that the default path does not depend on recovery.
 
 The classic path does not know about the ledger. For a service that was deployed in recoverable mode it means:
 

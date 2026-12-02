@@ -149,7 +149,7 @@ The default deploy path may not depend on `internal/recovery/...` (`TestDefaultD
 `internal/pkg/awsclient` (no recovery dependency: `Tune`, the constructors of every service, `LambdaSDK`, `LambdaSingleAttempt`, the `LambdaAPI` interface) and
 `internal/recovery/lambdaclient` (the Lambda client behind the process Limiter, `ProcessLimiter`, `LimiterFor`). `internal/actions` and `cmd` build the
 limited client and hand it to the classic deployer (`deployer.NewWithLambda`), to the HTTP API adapter (`httpapi.NewAWSClientWithLambda`) and to `plan`.
-`deployer.New(cfg)` (the seam of the REG-1 harness) keeps the plain SDK client.
+`deployer.New(cfg)` keeps the plain SDK client.
 
 Lambda: `lambdaclient.Lambda` returns a `ratelimit.Client` over a client with the SDK retryer OFF (`RetryMaxAttempts=1`, `NopRetryer`: an SDK retry
 happens inside the call, where the Limiter neither paces nor sees it). EVERY call goes through the process Limiter (`lambdaclient.ProcessLimiter`,
