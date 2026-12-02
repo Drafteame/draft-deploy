@@ -61,5 +61,5 @@ func (c *CloudFormation) DescribeStacks(_ context.Context, in *cloudformation.De
 }
 
 func stack(name string, st types.StackStatus) types.Stack {
-	return types.Stack{StackName: aws.String(name), StackStatus: st}
+	return types.Stack{StackName: aws.String(name), StackStatus: st, StackId: aws.String("arn:aws:cloudformation:us-east-2:111111111111:stack/" + name + "/fake-id")}
 }

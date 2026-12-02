@@ -73,6 +73,9 @@ type Options struct {
 	// package that was prepared against an older generation (recoverable mode only).
 	Reauthorize       bool
 	ReauthorizeReason string
+	// Reonboard (--reonboard) lets the deploy of a service that left draft-deploy (`exit`) onboard it
+	// again first (recoverable mode only).
+	Reonboard bool
 	// AdoptDrift and AdoptReason (--adopt-drift, --reason) adopt what AWS holds, when
 	// it differs from the baseline, as the starting point of this deploy: who and why
 	// are recorded (recoverable mode only).

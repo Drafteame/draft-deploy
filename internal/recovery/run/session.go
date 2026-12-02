@@ -61,6 +61,9 @@ type Input struct {
 	ReleaseSHA string
 	// Reauthorize is set by --reauthorize.
 	Reauthorize *Reauthorization
+	// Reonboard (--reonboard) lets the deploy of an EXITED service (DEV-964) onboard it again first: a new
+	// photo of AWS as baseline, generation exitedGeneration+1. Without it an exited service is refused.
+	Reonboard bool
 	// IAM is the managed role of the service; nil when there is none.
 	IAM             *IAMDesired
 	AllowIAMRemoval bool
@@ -378,7 +381,15 @@ func (r *runner) proceed(s *Session) error {
 
 	// 3. Onboard when STATE is missing (before acquiring).
 	state, err := d.Store.GetState(r.ctx, r.pk)
-	if errors.Is(err, store.ErrNotFound) {
+	onboardGen := model.OnboardGeneration
+	exited := errors.Is(err, store.ErrServiceExited)
+	if exited {
+		if !in.Reonboard {
+			return err
+		}
+		onboardGen = state.ExitedGeneration + 1
+	}
+	if errors.Is(err, store.ErrNotFound) || exited {
 		if pkg.Manifest.Scope != "" {
 			// The onboarding would write a baseline of one function, and the next whole-service
 			// deploy would read every other function as new.
@@ -387,8 +398,8 @@ func (r *runner) proceed(s *Session) error {
 		// Before ANY effect (the onboarding writes STATE and a baseline): a package
 		// prepared against another generation than the one the onboarding leaves
 		// must stop here.
-		if base, fromManifest := planner.ManifestBase(pkg.Manifest, model.OnboardGeneration); fromManifest {
-			if gerr := planner.CheckGeneration(base, model.OnboardGeneration); gerr != nil {
+		if base, fromManifest := planner.ManifestBase(pkg.Manifest, onboardGen); fromManifest {
+			if gerr := planner.CheckGeneration(base, onboardGen); gerr != nil {
 				return gerr
 			}
 		}

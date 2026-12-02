@@ -51,6 +51,15 @@ func (f *StatusAWS) NewS3(ctx context.Context) (awsapi.S3, error) {
 	return awsclient.S3(cfg), nil
 }
 
+// NewCloudFormation builds the CloudFormation client (`exit`).
+func (f *StatusAWS) NewCloudFormation(ctx context.Context) (awsapi.CloudFormation, error) {
+	cfg, err := f.config(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return awsclient.CloudFormation(cfg), nil
+}
+
 // Identity returns the account and region of the credentials.
 func (f *StatusAWS) Identity(ctx context.Context) (account, region string, err error) {
 	cfg, err := f.config(ctx)

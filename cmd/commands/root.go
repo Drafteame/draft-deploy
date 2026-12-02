@@ -6,6 +6,7 @@ import (
 
 	"github.com/Drafteame/draft-deploy/cmd/commands/adopt"
 	"github.com/Drafteame/draft-deploy/cmd/commands/cancel"
+	exitcmd "github.com/Drafteame/draft-deploy/cmd/commands/exit"
 	"github.com/Drafteame/draft-deploy/cmd/commands/prepare"
 	"github.com/Drafteame/draft-deploy/cmd/commands/reauthorize"
 	"github.com/Drafteame/draft-deploy/cmd/commands/resume"
@@ -46,6 +47,7 @@ func init() {
 		rollback.GetCmd(),
 		adopt.GetCmd(),
 		reauthorize.GetCmd(),
+		exitcmd.GetCmd(),
 	)
 }
 

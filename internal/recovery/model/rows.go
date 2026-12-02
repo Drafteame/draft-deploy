@@ -27,6 +27,14 @@ type State struct {
 	LeaseEpoch        int64  `dynamodbav:"leaseEpoch"`               // fencing turn; +1 per acquire/takeover
 	LeaseExpiresAt    int64  `dynamodbav:"leaseExpiresAt,omitempty"` // epoch milliseconds (UTC); compared in conditions
 	LeaseRunID        string `dynamodbav:"leaseRunId,omitempty"`     // "<github run>/<attempt>"
+	// Exited marks a service that left draft-deploy (DEV-964, `exit`): every command but the
+	// re-onboarding refuses it. The other fields say when, from which generation and stack, and
+	// which EXIT operation; they stay after the re-onboarding as audit, only Exited is cleared.
+	Exited           bool   `dynamodbav:"exited,omitempty"`
+	ExitedAt         int64  `dynamodbav:"exitedAt,omitempty"` // epoch milliseconds (UTC)
+	ExitedGeneration int64  `dynamodbav:"exitedGeneration,omitempty"`
+	ExitedStackID    string `dynamodbav:"exitedStackId,omitempty"`
+	ExitOpID         string `dynamodbav:"exitOpId,omitempty"`
 }
 
 // Request is the REQUEST#<hash> row: makes a deploy request idempotent.
@@ -67,6 +75,12 @@ type Op struct {
 	CancelActor  string `dynamodbav:"cancelActor,omitempty"`
 	CancelReason string `dynamodbav:"cancelReason,omitempty"`
 	ObservedRef  string `dynamodbav:"observedRef,omitempty"` // ONBOARD: s3://.../observed-<op>.json
+	// EXIT (DEV-964): who ran it, when (epoch milliseconds, UTC) and the CloudFormation stack that owns the
+	// service again; BaseGeneration is the generation it left at. A re-onboarding ONBOARD op links the EXIT op.
+	Actor    string `dynamodbav:"actor,omitempty"`
+	At       int64  `dynamodbav:"at,omitempty"`
+	StackID  string `dynamodbav:"stackId,omitempty"`
+	LinkedOp string `dynamodbav:"linkedOp,omitempty"`
 	// ReleaseSHA is the commit (GITHUB_SHA) of the checkout that created the
 	// operation (contract-14), written once by whoever creates the OP row and
 	// never modified. `resume` runs only from that same SHA: the policy (IAM,

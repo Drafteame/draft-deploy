@@ -127,10 +127,21 @@ func Onboard(ctx context.Context, d OnboardDeps, in OnboardInput) (res OnboardRe
 	if err := in.validate(d); err != nil {
 		return OnboardResult{}, err
 	}
-	if _, gerr := d.Store.GetState(ctx, in.PK); gerr == nil {
+	seen, gerr := d.Store.GetStateRaw(ctx, in.PK)
+	switch {
+	case gerr == nil && !seen.Exited:
 		return OnboardResult{}, nil
-	} else if !errors.Is(gerr, store.ErrNotFound) {
+	case gerr != nil && !errors.Is(gerr, store.ErrNotFound):
 		return OnboardResult{}, fmt.Errorf("onboard: read STATE: %w", gerr)
+	}
+	// An exited service (DEV-964) is onboarded again: same checks, new photo, generation exitedGeneration+1.
+	reonboard := gerr == nil
+	generation := model.OnboardGeneration
+	if reonboard {
+		generation = seen.ExitedGeneration + 1
+		if seen.Availability != model.AvailabilityAvailable && seen.LeaseExpiresAt > d.Store.NowMillis() {
+			return OnboardResult{}, &OnboardBusyError{Owner: seen.LeaseOwner, RunID: seen.LeaseRunID}
+		}
 	}
 
 	ctx, end := telemetry.Start(ctx, telemetry.SpanOnboard)
@@ -142,7 +153,15 @@ func Onboard(ctx context.Context, d OnboardDeps, in OnboardInput) (res OnboardRe
 
 	var db telemetry.DBInfo // db.* of the whole onboarding, see writeRetry
 	// 1. STATE reserved.
-	w, reservation, err := d.Store.ReserveOnboardWrite(in.PK, in.Owner, in.RunID)
+	var (
+		w           store.Write
+		reservation store.OnboardReservation
+	)
+	if reonboard {
+		w, reservation, err = d.Store.ReserveReonboardWrite(seen, in.Owner, in.RunID)
+	} else {
+		w, reservation, err = d.Store.ReserveOnboardWrite(in.PK, in.Owner, in.RunID)
+	}
 	if err != nil {
 		return OnboardResult{}, err
 	}
@@ -171,20 +190,25 @@ func Onboard(ctx context.Context, d OnboardDeps, in OnboardInput) (res OnboardRe
 	if err != nil {
 		return OnboardResult{}, fmt.Errorf("onboard: observe: %w", err)
 	}
-	ref, err := d.Baseline.Put(ctx, in.Service, in.Stage, model.OnboardGeneration, snap)
+	ref, err := d.Baseline.Put(ctx, in.Service, in.Stage, generation, snap)
 	if err != nil {
-		return OnboardResult{}, fmt.Errorf("onboard: store baseline 1: %w", err)
+		return OnboardResult{}, fmt.Errorf("onboard: store baseline %d: %w", generation, err)
 	}
 
 	// 4. OP#op-0 and STATE released, in one transaction.
-	ws, err := store.FinishOnboardWrites(in.PK, reservation, ref, ref.URI, in.ReleaseSHA)
+	var ws []store.Write
+	if reonboard {
+		ws, err = store.FinishReonboardWrites(seen, reservation, ref, in.ReleaseSHA)
+	} else {
+		ws, err = store.FinishOnboardWrites(in.PK, reservation, ref, ref.URI, in.ReleaseSHA)
+	}
 	if err != nil {
 		return OnboardResult{}, fmt.Errorf("onboard: close onboarding: %w", err)
 	}
 	if err := writeRetry(ctx, &db, func() (store.WriteInfo, error) { return d.Store.TransactInfo(ctx, ws...) }); err != nil {
 		return OnboardResult{}, fmt.Errorf("onboard: close onboarding: %w", err)
 	}
-	return OnboardResult{Onboarded: true, Generation: model.OnboardGeneration, Baseline: ref}, nil
+	return OnboardResult{Onboarded: true, Generation: generation, Baseline: ref}, nil
 }
 
 func (in OnboardInput) validate(d OnboardDeps) error {

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery"
+	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
@@ -30,6 +31,8 @@ type CommandEnv struct {
 	Identity func(ctx context.Context) (account, region string, err error)
 	// Lease is the reservation of S2/G1 for cancel.
 	Lease func(st *store.Store) CancelLease
+	// CFN builds the CloudFormation client (`exit`).
+	CFN awsapi.CloudFormation
 	// Now is the clock; defaults to time.Now.
 	Now func() time.Time
 	// NewID returns a unique id for the lease owner; defaults to random hex.

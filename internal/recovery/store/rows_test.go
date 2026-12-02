@@ -157,6 +157,8 @@ func reservedSample(t *testing.T, k rowKind, attr string) any {
 		v.SetString("x")
 	case reflect.Int64:
 		v.SetInt(1)
+	case reflect.Bool:
+		v.SetBool(true)
 	default:
 		t.Fatalf("no sample for %s", ft)
 	}

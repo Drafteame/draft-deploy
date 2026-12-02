@@ -197,6 +197,9 @@ func (r *StatusReader) Service(ctx context.Context, req StatusRequest) (ServiceS
 	}
 	pk := model.PartitionKey(req.Account, req.Region, req.Service, req.Stage)
 	state, err := r.store.GetState(ctx, pk)
+	if errors.Is(err, store.ErrServiceExited) {
+		err = nil // status is how an exited service is seen
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		return out, nil
 	}
@@ -205,6 +208,9 @@ func (r *StatusReader) Service(ctx context.Context, req StatusRequest) (ServiceS
 	}
 	out.Registered = true
 	out.Availability = state.Availability
+	if state.Exited {
+		out.Availability = model.AvailabilityExited // the row keeps AVAILABLE; see model.AvailabilityExited
+	}
 	out.Generation = state.Generation
 	if state.LeaseOwner != "" {
 		out.Lease = &StatusLease{

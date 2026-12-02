@@ -8,6 +8,9 @@ const (
 	AvailabilityAvailable Availability = "AVAILABLE"
 	AvailabilityBusy      Availability = "BUSY"
 	AvailabilityBlocked   Availability = "BLOCKED"
+	// AvailabilityExited is shown by `status` for a service that left draft-deploy (STATE.exited).
+	// It is never stored: the row keeps AVAILABLE and the markers say the rest.
+	AvailabilityExited Availability = "EXITED"
 )
 
 // OpKind is OP.kind.
@@ -20,6 +23,8 @@ const (
 	OpKindDeploy  OpKind = "DEPLOY"
 	OpKindOnboard OpKind = "ONBOARD"
 	OpKindAdopt   OpKind = "ADOPT"
+	// OpKindExit records that the service went back to Serverless (DEV-964).
+	OpKindExit OpKind = "EXIT"
 )
 
 // OpStatus is OP.status. A failure that stopped with no traffic change and
