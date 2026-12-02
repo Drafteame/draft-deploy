@@ -64,6 +64,7 @@ func init() {
 	f.IntVar(&opts.Concurrency, "concurrency", 0, "Recoverable mode: functions of the service built and released at once (1..25; default 10, or rollout.concurrency in service.pkl)")
 
 	f.BoolVar(&opts.Reauthorize, "reauthorize", false, "Recoverable mode: deploy a package prepared against an older generation (records who and why)")
+	f.BoolVar(&opts.Reonboard, "reonboard", false, "Recoverable mode: onboard again a service that left draft-deploy (`exit`) before deploying it")
 	f.StringVar(&opts.ReauthorizeReason, "reauthorize-reason", "", "Reason recorded by --reauthorize")
 
 	f.BoolVar(&opts.AdoptDrift, "adopt-drift", false, "Recoverable mode: if AWS differs from the baseline (drift) and the service is free, adopt what AWS holds as the starting point and deploy on top of it (needs --reason)")

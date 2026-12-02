@@ -64,7 +64,7 @@ func TestDeployWithoutStateTableIsUnchanged(t *testing.T) {
 	// unless the recoverable mode is on (internal/actions/deploy tests). So is
 	// --allow-iam-removal (it shares --reason), --parallel-deploys (it sizes the limiter), and --concurrency / --rollout-watch-seconds / --rollout-traffic-lookback-seconds.
 	wantDeployFlags := []string{
-		"reauthorize", "reauthorize-reason", "adopt-drift", "reason", "allow-iam-removal", "parallel-deploys", "concurrency", "rollout-watch-seconds", "rollout-traffic-lookback-seconds",
+		"reauthorize", "reauthorize-reason", "reonboard", "adopt-drift", "reason", "allow-iam-removal", "parallel-deploys", "concurrency", "rollout-watch-seconds", "rollout-traffic-lookback-seconds",
 		"dry-run", "function", "keep-versions", "parallel", "profile",
 		"rollout", "rollout-bake-seconds", "rollout-error-threshold",
 		"rollout-evaluation-seconds", "rollout-metrics-delay-seconds",

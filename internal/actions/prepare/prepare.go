@@ -413,6 +413,10 @@ func readGeneration(ctx context.Context, c StateReader, table, pk string) (int64
 	if err := attributevalue.UnmarshalMap(out.Item, &st); err != nil {
 		return 0, fmt.Errorf("decoding state row: %w", err)
 	}
+	if st.Exited {
+		// Left draft-deploy (DEV-964): the re-onboarding leaves the next generation.
+		return st.ExitedGeneration + 1, nil
+	}
 	return st.Generation, nil
 }
 

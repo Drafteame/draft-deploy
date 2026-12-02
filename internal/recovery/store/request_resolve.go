@@ -188,7 +188,7 @@ func (s *Store) ResolveRequest(ctx context.Context, pk, hash string, opts ...Res
 		return res, nil
 	}
 
-	st, err := s.GetState(ctx, pk)
+	st, err := s.GetStateRaw(ctx, pk)
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return RequestResolution{}, err
 	}

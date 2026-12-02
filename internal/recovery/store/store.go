@@ -69,12 +69,6 @@ func (s *Store) NowMillis() int64 { return s.now().UnixMilli() }
 // (rule 3: reads that decide anything are strongly consistent). There is no
 // eventually consistent read in this package.
 
-// GetState reads the STATE row of a service/stage (PK as returned by
-// model.PartitionKey). ErrNotFound when the service was never registered.
-func (s *Store) GetState(ctx context.Context, pk string) (model.State, error) {
-	return getRow[model.State](ctx, s, model.Key{PK: pk, SK: model.SKState})
-}
-
 // GetRequest reads REQUEST#<hash>.
 func (s *Store) GetRequest(ctx context.Context, pk, hash string) (model.Request, error) {
 	return getRow[model.Request](ctx, s, model.Key{PK: pk, SK: model.RequestSK(hash)})

@@ -204,6 +204,23 @@ final, written ONLY by `store.CloseNoop`: the lease is released as in a FAILED c
 written. The result file reports `SUCCEEDED` with `noChange: true` and exit 0. A plan with any step is a reconcile and closes
 `baseGeneration + 1` as any deploy. A, then B, then A again stays stale. The same request id answers the stored NOOP.
 
+## OP EXIT and STATE exited (DEV-964)
+
+`draft-deploy exit` marks a service that went back to Serverless. One transaction (`store.ExitWrites`): `OP#op-exit-<id>` (kind `EXIT`, `SUCCEEDED`,
+`baseGeneration` = the generation it left at, `actor`, `at`, `stackId`) and on STATE `exited = true`, `exitedAt`, `exitedGeneration`, `exitedStackId`,
+`exitOpId` and `leaseEpoch + 1`. Conditions: STATE AVAILABLE, no `activeOperationId`, no `exited`, the generation as read, and the lease identity as read, so a
+deploy that read STATE before the exit cannot reserve it afterwards. The command checks first (and fails closed) that the CloudFormation stack `<service>-<stage>`
+is `CREATE_COMPLETE`, `UPDATE_COMPLETE` or `IMPORT_COMPLETE`. Generation, baseline and every row stay. A replay after an unknown result is our own write.
+
+`Store.GetState` returns the row AND `*ServiceExitedError` (`errors.Is(err, ErrServiceExited)`) when `exited` is set, so every command that reads STATE refuses with
+one message and exit 1. The readers that must see an exited service use `GetStateRaw`: `status` (shows `EXITED`, a display value; the row keeps AVAILABLE),
+`exit`, the request resolution, `prepare` (it reads `exitedGeneration + 1`, the generation the re-onboarding leaves) and the re-onboarding.
+
+Re-onboarding (`deploy --reonboard`, `run.Input.Reonboard`): same checks as the first onboarding, then `store.ReserveReonboardWrite` (BUSY, active op
+`op-reonboard-<gen>`, `exited` stays, fenced on the row as read; an expired reservation is taken again by the same call), a new photo as baseline at
+`exitedGeneration + 1`, and `store.FinishReonboardWrites` in one transaction: `OP#op-reonboard-<gen>` (`ONBOARD`, `ADOPTED`, `linkedOp` = the EXIT op), generation,
+baseline, AVAILABLE and `exited` removed. `exitedAt`, `exitedGeneration` and `exitOpId` stay as audit.
+
 ## OP FAILED (rd/k0-contract-12, DEV-895)
 
 Decision of Nico: a deploy that fails WITHOUT having changed traffic is not blocked. The step ends FAILED, the op ends FAILED,
