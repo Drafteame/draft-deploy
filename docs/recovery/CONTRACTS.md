@@ -236,7 +236,7 @@ alias moved, below. The proof each needs is below.
 - **Status**: `model.OpFailed = "FAILED"`, final (`IsFinal`): nobody resumes, takes over, cancels or adopts it; a new deploy is a new op.
 - **Transition** (`model.CanFail(from, dir)`): only FORWARD, only from PENDING or RUNNING. A ROLLBACK that fails still BLOCKS
   (half restored), BLOCKED and ROLLING_BACK ops are a person's, final ops never change. The direction stays FORWARD.
-- **Reason**: `OP.failReason` (`FailVerifiedNotApplied` = `VERIFIED_NOT_APPLIED`, the ONLY reason) and `OP.failedStep` (ledger step to blame, 0 = none). Both `omitempty`, written only
+- **Reason**: `OP.failReason` (`FailVerifiedNotApplied` = `VERIFIED_NOT_APPLIED`; since DEV-943 also `FailPreflightRefused` = `PREFLIGHT_REFUSED`, see "REVERT operation") and `OP.failedStep` (ledger step to blame, 0 = none). Both `omitempty`, written only
   with FAILED; old rows decode unchanged.
 - **Who writes it**: S5, with ONE function, `store.CloseFailed` (rd/s5-close), in one fenced transaction. G1 (`run`) calls it
   and R4 reuses it; nobody writes status FAILED any other way. The writer owes the proof of "no traffic change" (neither
@@ -244,8 +244,8 @@ alias moved, below. The proof each needs is below.
   an alias moved and not restored) AND either the failed `UPDATE_ALIAS` step was verified NOT applied (X2 Verify with the lease
   Guard, closed FAILED) or no alias was touched at all and the failure is a definite rejection (routing rule above). Anything else (a step FAILED after an alias moved, an undecidable verify, a rollback) rolls back (G1)
   or blocks. G1-B mandatory tests: a failure with any moved alias never calls `CloseFailed`; an undecidable verify blocks.
-  The `failReason` set is closed to this one reason on purpose (a "step rejected" reason was dropped because the model cannot
-  check it; adding one is a K0 change with its own proof).
+  The `failReason` set is closed on purpose (a "step rejected" reason was dropped because the model cannot
+  check it; adding one is a K0 change with its own proof: DEV-943 added `PREFLIGHT_REFUSED` with the proof described in "REVERT operation").
 - **What does NOT change**: `STATE.generation` (no +1), `baselineRef` / `baselineSha256` (no new baseline is written, none is
   put in S3), traffic (aliases). `leaseEpoch` is kept as in any release. STATE ends AVAILABLE with leaseOwner, leaseExpiresAt,
   leaseRunId and activeOperationId removed, the same release as S2's `Lease.ReleaseWrite`.
@@ -1415,3 +1415,42 @@ Exact parity with main (decision D11; main rejects `--function` when the service
 - **Barrier B2 (canary/gradual).** All aliases at the stage percentage, one shared hold, one batched metrics read, one VALIDATE_STAGE row per
   function and stage (`ValidateStageFromWindow`: pings to the new version by qualifier plus the judgment of the shared window; a function
   judged by the healthcheck only has no metrics). Not a ledger step; see STRATEGIES.md.
+
+## REVERT operation (DEV-943)
+
+`draft-deploy revert` moves the live aliases back to the versions of an earlier generation. It is its own kind of operation
+and reuses the lease, the fence, the ledger, the engine, `alias.Controller.RollbackAlias` (the move rollback restores with), the
+rollback healthcheck and the close of S5; nothing in it is a second implementation of those.
+
+- **Kind and direction**: `OP.kind = REVERT` (`model.OpKindRevert`), direction FORWARD, status RUNNING, phase RESTORING. It closes
+  SUCCEEDED through `store.Close` with direction FORWARD: generation +1 and a baseline that is the observation made AFTER the move
+  (the functions it did not move are carried over from the baseline the service was at, `Snapshot.CarryOver`).
+- **Target on the OP row**: `OP.revertToGeneration` and `OP.revertFunction` (empty: the whole service), written once when the
+  operation is created in the same transaction as the lease (`AcquireWrite`, as adopt does for a free service). They are what a
+  re-run continues. `releaseSha` is NOT written: a revert has no package and `resume` must not apply to it.
+- **Who starts**: only an AVAILABLE service. BUSY is busy (exit 5), BLOCKED by another operation is blocked (exit 2), written
+  nothing. The only open operation `revert` enters is a REVERT of its own, by `takeover` (the lease must have expired and GitHub must
+  say the run ended), and only with the target it recorded.
+- **Baseline lookup**: the baseline of a generation that is not the current one has no Ref in STATE. `baseline.Finder.Find` lists
+  `baselines/<service>/<stage>/<generation>-` and returns the only object; none is `ErrNotFound`, several (the orphan a failed close
+  leaves, contract-13) is `ErrAmbiguous` naming every key: nobody guesses which is the real one. Reading uses `Get` with the hash.
+  It needs `s3:ListBucket` on `baselines/*`.
+- **`--to-sha`**: `store.ListOpsByReleaseSHA` returns the operations created from the commit; the generation is the `closedGeneration` of
+  the one DEPLOY that is SUCCEEDED. None or several is an error that names what was found (never a guess).
+- **PREFLIGHT (reads only)**: every target version of the selected functions must exist and its code hash must be the one the snapshot
+  recorded (`versionCodeSha256`, else the alias target's `publishedCodeSha256`; none recorded means no check); every alias must exist.
+  All problems are collected and reported together. With nothing moved the operation ends FAILED with `failReason = PREFLIGHT_REFUSED`
+  (`store.CloseFailed`, the lease released, generation and baseline untouched). The proof the writer owes: the ledger holds no
+  UPDATE_ALIAS (`ledgerView.moves` is empty). A run that finds an earlier process already moved some alias BLOCKS instead (a person decides).
+- **Execution**: one UPDATE_ALIAS per function in the pool, each reading the alias first and moving nothing when it is already on its
+  target (so a re-run never moves twice), the step left INTENT/UNKNOWN by a cut resolved with X2's verify (the same
+  `rollbacker.resolvePending`). Informative healthcheck of every function; a failure is exit 6 and moves nothing.
+- **Interrupted revert**: run `revert` again. `resume` is not used (it rebuilds a plan from a package and a commit; a revert has neither)
+  and refuses a REVERT naming `revert`. `rollback` refuses it too (only a deploy can be rolled back); `adopt` can close a BLOCKED one.
+- **What it does not revert** is part of the contract and of the output (`recover.NotReverted`): IAM permissions, triggers, the HTTP API,
+  configuration outside the version, data and schema changes, functions created after the target generation. The snapshot does not
+  record triggers or the HTTP API, so they are not compared with AWS: the later operations that changed them are named from the ledger
+  and the output says AWS was not compared. Fields the snapshot does record (reserved and provisioned concurrency, asynchronous
+  invocation, tags) are compared with the observation after the move (the concurrency numbers; asynchronous invocation and tags by key only, never a value).
+- **Telemetry**: `deploy.command = revert` (`telemetry.CommandRevert`) on `recovery.run`; outcome `closed`, `blocked`, `busy` or `failed`.
+- **Exit codes**: those of rollback (0, 1, 2, 4, 5, 6); a warning never changes the code.

@@ -55,6 +55,13 @@ Verify: `go run . --version` prints the pinned release, then `plan` (READ) on th
 
 Lost: nothing.
 
+Not to be confused with `draft-deploy revert`: that command goes back to an earlier version **of a service** (its Lambda aliases), not of the CLI. Pinning the
+CLI does not move any alias, and `revert` does not change the CLI. Use level 1 when the CLI is the problem and `revert` (`runbook-emergency.md`, section 16) when
+the released code is the problem. `revert` does NOT revert: the IAM permissions of the broken release, its triggers (event source mappings, filters, batch
+sizes), its HTTP API (routes, integrations, stage), configuration outside the version (reserved and provisioned concurrency, asynchronous invocation, tags),
+data or schema changes, or functions created after the target generation. It prints warnings with the concrete differences it can find and says what it could
+not compare.
+
 ## 3. Level 2: turn the recoverable mode off for a service
 
 ### 3.1 What it is and what the code does
