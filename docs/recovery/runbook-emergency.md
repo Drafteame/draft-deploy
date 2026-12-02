@@ -451,7 +451,8 @@ be trusted is `adopt` (section 7), because it does not depend on the old baselin
 
 **Services onboarded with the old key.** There is no reader of the old `<generation>.json` key: it is rejected with `legacy baseline key ...
 not supported since contract-13`. Such a service (only test data in dev) is re-onboarded: delete its `STATE`/`OP` rows and its `baselines/<service>/<stage>/`
-objects in dev and onboard again. This is a dev-only reset, not an incident procedure.
+objects in dev and onboard again. This is a dev-only reset, not an incident procedure, and only for rows like these: a service that went back to Serverless is
+not reset by hand, it is marked with `exit` and brought back with `deploy --reonboard` (section 12).
 
 ## 12. Errors and exit codes
 
@@ -680,3 +681,19 @@ function (section 4) before `resume`.
 and `resume` has nothing to resume. A plain `deploy` of a package for a service that was never deployed (a package with no base
 generation) finds no STATE and re-onboards the service as a new one: it reads what AWS holds, records it as generation 1 (`OP#op-0`,
 `ADOPTED`) and deploys over it. The history of the old operations is lost; Lambda is untouched.
+
+## 12. A service that went back to Serverless (`exit`, DEV-964)
+
+After the way back to Serverless (level 3 of the exit plan) the ledger of the service still says AVAILABLE at its last generation, and `deploy` and the
+other commands would work over a service that Serverless owns. `draft-deploy exit --service-name S --stage ST` closes that: it checks that the service is
+AVAILABLE with no open operation and that the stack `S-ST` exists in `CREATE_COMPLETE`, `UPDATE_COMPLETE` or `IMPORT_COMPLETE` (a stack that cannot be read
+refuses), then writes one `EXIT` operation and the markers `exited`, `exitedAt`, `exitedGeneration` in `STATE`, in one transaction. No row is deleted and
+the generation and the baseline do not change. Run it after the first successful Serverless deploy.
+
+From then on every command that reads `STATE` (`deploy`, `resume`, `takeover`, `rollback`, `adopt`, `cancel`, `reauthorize`) stops with exit 1 and
+`service S/ST left draft-deploy on <date> (stack <id>): onboard it again to bring it back`. `status` shows `Availability: EXITED`.
+
+To bring the service back, prepare a package and run `deploy --reonboard`. It is a re-onboarding: the same stack checks as the first onboarding (the stack
+must be gone), a new photo of what AWS holds as the baseline at generation `exitedGeneration + 1`, an `ONBOARD` operation linked to the `EXIT` one, `exited`
+cleared. The history stays and what Serverless changed is not drift, so no `adopt` is needed. If the process dies in the middle the service stays `BUSY` and
+exited; once the reservation (5 minutes) is over the same command takes it again and finishes.
