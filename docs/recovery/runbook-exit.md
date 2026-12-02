@@ -7,15 +7,16 @@ Legend: **READ** = reads only. **MUTATES** = changes AWS, DynamoDB or the servic
 
 Sources: `internal/actions/deploy/deploy.go` (the opt-in), `internal/recovery/regression/doc.go`,
 `internal/recovery/planner/drift.go` (what drift is), `docs/recovery/runbook-serverless-onboarding.md` (the migration this
-undoes), and the AWS CloudFormation import documentation (links in level 3). Level 3 was investigated from the code and the
-AWS documentation only; **it has not been run against AWS**. That is why it must be rehearsed (see "Production gate").
+undoes), `docs/recovery/exit-to-serverless.sh` (the level 3 script) and the AWS CloudFormation import documentation (links in
+level 3). Level 3 was written from the code and the AWS documentation; **the script has not been run against AWS yet**. That is
+why it must be rehearsed (see "Production gate"); section 4.7 holds what the rehearsal has to fill in.
 
 ## 1. Which level to use
 
 | Symptom | Level | Cost | Reversible |
 |---|---|---|---|
-| A bug in the draft-deploy CLI itself (a release regressed something) | 1: pin the previous CLI version | none for the service | yes, bump the pin back |
-| The recoverable mode misbehaves for one service (ledger stuck, baseline unreadable, DynamoDB or S3 problems, a lease nobody can take), but the plain deploy works | 2: turn the opt-in off for that service | the service loses resume, rollback, adopt and the ledger until it is turned on again | yes (re-enable, then `adopt` the drift, see 3.2) |
+| A bug in the draft-deploy CLI itself (a release regressed something) | 1: pin the previous CLI version (a `revert` command is planned in DEV-943) | none for the service | yes, bump the pin back |
+| The recoverable mode misbehaves for one service (ledger stuck, baseline unreadable, DynamoDB or S3 problems, a lease nobody can take), but the plain deploy works | 2: turn recovery off for that service (`deploy.disable_recovery: true`) | the service loses resume, rollback, adopt and the ledger until it is turned on again | yes (re-enable, then `adopt` the drift, see 3.2) |
 | draft-deploy as a whole is not acceptable for the service (decision to go back to Serverless) | 3: move the service back to Serverless | a CloudFormation import (or a recreate with downtime), by hand | no, it is a new migration |
 
 Rule of thumb: always try the cheapest level that removes the problem. A BLOCKED service is NOT a reason for level 2 or 3:
@@ -105,9 +106,34 @@ Switch it off:
   ```
 
   The recoverable-only flags (`--reauthorize`, `--adopt-drift`, `--reason`, `--allow-iam-removal`) are refused in this mode.
-- **CI:** set the service back to the classic path in its `deploy.yml` (`recovery: { <stage>: false }`, or remove the key, as
-  the onboarding runbook introduces it for PILOT-2). I could not verify the exact key in backend-ci (its `draft_deploy.sh` on
-  `main` does not pass the recovery flags yet). Merge that change, then redeploy.
+- **CI:** add `disable_recovery: true` to the service's `deploy.yml` (backend-ci #91) and merge it:
+
+  ```yaml
+  deploy:
+    type: draft-deploy
+    disable_recovery: true
+  ```
+
+  When to use it: the recoverable mode is what is broken for this one service (ledger stuck, baseline unreadable, DynamoDB or S3
+  problems, a lease nobody can take) and the plain deploy works. Not for a BLOCKED service (use `status`, `resume`, `rollback`,
+  `adopt` first). It is per service and applies to every stage of it; the other services keep recovery. It must be a real YAML
+  boolean (anything else is an error). Remove it as soon as the cause is fixed.
+
+  What the deploy script does with it: it passes none of `--request-id`, `--state-table`, `--package-bucket` and
+  `--parallel-deploys`, and it unsets `DRAFT_DEPLOY_STATE_TABLE`, `DRAFT_DEPLOY_PACKAGE_BUCKET`, `DRAFT_DEPLOY_REQUEST_ID` and
+  `DRAFT_DEPLOY_PARALLEL_DEPLOYS` when the caller set them (the CLI fails hard when only some of them are present).
+
+  How to check it took effect (READ), on the first deploy after the merge:
+
+  1. The job log of the deploy step has `deploying <service> to <stage>` and NO line `recovery enabled: request id ...`, and the
+     CLI command line carries none of the four flags above.
+  2. The ledger did not move: `draft-deploy status` (command in 3.2 step 1) shows the same generation, reservation and operation
+     as before the deploy, and the deploy produced no recovery notice in Slack.
+  3. The alias check in "Verify" below passes.
+
+  How to turn it back on: delete the key (or set it to `false`), merge, and let the next deploy run. It will BLOCK with reason
+  `DRIFT` (exit 2) because AWS moved while recovery was off; take what AWS holds as the new starting point with `adopt` (see "Turning
+  it on again" below), then deploy normally.
 
 Verify (READ): the deploy ends with exit 0 and every function shows `live` on a published version:
 
@@ -190,20 +216,131 @@ From `services/platform-test/serverless.yml` and `config/sls/deploymentSettings.
 - The Lambda functions also carry versions published by draft-deploy that CloudFormation does not know. Serverless prune
   (`serverless-prune-plugin`, 5 versions) will clean them up by its own rules.
 
-### 4.4 Recommendation
+### 4.4 Recommendation (provisional until the rehearsal)
 
-For dev and for a service like `platform-test` (test traffic, no data in the queue worth keeping): **way B, recreate**, as the
-rehearsal of level 3. Reasons: import needs the exact logical IDs and hashes of Serverless and the template cannot be checked
-against AWS before it is applied; a mistake leaves a half-imported stack that Serverless cannot update, and the way out of that
-is to recreate anyway. Recreate has a known cost (a few minutes of downtime of a test service, a new API id) and a known
-procedure, and it can be rehearsed repeatedly in dev.
+- **Production service with traffic: way A, import**, with `exit-to-serverless.sh`. Recreate (way B) deletes the functions and the
+  API id and drops queued messages, which is not acceptable with traffic.
+- **dev and test services (`platform-test`): either**. Import is what gets rehearsed, because it is the only way out that
+  keeps a production service alive. Recreate (4.9) is the fallback when an import stops on one of the stop conditions (4.8).
+- Final wording after the rehearsal: TO FILL AFTER THE REHEARSAL (which way was recommended, with the measured cut time and the
+  problems that decided it).
 
-For a production service with traffic: recreate is not acceptable as is. Use import (way A) and rehearse it in dev first on a
-copy of the service. If the rehearsal fails, the service does not migrate to draft-deploy. That is what the production gate says.
+### 4.5 Way A with the script: `docs/recovery/exit-to-serverless.sh`
 
-I did not run either way. The steps below are the plan to rehearse, not a verified procedure.
+It is insurance for ONE service run by ONE person, not a product: no reusable workflow, no generic template cutting. It needs
+`aws`, `jq` and bash (3.2 is enough). It never runs by itself. Defaults: profile and region from `AWS_PROFILE` and `AWS_REGION`,
+stage `dev`. Any other stage needs `--allow-stage <stage>`; a prod stage ALSO needs `EXIT_ALLOW_PROD=1`, and the prod account is
+refused the same way. Every mutating command prints what it will do and refuses (exit 2) without `--yes`.
+Everything goes in a work directory (`--dir`, default `./exit-<service>-<stage>`): inventory, raw answers, templates, change set,
+timings. Keep it as evidence.
 
-### 4.5 Way B, recreate: steps (dev)
+```bash
+export AWS_PROFILE=draftea-dev AWS_REGION=us-east-2 SERVICE=platform-test STAGE=dev
+X=docs/recovery/exit-to-serverless.sh
+
+$X cut-start --service $SERVICE                       # the service is frozen NOW (CI frozen, nobody deploys it)
+$X inventory --service $SERVICE                       # READ: inventory.json + raw answers
+#   by hand, in the api repo at the deployed commit:  sls package --stage dev   (needs SSM; see 4.7, step H1)
+$X template  --service $SERVICE --sls-template services/$SERVICE/.serverless/cloudformation-template-update-stack.json
+#   read template-report.txt completely (4.7, step H2) before going on
+$X changeset --service $SERVICE --yes                 # creates the IMPORT change set and FAILS unless every change is Import
+$X execute   --service $SERVICE --yes                 # the import; waits for IMPORT_COMPLETE
+$X drift     --service $SERVICE                       # what the first sls deploy will change
+$X verify    --service $SERVICE --url "$SERVICE_URL"  # stack, resources, aliases, one healthy request
+#   by hand: first sls deploy (4.7, step H4), then verify again
+$X cut-end   --service $SERVICE                       # first healthy request after import AND first sls deploy: prints the cut time
+```
+
+What each command does:
+
+| Command | Touches AWS | What it does |
+|---|---|---|
+| `inventory` | read only | Lists the functions (`<service>-<stage>-*`), their `live` aliases and versions, permissions (function and alias policies), event source mappings, invoke configs, layers, roles, queues, the HTTP API with stages, integrations and routes, log groups, and the retained Serverless deployment bucket. Writes `inventory.json`. |
+| `template` | no | Takes the `sls package` template for the SAME commit and stage and keeps only the resources that are importable AND exist in the inventory. Adds `DeletionPolicy: Retain`, replaces the Alias `FunctionVersion` reference by the live literal version, drops `AWS::Lambda::Version`, drops `DependsOn` and Outputs that point at dropped resources. Writes `import-template.json`, `resources-to-import.json` (identifiers from the inventory) and `template-report.txt`. Fails on a dangling reference; `--strict` also fails on an importable resource it could not match. |
+| `changeset` | creates a stack in `REVIEW_IN_PROGRESS` and an IMPORT change set | First checks (READ) that the identifier keys in `resources-to-import.json` are the ones `get-template-summary` expects. Refuses if the stack already exists. After creating the change set it describes it and FAILS if any change is not `Import`, if there are none, or if their number differs from `resources-to-import.json`. Templates over 51200 bytes go through `--template-bucket`. |
+| `execute` | the import itself | Describes the change set again, refuses if it is not all `Import`, executes it and waits for `IMPORT_COMPLETE`. |
+| `drift` | starts a drift detection (no resource change) | Prints every resource that is not `IN_SYNC`. Event source mappings have no drift detection: compare them by hand. |
+| `verify` | read only | Stack status, every imported logical id present, `live` aliases exist (prints the version then and now), optional `--url` answers 2xx. Exit 1 on any failure. |
+| `cut-start`, `cut-end`, `timings` | no | Markers and the table of phase durations. The cut is `cut-start` to `cut-end`. Every command also prints the table at its end. |
+
+Its tests (no AWS, a fake `aws` on PATH): `bash docs/recovery/tests/exit-to-serverless_test.sh`, fixtures in `docs/recovery/tests/fixtures`.
+
+### 4.6 Which resources are imported
+
+Per the AWS "resource type support" page all of these types are importable. "In the script" is what `template` does with them.
+
+| Type | In the script | Identifier used | Note |
+|---|---|---|---|
+| `AWS::Lambda::Function` | imported | `FunctionName` | |
+| `AWS::Lambda::Alias` | imported, `FunctionVersion` set to the live literal version | `AliasArn` | `serverless-plugin-lambda-deployments` points it at the new stack version on the first deploy |
+| `AWS::Lambda::Version` | NOT imported, dropped | | its logical id carries the Serverless hash; the first `sls deploy` creates a new one |
+| `AWS::Lambda::Permission` | imported (matched by function, qualifier and principal) | `FunctionName`, `Id` (the statement id) | ambiguous matches are reported and not imported |
+| `AWS::Lambda::EventSourceMapping` | imported (matched by function, qualifier and queue) | `Id` (the UUID) | no drift detection. A mapping that targets the unqualified function is not matched: see 4.7, step H3 |
+| `AWS::Lambda::EventInvokeConfig` | imported when the template has one | `FunctionName`, `Qualifier` | |
+| `AWS::Lambda::LayerVersion` | imported (the version the functions use) | `LayerVersionArn` | |
+| `AWS::ApiGatewayV2::Api`, `Stage`, `Integration`, `Route` | imported (matched by name, stage name, target function and route key) | `ApiId`; plus `StageName`, `IntegrationId`, `RouteId` | |
+| `AWS::IAM::Role` | imported | `RoleName` | |
+| `AWS::SQS::Queue` | imported | `QueueUrl` | |
+| `AWS::Logs::LogGroup` | imported when the template has one and it exists | `LogGroupName` | `platform-test` has none (`disableLogs`) |
+| `AWS::S3::Bucket` | imported: the retained Serverless deployment bucket | `BucketName` | without it `sls deploy` cannot find its deployment bucket |
+| `AWS::S3::BucketPolicy` and everything else | dropped | | importable but not drift-detectable; the first `sls deploy` adds it |
+
+The identifier KEYS are in `jq_template` (`cands`) and are checked against `get-template-summary` by `changeset` before anything is
+created. The VALUE format of the composite identifiers (Permission, EventInvokeConfig) is the part to confirm in the rehearsal.
+
+What the first Serverless deploy after the import will change, because it is not in the template (read the `drift` output and the
+deploy change set): tags (draft-deploy sets them exactly), reserved and provisioned concurrency, async invoke config, the API
+stage `autoDeploy` (draft-deploy makes it manual), the API definition, resources that were not imported (version, bucket policy,
+log groups, anything reported as "NOT imported"), and versions published by draft-deploy that `serverless-prune-plugin` will clean
+by its own rules.
+
+### 4.7 What had to be done by hand (TO FILL AFTER THE REHEARSAL)
+
+These are the steps the script cannot do. Each one is written as a plan; the lines marked TO FILL AFTER THE REHEARSAL are the
+placeholders DEV-905 has to complete with what really happened, the time each took, and the problems found.
+
+- **H1. Produce the Serverless template.** In a clean checkout of the api commit that is deployed (the SAME commit and stage), with
+  the service's `deploy.yml` hooks done (render the PKL app config and spread it into the `embed` folders), run
+  `sls package --stage <stage>`. It needs SSM and the AWS credentials of the stage, so it is a decision for the owner, and it does
+  not deploy. The output is `.serverless/cloudformation-template-update-stack.json`.
+  Time: TO FILL AFTER THE REHEARSAL. Problems: TO FILL AFTER THE REHEARSAL.
+- **H2. Read the template report.** For every line under "NOT imported", "Dropped", and "Live resources with NO template
+  resource", decide by hand and write the decision down. Anything that stays outside the stack must be something the first
+  `sls deploy` can safely create or that you accept to leave alone. Time and decisions: TO FILL AFTER THE REHEARSAL.
+- **H3. Event source mappings.** If the retained mapping targets the unqualified function (no `:live`), the script does not match
+  it, and the first deploy will create a second mapping on the alias: two consumers on one queue. Delete the old one by hand
+  right before the first deploy (`aws lambda delete-event-source-mapping --uuid ...`), as the onboarding runbook does in
+  reverse. Whether it happened in the rehearsal: TO FILL AFTER THE REHEARSAL.
+- **H4. The first `sls deploy`.** By hand, on a branch with no code change, reading its change set before it executes. Expect the
+  items listed in 4.6; stop on any replacement of a Lambda or of the API. Time, what changed, whether traffic was interrupted:
+  TO FILL AFTER THE REHEARSAL.
+- **H5. Freeze and unfreeze.** Freeze the service in CI and in draft-deploy before `cut-start`, and put `type: serverless-go`
+  back in the service's `deploy.yml` (and remove the draft-deploy-only plugin or freeze) before the first deploy. Who did it and
+  how long: TO FILL AFTER THE REHEARSAL.
+- **H6. Measured cut.** `SERVICE CUT` from the timings table (`cut-start` to `cut-end`): TO FILL AFTER THE REHEARSAL. Was traffic
+  interrupted at any moment: TO FILL AFTER THE REHEARSAL.
+- **H7. Anything that did not work as written** in the script or in this section (identifier formats, matching, size limits,
+  permissions needed): TO FILL AFTER THE REHEARSAL.
+
+### 4.8 Stop conditions
+
+Stop, do not go on, and either fix by hand with the owner or use way B (4.9) if the service allows it:
+
+- `template` reports a dangling reference, or an importable resource that matters (a function, the alias, the role, the queue,
+  the API) is "NOT imported".
+- `changeset` says the identifier keys differ from `get-template-summary`, the stack already exists, or the change set has ANY
+  change that is not `Import` (`Add`, `Modify`, `Remove`) or a different number of changes than `resources-to-import.json`.
+  Delete the `REVIEW_IN_PROGRESS` stack (it owns nothing) before trying again.
+- A resource the change set says it cannot import, or a resource that already belongs to another stack.
+- `execute` does not end in `IMPORT_COMPLETE`.
+- `drift` shows a difference you cannot explain, or `verify` fails.
+- The first `sls deploy` change set replaces or deletes a Lambda function or the HTTP API.
+- The account is the production one and the production switches (`--allow-stage` and `EXIT_ALLOW_PROD=1`) were not a decision of
+  the owner. The script refuses; do not work around it.
+
+### 4.9 Way B, recreate: steps (dev)
+
+Fallback when an import stops on a stop condition, for a service whose downtime and new API id are acceptable.
 
 Preconditions:
 
@@ -244,24 +381,6 @@ Steps (MUTATES, one resource type at a time, each with its own confirmation, bec
 
 Lost: downtime, the API id and URL, queued messages if the queue is recreated, function versions and logs, the ledger and
 baseline.
-
-### 4.6 Way A, import: outline (to rehearse, not to follow blind)
-
-1. Freeze the service. Save the inventory as above.
-2. In a clean checkout of the api commit that is deployed, run `sls package --stage dev` (needs SSM, so it needs AWS: this
-   is a decision for the owner). Take `.serverless/cloudformation-template-update-stack.json`.
-3. Make the importable template: keep the resources that exist, add `DeletionPolicy: Retain` to each, drop what does not exist
-   (`ServerlessDeploymentBucket` if you do not import it; old `Version` resources; the stack Outputs may stay).
-4. Create the import changeset with the identifiers (`aws cloudformation create-change-set --change-set-type IMPORT
-   --resources-to-import ...`), review it (`describe-change-set`: every change must be `Import`, none `Add`/`Modify`/`Remove`),
-   execute it, wait for `IMPORT_COMPLETE`.
-5. Run stack drift detection and read it. Differences are what the first `sls deploy` will change.
-6. Do a first `sls deploy` on a branch with no code change and read the changeset before it executes where Serverless allows it
-   (`sls deploy --noDeploy`/package diff, or `aws cloudformation list-change-sets`). Expect it to revert the items listed in 4.3.
-7. Verify that nothing was replaced (no `DELETE_*` events for Lambdas, no new API id).
-
-Stop conditions: any `Add` or `Remove` in the import changeset, a resource that the changeset says it cannot import, or a drift
-you cannot explain. Delete the changeset and do way B or stay on draft-deploy.
 
 ## 5. Checklist
 
