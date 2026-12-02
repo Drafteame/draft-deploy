@@ -163,6 +163,10 @@ type Deps struct {
 	// of the run does not also drive the renewer; the renewer still reads the NOW of
 	// the Store, so what is left of the lease is judged on the same clock as the Guard.
 	RenewSleep func(ctx context.Context, d time.Duration) error
+	// RenewerStarting, when set, is called on the run's own goroutine right before each lease renewer
+	// is started (the renewer then runs in a goroutine of its own and may take a while to park in its first
+	// wait). A test that drives RenewSleep uses it to know a renewer is coming.
+	RenewerStarting func()
 	// ResolveEnv replaces, in place, every "ssm:" reference of an environment map
 	// with its value (aws.ResolveSSMRefs). Resolved values live in memory only.
 	// nil leaves the references, which Classify then refuses.
@@ -841,7 +845,12 @@ func (c storeClock) Now() time.Time { return c.s.Now() }
 
 // renewClock is the clock of the lease renewer: Now is the Store's (the lease is
 // judged on the clock of the Guard), Sleep is Deps.RenewSleep, never Deps.Sleep.
-func (d Deps) renewClock() engine.Clock { return storeClock{s: d.Store, sleep: d.RenewSleep} }
+func (d Deps) renewClock() engine.Clock {
+	if d.RenewerStarting != nil {
+		d.RenewerStarting()
+	}
+	return storeClock{s: d.Store, sleep: d.RenewSleep}
+}
 
 func (c storeClock) Sleep(ctx context.Context, d time.Duration) error {
 	if c.sleep != nil {
