@@ -454,7 +454,7 @@ chg() { # chg <name> <rule keys> : copies the template output of u1 and runs cha
 }
 : >"$FAKE_LOG"
 refuse "identifiers: changeset without --yes stops before creating anything (keys Arn, RuleName)" chg k1 '["Arn","RuleName"]'
-check "identifiers: Arn and RuleName: the identifier is sent as is" jq -e '[.[]|select(.ResourceType=="AWS::Events::Rule")|.ResourceIdentifier|keys]==[["Arn","RuleName"]]' "$TMP/k1/resources-to-import.json"
+check "identifiers: Arn and RuleName are ALTERNATIVES (real AWS: Expected [Arn] or [RuleName]): only Arn is sent" jq -e '[.[]|select(.ResourceType=="AWS::Events::Rule")|.ResourceIdentifier|keys]==[["Arn"]]' "$TMP/k1/resources-to-import.json"
 check "identifiers: the check passed (it got as far as asking for --yes)" grep -q "Refusing to run without --yes" "$TMP/k1.log"
 refuse "identifiers: summary with only Arn (still stops at --yes)" chg k2 '["Arn"]'
 check "identifiers: summary with only Arn: the identifier is cut down to Arn, filled from the live rule" jq -e --arg arn "$RARN" '[.[]|select(.ResourceType=="AWS::Events::Rule")|.ResourceIdentifier]==[{Arn:$arn}] and ([.[]|select(.ResourceType=="AWS::Lambda::Function")|.ResourceIdentifier|keys]|.[0]==["FunctionName"])' "$TMP/k2/resources-to-import.json"

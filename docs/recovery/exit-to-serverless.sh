@@ -448,7 +448,8 @@ jq_identifier_check() {
 [$imp[0][] | . as $i
   | ([$summary[0][] | select(any(.LogicalResourceIds[]; . == $i.LogicalResourceId))] | .[0]) as $s
   | ($i.ResourceIdentifier | keys | sort) as $have
-  | select($s == null or ((($s.ResourceIdentifiers | map(split(",")) | add | unique) | sort) != $have))
+  | ($i.ResourceType == "AWS::Events::Rule" and (($s.ResourceIdentifiers // []) | length > 1 and all(.[]; (contains(",") | not)))) as $alts
+  | select($s == null or (if $alts then (($have | length) != 1 or (($s.ResourceIdentifiers | index($have[0])) == null)) else ((($s.ResourceIdentifiers | map(split(",")) | add | unique) | sort) != $have) end))
   | {logical: $i.LogicalResourceId, type: $i.ResourceType, have: $have, expected: ($s.ResourceIdentifiers // null)}]
 JQ
 }
@@ -464,7 +465,9 @@ map(if .ResourceType == "AWS::Events::Rule" and (.ResourceIdentifier.Arn // null
       | ($i.ResourceIdentifier.Arn | split(":")[5] | split("/")) as $p
       | ($p | last) as $name
       | {Arn: $i.ResourceIdentifier.Arn, RuleName: $name, Name: $name, EventBusName: (if ($p | length) == 3 then $p[1] else "default" end)} as $facts
-      | if $s != null and all($s.ResourceIdentifiers[]; $facts[.] != null)
+      | if $s != null and ($s.ResourceIdentifiers | length) > 1 and (($s.ResourceIdentifiers | index("Arn")) != null) and all($s.ResourceIdentifiers[]; (contains(",") | not))
+        then .ResourceIdentifier = {Arn: $facts.Arn}
+        elif $s != null and all($s.ResourceIdentifiers[]; $facts[.] != null)
         then .ResourceIdentifier = ($s.ResourceIdentifiers | map({(.): $facts[.]}) | add)
         else . end
     else . end)
