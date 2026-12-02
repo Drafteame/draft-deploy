@@ -572,6 +572,74 @@ All of these hold (and are written in the ticket with the command outputs):
    removed or skipped.
 7. The region and the account id (`$REGION`, `$ACCOUNT_ID`) are recorded in the ticket.
 
+## Names that draft-deploy and Serverless give differently
+
+A resource that both tools manage under different names would be created a second time by the first deploy and the old
+one would keep working next to it. For a rule that means every event is delivered twice. This section lists each one,
+what happens on the migration and what happens on the way back (`runbook-exit.md`, level 3). Check it with `plan`
+(read only) before the first deploy: it prints every rule, target and permission as `CREATE`, `DELETE` or `UNCHANGED`.
+
+| Resource | Serverless | draft-deploy | On the migration | On the way back |
+| --- | --- | --- | --- | --- |
+| EventBridge rule | The name the service config gives it. `usertracking` in dev: `usertracking-dev-track-event-rule-1` on the custom bus `user-tracking-dev`. | `<function>-eb-<name>`, or the event's `ruleName` when set. | With `ruleName` equal to the live name the rule is updated in place (pattern, bus, state). Without it `plan` shows `CREATE <function>-eb-<name>` and a warning `event-rule-unmanaged` for the Serverless rule, which keeps firing. | The IMPORT change set takes the rule by its name. A rule that draft-deploy built (`-eb-`) is not in the Serverless template and stays live: delete it in the cleanup step. |
+| Schedule rule | A name CloudFormation generates: `<stack>-<Function>EventsRuleSche...-<random>`. `players-v2` in dev: `players-v2-dev-TriggersyncteamplayersEventsRuleSche-YBgZwsOWJRE4`. | `<function>-schedule-<name>`, or the event's `ruleName` when set. | The random name cannot be built from the service config: copy it from the live rule (`aws events list-rules --name-prefix <stack>-`) into `ruleName`. Without it `plan` shows a second schedule `CREATE` and the job would run twice. | As the EventBridge rule: a built `-schedule-` rule stays live after the way back. |
+| Rule target id | Its own id: `usertracking-dev-track-event-rule-1-target` (`usertracking`), `<function>Schedule` (`players-v2`). | `<rule>-target`, only when the rule has no target that points at the function alias. | A target that already points at `<function>:<alias>` keeps its id and is updated (its input for a schedule). Another target of the same function (the unqualified function, a second alias target) is removed after the alias target is in place. A target that points elsewhere is not touched. The rule never has two targets for the same function. | The IMPORT change set takes the target with the rule. |
+| Rule permission (Lambda policy) | A statement with a generated Sid (`...LambdaPermissionEventsRule...-<random>`, for `usertracking`: `usertracking-dev-TrackDasheventEventBridgeLambdaPermission1-XhiDeV4M5LEy`). It is on the alias `live` in the live accounts, with the rule ARN as source. | `eb-<rule>` on the alias. | When a statement already lets `events.amazonaws.com` invoke the alias from that rule ARN (any Sid, `ArnLike` or `ArnEquals`), nothing is added. Otherwise `eb-<rule>` is added. | An `eb-<rule>` statement that draft-deploy added stays in the policy: remove it in the cleanup step. |
+| HTTP API integration | One per function, shared by its routes. | One per route (the OpenAPI import creates it). | Seen on `platform-test`: after the first deploy the API has more integrations than Serverless had. Not verified again in DEV-954. | The extra integrations stay live and unmanaged; `exit-to-serverless.sh` resolves the integration of each function and `cleanup` removes the rest. |
+| HTTP API permission | `<function>-...LambdaPermissionHttpApi-<random>`. | `draft-deploy-httpapi-<apiId>`. | `plan` compares the meaning of the statement (principal, source, alias), not the Sid, and shows `UNCHANGED HTTP permission` when one already allows the API. When none does, draft-deploy adds its own. | Two statements per function stay; `cleanup` removes the draft-deploy one. |
+| SQS event source mapping | No name: matched by function and queue. | No name: matched by function and queue. | Updated in place (batch size, window, `functionResponseTypes`, concurrency). D9 of DEV-910 checks it in prod before the first deploy. | Updated in place; the IMPORT change set takes it. |
+
+The "way back" column says what each tool leaves behind; the rule, target and permission cases were not rehearsed on the way
+back (the rehearsal of DEV-905 covers `platform-test`). The HTTP rows come from the `platform-test` pilot and the code (`internal/httpapi`); they were not run again for this
+change. The rule, target and permission rows were read from `usertracking` and `players-v2` in dev (read only) and are
+covered by unit tests of the deployer, the plan and the recoverable `SYNC_TRIGGERS` step.
+
+### `ruleName`: adopt the rule Serverless created
+
+An `eventBridge` or `schedule` event takes an optional `ruleName` next to `name`. It is the FULL rule name and replaces
+the built one. The converter writes the name of the live Serverless rule; a schedule needs the name read from the live
+rule because Serverless did not choose it.
+
+```bash
+# The rules that send events to a function (read only). Bus: omit --event-bus-name for the default bus.
+aws events list-rules --name-prefix "<stack>-" --query 'Rules[].[Name,ScheduleExpression,State]' --output text
+aws events list-rules --event-bus-name "<bus>" --name-prefix "<service>-<stage>-<function>-" --query 'Rules[].Name' --output text
+aws events list-targets-by-rule --rule "<rule>" [--event-bus-name "<bus>"] --query 'Targets[].[Id,Arn]' --output text
+aws lambda get-policy --function-name "<function>" --qualifier live --query Policy --output text
+```
+
+What the first deploy does with an adopted rule, in this order: `PutRule` updates the rule in place; the target that
+already points at the alias is kept with its id; a second target of the same function is removed; the permission is
+added only when no statement already allows the rule. Changing `ruleName` changes the `eventsDigest` of the
+`SYNC_TRIGGERS` step and the package hash, so a rename is a different release.
+
+Which rules draft-deploy removes (no new flag; `--allow-iam-removal` is only about IAM):
+
+- A rule that is declared is never stale, whether its name is built or explicit.
+- A rule is deleted only when it has the `eb-<rule>` statement draft-deploy adds AND its name has the shape draft-deploy
+  builds (`<function>-eb-...` or `<function>-schedule-...`).
+- A rule that was adopted (a Serverless name, an explicit `ruleName`) is never deleted by draft-deploy, even when the
+  config stops declaring it. `plan` reports it as `event-rule-unmanaged` and leaves it. To stop it, delete it by hand
+  (`aws events remove-targets` then `aws events delete-rule`) after the config no longer lists it.
+- Renaming a rule in the config (adopted to built, or the reverse) leaves the old rule running next to the new one: the
+  same rule must be deleted by hand in the same release.
+
+### Check on `usertracking` in dev (read only, DEV-954)
+
+`plan` of `usertracking` in dev with `ruleName = "usertracking-dev-track-event-rule-1"` on the `eventBridge` event, run
+with the read-only role of the `dev954-readonly` session:
+
+```text
+UNCHANGED EventBridge rule usertracking-dev-track-event-rule-1
+UNCHANGED EventBridge target usertracking-dev-track-event-rule-1 -> usertracking-dev-track-event:live
+UNCHANGED Lambda permission (EventBridge) usertracking-dev-track-event:live <- usertracking-dev-track-event-rule-1
+```
+
+No `CREATE` or `DELETE` of a rule, a target or a permission, and no change to the SQS mapping. The remaining
+differences were the Lambda `environment` entries (the read-only role cannot read the values, so they print as absent).
+Without `ruleName` the same plan prints `CREATE` for the rule, target and permission of `usertracking-dev-track-event-eb-1`
+and the warning `event-rule-unmanaged` for the Serverless rule.
+
 ## Notes and assumptions
 
 - The agent that wrote this runbook did not run any command in it. Commands and expected outputs come from the SPEC,

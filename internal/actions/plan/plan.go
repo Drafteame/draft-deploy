@@ -132,9 +132,15 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 			if rulesErr != nil {
 				result.Errors = append(result.Errors, coreplan.ReadError{Resource: &resource, Operation: "EventBridge rules", Err: rulesErr})
 			} else {
-				ruleChanges, ruleWarnings := coreplan.CompareEventRules(desired, rules)
-				result.Changes = append(result.Changes, ruleChanges...)
-				result.Warnings = append(result.Warnings, ruleWarnings...)
+				policy, policyErr := reader.ReadAliasPolicy(ctx, desired.AWSName, desired.Alias)
+				if policyErr != nil {
+					result.Errors = append(result.Errors, coreplan.ReadError{Resource: &resource, Operation: "Lambda alias policy", Err: policyErr})
+				} else {
+					comparison := coreplan.CompareEventRules(desired, rules, policy)
+					result.Changes = append(result.Changes, comparison.Changes...)
+					result.Warnings = append(result.Warnings, comparison.Warnings...)
+					result.Unchanged = append(result.Unchanged, comparison.Unchanged...)
+				}
 			}
 		}
 		result.Verifications = append(result.Verifications,
@@ -204,9 +210,10 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 			policies[route.FunctionName] = policy
 		}
 		if !policyErrors {
-			permissionChanges, permissionWarnings := coreplan.CompareHTTPPermissions(httpDesired, policies)
+			permissionChanges, permissionWarnings, permissionUnchanged := coreplan.CompareHTTPPermissions(httpDesired, policies)
 			result.Changes = append(result.Changes, permissionChanges...)
 			result.Warnings = append(result.Warnings, permissionWarnings...)
+			result.Unchanged = append(result.Unchanged, permissionUnchanged...)
 		}
 		metricsVerification := coreplan.Verification{Resource: coreplan.ResourceIdentity{Type: "HTTP stage", Name: observed.Stage}, Field: "metrics", Supported: observed.Metrics != nil}
 		if !metricsVerification.Supported {

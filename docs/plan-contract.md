@@ -17,7 +17,8 @@ the same model.
 | `Warning` | A resource or field that could not be safely verified or owned. |
 | `ReadError` | A failed AWS read, kept separate from configuration differences. |
 | `Verification` | Whether a specific field was checked; unsupported fields remain visible even with no changes. |
-| `Result` | Header, sorted changes, warnings, read errors, verifications, and `skippedFunctions` (omitted when empty). |
+| `Result` | Header, sorted changes, warnings, read errors, verifications, unchanged resources and `skippedFunctions` (omitted when empty). |
+| `unchanged` | Additive list of resources the plan read and found as the config asks (event rules, their targets and invoke permissions, HTTP permissions). Human output prints them as `UNCHANGED <type> <name>`. They are not changes: `unchanged` alone gives exit code 0. |
 
 Functions the PKL disables for the stage (`enabled`, see `function-enabled.md`)
 are not read or compared: they appear only in `skippedFunctions`.
@@ -36,7 +37,7 @@ must call it before rendering. A matching field is represented by a supported
 | Lambda tags | service `tags` | Lambda list tags | exclude AWS-reserved keys | add/update/delete managed tags |
 | Async destinations | function `destinations` | Lambda async event config | compare success/failure independently | put/delete destination config |
 | Event source mapping | function `events` (`sqs`, `kinesis`) | Lambda event source mappings | stable identity is source ARN + function alias | create/update/delete owned mapping |
-| EventBridge rule/target | function `events` (`eventBridge`, `schedule`) | EventBridge rule and targets | normalize JSON/input and schedule fields; ownership requires target ARN to match the function alias | create/update/delete owned rule/target |
+| EventBridge rule/target/permission | function `events` (`eventBridge`, `schedule`); optional `ruleName` is the full rule name | EventBridge rule and targets; Lambda alias policy | normalize JSON/input, schedule fields and the bus (name or ARN); a target that points at the alias keeps its id; a statement that allows the rule on the alias counts whatever its Sid | create/update the rule in place; add the alias target and remove a second target of the same function; add the permission only if none allows the rule; delete only rules draft-deploy built (`-eb-`/`-schedule-` with an `eb-` statement). Types: `EventBridge rule`, `EventBridge target`, `Lambda permission (EventBridge)`. A rule that is not declared and was not built by draft-deploy is the warning `event-rule-unmanaged`. |
 | HTTP API | service `httpApi`, HTTP events | API Gateway HTTP API | semantic route key method + path | create/adopt API definition |
 | HTTP route/integration | HTTP event method/path and function alias | API Gateway routes/integrations | ignore generated route/integration IDs | reimport definition |
 | HTTP stage | HTTP API stage settings | API Gateway stage | compare `autoDeploy` and supported metrics/CORS fields | ensure manual stage / promote deployment |
