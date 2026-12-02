@@ -17,7 +17,10 @@ the same model.
 | `Warning` | A resource or field that could not be safely verified or owned. |
 | `ReadError` | A failed AWS read, kept separate from configuration differences. |
 | `Verification` | Whether a specific field was checked; unsupported fields remain visible even with no changes. |
-| `Result` | Header, sorted changes, warnings, read errors, and verifications. |
+| `Result` | Header, sorted changes, warnings, read errors, verifications, and `skippedFunctions` (omitted when empty). |
+
+Functions the PKL disables for the stage (`enabled`, see `function-enabled.md`)
+are not read or compared: they appear only in `skippedFunctions`.
 
 `Result.Sort` orders resources by type/name and fields by field name. Outputters
 must call it before rendering. A matching field is represented by a supported
