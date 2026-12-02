@@ -3,14 +3,18 @@ package revert
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	recoverpkg "github.com/Drafteame/draft-deploy/internal/recovery/recover"
 	g1run "github.com/Drafteame/draft-deploy/internal/recovery/run"
+	runpkg "github.com/Drafteame/draft-deploy/internal/recovery/run"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 )
@@ -267,4 +271,151 @@ func TestRevertHelpSaysASecondRevertWithoutTargetIsRefused(t *testing.T) {
 	if !strings.Contains(help, "s3:ListBucket on baselines/*") || !strings.Contains(help, "closed by an older version") {
 		t.Fatal("the help must say that only old generations need s3:ListBucket")
 	}
+}
+
+// runWithResultFile runs the command with revertFn answering (res, err) and returns the content of the result file
+// and the exit code asked for ("" when the file was not written).
+func runWithResultFile(t *testing.T, res recoverpkg.RevertResult, rerr error, stale string) (file string, code int) {
+	t.Helper()
+	oldRun, oldExit := revertFn, exit
+	t.Cleanup(func() { revertFn, exit = oldRun, oldExit })
+	revertFn = func(context.Context, recoverpkg.RevertDeps, recoverpkg.RevertInput) (recoverpkg.RevertResult, error) {
+		return res, rerr
+	}
+	code = 0
+	exit = func(c int) { code = c }
+	path := filepath.Join(t.TempDir(), "result.json")
+	if stale != "" {
+		if err := os.WriteFile(path, []byte(stale), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv(runpkg.EnvResultFile, path)
+	for _, k := range []string{"GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"} {
+		t.Setenv(k, ciEnv[k])
+	}
+	oldDeps := newDeps
+	t.Cleanup(func() { newDeps = oldDeps })
+	newDeps = func(context.Context, options) (deps, error) { return deps{}, nil }
+	cmd := newCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"--service-name", "svc", "--skip-healthcheck"})
+	_ = cmd.ExecuteContext(t.Context())
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", code
+	}
+	return string(b), code
+}
+
+func readReport(t *testing.T, file string) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal([]byte(file), &m); err != nil {
+		t.Fatalf("result file is not JSON: %v\n%s", err, file)
+	}
+	if m["schemaVersion"] != float64(1) {
+		t.Fatalf("schemaVersion = %v, want 1 (the schema of deploy, extended additively)", m["schemaVersion"])
+	}
+	return m
+}
+
+func TestRevertWritesTheResultFileOnSuccess(t *testing.T) {
+	file, code := runWithResultFile(t, recoverpkg.RevertResult{
+		OpID: "op-9", Status: model.OpSucceeded, FromGeneration: 5, ToGeneration: 3, ClosedGeneration: 6,
+		Moved: []string{"svc-b", "svc-a"}, AlreadyThere: []string{"svc-c"}, Warnings: []string{"w"},
+	}, nil, `{"result":"STALE"}`)
+	m := readReport(t, file)
+	if code != 0 || m["result"] != "SUCCEEDED" || m["operationId"] != "op-9" || m["closedGeneration"] != float64(6) || m["fromGeneration"] != float64(5) || m["toGeneration"] != float64(3) {
+		t.Fatalf("code = %d, file = %v", code, m)
+	}
+	if got := fmt.Sprint(m["revertedFunctions"]); got != "[svc-a svc-b svc-c]" || fmt.Sprint(m["warnings"]) != "[w]" {
+		t.Fatalf("file = %v", m)
+	}
+}
+
+func TestRevertWritesTheResultFileWhenTheHealthcheckFailsAndTheRevertStands(t *testing.T) {
+	file, code := runWithResultFile(t, recoverpkg.RevertResult{OpID: "op-9", Status: model.OpSucceeded, FromGeneration: 5, ToGeneration: 3, ClosedGeneration: 6, Moved: []string{"svc-a"}},
+		&recoverpkg.RevertUnhealthyError{OpID: "op-9", Functions: []string{"svc-a: function error Unhandled"}}, "")
+	m := readReport(t, file)
+	if code != 6 || m["result"] != "SUCCEEDED" || m["closedGeneration"] != float64(6) {
+		t.Fatalf("code = %d, file = %v", code, m)
+	}
+}
+
+func TestRevertWritesTheResultFileForAFailedPreflight(t *testing.T) {
+	file, code := runWithResultFile(t, recoverpkg.RevertResult{OpID: "op-9", FromGeneration: 5, ToGeneration: 3, Refused: []string{"function f: version 1 no longer exists in Lambda"}},
+		&recoverpkg.RevertRefusedError{OpID: "op-9", Target: 3, Problems: []string{"function f: version 1 no longer exists in Lambda"}}, `{"result":"STALE"}`)
+	m := readReport(t, file)
+	if code != 0 && code != 1 || m["result"] != "FAILED" || m["failReason"] != "PREFLIGHT_REFUSED" || m["operationId"] != "op-9" || m["fromGeneration"] != float64(5) || m["toGeneration"] != float64(3) {
+		t.Fatalf("code = %d, file = %v", code, m)
+	}
+	if _, has := m["closedGeneration"]; has {
+		t.Fatalf("a refused revert closed no generation: %v", m)
+	}
+}
+
+func TestRevertWritesTheResultFileWhenRefusedBeforeAnyOperation(t *testing.T) {
+	file, _ := runWithResultFile(t, recoverpkg.RevertResult{}, &recoverpkg.RevertRefusedError{Problems: []string{"generation 3 was reverted from generation 2"}}, `{"result":"STALE"}`)
+	m := readReport(t, file)
+	if m["result"] != "FAILED" || m["failReason"] != "PREFLIGHT_REFUSED" || m["operationId"] != nil {
+		t.Fatalf("file = %v, want FAILED with no operation (the stale file must be gone)", m)
+	}
+}
+
+func TestRevertWritesTheResultFileWhenBlockedBusyOrLeaseLost(t *testing.T) {
+	for name, tc := range map[string]struct {
+		res    recoverpkg.RevertResult
+		err    error
+		result string
+		code   int
+	}{
+		"blocked": {recoverpkg.RevertResult{OpID: "op-9"}, &recoverpkg.RevertBlockedError{OpID: "op-9", Reason: model.BlockAWSError, Step: 4, Cause: errors.New("x")}, "BLOCKED", 2},
+		"busy":    {recoverpkg.RevertResult{}, fmt.Errorf("%w: held", recoverpkg.ErrRevertBusy), "BUSY", 5},
+		"lease":   {recoverpkg.RevertResult{OpID: "op-9"}, fmt.Errorf("x: %w", store.ErrLeaseLost), "IN_PROGRESS", 4},
+		"other":   {recoverpkg.RevertResult{}, errors.New("boom"), "FAILED", 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			file, code := runWithResultFile(t, tc.res, tc.err, "")
+			m := readReport(t, file)
+			if m["result"] != tc.result || code != tc.code {
+				t.Fatalf("code = %d, file = %v, want %s", code, m, tc.result)
+			}
+			if name == "blocked" && (m["reason"] != "AWS_ERROR" || m["failedStep"] != float64(4) || m["operationId"] != "op-9") {
+				t.Fatalf("file = %v", m)
+			}
+		})
+	}
+}
+
+func TestRevertWritesNoResultFileWithoutTheEnvironmentVariable(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	runWithResultFileEnvUnset(t)
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Fatalf("files written without %s: %v", runpkg.EnvResultFile, entries)
+	}
+}
+
+func runWithResultFileEnvUnset(t *testing.T) {
+	t.Helper()
+	oldRun := revertFn
+	t.Cleanup(func() { revertFn = oldRun })
+	revertFn = func(context.Context, recoverpkg.RevertDeps, recoverpkg.RevertInput) (recoverpkg.RevertResult, error) {
+		return recoverpkg.RevertResult{OpID: "op", Status: model.OpSucceeded}, nil
+	}
+	t.Setenv(runpkg.EnvResultFile, "")
+	for _, k := range []string{"GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"} {
+		t.Setenv(k, ciEnv[k])
+	}
+	oldDeps := newDeps
+	t.Cleanup(func() { newDeps = oldDeps })
+	newDeps = func(context.Context, options) (deps, error) { return deps{}, nil }
+	cmd := newCmd()
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+	cmd.SetArgs([]string{"--service-name", "svc", "--skip-healthcheck"})
+	_ = cmd.ExecuteContext(t.Context())
 }

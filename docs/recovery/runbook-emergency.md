@@ -737,15 +737,19 @@ What it does, in order:
 
 The command compares what it can and prints a `Warning:` with each concrete difference (the exit code stays **0**): the reserved and provisioned
 concurrency, asynchronous invocation and tags the target generation recorded against what AWS holds after the move, the functions that did not exist at
-the target generation, and, from the ledger, which later generation synchronized triggers, reconciled the HTTP API, changed IAM, created or deleted
-functions. The baseline does **not** record triggers or the HTTP API, so the command cannot compare them with what AWS holds now and says so in a `Note:`:
-for those, the ledger lines are the only evidence. If the release changed a trigger or a route that the old code does not understand, fix it forward
-(a deploy of the old commit, or by hand) after the revert; `revert` has put the code back, not the wiring.
+the target generation, and, from the ledger, whether the **desired** triggers, HTTP API routes or IAM permissions changed between the target generation and
+the current one (it names the first generation that changed them). The baseline does not record those, so the ledger (the digest of each function's events, the
+hash of the compiled API, the policy digests each deploy applied) is the evidence: a deploy that applied the same values again produces **no** warning, and
+a `Note:` appears only when the ledger cannot answer (a generation whose operation cannot be read). If the release changed a trigger or a route that the old
+code does not understand, fix it forward (a deploy of the old commit, or by hand) after the revert; `revert` has put the code back, not the wiring.
 
 If the revert is **cut** (the process is killed, the runner is canceled, the lease expires), the operation stays open and holds the service. Run the same
 `revert` command again from another run: it takes the lease over (the old lease must have expired and GitHub must say the old run ended: a live one is exit
 **5**), continues the **target it recorded** (a different `--to-generation`, `--to-sha` or `--function` is refused, nothing written), resolves the alias step the
 cut left pending by reading AWS, moves no alias twice and closes. `resume` is not used for it (it needs a package and a commit; a revert has neither) and says
 so. If a version disappeared meanwhile: with no alias moved the operation ends `FAILED`; with some moved it blocks and `adopt` (section 7) records whatever AWS has.
+
+`revert` writes the result file (`DRAFT_DEPLOY_RESULT_FILE`) like deploy: `result`, `operationId`, `closedGeneration`, plus `fromGeneration`, `toGeneration` and
+`revertedFunctions` (CONTRACTS, "REVERT operation").
 
 Verify afterwards (READ): `status` shows the service `AVAILABLE` at the new generation, and section 4 shows each alias on the version you expected.

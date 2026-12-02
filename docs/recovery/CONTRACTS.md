@@ -1453,9 +1453,20 @@ rollback healthcheck and the close of S5; nothing in it is a second implementati
   and refuses a REVERT naming `revert`. `rollback` refuses it too (only a deploy can be rolled back); `adopt` can close a BLOCKED one.
 - **What it does not revert** is part of the contract and of the output (`recover.NotReverted`): IAM permissions, triggers, the HTTP API,
   configuration outside the version, data and schema changes, functions created after the target generation. The snapshot does not
-  record triggers or the HTTP API, so they are not compared with AWS: the later operations that changed them are named from the ledger
-  and the output says AWS was not compared. Fields the snapshot does record (reserved and provisioned concurrency, asynchronous
-  invocation, tags) are compared with the observation after the move (the concurrency numbers; asynchronous invocation and tags by key only, never a value).
+  record triggers, the HTTP API or IAM, so they cannot be read from it. The ledger records the DESIRED configuration each deploy applied: the
+  `eventsDigest` of a function's SYNC_TRIGGERS (apply), the `openapiHash` of RECONCILE_HTTP_API and the whole `desired` of ENSURE_IAM
+  (a digest per policy). `revert` compares the value in force at the target generation (the latest record at or before it, reading the operations
+  from the target down) with the later operations, and warns **only when the desired value changed**, naming the first generation that
+  changed it; a deploy that ran the same steps with the same values says nothing. A trigger removal that deleted something counts as a
+  change. A `Note:` appears ONLY when the comparison is impossible: a generation whose operation or steps cannot be read, or a history longer
+  than 25 generations; never otherwise. AWS itself is never compared for these. Fields the snapshot does record (reserved and provisioned concurrency,
+  asynchronous invocation, tags) are compared with the observation after the move (the concurrency numbers; async and tags by key only, never a value).
+- **Result file**: `revert` writes `DRAFT_DEPLOY_RESULT_FILE` with the same writer and schema as deploy (`run.WriteResultFile`, `run.Report`,
+  schemaVersion 1), for every outcome, after removing a stale file first: `result` SUCCEEDED, FAILED (`failReason` PREFLIGHT_REFUSED when the
+  preflight or the second-revert rule refused; `operationId` only when an operation was opened), BLOCKED (`reason`, `failedStep`), BUSY or IN_PROGRESS;
+  `operationId`, `closedGeneration` (only when it closed) and `warnings` as deploy. Added additively (`omitempty`, no schema bump):
+  `fromGeneration` (where the service was), `toGeneration` (the generation whose versions the aliases went back to) and `revertedFunctions`
+  (the functions put on them, by AWS name, sorted). A healthcheck failure is SUCCEEDED in the file with exit code 6.
 - **Telemetry**: `deploy.command = revert` (`telemetry.CommandRevert`) on `recovery.run`; outcome `closed`, `blocked`, `busy` or `failed`.
 - **Exit codes**: those of rollback (0, 1, 2, 4, 5, 6); a warning never changes the code.
 

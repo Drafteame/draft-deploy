@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -23,6 +24,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	recoverpkg "github.com/Drafteame/draft-deploy/internal/recovery/recover"
+	runpkg "github.com/Drafteame/draft-deploy/internal/recovery/run"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 )
@@ -162,15 +164,19 @@ WHAT REVERT DOES NOT REVERT (read it before you rely on it):
   - data or schema changes (a migration, events already processed);
   - functions created after the target generation (they are not touched and keep the new code).
 The command compares what it can and warns with the concrete differences. The baseline does
-not record triggers or the HTTP API, so for those it names the later operations that changed
-them (from the ledger) and says that AWS itself was not compared. Warnings do not change the
-exit code.
+not record triggers, the HTTP API or IAM, so for those it reads the ledger: it warns only when
+the desired configuration CHANGED between the target generation and the current one (it names
+the first generation that did); a deploy that applied the same values says nothing. A Note
+appears only when the ledger cannot answer. Warnings do not change the exit code.
 
 If the revert is cut half way (process killed, lease expired), run the same command again from
 another run: it takes the lease over (the old one must have expired and GitHub must say its run
 ended), continues the target it recorded (a different target is refused), resolves what the cut
 left pending, moves no alias twice and closes. This process is identified by --run-id and
 --run-attempt (default GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT).
+
+It writes the result file named by DRAFT_DEPLOY_RESULT_FILE, as deploy does (result, operationId,
+closedGeneration, plus fromGeneration, toGeneration and revertedFunctions), for every outcome.
 
 Needs --state-table and --package-bucket (or their environment variables) and GITHUB_TOKEN.
 The baseline of a generation is found from the operation that closed it, which records its
@@ -209,6 +215,10 @@ healthcheck.`,
 }
 
 func run(cmd *cobra.Command, o *options) error {
+	resultFile := os.Getenv(runpkg.EnvResultFile)
+	if resultFile != "" { // a stale file of an earlier command must never be read as this one's result
+		_ = os.Remove(resultFile)
+	}
 	o.Repo = firstNonEmpty(o.Repo, os.Getenv("GITHUB_REPOSITORY"))
 	if o.RunID == 0 {
 		o.RunID, _ = strconv.ParseInt(os.Getenv("GITHUB_RUN_ID"), 10, 64)
@@ -241,6 +251,10 @@ func run(cmd *cobra.Command, o *options) error {
 		Function: o.Function, ToGeneration: o.ToGeneration, ToSHA: o.ToSHA, FunctionHealth: health, SkipHealthcheck: o.SkipHealthcheck,
 	})
 	report(cmd.OutOrStdout(), o, res)
+	rep := reportOf(res, err)
+	if werr := runpkg.WriteResultFile(resultFile, rep); werr != nil {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %v\n", werr) // the exit code still says how it ended
+	}
 	if code := exitCodeFor(err); code != 0 && code != ExitFailed {
 		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Error: %v\n", err)
 		exit(code)
@@ -266,6 +280,42 @@ func exitCodeFor(err error) int {
 		return ExitInProgress
 	}
 	return ExitFailed
+}
+
+// reportOf is the result file of the command (the schema of deploy's, run.Report, written by the same writer): CI reads
+// it to tell how the revert ended, so it is built for every outcome.
+//
+//	SUCCEEDED  closed, new generation (also when a healthcheck failed: the exit code is 6, the revert stands)
+//	FAILED     refused before moving anything (failReason PREFLIGHT_REFUSED) or any other error with no operation to blame
+//	BLOCKED    the service is blocked (reason, and the operation that blocks it)
+//	BUSY       another process holds the service; IN_PROGRESS: the lease was lost and the operation is still open
+func reportOf(res recoverpkg.RevertResult, err error) runpkg.Report {
+	rep := runpkg.Report{
+		OperationID: res.OpID, ClosedGeneration: res.ClosedGeneration, FromGeneration: res.FromGeneration, ToGeneration: res.ToGeneration,
+		Warnings: res.Warnings, ExitCode: exitCodeFor(err),
+	}
+	rep.RevertedFunctions = append(append([]string{}, res.Moved...), res.AlreadyThere...)
+	slices.Sort(rep.RevertedFunctions)
+	var refused *recoverpkg.RevertRefusedError
+	var blocked *recoverpkg.RevertBlockedError
+	switch {
+	case res.Status == model.OpSucceeded:
+		rep.Result = string(model.OpSucceeded)
+	case errors.As(err, &refused):
+		rep.Result, rep.FailReason, rep.RevertedFunctions = string(model.OpFailed), string(model.FailPreflightRefused), nil
+	case errors.As(err, &blocked):
+		rep.Result, rep.Reason, rep.FailedStep, rep.OperationID = "BLOCKED", string(blocked.Reason), blocked.Step, firstNonEmpty(res.OpID, blocked.OpID)
+	case errors.Is(err, recoverpkg.ErrRevertBusy):
+		rep.Result = "BUSY"
+	case rep.ExitCode == ExitInProgress:
+		rep.Result = "IN_PROGRESS"
+	default:
+		rep.Result = string(model.OpFailed)
+	}
+	if rep.Result != string(model.OpSucceeded) {
+		rep.ClosedGeneration = 0
+	}
+	return rep
 }
 
 // report says what the revert did. It prints function names, generations, step numbers and reasons from
