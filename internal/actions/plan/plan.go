@@ -75,6 +75,7 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 	if resourceErr != nil {
 		return ExitError{1, resourceErr}
 	}
+	result.SkippedFunctions = svc.Skipped
 	result.Changes = append(result.Changes, resourceChanges...)
 	result.Warnings = append(result.Warnings, resourceWarnings...)
 	result.Warnings = append(result.Warnings, coreplan.Warning{Code: "lambda-delete-unverified", Message: "Lambda deletion is not proposed because no ownership inventory is available"})

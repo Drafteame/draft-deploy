@@ -211,6 +211,14 @@ func checkManifest(m model.Manifest, service, stage, account, region, hash strin
 	if _, ok := m.Functions[m.Scope]; m.Scope != "" && (!ok || len(m.Functions) != 1) {
 		return fmt.Errorf("%w: scope %q is not the only function of the package", ErrManifestTampered, m.Scope)
 	}
+	if m.Scope != "" && len(m.Skipped) > 0 {
+		return fmt.Errorf("%w: a --function package cannot list skipped functions", ErrManifestTampered)
+	}
+	for _, k := range m.Skipped {
+		if _, ok := m.Functions[k]; ok || CheckFunctionKey(k) != nil {
+			return fmt.Errorf("%w: skipped function %q is invalid or also in the package", ErrManifestTampered, k)
+		}
+	}
 	if m.Service != service || m.Stage != stage || m.Hash != hash {
 		return fmt.Errorf("%w: manifest identity %s/%s/%s differs from prefix", ErrManifestTampered, m.Service, m.Stage, m.Hash)
 	}

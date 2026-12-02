@@ -130,7 +130,7 @@ func checkBaselineable(snap model.Snapshot) error {
 		case len(f.AliasRouting) == 0:
 			missing = "the alias serves no version"
 		case len(f.AliasRouting) != 1 || !servesWhole(f.AliasRouting):
-			missing = "the alias splits traffic between versions (a canary or gradual rollout in progress): a rollback would restore that split; finish or revert it first"
+			missing = "the alias splits traffic between versions (a gradual rollout in progress): a rollback would restore that split; finish or revert it first"
 		case f.Published.RevisionID == "":
 			missing = "no RevisionId of the published configuration"
 		}

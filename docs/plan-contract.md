@@ -17,8 +17,11 @@ the same model.
 | `Warning` | A resource or field that could not be safely verified or owned. |
 | `ReadError` | A failed AWS read, kept separate from configuration differences. |
 | `Verification` | Whether a specific field was checked; unsupported fields remain visible even with no changes. |
-| `Result` | Header, sorted changes, warnings, read errors, verifications and unchanged resources. |
+| `Result` | Header, sorted changes, warnings, read errors, verifications, unchanged resources and `skippedFunctions` (omitted when empty). |
 | `unchanged` | Additive list of resources the plan read and found as the config asks (event rules, their targets and invoke permissions, HTTP permissions). Human output prints them as `UNCHANGED <type> <name>`. They are not changes: `unchanged` alone gives exit code 0. |
+
+Functions the PKL disables for the stage (`enabled`, see `function-enabled.md`)
+are not read or compared: they appear only in `skippedFunctions`.
 
 `Result.Sort` orders resources by type/name and fields by field name. Outputters
 must call it before rendering. A matching field is represented by a supported

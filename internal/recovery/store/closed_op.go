@@ -32,3 +32,17 @@ func (s *Store) ListOpsClosedAt(ctx context.Context, pk string, gen int64) ([]mo
 			b.value(&types.AttributeValueMemberN{Value: strconv.FormatInt(gen, 10)}))
 	})
 }
+
+// ListOpsByReleaseSHA returns the OP rows created from the commit sha (Op.ReleaseSHA,
+// compared exactly), in any status and of any kind: the caller keeps the closed
+// deploys it wants. `revert --to-sha` resolves a commit to the generation its deploy
+// closed. Like ListOpsClosedAt it is one Query over the partition with a server-side
+// filter (the cost is the history of the service, paid once per revert).
+func (s *Store) ListOpsByReleaseSHA(ctx context.Context, pk, sha string) ([]model.Op, error) {
+	if sha == "" {
+		return nil, fmt.Errorf("%w: a commit sha is required", ErrInvalidInput)
+	}
+	return queryPrefixFilter[model.Op](ctx, s, pk, model.OpSK(""), func(b *builder) string {
+		return fmt.Sprintf("%s = %s", b.name("releaseSha"), b.value(&types.AttributeValueMemberS{Value: sha}))
+	})
+}

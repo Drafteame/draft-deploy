@@ -49,3 +49,24 @@ func TestRenderRedactsEnvironmentValues(t *testing.T) {
 		t.Fatalf("secret leaked in JSON output: %s", encoded.String())
 	}
 }
+
+func TestRenderListsSkippedFunctions(t *testing.T) {
+	result := Result{Header: Header{Stage: "prod"}, SkippedFunctions: []string{"valkeyload"}}
+	var human, encoded bytes.Buffer
+	if err := WriteHuman(&human, result); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(human.String(), "Skipped (disabled for stage prod): valkeyload") {
+		t.Fatalf("human output: %s", human.String())
+	}
+	if err := WriteJSON(&encoded, result); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(encoded.String(), `"skippedFunctions"`) {
+		t.Fatalf("JSON output: %s", encoded.String())
+	}
+	var none bytes.Buffer
+	if err := WriteJSON(&none, Result{}); err != nil || strings.Contains(none.String(), "skippedFunctions") {
+		t.Fatalf("an empty list must be omitted: %s %v", none.String(), err)
+	}
+}

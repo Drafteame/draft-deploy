@@ -162,7 +162,7 @@ type Controller struct {
 	cfg Config
 	// moved remembers, per function and alias, what the last SUCCESSFUL UpdateAlias of this
 	// process answered (version, routing, RevisionId): the next forward move of the same alias
-	// (the second step of a canary) starts from it instead of a GetAlias. If someone else moved
+	// (the second step of a gradual rollout) starts from it instead of a GetAlias. If someone else moved
 	// the alias since, the RevisionId guard of UpdateAlias refuses it (412) and updateAlias never
 	// resends over a foreign change. A move that is not a success forgets it.
 	mu    sync.Mutex

@@ -16,6 +16,12 @@ type Manifest struct {
 	// the service (the other functions stay as the baseline has them). Empty: the package
 	// is the whole service. It is part of the hash only when set.
 	Scope string `json:"scope,omitempty"`
+	// Skipped lists the function keys the service config disables for the stage: they
+	// are not in Functions, and the run neither reads, compares, deletes nor prunes
+	// them (a function that exists in AWS stays as it is) and carries their previous
+	// baseline entries over. Empty on a --function package. Sorted. It is part of the
+	// hash only when set.
+	Skipped []string `json:"skipped,omitempty"`
 	// Hash identifies the package: same code and config give the same hash.
 	Hash string `json:"hash"`
 	// BaseGeneration is STATE.generation read by prepare (read-only GetItem)

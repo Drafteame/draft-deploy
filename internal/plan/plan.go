@@ -93,6 +93,9 @@ type Result struct {
 	// targets and permissions of events and HTTP routes). It is additive and does
 	// not make the plan "have changes".
 	Unchanged []ResourceIdentity `json:"unchanged,omitempty"`
+	// SkippedFunctions are the functions the service config disables for the
+	// stage: not read, compared or planned.
+	SkippedFunctions []string `json:"skippedFunctions,omitempty"`
 }
 
 func (r *Result) Sort() {

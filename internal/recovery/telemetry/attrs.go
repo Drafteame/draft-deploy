@@ -100,6 +100,7 @@ const (
 	CommandAdopt       Command = "adopt"
 	CommandReauthorize Command = "reauthorize"
 	CommandCancel      Command = "cancel"
+	CommandRevert      Command = "revert"
 )
 
 // Outcome is deploy.outcome, the final result of a run.
