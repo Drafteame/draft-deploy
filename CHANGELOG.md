@@ -1,3 +1,15 @@
+## v0.7.0 (2026-12-02)
+
+### Features
+
+- **recovery**: exit command, exited service guard and re-onboarding [DEV-964] (#88)
+- **events**: adopt Serverless EventBridge rules through ruleName [DEV-954] (#86)
+- **config**: skip the functions a service disables for the stage [DEV-948] (#84)
+
+### Bug Fixes
+
+- **recovery**: redeploying the live package ends NOOP without a new generation [DEV-963] (#87)
+
 ## v0.6.0 (2026-12-02)
 
 ### Features
