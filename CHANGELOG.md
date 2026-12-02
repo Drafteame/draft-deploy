@@ -1,3 +1,9 @@
+## v0.5.0 (2026-12-02)
+
+### Features
+
+- **recovery**: recoverable deploys for Lambda (integration of the reviewed layers) (#81)
+
 ## v0.4.0 (2026-10-23)
 
 ### Features
