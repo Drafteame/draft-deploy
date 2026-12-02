@@ -29,9 +29,9 @@ func WriteHuman(w io.Writer, result Result) error {
 		}
 	}
 	if len(result.Unchanged) > 0 {
-		fmt.Fprintln(w)
+		_, _ = fmt.Fprintln(w)
 		for _, resource := range result.Unchanged {
-			fmt.Fprintf(w, "UNCHANGED %s %s\n", resource.Type, resource.Name)
+			_, _ = fmt.Fprintf(w, "UNCHANGED %s %s\n", resource.Type, resource.Name)
 		}
 	}
 	if len(result.Warnings) > 0 {
