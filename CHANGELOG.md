@@ -1,3 +1,9 @@
+## v0.6.0 (2026-12-02)
+
+### Features
+
+- **recovery**: revert to a previous generation or release SHA [DEV-943] (#82)
+
 ## v0.5.0 (2026-12-02)
 
 ### Features
