@@ -271,13 +271,13 @@ What each command does:
 
 | Command | Touches AWS | What it does |
 |---|---|---|
-| `inventory` | read only | Lists the functions (`<service>-<stage>-*`), their `live` aliases and versions, permissions (function and alias policies), event source mappings, invoke configs, layers, roles, queues, the HTTP API with stages, integrations and routes, log groups, and the retained Serverless deployment bucket. Writes `inventory.json`. |
-| `template` | no | Takes the `sls package` template for the SAME commit and stage and keeps only the resources that are importable AND exist in the inventory. Adds `DeletionPolicy: Retain`, replaces the Alias `FunctionVersion` reference by the live literal version, drops `AWS::Lambda::Version`, drops `DependsOn` and Outputs that point at dropped resources. Resolves by rule the two ambiguities draft-deploy creates (integrations and permissions, see "What draft-deploy leaves behind"). Writes `import-template.json`, `resources-to-import.json` (identifiers from the inventory) and `template-report.txt` (sections: To import, Resolved by rule, NOT imported, Dropped, Left live and unmanaged, Live resources with NO template resource, Dangling references). Never prints the template. Fails on a dangling reference; `--strict` also fails on an importable resource it could not match (an ambiguous one among them). |
-| `changeset` | creates a stack in `REVIEW_IN_PROGRESS` and an IMPORT change set | First checks (READ) that the identifier keys in `resources-to-import.json` are the ones `get-template-summary` expects. Refuses if the stack already exists. After creating the change set it describes it and FAILS if any change is not `Import`, if there are none, or if their number differs from `resources-to-import.json`. Templates over 51200 bytes go through `--template-bucket`. |
+| `inventory` | read only | Lists the functions (`<service>-<stage>-*`), their `live` aliases and versions, permissions (function and alias policies), event source mappings, invoke configs, the EventBridge rules that target a function or an alias (see "EventBridge rules" below), layers, roles, queues, the HTTP API with stages, integrations and routes, log groups, and the retained Serverless deployment bucket. Writes `inventory.json`. Needs `events:ListEventBuses`, `events:ListRuleNamesByTarget`, `events:DescribeRule` and `events:ListTargetsByRule` next to the Lambda, SQS, API Gateway, Logs and S3 reads. |
+| `template` | no | Takes the `sls package` template for the SAME commit and stage and keeps only the resources that are importable AND exist in the inventory. Adds `DeletionPolicy: Retain`, replaces the Alias `FunctionVersion` reference by the live literal version, drops `AWS::Lambda::Version`, drops `DependsOn` and Outputs that point at dropped resources. Resolves by rule the two ambiguities draft-deploy creates (integrations and permissions, see "What draft-deploy leaves behind"). Matches each `AWS::Events::Rule` to a live rule (see "EventBridge rules"). Writes `import-template.json`, `resources-to-import.json` (identifiers from the inventory), `imported-rules.json` (the rules `verify` reads) and `template-report.txt` (sections: To import, Resolved by rule, NOT imported, Dropped, Left live and unmanaged, Live resources with NO template resource, Dangling references). Never prints the template. Fails on a dangling reference; `--strict` also fails on an importable resource it could not match (an ambiguous one among them). |
+| `changeset` | creates a stack in `REVIEW_IN_PROGRESS` and an IMPORT change set | First checks (READ) that the identifier keys in `resources-to-import.json` are the ones `get-template-summary` expects (for `AWS::Events::Rule` the keys are first cut down to the ones the summary returns, see "EventBridge rules"). Refuses if the stack already exists. After creating the change set it describes it and FAILS if any change is not `Import`, if there are none, or if their number differs from `resources-to-import.json`. Templates over 51200 bytes go through `--template-bucket`. |
 | `execute` | the import itself | Describes the change set again, refuses if it is not all `Import`, executes it and waits for `IMPORT_COMPLETE`. |
 | `drift` | starts a drift detection (no resource change) | Prints every resource that is not `IN_SYNC`. Event source mappings have no drift detection: compare them by hand. |
-| `verify` | read only | Stack status, every imported logical id present, `live` aliases exist (prints the version then and now), optional `--url` answers 2xx. Exit 1 on any failure. |
-| `cleanup` | DELETES (after the first sls deploy) | Needs the stack in `UPDATE_COMPLETE`. Reads the API, routes, integrations and function policies again from AWS (not from the old inventory) and prints exactly what it will delete and what it keeps, with the reason. Deletes only: an integration that no route references and whose function has another integration that a route does reference (`aws apigatewayv2 delete-integration`); a statement whose sid starts with `draft-deploy-` when a Serverless statement covers the same function, alias, principal and API (`aws lambda remove-permission --qualifier`). Reads the routes once more right before deleting and stops if a planned integration is referenced now. Needs `--yes` AND `--confirm cleanup-<service>-<stage>` (a typo or a copied command deletes nothing). Dev only: other stages need `--allow-stage`, prod also `EXIT_ALLOW_PROD=1`, and the prod account is refused like in the other commands. Every deletion is a phase in the timings. |
+| `verify` | read only | Stack status, every imported logical id present, `live` aliases exist (prints the version then and now), each imported EventBridge rule (state `ENABLED`, exactly one target, the function alias it had, exactly one permission statement for that rule on the alias; it prints the counts), optional `--url` answers 2xx. Exit 1 on any failure. |
+| `cleanup` | DELETES (after the first sls deploy) | Needs the stack in `UPDATE_COMPLETE`. Reads the API, routes, integrations and function policies again from AWS (not from the old inventory) and prints exactly what it will delete and what it keeps, with the reason. Deletes only: an integration that no route references and whose function has another integration that a route does reference (`aws apigatewayv2 delete-integration`); a statement whose sid starts with `draft-deploy-` when a Serverless statement covers the same function, alias, principal and API (`aws lambda remove-permission --qualifier`); a statement `eb-<rule>` of the `events.amazonaws.com` principal when a Serverless statement covers the same function, alias and rule ARN. It never deletes a rule or a target. A service without an HTTP API (usertracking) works: the integration part is empty. Reads the routes once more right before deleting and stops if a planned integration is referenced now; it also reads the policy of each function alias again and stops if an `eb-` statement or its Serverless twin is not there for the same rule. Needs `--yes` AND `--confirm cleanup-<service>-<stage>` (a typo or a copied command deletes nothing). Dev only: other stages need `--allow-stage`, prod also `EXIT_ALLOW_PROD=1`, and the prod account is refused like in the other commands. Every deletion is a phase in the timings. |
 | `scrub` | no (local files) | Needs `--yes`. Deletes from the work dir `import-template*.json`, `*.from-script.json`, `cloudformation-template*.json` (any depth), `serverless-state.json` and `template-result.json`, and rewrites `raw/functions.json` with every environment value replaced by `<redacted>`. If the import template was uploaded with `--template-bucket`, it prints the S3 object to delete by hand. |
 | `cut-start`, `cut-end`, `timings` | no | Markers and the table of phase durations. The cut is `cut-start` to `cut-end`. Every command also prints the table at its end. |
 
@@ -306,6 +306,45 @@ functions that have no resource in the template (see "Left live and unmanaged" i
 draft-deploy statements keep working next to the Serverless ones and the unused integrations are harmless. `cleanup` is the last
 step, after the first `sls deploy` and a `verify`; it removes only what is provably unused (see the table).
 
+#### EventBridge rules (`AWS::Events::Rule`)
+
+A Serverless `eventBridge` or `schedule` event creates an `AWS::Events::Rule` (its targets are inline: nothing separate to import) and
+an `AWS::Lambda::Permission` for the principal `events.amazonaws.com`. draft-deploy may have added its own rule (name with `-eb-` or
+`-schedule-`) and its own statement `eb-<rule>`. The script treats them like this:
+
+- **Inventory.** It lists every event bus (`list-event-buses`: default, custom, partner) and in each one asks
+  `list-rule-names-by-target` for every function ARN and every alias ARN of the service, then `describe-rule` and
+  `list-targets-by-rule` for each rule found. Chosen over reading the bus names from the Serverless template because `inventory` runs
+  before `sls package`, it needs no template, and a bus the template does not name is found too. The cost is
+  buses x (functions + aliases) read calls, a handful. A target's `Input` is kept in `inventory.json`: it is not a secret by itself,
+  but read it before sharing the file. Rules are in `eventRules` (name, bus, ARN, state, pattern, schedule, targets).
+- **Rule with a `Name`** (Serverless: `<function>-rule-<N>`): matched by `Name`, and by event bus when the template says which one
+  (a literal name or ARN, or an `Fn::Sub` ending in the name; the default bus when `EventBusName` is absent; a `Ref` or an import
+  does not filter by bus). The same name on two buses with an unknown bus is ambiguous.
+- **Rule without a `Name`** (Serverless schedule rules; CloudFormation generates the name): matched by bus + `ScheduleExpression` +
+  `EventPattern` (compared as JSON) + every `function:alias` its targets point to. More than one candidate is ambiguous.
+  Ambiguous means not imported and reported; if something imported points at the rule (the permission with `Fn::GetAtt`), `template`
+  stops with the dangling reference error, like for every other type.
+- **Imported as** `DeletionPolicy: Retain`, properties and inline targets as `sls package` produced them. Identifier `{Arn, RuleName}`.
+- **Permission of a rule.** Matched by function, qualifier (the alias `live`) and principal, like the HTTP API ones. With several
+  `events.amazonaws.com` statements on one function and alias (one per rule) the rule in the SourceArn picks the statement (a rule
+  name in the template, or the live rule a name-less rule matched). Statements `eb-*` and `draft-deploy-*` are never imported when
+  another one exists (the Serverless sid is imported, the `eb-` one is left live and unmanaged and reported). If exactly one statement
+  exists, it is imported whatever its sid (an `eb-` one too). Several non-draft statements for the same rule stay ambiguous.
+- **Report.** An unmatched live rule named like a draft-deploy rule (`-eb-`, `-schedule-`) that targets the same function and alias as
+  an imported rule is listed under "Left live and unmanaged". `cleanup` never deletes a rule: remove it by hand once the Serverless
+  one is verified.
+
+**UNVERIFIED until the rehearsal:** the identifier format of `AWS::Events::Rule`. `changeset` asks `get-template-summary` which keys
+it expects and cuts `{Arn, RuleName}` down to them (`Arn`, `RuleName`, `Name`, `EventBusName`, filled from the rule ARN); a key it
+cannot fill (for example `Id`) is reported as an identifier mismatch and nothing is created. Also unverified: whether the import
+accepts a rule on a custom event bus with these identifiers, and the import of the events permission with
+`FunctionName: <function>:<alias>`, `Id: <sid>`.
+
+Not imported, and not part of the stack: custom event buses, and the destination queue of an `AWS::Lambda::EventInvokeConfig`
+(usertracking: `UserTrackingDead-dev`; the invoke config itself is imported). They keep existing; the template refers to them by ARN.
+A rule on a bus the template builds as its own `AWS::Events::EventBus` resource is not covered: that type is not imported.
+
 #### Secrets
 
 The work dir can hold resolved values. `inventory` redacts every function environment variable value (`<redacted>`) in
@@ -327,9 +366,10 @@ Per the AWS "resource type support" page all of these types are importable. "In 
 | `AWS::Lambda::Function` | imported | `FunctionName` | |
 | `AWS::Lambda::Alias` | imported, `FunctionVersion` set to the live literal version | `AliasArn` | `serverless-plugin-lambda-deployments` points it at the new stack version on the first deploy |
 | `AWS::Lambda::Version` | NOT imported, dropped | | its logical id carries the Serverless hash; the first `sls deploy` creates a new one |
-| `AWS::Lambda::Permission` | imported (matched by function, qualifier and principal; `draft-deploy-` statements excluded) | `FunctionName` (`<function>:<alias>`), `Id` (the statement id) | one Serverless statement is chosen by rule; two or more are reported as ambiguous and not imported |
+| `AWS::Lambda::Permission` | imported (matched by function, qualifier and principal, also `events.amazonaws.com`; `draft-deploy-` and `eb-` statements excluded when another exists) | `FunctionName` (`<function>:<alias>`), `Id` (the statement id) | one Serverless statement is chosen by rule; two or more are reported as ambiguous and not imported |
 | `AWS::Lambda::EventSourceMapping` | imported (matched by function, qualifier and queue) | `Id` (the UUID) | no drift detection. A mapping that targets the unqualified function is not matched: see 4.7, step H3 |
-| `AWS::Lambda::EventInvokeConfig` | imported when the template has one | `FunctionName`, `Qualifier` | |
+| `AWS::Lambda::EventInvokeConfig` | imported when the template has one | `FunctionName`, `Qualifier` | the destination queue (SQS) and the event bus are not in the stack and are not imported |
+| `AWS::Events::Rule` | imported (matched by `Name` and bus, or by bus + schedule/pattern + target alias when it has no `Name`) | `Arn`, `RuleName` (cut down to what `get-template-summary` returns) | format UNVERIFIED until the rehearsal; targets are inline. The custom event bus itself is not imported |
 | `AWS::Lambda::LayerVersion` | imported (the version the functions use) | `LayerVersionArn` | |
 | `AWS::ApiGatewayV2::Api`, `Stage`, `Integration`, `Route` | imported (matched by name, stage name, target function and route key) | `ApiId`; plus `StageName`, `IntegrationId`, `RouteId` | several integrations for one function: one is chosen by rule (see "What draft-deploy leaves behind") |
 | `AWS::IAM::Role` | imported | `RoleName` | |
@@ -339,7 +379,7 @@ Per the AWS "resource type support" page all of these types are importable. "In 
 | `AWS::S3::BucketPolicy` and everything else | dropped | | importable but not drift-detectable; the first `sls deploy` adds it |
 
 The identifier KEYS are in `jq_template` (`cands`) and are checked against `get-template-summary` by `changeset` before anything is
-created. The VALUE format of the composite identifiers (Permission, EventInvokeConfig) is the part to confirm in the rehearsal.
+created. The VALUE format of the composite identifiers (Permission, EventInvokeConfig) and the identifier of `AWS::Events::Rule` are the part to confirm in the rehearsal.
 
 What the first Serverless deploy after the import will change, because it is not in the template (read the `drift` output and the
 deploy change set): tags (draft-deploy sets them exactly), reserved and provisioned concurrency, async invoke config, the API
@@ -357,7 +397,9 @@ What remains manual: producing the Serverless template (H1); reading the report 
 "Dropped" and "Live resources with NO template resource" (H2); the event source mapping that targets the unqualified function
 (H3); the first `sls deploy` and reading its change set (H4); freezing and unfreezing the service (H5); judging the measured cut
 and any traffic interruption (H6); recording what did not work (H7). Also by hand: deleting the S3 object of an uploaded template,
-and running `scrub`.
+and running `scrub`. For a service with EventBridge rules: the custom event bus and the destination queue of the invoke config are not in
+the stack, so they must exist and be left alone; a draft-deploy rule (`-eb-`, `-schedule-`) listed under "Left live and unmanaged" is
+deleted by hand, after `verify` shows the Serverless rule ENABLED with its one target (`cleanup` never deletes a rule or a target).
 
 These are the steps the script cannot do. Each one is written as a plan; the lines marked TO FILL AFTER THE REHEARSAL are the
 placeholders DEV-905 has to complete with what really happened, the time each took, and the problems found.
@@ -396,6 +438,7 @@ Stop, do not go on, and either fix by hand with the owner or use way B (4.9) if 
 - `changeset` says the identifier keys differ from `get-template-summary`, the stack already exists, or the change set has ANY
   change that is not `Import` (`Add`, `Modify`, `Remove`) or a different number of changes than `resources-to-import.json`.
   Delete the `REVIEW_IN_PROGRESS` stack (it owns nothing) before trying again.
+- An `AWS::Events::Rule` is "ambiguous" or "NOT imported" in the report (the first `sls deploy` would try to create a rule that already exists), or `verify` shows a rule that is not `ENABLED`, has no single target, or has no single permission statement once `cleanup` ran.
 - A resource the change set says it cannot import, or a resource that already belongs to another stack.
 - `execute` does not end in `IMPORT_COMPLETE`.
 - `drift` shows a difference you cannot explain, or `verify` fails.
