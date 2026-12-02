@@ -1,0 +1,2 @@
+{"function":"usertracking-dev-track-event","data":{"Aliases":[{"Name":"live","AliasArn":"arn:aws:lambda:us-east-2:111111111111:function:usertracking-dev-track-event:live","FunctionVersion":"12"}]}}
+{"function":"usertracking-dev-dlq-processor","data":{"Aliases":[{"Name":"live","AliasArn":"arn:aws:lambda:us-east-2:111111111111:function:usertracking-dev-dlq-processor:live","FunctionVersion":"789"}]}}

@@ -1,0 +1,10 @@
+{
+  "Buckets": [
+    {
+      "Name": "platform-test-dev-serverlessdeploymentbucket-abcd1234"
+    },
+    {
+      "Name": "unrelated-bucket"
+    }
+  ]
+}

@@ -10,6 +10,7 @@ import (
 	"github.com/Drafteame/draft-deploy/cmd/commands/prepare"
 	"github.com/Drafteame/draft-deploy/cmd/commands/reauthorize"
 	"github.com/Drafteame/draft-deploy/cmd/commands/resume"
+	"github.com/Drafteame/draft-deploy/cmd/commands/revert"
 	"github.com/Drafteame/draft-deploy/cmd/commands/rollback"
 	"github.com/Drafteame/draft-deploy/cmd/commands/status"
 	"github.com/Drafteame/draft-deploy/cmd/commands/takeover"
@@ -45,6 +46,7 @@ func init() {
 		takeover.GetCmd(),
 		resume.GetCmd(),
 		rollback.GetCmd(),
+		revert.GetCmd(),
 		adopt.GetCmd(),
 		reauthorize.GetCmd(),
 		exitcmd.GetCmd(),

@@ -30,23 +30,25 @@ Measured by running the real executor against the fake Lambda (`run.TestRateLimi
 numbers and the budget so they cannot drift). One function, code-only change. BEFORE is the tree of `61e5a91` (the limiter
 branch, before the diet); AFTER is this branch. Calls per function, by quota bucket:
 
-| Call | Bucket | Before direct | After direct | Before canary | After canary |
-|---|---|---|---|---|---|
-| `GetAlias` | control | 4 | 3 | 5 | 3 |
-| `ListVersionsByFunction` | control | 4 | 2 | 4 | 2 |
-| `GetProvisionedConcurrencyConfig` | control | 2 | 1 | 2 | 1 |
-| `GetFunctionEventInvokeConfig` | control | 2 | 1 | 2 | 1 |
-| `GetFunctionConcurrency` | control | 2 | 0 | 2 | 0 |
-| `ListTags` (permission check, ONCE per deploy, not per function) | control | 2 | 0 (+1 per deploy) | 2 | 0 (+1 per deploy) |
-| `UpdateFunctionCode`, `PublishVersion` | control | 1 + 1 | 1 + 1 | 1 + 1 | 1 + 1 |
-| `UpdateAlias` | control | 1 | 1 | 2 | 2 |
-| **Control plane total per function** | 15 req/s | **19** | **10** (+1 per deploy) | **21** | **11** (+1 per deploy) |
-| `GetFunction` ($LATEST, published version, settle polls, existence checks) | GetFunction, 100 req/s | 13 | 13 | 14 | 14 |
-| `GetPolicy` | GetPolicy, 15 req/s | 0 | 0 | 0 | 0 |
+| Call | Bucket | Before direct | After direct |
+|---|---|---|---|
+| `GetAlias` | control | 4 | 3 |
+| `ListVersionsByFunction` | control | 4 | 2 |
+| `GetProvisionedConcurrencyConfig` | control | 2 | 1 |
+| `GetFunctionEventInvokeConfig` | control | 2 | 1 |
+| `GetFunctionConcurrency` | control | 2 | 0 |
+| `ListTags` (permission check, ONCE per deploy, not per function) | control | 2 | 0 (+1 per deploy) |
+| `UpdateFunctionCode`, `PublishVersion` | control | 1 + 1 | 1 + 1 |
+| `UpdateAlias` | control | 1 | 1 |
+| **Control plane total per function** | 15 req/s | **19** | **10** (+1 per deploy) |
+| `GetFunction` ($LATEST, published version, settle polls, existence checks) | GetFunction, 100 req/s | 13 | 13 |
+| `GetPolicy` | GetPolicy, 15 req/s | 0 | 0 |
+
+The `canary` strategy that used to sit in this table (11 control plane calls, 14 `GetFunction`) was retired; its figures are gone with it. A one-step `gradual` is the same code path as the progressive plan with one move instead of five (control plane 11 with one stage after the first move).
 
 The 5-stage progressive plan of the strict stages (`sim.Progressive`, 5, 20, 50, 75, 100) adds four moves to `direct`: control plane per function `UpdateAlias` 5, `GetAlias` 3, `ListVersionsByFunction` 2, `UpdateFunctionCode` 1, `PublishVersion` 1, `GetProvisionedConcurrencyConfig` 1, `GetFunctionEventInvokeConfig` 1 = **14** (+1 `ListTags` per deploy), and `GetFunction` 17 (its own 100 req/s quota). The budget was 12.6 (parity with main) and is now **14**: the 5-stage plan needs it because it moves the alias five times (5 `UpdateAlias`), and `TestProgressiveCallProfile` pins the plan at exactly the budget (`maxControlCallsPerFunction`). Only control plane calls count against the cap and the 15 req/s: `GetFunction`, `GetPolicy` and `Invoke` are classified apart (`ratelimit.ClassOf`).
 
-The owner's budget is at most 14 control plane calls per function (it was 12.6, the measured figure of main's legacy deployer with its extras, until the 5-stage progressive plan needed 14). All three strategies are inside it (`maxControlCallsPerFunction` in the profile test; a deploy of ONE function pays the whole per-deploy ListTags, 11 and 12, still inside). `ListAliases` is not in the measured table: the fake has no `ListAliases` and the tests use a stub, so neither before nor after counts it. Before the diet the prune called it for every function (real before: 20 and 22); now it is called only when the version list leaves something to delete, so for a function that deletes nothing it is 0.
+The owner's budget is at most 14 control plane calls per function (it was 12.6, the measured figure of main's legacy deployer with its extras, until the 5-stage progressive plan needed 14). Both strategies are inside it (`maxControlCallsPerFunction` in the profile test, which counts the per-function calls only: `ListTags` is once per deploy, so a deploy of ONE function pays it whole, 11 and 15 in total). `ListAliases` is not in the measured table: the fake has no `ListAliases` and the tests use a stub, so neither before nor after counts it. Before the diet the prune called it for every function (real before: 20 and 22); now it is called only when the version list leaves something to delete, so for a function that deletes nothing it is 0.
 
 What was done, in the order of its weight:
 
@@ -70,7 +72,7 @@ What was done, in the order of its weight:
    one that exists is read). Test: `TestCallDietFinalObservationIsFreshNotThePlans`.
 5. **Not stopped reading what the manifest does not declare**: the async config, the provisioned concurrency, the reserved concurrency and the
    tags are still read (once; main removes them when they exist), the data is reused where it is safe.
-6. **Three further cuts**: the prune deletes patch the cached version list instead of dropping it (no re-list at the close); the second move of a canary starts from the answer of the first `UpdateAlias` instead of a `GetAlias` (if someone else moved the alias during the hold, the RevisionId guard of `UpdateAlias` refuses the move: it never writes over a foreign change); the prune lists the aliases only when the version list leaves something to delete (the aliases can only protect versions).
+6. **Three further cuts**: the prune deletes patch the cached version list instead of dropping it (no re-list at the close); the second move of a staged rollout starts from the answer of the first `UpdateAlias` instead of a `GetAlias` (if someone else moved the alias during the hold, the RevisionId guard of `UpdateAlias` refuses the move: it never writes over a foreign change); the prune lists the aliases only when the version list leaves something to delete (the aliases can only protect versions).
 7. **Tags come ONLY from the `GetFunction` WITHOUT qualifier** (T0 measured: with `Qualifier` = a version or an alias it returns neither Tags nor the Concurrency block). Audit: the observation reads them from the $LATEST response; the verifies of the runtime steps use the function ARN without qualifier. `GetFunction` also omits the tags silently when the role lacks `lambda:ListTags`, which would read as "no tags" (the deploy would remove them, or report drift): one `ListTags` per deploy, on the first function the plan observes (a run that only creates functions checks at the close), fails the deploy before it writes when it is denied or when it returns tags that GetFunction did not. It is one call per deploy because the permission belongs to the role, not to the function.
 8. **`GetPolicy` is not cached on purpose**: its RevisionId is the one that guards `AddPermission` / `RemovePermission` and it moves with
    many other operations (T0: the alias RevisionId), so the steps read it right before each call. It is its own bucket (15 req/s) and 0.25
@@ -79,9 +81,9 @@ What was done, in the order of its weight:
 Real functions add calls that a code-only fixture does not have (estimates, not measured): `UpdateFunctionConfiguration` (assumed 30
 percent of the functions), the version prune (2: ListAliases, DeleteFunction; the deletes patch the cached list), triggers (1 `ListEventSourceMappings` for half of the functions: the api repo has 197 SQS, 184 httpApi and 50
 schedule events over 687 functions) and `GetPolicy` for a quarter. With those, about 12.8 control plane calls per function (direct, 5594 over a
-435-function release) and 13.8 (canary, 6029), against 22.8 / 24.8 before the diet and **12.6 for main's legacy deployer** (read from the code,
+435-function release) and 16.9 (progressive, 7334), against 22.8 / 24.8 before the diet and **12.6 for main's legacy deployer** (read from the code,
 not measured: UpdateCode, UpdateConfiguration, ListTags, DeleteFunctionConcurrency, GetAlias x2, GetProvisionedConcurrencyConfig, PublishVersion,
-UpdateAlias, plus the same extras; 5484 over the same release). So the measured code-only figure is under the budget, and with the estimated extras the recoverable deploy is 0.2 calls above legacy for direct (12.8 against 12.6, +2 percent) and below it for canary in the release totals (6029 against 6354: the legacy canary repeats reads at every step, as modeled). The extras are estimates (every function assumed to prune one version); a function that deletes nothing saves the `ListAliases` too.
+UpdateAlias, plus the same extras; 5484 over the same release). So the measured code-only figure is under the budget, and with the estimated extras the recoverable deploy is 0.2 calls above legacy for direct (12.8 against 12.6, +2 percent) and above it for the progressive plan in the release totals (7334 against 6354, +15 percent: four more moves per function, each with its `GetFunction`). The extras are estimates (every function assumed to prune one version); a function that deletes nothing saves the `ListAliases` too.
 
 Its function parallelism is `--parallel`, default `runtime.NumCPU()` (4 on the `blacksmith-4vcpu` runner) for main; the recoverable design uses a
 pool of C = 10.
@@ -127,7 +129,7 @@ Details that are decisions, not obvious:
   the rate again (like one decrease per round trip in TCP). Otherwise ten workers that were throttled by the
   same burst would take the rate to the floor at once.
 - The increase needs use: the bucket must have served at least half of its rate during the quiet window
-  (`MinUtilization`). A process waiting in a canary hold, or with fewer calls than its rate, proves nothing about
+  (`MinUtilization`). A process waiting in a stage hold, or with fewer calls than its rate, proves nothing about
   the quota and does not grow.
 - The limiter itself paces and learns; it does not retry. The retries live in the decorators of section 3.1 (reads) and in the engine (writes), and every attempt goes through the limiter again, by then slower and, if AWS said so, paused.
 - Never sleeps under its lock; all time comes from an injected `Clock` (same method set as `engine.Clock`).
@@ -243,7 +245,7 @@ permissions, event source mappings, `DeleteFunction`) -> control plane.
 - The recoverable script does exactly the measured calls of section 2 plus the estimated extras; its non-API time is
   design.md 7.1 (assumptions, not measured: build 8 s per function, alias move 1.2 s, validations, settle, close).
   Direct: observe, UpdateCode, (config), Publish, preflight, barrier, alias move, validations, observe, prune, close.
-  Canary adds one hold of 120 s per SERVICE and a second move. The script follows the call diet: the plan's observation reads 4
+  Progressive adds four holds of 45 s per SERVICE and four more moves. The script follows the call diet: the plan's observation reads 4
   control plane calls, the final one 1 (GetAlias; the rest is cached), the Baseline reads nothing.
 - Background traffic (`Scenario.Background`): OTHER callers of the account (other CI, humans, other tools) use 20 percent (3 req/s) or
   40 percent (6 req/s) of the 15 req/s control plane for the whole release, at random (Poisson arrivals), through the same bucket;
@@ -251,7 +253,7 @@ permissions, event source mappings, `DeleteFunction`) -> control plane.
   quota. They share the quota, not the limiter: nothing tells the deploys about them but the throttles.
 - Main's legacy is modeled from `internal/deployer`: 4 functions at a time, each one serial, SDK default retries
   (3 attempts, throttle backoff, retry token bucket), `sleepWithBackoff` polls that retry throttles forever,
-  `updateAliasWithRetry`, and for `gradual`/canary 3 minutes per step and 3 minutes of bake PER FUNCTION.
+  `updateAliasWithRetry`, and for `gradual` 3 minutes per step and 3 minutes of bake PER FUNCTION.
 - Jobs: a job spends `(210 s + 8 s x functions) x lognormal(sigma 0.5)` before its deploy ("calibrated"; the median
   service then takes about 6 minutes end to end, the owner's manual redeploy median), or less ("tight"), or nothing
   ("no build": the worst case, all 30 deploys start at the same instant).
@@ -264,7 +266,7 @@ plus the reader client's retries moved from the SDK into the gate (section 2; th
 
 ## 5. Results
 
-All numbers are the model's (section 8). Direct strategy unless it says canary. Release wall-clock includes the build in the first
+All numbers are the model's (section 8). Direct strategy unless it says progressive. Release wall-clock includes the build in the first
 two tables (same builds in every row, so the rows compare). "svc p50 / p95" is the deploy time of one service WITHOUT the build.
 Floor = control plane calls / quota available to the release: the least time that many calls take under the quota.
 Five samples of 46 services (431, 312, 460, 483, 435 functions); the tables show the median and, in brackets, the range.
@@ -310,18 +312,18 @@ No build, all 30 deploys at t=0 (worst case):
 | d main legacy | 4m43s [2m23s-5m8s] | 2m50s | 16s | 2m12s | 1329 | 46 | 2547 |
 | d0 legacy, no quota | 5m23s [2m51s-5m27s] | - | 31s | 2m43s | 0 | 0 | 5484 |
 
-Canary strategy, calibrated build stagger:
+Progressive strategy (5, 20, 50, 75, 100), calibrated build stagger:
 
 | Design | Release wall-clock | Quota floor | svc p50 | svc p95 | Throttles | False FAILED (of 46) | Control calls |
 |---|---|---|---|---|---|---|---|
-| ideal, no quota | 27m31s [15m36s-55m0s] | - | 2m26s | 3m9s | 0 | 0 | 6029 |
-| a fixed 10/s | 28m4s [15m42s-55m2s] | 5m14s | 2m26s | 2m52s | 335 | 12 | 4717 |
-| b AIMD | 29m12s [16m50s-57m25s] | 6m42s | 3m3s | 4m38s | 26 | 0 | 6029 |
-| b2 AIMD + engine 12 + Retry-After | 29m15s [16m49s-57m24s] | 6m33s | 3m2s | 4m46s | 10 | 0 | 5898 |
-| b3 b2 + reads through the gate | 29m14s [16m49s-57m24s] | 6m42s | 3m2s | 4m48s | 5 | 0 | 6029 |
-| c no limiter | 27m39s [15m4s-54m33s] | 4m8s | 2m23s | 2m37s | 714 | 14 | 3714 |
-| d main legacy | 3h19m3s [1h40m58s-3h41m13s] | 7m4s | 18m25s | 1h32m18s | 3 | 0 | 6354 |
-| d0 legacy, no quota | 3h19m9s [1h41m1s-3h41m5s] | - | 18m26s | 1h32m17s | 0 | 0 | 6354 |
+| ideal, no quota | 38m40s [27m41s-1h7m14s] | - | 8m28s | 9m15s | 0 | 0 | 7334 |
+| a fixed 10/s | 38m25s [27m47s-1h6m43s] | 6m6s | 8m29s | 8m53s | 236 | 7 | 5495 |
+| b AIMD | 40m57s [29m5s-1h10m1s] | 8m9s | 9m12s | 11m8s | 5 | 0 | 7334 |
+| b2 AIMD + engine 12 + Retry-After | 40m57s [29m5s-1h10m0s] | 8m9s | 9m13s | 11m7s | 15 | 0 | 7334 |
+| b3 b2 + reads through the gate | 40m57s [29m5s-1h9m59s] | 8m9s | 9m12s | 10m56s | 3 | 0 | 7334 |
+| c no limiter | 33m53s [26m29s-1h6m8s] | 4m45s | 8m24s | 8m40s | 648 | 11 | 4271 |
+| d main legacy | 3h19m12s [1h40m57s-3h41m11s] | 7m4s | 18m25s | 1h32m19s | 9 | 0 | 6354 |
+| d0 legacy, no quota | 3h19m10s [1h40m58s-3h41m5s] | - | 18m26s | 1h32m11s | 0 | 0 | 6354 |
 
 Reading a row with false FAILED above zero: the services that failed stopped early, so the release "finished" sooner
 and made fewer calls; its wall-clock is not comparable with a release that finished every service. Only rows with 0 (the ideal, d0, b3
@@ -373,18 +375,18 @@ Same releases with other callers using 20 percent (3 req/s) and 40 percent (6 re
 | d main legacy | 4m42s [2m38s-5m7s] | 3m25s | 17s | 2m16s | 1442 | 46 | 2457 |
 | d0 legacy, no quota | 5m19s [2m51s-5m30s] | - | 31s | 2m41s | 0 | 0 | 5484 |
 
-**CANARY, calibrated build stagger, background 20%**
+**PROGRESSIVE, calibrated build stagger, background 20%**
 
 | Design | Release wall-clock | Quota floor | svc p50 | svc p95 | Throttles | False FAILED (of 46) | Control calls |
 |---|---|---|---|---|---|---|---|
-| ideal, no quota | 27m31s [15m36s-55m0s] | - | 2m26s | 3m9s | 0 | 0 | 6029 |
-| a fixed 10/s | 26m52s [15m20s-55m2s] | 5m38s | 2m26s | 2m46s | 430 | 12 | 4060 |
-| b AIMD | 29m38s [16m49s-57m25s] | 8m22s | 3m4s | 4m49s | 57 | 1 | 6025 |
-| b2 AIMD + engine 12 + Retry-After | 30m43s [16m50s-57m18s] | 7m17s | 2m59s | 4m5s | 39 | 3 | 5247 |
-| b3 b2 + reads through the gate | 29m14s [16m50s-57m24s] | 8m22s | 3m5s | 4m48s | 19 | 0 | 6029 |
-| c no limiter | 23m49s [14m53s-51m58s] | 3m46s | 2m23s | 2m33s | 727 | 16 | 2711 |
-| d main legacy | 3h19m13s [1h41m1s-3h41m3s] | 8m50s | 18m26s | 1h32m16s | 16 | 0 | 6354 |
-| d0 legacy, no quota | 3h19m3s [1h40m58s-3h41m5s] | - | 18m26s | 1h32m15s | 0 | 0 | 6354 |
+| ideal, no quota | 38m40s [27m41s-1h7m14s] | - | 8m28s | 9m15s | 0 | 0 | 7334 |
+| a fixed 10/s | 38m25s [27m25s-1h6m42s] | 6m52s | 8m28s | 8m51s | 383 | 13 | 4944 |
+| b AIMD | 40m56s [29m5s-1h9m58s] | 9m57s | 9m8s | 11m9s | 52 | 1 | 7167 |
+| b2 AIMD + engine 12 + Retry-After | 40m57s [29m5s-1h10m1s] | 10m11s | 9m12s | 11m7s | 25 | 0 | 7334 |
+| b3 b2 + reads through the gate | 40m56s [29m5s-1h10m0s] | 10m11s | 9m12s | 11m8s | 14 | 0 | 7334 |
+| c no limiter | 28m32s [26m1s-1h5m16s] | 4m32s | 8m24s | 8m35s | 652 | 16 | 3260 |
+| d main legacy | 3h19m9s [1h40m57s-3h41m10s] | 8m50s | 18m26s | 1h32m19s | 19 | 0 | 6354 |
+| d0 legacy, no quota | 3h19m9s [1h41m1s-3h41m2s] | - | 18m26s | 1h32m11s | 0 | 0 | 6354 |
 
 **DIRECT, calibrated build stagger, background 40%**
 
@@ -425,18 +427,18 @@ Same releases with other callers using 20 percent (3 req/s) and 40 percent (6 re
 | d main legacy | 4m47s [2m47s-5m8s] | 4m8s | 17s | 2m3s | 1462 | 46 | 2228 |
 | d0 legacy, no quota | 5m19s [2m51s-5m27s] | - | 31s | 2m40s | 0 | 0 | 5484 |
 
-**CANARY, calibrated build stagger, background 40%**
+**PROGRESSIVE, calibrated build stagger, background 40%**
 
 | Design | Release wall-clock | Quota floor | svc p50 | svc p95 | Throttles | False FAILED (of 46) | Control calls |
 |---|---|---|---|---|---|---|---|
-| ideal, no quota | 27m31s [15m36s-55m0s] | - | 2m26s | 3m9s | 0 | 0 | 6029 |
-| a fixed 10/s | 26m49s [15m10s-54m53s] | 5m43s | 2m25s | 2m41s | 567 | 20 | 3091 |
-| b AIMD | 30m43s [16m49s-57m18s] | 10m55s | 3m7s | 5m4s | 124 | 3 | 5894 |
-| b2 AIMD + engine 12 + Retry-After | 29m44s [16m49s-57m18s] | 10m27s | 3m4s | 4m55s | 116 | 5 | 5639 |
-| b3 b2 + reads through the gate | 30m27s [16m49s-57m25s] | 11m10s | 3m11s | 5m33s | 64 | 0 | 6029 |
-| c no limiter | 25m50s [14m28s-50m20s] | 4m13s | 2m22s | 2m28s | 786 | 21 | 2277 |
-| d main legacy | 3h19m16s [1h40m52s-3h37m20s] | 11m45s | 18m25s | 1h32m14s | 55 | 1 | 6345 |
-| d0 legacy, no quota | 3h19m9s [1h40m58s-3h41m2s] | - | 18m26s | 1h32m15s | 0 | 0 | 6354 |
+| ideal, no quota | 38m40s [27m41s-1h7m14s] | - | 8m28s | 9m15s | 0 | 0 | 7334 |
+| a fixed 10/s | 31m27s [27m5s-1h6m45s] | 8m3s | 8m26s | 8m52s | 513 | 13 | 4348 |
+| b AIMD | 41m19s [29m5s-1h9m55s] | 12m26s | 9m11s | 11m10s | 68 | 1 | 6714 |
+| b2 AIMD + engine 12 + Retry-After | 42m1s [29m0s-1h10m19s] | 13m35s | 9m12s | 11m52s | 64 | 1 | 7334 |
+| b3 b2 + reads through the gate | 40m57s [29m5s-1h10m44s] | 13m35s | 9m16s | 12m29s | 44 | 0 | 7334 |
+| c no limiter | 25m43s [25m19s-55m39s] | 4m56s | 8m24s | 8m32s | 797 | 20 | 2662 |
+| d main legacy | 3h19m8s [1h40m59s-3h37m20s] | 11m45s | 18m26s | 1h32m17s | 67 | 2 | 6346 |
+| d0 legacy, no quota | 3h19m10s [1h40m57s-3h41m16s] | - | 18m26s | 1h32m20s | 0 | 0 | 6354 |
 
 ## 6. What the numbers say
 
@@ -444,12 +446,12 @@ The owner's rule: if the release time of the recoverable deploy with the AIMD li
 
 1. **The call diet moved the quota floor.** The control plane calls of a median release (435 functions, with the estimated extras) went from
    9898 to 5594 (direct) against 5484 for main's legacy: the least time they take at 15 req/s is now 6m13s against 6m1s for legacy (it was 11m
-   against 6m). The recoverable deploy still makes about 2 percent more calls than legacy (12.8 against 12.6 per function; section 2); canary makes fewer (6029 against 6354).
+   against 6m). The recoverable deploy still makes about 2 percent more calls than legacy (12.8 against 12.6 per function; section 2); the progressive plan makes more (7334 against 6354: four more moves per function).
 2. **Calibrated overlap (closest to production): a little better, with no false FAILED.** `b3` (the design that is wired) takes 27m3s
    against 28m57s for legacy, inside the spread of the samples, because 20+ minutes of it are build; with 20 percent of the quota used by others
    27m5s against 28m54s, with 40 percent 27m3s against 28m57s. The deploy of one service is slower than legacy's (p50 59s to 1m7s against 30s,
    p95 2m41s to 3m25s against 2m40s) because the limiter holds each process to its share. Legacy fails services with throttling in the same
-   runs (6 of 46 alone, 15 with 20 percent, 16 with 40 percent); `b3` fails none. Canary: 29m14s to 30m27s for `b3` against 3h19m for legacy.
+   runs (6 of 46 alone, 15 with 20 percent, 16 with 40 percent); `b3` fails none. Progressive: 40m54s to 40m57s for `b3` against 3h19m for legacy.
 3. **When the deploy phases of the 30 jobs overlap a lot, the recoverable release can be slower than the legacy release that is never throttled
    (`d0`).** Tight: `b3` 9m28s alone (10m57s with 20 percent background, 13m17s with 40) against `d0` 10m41s; no build: 7m48s (9m19s, 11m9s) against 5m23s.
    Legacy itself does not finish those releases (`d`: 33 to 46 of 46 services fail with throttling, so its "4m43s" is a release that stopped early),
@@ -553,6 +555,6 @@ with the published version instead of listing after the publish (-1 per function
 
 ## Budgets of control-plane calls per function (owner's decision)
 
-- **Steady state:** at most 14 per function (12.6 was parity with `main`; the 5-stage progressive plan of the strict stages needs 14). Pinned by `TestRateLimitProfile` (code-only profile: 10 in `direct`, 11 in `canary`, plus one `ListTags` per deploy) and 12.5 in the tail scenario without the `AddPermission` of the HTTP API.
+- **Steady state:** at most 14 per function (12.6 was parity with `main`; the 5-stage progressive plan of the strict stages needs 14). Pinned by `TestRateLimitProfile` (code-only profile: 10 in `direct`, 14 in the progressive plan, plus one `ListTags` per deploy) and 12.5 in the tail scenario without the `AddPermission` of the HTTP API.
 - **First deploy of a service** (permissions of the HTTP API, tags, trigger mappings, versions to prune): at most 15.5 per function (62 calls for 4 functions in the real smoke: 61 measured, 0 throttles). Pinned by `TestTailProfile`.
 - Declined, because they change decisions: reading the alias of the plan in the move (a foreign move would fail as a 412 instead of `ErrAliasDrift`) and patching the cached version list at publish (the prune would decide with a list older than the publish). Reading again what decides a deletion is not negotiable.

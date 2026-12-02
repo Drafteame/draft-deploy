@@ -28,7 +28,7 @@ func (e *env) setRowAttr(t *testing.T, sk, attr string, v ddbtypes.AttributeValu
 	}
 }
 
-// holdRun cuts a 2 function canary in its hold (a 12 minute stage that nobody ever sends data to, so it runs to its cap), lets edit
+// holdRun cuts a 2 function one-step gradual in its hold (a 12 minute stage that nobody ever sends data to, so it runs to its cap), lets edit
 // change the UPDATE_ALIAS rows of the ledger and resumes. It returns how many 15 second polls the resumed hold slept and the
 // time the metrics were read from at its first poll (the start of the hold as the resume judged it). A hold that continues sleeps
 // what is left of the cap after the lease (22 polls of 48), a restarted one sleeps all of them.

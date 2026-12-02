@@ -186,6 +186,9 @@ func Run(ctx context.Context, opts Options, d Deps) (*Result, error) {
 	}
 	if opts.Function != "" {
 		// The same selection (and error) as the default deploy.
+		if svc.IsSkipped(opts.Function) {
+			return nil, svc.SkippedError(opts.Function)
+		}
 		if _, ok := svc.Functions[opts.Function]; !ok {
 			return nil, fmt.Errorf("function %q not found in service config (available: %v)", opts.Function, keys)
 		}
@@ -219,6 +222,7 @@ func Run(ctx context.Context, opts Options, d Deps) (*Result, error) {
 		Region:    d.Region,
 		ReleaseID: opts.ReleaseID,
 		Scope:     opts.Function,
+		Skipped:   skippedFor(svc, opts.Function),
 		// Not part of the hash (see pkgstore.ComputeHash).
 		BaseGeneration: baseGen,
 		Functions:      make(map[string]model.ManifestFunction, len(keys)),
@@ -414,4 +418,13 @@ func readGeneration(ctx context.Context, c StateReader, table, pk string) (int64
 		return st.ExitedGeneration + 1, nil
 	}
 	return st.Generation, nil
+}
+
+// skippedFor is what the manifest records as disabled for the stage: nothing
+// for a --function package, which holds one function and sees no other.
+func skippedFor(svc *config.ServiceConfig, scope string) []string {
+	if scope != "" {
+		return nil
+	}
+	return slices.Clone(svc.Skipped)
 }

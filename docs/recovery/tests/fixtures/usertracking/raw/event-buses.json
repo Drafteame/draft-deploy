@@ -1,0 +1,12 @@
+{
+  "EventBuses": [
+    {
+      "Name": "default",
+      "Arn": "arn:aws:events:us-east-2:111111111111:event-bus/default"
+    },
+    {
+      "Name": "user-tracking-dev",
+      "Arn": "arn:aws:events:us-east-2:111111111111:event-bus/user-tracking-dev"
+    }
+  ]
+}

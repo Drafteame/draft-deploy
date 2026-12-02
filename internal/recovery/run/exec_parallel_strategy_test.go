@@ -28,7 +28,7 @@ type cwBatch struct {
 	dataQuerys []int
 	// traffic says whether the blue version of a function (AWS name) has traffic.
 	traffic func(fn string) bool
-	// green is the errors out of 1000 invocations of the new version of a function (AWS name).
+	// green is the errors out of 1000 invocations of the new version of a function (AWS name); the blue version has none.
 	green func(fn string) float64
 	// baseline is the invocations of the blue version over the lookback when it has traffic (1000 when zero).
 	baseline float64
@@ -62,28 +62,38 @@ func (m *cwBatch) GetMetricData(_ context.Context, in *cloudwatch.GetMetricDataI
 	m.mu.Unlock()
 	out := &cloudwatch.GetMetricDataOutput{}
 	for _, q := range in.MetricDataQueries {
-		fn := ""
+		fn, ver := "", ""
 		for _, d := range q.MetricStat.Metric.Dimensions {
-			if aws.ToString(d.Name) == "FunctionName" {
+			switch aws.ToString(d.Name) {
+			case "FunctionName":
 				fn = aws.ToString(d.Value)
+			case "ExecutedVersion":
+				ver = aws.ToString(d.Value)
 			}
 		}
 		v := 1000.0
 		if aws.ToString(q.MetricStat.Metric.MetricName) == "Errors" {
-			v = m.green(fn)
+			v = 0 // the blue version (1) has no errors
+			if ver != "1" {
+				v = m.green(fn)
+			}
 		}
 		out.MetricDataResults = append(out.MetricDataResults, cwtypes.MetricDataResult{Id: q.Id, Values: []float64{v}})
 	}
 	return out, nil
 }
 
-// stratService is parService with the canary of package strategy on a dev stage: cap 60 s (delay 30 + window 30), polled
-// every 15 s and pinged every 20 s, and a CloudWatch with the given traffic (its new version has data from the first poll).
+// stratService is parService with a rollout of package strategy on a dev stage (a one-step gradual for "gradual": its hold is
+// 45 s), polled every 15 s and pinged every 20 s, and a CloudWatch with the given traffic (its new version has data from the first poll).
 func stratService(t *testing.T, n, c int, strat string, cw *cwBatch) (*env, Input, *pLambda, Deps) {
 	t.Helper()
 	e, in, pl, d := parService(t, n, c)
 	d.Clients.Metrics = cw
-	r, err := strategy.Resolve("dev", nil, strategy.Flags{Strategy: strat})
+	f := strategy.Flags{Strategy: strat}
+	if strat == "gradual" {
+		f.Steps = []int{10} // a one-step gradual
+	}
+	r, err := strategy.Resolve("dev", nil, f)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,21 +112,22 @@ func countSleeps(e *env, d time.Duration) int {
 	return n
 }
 
-// Canary, 4 functions: every alias moves to 10 percent together (B2), then ONE hold that ends at the first poll (15 s: every
-// function already has the minimum of invocations, the cap of 60 s is not waited) with ONE GetMetricData for the whole service, then the VALIDATE_STAGE rows, then everybody to 100.
-func TestParallelCanaryHoldsOnceAndReadsMetricsOnce(t *testing.T) {
+// One-step gradual, 4 functions: every alias moves to 10 percent together (B2), then ONE hold that dwells its 45 s (three
+// 15 s polls) with ONE GetMetricData per poll for the whole service (the new and the old version: 16 queries), then the
+// VALIDATE_STAGE rows, then everybody to 100.
+func TestParallelOneStepHoldsOnceAndReadsMetricsOncePerPoll(t *testing.T) {
 	cw := &cwBatch{traffic: func(string) bool { return true }, green: func(string) float64 { return 0 }}
-	e, in, _, d := stratService(t, 4, 4, "canary", cw)
+	e, in, _, d := stratService(t, 4, 4, "gradual", cw)
 	rep, err := Deploy(t.Context(), d, in)
 	if err != nil || rep.Result != string(model.OpSucceeded) {
 		t.Fatalf("Deploy: %v %+v", err, rep)
 	}
 	e.requireAliasesOn(t, 4, "2")
-	if cw.dataCalls != 1 || cw.dataQuerys[0] != 8 {
-		t.Fatalf("GetMetricData calls = %d %v, want ONE with 8 queries", cw.dataCalls, cw.dataQuerys)
+	if cw.dataCalls != 3 || cw.dataQuerys[0] != 16 || cw.dataQuerys[1] != 16 || cw.dataQuerys[2] != 16 {
+		t.Fatalf("GetMetricData calls = %d %v, want one per poll (3) with 16 queries", cw.dataCalls, cw.dataQuerys)
 	}
-	if n := countSleeps(e, 15*time.Second); n != 1 {
-		t.Fatalf("%d sleeps of the poll, want 1 (decided at the first poll, not at the cap)", n)
+	if n := countSleeps(e, 15*time.Second); n != 3 {
+		t.Fatalf("%d sleeps of the poll, want 3 (the stage dwells its whole hold)", n)
 	}
 	rows := e.steps(t, rep.OperationID)
 	requireAllConfirmed(t, rows)
@@ -136,10 +147,10 @@ func TestParallelCanaryHoldsOnceAndReadsMetricsOnce(t *testing.T) {
 }
 
 // A function with errors above the threshold fails the whole service: every alias is restored, the operation ends
-// ROLLED_BACK (aliases had moved), nothing is left open, and the window was still read once.
-func TestParallelCanaryOneBadFunctionRestoresAll(t *testing.T) {
+// ROLLED_BACK (aliases had moved), nothing is left open, and the hold ended at the first poll that saw the bad rate.
+func TestParallelOneStepOneBadFunctionRestoresAll(t *testing.T) {
 	cw := &cwBatch{traffic: func(string) bool { return true }}
-	e, in, _, d := stratService(t, 4, 4, "canary", cw)
+	e, in, _, d := stratService(t, 4, 4, "gradual", cw)
 	bad := e.names["f02"]
 	cw.green = func(fn string) float64 {
 		if fn == bad {
@@ -156,16 +167,16 @@ func TestParallelCanaryOneBadFunctionRestoresAll(t *testing.T) {
 	requireQuiet(t, e.steps(t, rep.OperationID))
 	requireFree(t, e.cbvState(t), before.generation+1)
 	if cw.dataCalls != 1 {
-		t.Fatalf("%d GetMetricData calls, want 1", cw.dataCalls)
+		t.Fatalf("%d GetMetricData calls, want 1 (a bad read ends the hold at once)", cw.dataCalls)
 	}
 }
 
 // Low traffic: every function low degrades to direct (warning with the reason, no window, no hold); with ONE function
 // low the others are judged by metrics and the low one rides along, judged by the healthcheck only.
-func TestParallelCanaryLowTrafficDegradesOrRidesAlong(t *testing.T) {
+func TestParallelOneStepLowTrafficDegradesOrRidesAlong(t *testing.T) {
 	t.Run("every function low: direct", func(t *testing.T) {
 		cw := &cwBatch{traffic: func(string) bool { return false }, green: func(string) float64 { return 0 }}
-		e, in, _, d := stratService(t, 3, 3, "canary", cw)
+		e, in, _, d := stratService(t, 3, 3, "gradual", cw)
 		rep, err := Deploy(t.Context(), d, in)
 		if err != nil || rep.Result != string(model.OpSucceeded) {
 			t.Fatalf("Deploy: %v %+v", err, rep)
@@ -185,15 +196,15 @@ func TestParallelCanaryLowTrafficDegradesOrRidesAlong(t *testing.T) {
 	})
 	t.Run("one function low: judged by the healthcheck", func(t *testing.T) {
 		cw := &cwBatch{green: func(string) float64 { return 0 }}
-		e, in, _, d := stratService(t, 3, 3, "canary", cw)
+		e, in, _, d := stratService(t, 3, 3, "gradual", cw)
 		low := e.names["f01"]
 		cw.traffic = func(fn string) bool { return fn != low }
 		rep, err := Deploy(t.Context(), d, in)
 		if err != nil || rep.Result != string(model.OpSucceeded) {
 			t.Fatalf("Deploy: %v %+v", err, rep)
 		}
-		if cw.dataCalls != 1 || cw.dataQuerys[0] != 4 {
-			t.Fatalf("GetMetricData = %d %v, want one call with the 4 queries of the 2 functions with traffic", cw.dataCalls, cw.dataQuerys)
+		if cw.dataCalls != 3 || cw.dataQuerys[0] != 12 {
+			t.Fatalf("GetMetricData = %d %v, want one call per poll with the 12 queries of the 3 functions (a low traffic one is read too, for any error)", cw.dataCalls, cw.dataQuerys)
 		}
 		stages := 0
 		for _, r := range e.steps(t, rep.OperationID) {
@@ -207,10 +218,10 @@ func TestParallelCanaryLowTrafficDegradesOrRidesAlong(t *testing.T) {
 	})
 }
 
-// 50 functions, pool of 10: still ONE hold and ONE GetMetricData; the moves go in waves of ten.
-func TestParallelCanary50FunctionsStillOneHold(t *testing.T) {
+// 50 functions, pool of 10: still ONE hold and ONE GetMetricData per poll; the moves go in waves of ten.
+func TestParallelOneStep50FunctionsStillOneHold(t *testing.T) {
 	cw := &cwBatch{traffic: func(string) bool { return true }, green: func(string) float64 { return 0 }}
-	e, in, pl, d := stratService(t, 50, 10, "canary", cw)
+	e, in, pl, d := stratService(t, 50, 10, "gradual", cw)
 	move := &groupBarrier{size: 10}
 	pl.hook = func(m, _ string) error {
 		if m == "UpdateAlias" {
@@ -223,11 +234,11 @@ func TestParallelCanary50FunctionsStillOneHold(t *testing.T) {
 		t.Fatalf("Deploy: %v %+v", err, rep)
 	}
 	e.requireAliasesOn(t, 50, "2")
-	if cw.dataCalls != 1 || cw.dataQuerys[0] != 100 {
+	if cw.dataCalls != 3 || cw.dataQuerys[0] != 200 {
 		t.Fatalf("GetMetricData = %d %v", cw.dataCalls, cw.dataQuerys)
 	}
-	if n := countSleeps(e, 15*time.Second); n != 1 {
-		t.Fatalf("%d hold sleeps with 50 functions, want 1", n)
+	if n := countSleeps(e, 15*time.Second); n != 3 {
+		t.Fatalf("%d hold sleeps with 50 functions, want 3", n)
 	}
 	if p := pl.peak.Load(); p > 10 {
 		t.Fatalf("peak %d", p)
@@ -236,9 +247,9 @@ func TestParallelCanary50FunctionsStillOneHold(t *testing.T) {
 
 // A process that dies during the hold leaves no open step and every alias at the stage percentage; resume re-derives the
 // state from the ledger and AWS and brings the service to the end.
-func TestParallelCanaryCutDuringTheHoldLeavesAQuietLedger(t *testing.T) {
+func TestParallelOneStepCutDuringTheHoldLeavesAQuietLedger(t *testing.T) {
 	cw := &cwBatch{traffic: func(string) bool { return true }, green: func(string) float64 { return 0 }}
-	e, in, _, d := stratService(t, 3, 3, "canary", cw)
+	e, in, _, d := stratService(t, 3, 3, "gradual", cw)
 	type cut struct{}
 	var once sync.Once
 	sleep := d.Sleep
@@ -306,16 +317,16 @@ func TestParallelDirectFinalPingsComeFromThePlan(t *testing.T) {
 	}
 }
 
-// A blue version with 100 invocations in the lookback (above minInvocations, 0.33 rps) enters the canary on dev and feature
-// (the rps_95 rule applies to strict stages only) and is low traffic on prod, where the canary [10] with a 120 s cap needs
+// A blue version with 100 invocations in the lookback (above minInvocations, 0.33 rps) enters the rollout on dev and feature
+// (the rps_95 rule applies to strict stages only) and is low traffic on prod, where the reference stage (10 percent, 120 s cap) needs
 // 3331 (about 11.1 rps): the plan degrades to direct, judged by the healthcheck only, with no CloudWatch window. On prod
-// 6000 (20 rps) enters the canary.
-func TestCanaryClassificationRuleByStage(t *testing.T) {
+// 6000 (20 rps) enters the rollout.
+func TestClassificationRuleByStage(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		stage    string
 		baseline float64
-		canary   bool
+		staged   bool
 	}{
 		{"dev 100", "dev", 100, true},
 		{"feature 100", "feature", 100, true},
@@ -327,11 +338,11 @@ func TestCanaryClassificationRuleByStage(t *testing.T) {
 			cw := &cwBatch{traffic: func(string) bool { return true }, green: func(string) float64 { return 0 }, baseline: tc.baseline}
 			e, in, _, d := parService(t, 2, 2)
 			d.Clients.Metrics = cw
-			r, err := strategy.Resolve(tc.stage, nil, strategy.Flags{Strategy: "canary"})
+			r, err := strategy.Resolve(tc.stage, nil, strategy.Flags{Strategy: "gradual", Steps: []int{10}})
 			if err != nil {
 				t.Fatal(err)
 			}
-			in.Resolved, in.Strategy, in.Rollout = &r, deployer.RolloutStrategyCanary, r.Policy()
+			in.Resolved, in.Strategy, in.Rollout = &r, deployer.RolloutStrategyGradual, r.Policy()
 			rep, err := Deploy(t.Context(), d, in)
 			if err != nil || rep.Result != string(model.OpSucceeded) {
 				t.Fatalf("Deploy: %v %+v", err, rep)
@@ -341,8 +352,8 @@ func TestCanaryClassificationRuleByStage(t *testing.T) {
 			for _, w := range rep.Warnings {
 				degraded = degraded || strings.Contains(w, "degraded to direct")
 			}
-			if degraded == tc.canary || (cw.dataCalls > 0) != tc.canary {
-				t.Fatalf("degraded=%v metric reads=%d warnings=%v, canary want %v", degraded, cw.dataCalls, rep.Warnings, tc.canary)
+			if degraded == tc.staged || (cw.dataCalls > 0) != tc.staged {
+				t.Fatalf("degraded=%v metric reads=%d warnings=%v, staged want %v", degraded, cw.dataCalls, rep.Warnings, tc.staged)
 			}
 		})
 	}

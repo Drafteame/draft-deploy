@@ -230,7 +230,7 @@ type AdoptResult struct {
 // A BLOCKED service stays BLOCKED, and the lease stays ours until it expires, when
 // any step before the transaction fails: nothing was applied.
 //
-// Refused too (ErrAdoptIncomplete): an alias that splits traffic (a canary at 90/10
+// Refused too (ErrAdoptIncomplete): an alias that splits traffic (a gradual stage at 90/10
 // adopted would make a future rollback restore that split) and a baseline that
 // would be empty (no function exists in AWS any more).
 //

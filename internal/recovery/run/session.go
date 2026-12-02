@@ -201,6 +201,9 @@ const (
 	// deployed, no lease is taken and no operation is created: the request id must be
 	// new to try again. Session.Op carries FailReason and FailedStep.
 	DispositionFailed
+	// DispositionNoop: the package is the one that is already live and there was nothing to
+	// change. The OP is NOOP (final), the lease is released and the generation did not move.
+	DispositionNoop
 )
 
 // Session is the result of Run and the interface to G1-B.
@@ -431,15 +434,16 @@ func (r *runner) proceed(s *Session) error {
 	}
 	base, gerr := planner.CheckManifestGeneration(pkg.Manifest, state.Generation)
 	stale := errors.Is(gerr, planner.ErrStalePackage)
+	rerun := false // the package is the one that closed the current generation (see planner.IsRerunOfLastRelease)
 	if stale {
 		// A re-run of the same package right after its own ROLLED_BACK is not stale:
-		// the OP is created at the current generation (see planner.IsRerunAfterRollback).
-		ok, rerr := r.isRerunAfterRollback(s, base, state.Generation)
+		// the OP is created at the current generation (see planner.IsRerunOfLastRelease).
+		ok, rerr := r.isRerunOfLastRelease(s, base, state.Generation)
 		switch {
 		case rerr != nil:
 			return errors.Join(gerr, fmt.Errorf("run: check whether this is a re-run after a rollback: %w", rerr))
 		case ok:
-			base, gerr, stale = state.Generation, nil, false
+			base, gerr, stale, rerun = state.Generation, nil, false, true
 		}
 	}
 	telemetry.UpdateRun(r.rctx, telemetry.RunInfo{BaseGeneration: base})
@@ -470,20 +474,57 @@ func (r *runner) proceed(s *Session) error {
 	}
 	s.Op, s.Disposition = op, DispositionProceed
 	telemetry.UpdateRun(r.rctx, telemetry.RunInfo{FunctionsCount: int64(len(s.Plan.Functions)), StepsCount: int64(len(s.Plan.Steps))})
+	if rerun && s.Plan.isNoop() {
+		return r.closeNoop(s)
+	}
 	return nil
 }
 
-// isRerunAfterRollback reads the OP that closed the service into current and
-// applies planner.IsRerunAfterRollback to it.
-func (r *runner) isRerunAfterRollback(s *Session, base, current int64) (bool, error) {
-	if current != base+1 {
-		return false, nil // not one close behind: no need to read anything
+// isNoop: nothing to change. Every function is NOOP and the only step left is the service
+// validation that every plan carries (there is no function to validate it on).
+func (p *Plan) isNoop() bool {
+	for _, f := range p.Functions {
+		if f.Class != model.ClassNoop {
+			return false
+		}
+	}
+	for _, st := range p.Steps {
+		if st.Kind != model.StepValidateService {
+			return false
+		}
+	}
+	return true
+}
+
+// closeNoop ends the operation of a re-run of the live package whose plan has nothing to
+// do: OP NOOP, lease released, generation and baseline untouched (store.CloseNoop). A
+// plan with steps is a reconcile and closes a new generation as any deploy does.
+func (r *runner) closeNoop(s *Session) error {
+	op := s.Op
+	if r.renewer != nil {
+		r.renewer.Stop() // the close releases the lease
+	}
+	in := store.NoopInput{PK: r.pk, OpID: r.opID, OpRevision: op.Revision, Fence: r.lease.Fence(), BaseGeneration: op.BaseGeneration, FromStatus: op.Status}
+	if _, err := retryWrite(r.ctx, r.clk, func() (store.WriteInfo, error) { return store.WriteInfo{}, r.d.Store.CloseNoop(r.ctx, in) }); err != nil {
+		return fmt.Errorf("run: close the operation as NOOP: %w", err)
+	}
+	op.Status, op.Phase = model.OpNoop, model.PhaseDone
+	s.Op, s.Disposition = op, DispositionNoop
+	telemetry.FinishRun(r.rctx, telemetry.RunResult{Outcome: telemetry.OutcomeClosed})
+	return nil
+}
+
+// isRerunOfLastRelease reads the OP that closed the service into current and
+// applies planner.IsRerunOfLastRelease to it.
+func (r *runner) isRerunOfLastRelease(s *Session, base, current int64) (bool, error) {
+	if current <= base {
+		return false, nil // not behind: no need to read anything
 	}
 	ops, err := r.d.Store.ListOpsClosedAt(r.ctx, r.pk, current)
 	if err != nil || len(ops) != 1 {
 		return false, err // more than one closer is a corrupted ledger: stay stale
 	}
-	return planner.IsRerunAfterRollback(base, current, &ops[0], r.d.Packages.URI(s.Package.ManifestKey)), nil
+	return planner.IsRerunOfLastRelease(base, current, &ops[0], r.d.Packages.URI(s.Package.ManifestKey)), nil
 }
 
 // acquire writes the reservation. The write is conditional on STATE being

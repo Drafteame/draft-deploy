@@ -10,7 +10,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/strategy"
 )
 
-// Resume of a staged rollout (canary, gradual). The old resume moved and validated function by function with the fixed
+// Resume of a staged rollout (gradual). An older resume moved and validated function by function with the fixed
 // window; this one derives the stage from AWS and runs the SAME shared hold as the uncut run (stageHold: one poll for the
 // service, early decision, the cap, pings to the new versions by qualifier), then goes on to 100 percent and the rest
 // exactly as the first run. The phases are those of the parallel executor (splitPlan); the steps that are not the
@@ -18,7 +18,7 @@ import (
 // rules of resume (verify before resending, retry permission behind a FAILED row, reuse of the published version) hold.
 // Stragglers of a cut (aliases not moved yet, or at an earlier stage) are moved to the current stage in the pool.
 
-// resumeStaged is executeResume for a plan that stages (rp.Strategy is canary or gradual).
+// resumeStaged is executeResume for a plan that stages (rp.Strategy is gradual).
 func (x *executor) resumeStaged(pre []PlanStep, lanes []*laneSteps, tail []PlanStep, rp *strategy.Plan) (*Result, error) {
 	x.parallel, x.resuming = true, true
 	run := func(steps []PlanStep) error {

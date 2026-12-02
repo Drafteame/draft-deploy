@@ -1,0 +1,18 @@
+[
+  {
+    "FunctionName": "platform-test-dev-tracehttp",
+    "FunctionArn": "arn:aws:lambda:us-east-2:776658659836:function:platform-test-dev-tracehttp",
+    "Role": "arn:aws:iam::776658659836:role/PlatformTestLambdaRole-dev",
+    "Layers": [
+      {
+        "Arn": "arn:aws:lambda:us-east-2:776658659836:layer:platform-test-dev-otel-collector-config:3",
+        "CodeSize": 10
+      }
+    ]
+  },
+  {
+    "FunctionName": "platform-test-dev-traceconsumer",
+    "FunctionArn": "arn:aws:lambda:us-east-2:776658659836:function:platform-test-dev-traceconsumer",
+    "Role": "arn:aws:iam::776658659836:role/PlatformTestLambdaRole-dev"
+  }
+]

@@ -1,0 +1,19 @@
+{
+  "Status": "CREATE_COMPLETE",
+  "Changes": [
+    {
+      "ResourceChange": {
+        "Action": "Import",
+        "LogicalResourceId": "A",
+        "ResourceType": "AWS::IAM::Role"
+      }
+    },
+    {
+      "ResourceChange": {
+        "Action": "Add",
+        "LogicalResourceId": "B",
+        "ResourceType": "AWS::SQS::Queue"
+      }
+    }
+  ]
+}

@@ -19,11 +19,27 @@ func TestResolveRolloutTypoIsAnError(t *testing.T) {
 	}
 }
 
+// canary was retired: the flag and the service.pkl are refused with the replacement, before anything is deployed.
+func TestResolveRolloutRefusesTheRetiredCanary(t *testing.T) {
+	for name, tc := range map[string]struct {
+		opts Options
+		svc  *config.ServiceConfig
+	}{
+		"flag": {Options{Rollout: "canary"}, &config.ServiceConfig{Stage: "dev"}},
+		"pkl":  {Options{}, &config.ServiceConfig{Stage: "prod", Rollout: &config.RolloutSettings{Strategy: "canary"}}},
+	} {
+		_, err := resolveRollout(tc.opts, tc.svc)
+		if err == nil || !strings.Contains(err.Error(), "use gradual") || !strings.Contains(err.Error(), "run rollback") {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+}
+
 func TestResolveRolloutPrecedenceAndDefaults(t *testing.T) {
 	three := 3
-	svc := &config.ServiceConfig{Stage: "dev", Rollout: &config.RolloutSettings{Strategy: "canary", Concurrency: &three}}
+	svc := &config.ServiceConfig{Stage: "dev", Rollout: &config.RolloutSettings{Strategy: "gradual", Concurrency: &three}}
 	r, err := resolveRollout(Options{}, svc)
-	if err != nil || r.Strategy != config.StrategyCanary || r.Concurrency != 3 {
+	if err != nil || r.Strategy != config.StrategyGradual || r.Concurrency != 3 {
 		t.Fatalf("pkl: %+v %v", r, err)
 	}
 	r, err = resolveRollout(Options{Rollout: "direct", Concurrency: 8, ConcurrencySet: true}, svc)
@@ -45,7 +61,7 @@ func TestResolveRolloutPrecedenceAndDefaults(t *testing.T) {
 }
 
 func TestRecoveryRunStrategy(t *testing.T) {
-	if got := (recoveryRun{opts: Options{Rollout: "canary"}}).strategy(); got != deployer.RolloutStrategyCanary {
+	if got := (recoveryRun{opts: Options{Rollout: "gradual"}}).strategy(); got != deployer.RolloutStrategyGradual {
 		t.Fatalf("fallback: %s", got)
 	}
 	r, _ := strategy.Resolve("dev", nil, strategy.Flags{})

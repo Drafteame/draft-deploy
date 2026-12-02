@@ -1,0 +1,2 @@
+{"function":"usertracking-dev-track-event","data":{"FunctionEventInvokeConfigs":[{"FunctionArn":"arn:aws:lambda:us-east-2:111111111111:function:usertracking-dev-track-event:live"}]}}
+{"function":"usertracking-dev-dlq-processor","data":{}}

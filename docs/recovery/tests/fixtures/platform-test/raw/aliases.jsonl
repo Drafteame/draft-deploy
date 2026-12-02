@@ -1,0 +1,4 @@
+{"function":"platform-test-dev-valkeyload","data":{"Aliases":[{"Name":"live","AliasArn":"arn:aws:lambda:us-east-2:111111111111:function:platform-test-dev-valkeyload:live","FunctionVersion":"45"}]}}
+{"function":"platform-test-dev-eventtracktest","data":{"Aliases":[{"Name":"live","AliasArn":"arn:aws:lambda:us-east-2:111111111111:function:platform-test-dev-eventtracktest:live","FunctionVersion":"546"}]}}
+{"function":"platform-test-dev-traceconsumer","data":{"Aliases":[{"Name":"live","AliasArn":"arn:aws:lambda:us-east-2:111111111111:function:platform-test-dev-traceconsumer:live","FunctionVersion":"346"}]}}
+{"function":"platform-test-dev-tracehttp","data":{"Aliases":[{"Name":"live","AliasArn":"arn:aws:lambda:us-east-2:111111111111:function:platform-test-dev-tracehttp:live","FunctionVersion":"377"}]}}

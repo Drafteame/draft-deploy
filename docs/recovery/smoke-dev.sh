@@ -9,7 +9,7 @@ set -uo pipefail
 
 SMOKE_ENV="${SMOKE_ENV:-$HOME/pilot-platform-test/env.sh}"
 SMOKE_RPS="${SMOKE_RPS:-4}"                  # synthetic requests per second (default minInvocations is 50 per window)
-SMOKE_WARMUP="${SMOKE_WARMUP:-180}"          # seconds of traffic before a canary deploy (CloudWatch baseline)
+SMOKE_WARMUP="${SMOKE_WARMUP:-180}"          # seconds of traffic before a one-step gradual deploy (CloudWatch baseline)
 SMOKE_CT_DELAY="${SMOKE_CT_DELAY:-600}"      # seconds after the last step before CloudTrail is queried (0 = skip the wait)
 SMOKE_CT_ALL="${SMOKE_CT_ALL:-0}"            # 1 = do not filter CloudTrail events by caller
 SMOKE_KILL_TIMEOUT="${SMOKE_KILL_TIMEOUT:-300}"   # seconds to wait for the first UPDATE_ALIAS CONFIRMED
@@ -23,10 +23,10 @@ SMOKE_URL="https://esjwqzhx47.execute-api.us-east-2.amazonaws.com/trace"
 SMOKE_FUNCS="tracehttp traceconsumer valkeyload eventtracktest"
 SMOKE_HANDLER_REL="services/platform-test/cmd/http/tracehttp/handler/bootstrap.go"
 
-# Canary with dev limits (each wait <= 60 s; hold = metrics delay + window = 60 s; one step).
-CANARY=(--rollout canary --rollout-steps 10 --rollout-step-seconds 60 --rollout-metrics-delay-seconds 30 --rollout-evaluation-seconds 30)
+# One-step gradual with dev limits (the replacement of the retired canary): 10 percent, then 100, the stage dwells 45 s.
+ONE_STEP=(--rollout gradual --rollout-steps 10 --rollout-step-seconds 45)
 
-# Progressive rollout of scenarios 8 and 9: four stages, each held up to 45 s (an early decision may end a hold sooner).
+# Progressive rollout of scenarios 8 and 9: four stages, each held 45 s.
 # Run them with SMOKE_RPS=20 so tracehttp is classified as high traffic over the 300 s lookback.
 PROGRESSIVE=(--rollout gradual --rollout-steps 5,20,50,75 --rollout-step-seconds 45)
 
@@ -160,7 +160,7 @@ edit_prog_broken() {
 traffic_start() {  # traffic_start [warmup seconds, default SMOKE_WARMUP]
   if [ -s "$TRAFFIC_PID_FILE" ] && kill -0 "$(cat "$TRAFFIC_PID_FILE")" 2>/dev/null; then return 0; fi
   # SMOKE_PAR parallel loops: ONE sequential curl loop only reaches ~1.6 req/s (each call takes ~0.6 s), which never gives the
-  # canary its minimum of invocations. Each loop sleeps so that the total is about SMOKE_RPS (the tracehttp reserved concurrency is 10).
+  # gradual rollout its minimum of invocations. Each loop sleeps so that the total is about SMOKE_RPS (the tracehttp reserved concurrency is 10).
   local wu="${1:-$SMOKE_WARMUP}"
   local par="${SMOKE_PAR:-16}" iv; iv=$(awk "BEGIN{v=$par/$SMOKE_RPS-0.45; if (v<0) v=0; printf \"%.3f\", v}")
   ( for _ in $(seq 1 "$par"); do ( while :; do curl -s -o /dev/null -m 5 "$SMOKE_URL"; sleep "$iv"; done ) & done; wait ) >/dev/null 2>&1 &
@@ -203,7 +203,7 @@ account_check() {
   local acct; acct=$(aws sts get-caller-identity --query Account --output text 2>/dev/null) || return 1
   [ "$acct" = "$SMOKE_ACCOUNT" ]
 }
-# need_bin: the CLI must be built from THIS checkout's HEAD: a stale binary silently tests old code (it happened: a canary study
+# need_bin: the CLI must be built from THIS checkout's HEAD: a stale binary silently tests old code (it happened: a study
 # ran with a binary built before the polling judge). Rebuild when the recorded commit differs.
 need_bin() {
   local head; head=$(git -C "$DD_REPO" rev-parse HEAD)
@@ -281,7 +281,7 @@ moves() {
     | [(.confirmedAt.N // "0"), (.desired.S | fromjson | (.greenPercent | tostring), .version)] | @tsv'
 }
 # stage_durations <moves file>: forward moves only (same version as the first move). For each stage, the time from its move to the next
-# move, and whether the hold ended early (< 45 s, the early decision) or dwelt the full hold. Prints "n/a" without confirmedAt.
+# move, and whether the hold ended early (< 45 s: a stage dwells its whole hold, so this flags an anomaly) or dwelt the full hold. Prints "n/a" without confirmedAt.
 stage_durations() {
   awk -F'\t' '
     NR == 1 { v = $3 }
@@ -309,9 +309,9 @@ prog_class() {
   case "$CLS" in *with_traffic*) return 0 ;; esac
   return 1
 }
-# judgment_lines: the canary-metrics and judgment lines of the deploy log, saved and printed
+# judgment_lines: the stage-metrics and judgment lines of the deploy log, saved and printed
 judgment_lines() {
-  grep -iE 'canary-metrics|inconclusive|degraded|judg|exceeded policy|errors before|errors with low traffic|rolled back' "$LOG" > "$RUN_DIR/$NAME.judgment.txt"
+  grep -iE 'stage-metrics|inconclusive|degraded|judg|exceeded policy|errors before|errors with low traffic|rolled back' "$LOG" > "$RUN_DIR/$NAME.judgment.txt"
   sed 's/^/   | /' "$RUN_DIR/$NAME.judgment.txt"
 }
 
@@ -374,7 +374,7 @@ s2() {
 }
 
 # ---------------------------------------------------------------- kill -9 round (used by 3 and 4)
-# kill_round <tag>: deploys a canary of tracehttp in the background, kills it after the first UPDATE_ALIAS
+# kill_round <tag>: deploys a one-step gradual of tracehttp in the background, kills it after the first UPDATE_ALIAS
 # CONFIRMED, waits for the lease to expire. Sets KR_OK, KR_DETAIL, KR_REQ, KR_STATE. Leaves the service open.
 kill_round() {
   local tag="$1"; KR_OK=0; KR_DETAIL=""
@@ -382,7 +382,7 @@ kill_round() {
   traffic_start
   next_run; KR_REQ=$(rid "kill$tag")
   echo "-- deploy in background (request id $KR_REQ)" >> "$LOG"
-  "$BIN" deploy --service-name "$SERVICE" --stage "$STAGE" --profile "$AWS_PROFILE" --request-id "$KR_REQ" "${CANARY[@]}" >> "$LOG" 2>&1 &
+  "$BIN" deploy --service-name "$SERVICE" --stage "$STAGE" --profile "$AWS_PROFILE" --request-id "$KR_REQ" "${ONE_STEP[@]}" >> "$LOG" 2>&1 &
   BG_PID=$!
   local t=0 op="" n=0
   while [ "$t" -lt "$SMOKE_KILL_TIMEOUT" ]; do
@@ -419,7 +419,7 @@ s4() {
   if [ "$KR_OK" != 1 ]; then record 4 "kill -9, BUSY/BLOCKED, lease expiry, resume SUCCEEDED" FAIL "$KR_DETAIL" "$(( $(now) - T0 ))" "$T0" "$(now)"; edit_restore; return; fi
   # resume: same GITHUB_SHA (edit is uncommitted, HEAD is unchanged), same rollout flags. resume has no --request-id.
   next_run
-  timed_dd resume resume --service-name "$SERVICE" --stage "$STAGE" --profile "$AWS_PROFILE" "${CANARY[@]}"
+  timed_dd resume resume --service-name "$SERVICE" --stage "$STAGE" --profile "$AWS_PROFILE" "${ONE_STEP[@]}"
   local rex=$EXIT rs=$SECS; save_result 4
   local av res; av=$(st_field Availability); res=$(result_json .result)
   edit_restore
@@ -459,23 +459,23 @@ s5() {
     "exit=$dex rejected=$(grep -q -- 'cannot be combined with HTTP API routes' "$LOG" && echo yes || echo NO) aliases-same=$([ "$before" = "$after" ] && echo yes || echo NO)" "$s" "$T0" "$(now)"
 }
 
-# ---------------------------------------------------------------- scenario 6: canary with synthetic traffic
+# ---------------------------------------------------------------- scenario 6: one-step gradual with synthetic traffic
 s6() {
   need_ready; begin 6
   ensure_available || { record 6 "service AVAILABLE" FAIL "service is not AVAILABLE" 0 "$T0" "$(now)"; return; }
   edit_ok s6 || { record 6 "edit applies" FAIL "edit failed" 0 "$T0" "$(now)"; return; }
   traffic_start
-  next_run; REQ=$(rid canary)
-  timed_dd deploy deploy --service-name "$SERVICE" --stage "$STAGE" --profile "$AWS_PROFILE" --request-id "$REQ" "${CANARY[@]}"
+  next_run; REQ=$(rid onestep)
+  timed_dd deploy deploy --service-name "$SERVICE" --stage "$STAGE" --profile "$AWS_PROFILE" --request-id "$REQ" "${ONE_STEP[@]}"
   local dex=$EXIT s=$SECS; save_result 6
   edit_restore
   local res degraded holds metrics; res=$(result_json .result)
   degraded=$( { grep -i 'degraded to direct' "$LOG"; grep -i 'degraded to direct' "$RUN_DIR/6.result.json" 2>/dev/null; } | wc -l | tr -d ' ')
   holds=$(grep -ic 'hold' "$LOG")
-  local incon; incon=$(grep -ic 'inconclusive' "$LOG" || true); metrics=$(grep 'canary-metrics' "$LOG" | tr '\n' ';')
+  local incon; incon=$(grep -ic 'inconclusive' "$LOG" || true); metrics=$(grep 'stage-metrics' "$LOG" | tr '\n' ';')
   body_has "http-smoke-s6" 30 && local body=yes || local body=no
   local ok=1; [ "$dex" = 0 ] && [ "$res" = SUCCEEDED ] && [ "$degraded" = 0 ] && [ "$body" = yes ] || ok=0
-  record 6 "exit 0, SUCCEEDED, NOT degraded to direct, one hold (about 60 s)" "$([ $ok = 1 ] && echo PASS || echo FAIL)" \
+  record 6 "exit 0, SUCCEEDED, NOT degraded to direct, one hold (45 s)" "$([ $ok = 1 ] && echo PASS || echo FAIL)" \
     "exit=$dex $res degraded-warnings=$degraded hold-lines-in-log=$holds inconclusive=$incon ${metrics} body=$body deploy=${s}s rps=$SMOKE_RPS" "$s" "$T0" "$(now)"
 }
 

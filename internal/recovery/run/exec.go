@@ -47,7 +47,7 @@ type Result struct {
 	// (a trigger cleanup that was skipped, a function rolled out without a
 	// healthcheck). Names only, no values.
 	Warnings []string
-	// Measurements are the `canary-metrics function=<f> firstDatapointAfterSec=<n|none> minInvocationsAfterSec=<n|none>
+	// Measurements are the `stage-metrics function=<f> firstDatapointAfterSec=<n|none> minInvocationsAfterSec=<n|none>
 	// invocations=<n> errors=<n> stage=<pct>` lines of the stage holds, one per function with traffic and stage.
 	Measurements []string
 }
@@ -101,7 +101,7 @@ type executor struct {
 	parallel bool
 	// resuming: the staged release runs for a resumed operation (resume_staged.go): a move already done is not repeated.
 	resuming bool
-	// rplan is the strategy.Plan of this run (nil without Input.Resolved); forceDirect: the plan degraded a canary or
+	// rplan is the strategy.Plan of this run (nil without Input.Resolved); forceDirect: the plan degraded a
 	// gradual to direct, so every function flips at once whatever its Params.Strategy says.
 	rplan       *strategy.Plan
 	forceDirect bool
@@ -769,7 +769,7 @@ func (x *executor) concurrencyChange(function, field string) *ConcurrencyChange 
 	return nil
 }
 
-// measure records one canary-metrics line (the CloudWatch ingestion latency study); it is not a warning.
+// measure records one stage-metrics line (the CloudWatch ingestion latency study); it is not a warning.
 func (x *executor) measure(line string) {
 	x.mu.Lock()
 	x.measurements = append(x.measurements, line)

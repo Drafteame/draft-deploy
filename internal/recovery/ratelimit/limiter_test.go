@@ -184,7 +184,7 @@ func TestAdditiveIncreaseEarnedByQuietTimeAndUseUpToTheCap(t *testing.T) {
 func TestNoIncreaseWhenTheLimiterIsNotUsed(t *testing.T) {
 	l, clk := newLimiter(t, func(c *Config) { c.ParallelDeploys = 30 })
 	acquire(t, l, "GetAlias")
-	clk.Advance(10 * time.Minute) // a canary hold: nobody calls
+	clk.Advance(10 * time.Minute) // a stage hold: nobody calls
 	if r := l.Rate(ClassControl); r != 0.5 {
 		t.Fatalf("an idle limiter grew to %v", r)
 	}

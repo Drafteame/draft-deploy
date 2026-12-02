@@ -47,6 +47,7 @@ type ResumeRefusalError struct {
 	Err         error // one of the errors above
 	OpID        string
 	Status      model.OpStatus
+	Kind        model.OpKind
 	FailReason  model.FailReason  // FAILED operations
 	FailedStep  int64             // FAILED operations (0: none)
 	BlockReason model.BlockReason // ErrResumeNoPlan: why it is blocked (kept as it is)
@@ -68,6 +69,8 @@ func (e *ResumeRefusalError) Error() string {
 	case errors.Is(e.Err, ErrResumeNoPlan):
 		return fmt.Sprintf("%v: operation %s is %s (%s) and stopped before any step ran, so there is nothing to continue and nothing changed. "+
 			"Run the deploy again with a NEW request id (after fixing the cause), or `adopt` with a reason if AWS is the state to keep", e.Err, e.OpID, e.Status, e.BlockReason)
+	case errors.Is(e.Err, ErrResumeNotDeploy) && e.Kind == model.OpKindRevert:
+		return fmt.Sprintf("%v: operation %s is a %s revert; run `draft-deploy revert` again for the same service and stage to finish it (it takes the lease over, continues the target it recorded and moves nothing twice)", e.Err, e.OpID, e.Status)
 	case e.OpID != "":
 		return fmt.Sprintf("%v: operation %s is %s", e.Err, e.OpID, e.Status)
 	}
@@ -83,7 +86,7 @@ func (e *ResumeRefusalError) Unwrap() error { return e.Err }
 func CheckResume(state model.State, op model.Op) error {
 	opID := state.ActiveOperationID
 	refuse := func(sentinel error) error {
-		return &ResumeRefusalError{Err: sentinel, OpID: opID, Status: op.Status, FailReason: op.FailReason, FailedStep: op.FailedStep}
+		return &ResumeRefusalError{Err: sentinel, OpID: opID, Status: op.Status, Kind: op.Kind, FailReason: op.FailReason, FailedStep: op.FailedStep}
 	}
 	switch {
 	case opID == "" || state.Availability == model.AvailabilityAvailable:

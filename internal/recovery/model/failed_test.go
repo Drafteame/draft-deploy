@@ -32,7 +32,7 @@ func TestCanFailOnlyForwardFromPendingOrRunning(t *testing.T) {
 
 func TestFailReasonValid(t *testing.T) {
 	t.Parallel()
-	for _, r := range []FailReason{FailVerifiedNotApplied} {
+	for _, r := range []FailReason{FailVerifiedNotApplied, FailPreflightRefused} {
 		if !r.Valid() {
 			t.Errorf("%q must be valid", r)
 		}
@@ -42,7 +42,7 @@ func TestFailReasonValid(t *testing.T) {
 			t.Errorf("%q must not be valid", r)
 		}
 	}
-	if string(FailVerifiedNotApplied) != "VERIFIED_NOT_APPLIED" {
+	if string(FailVerifiedNotApplied) != "VERIFIED_NOT_APPLIED" || string(FailPreflightRefused) != "PREFLIGHT_REFUSED" {
 		t.Fatal("fail reason wire values changed")
 	}
 }

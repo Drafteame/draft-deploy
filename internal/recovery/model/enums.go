@@ -18,13 +18,17 @@ type OpKind string
 
 // Operation kinds. ONBOARD is the first-deploy registration (SPEC paso 0,
 // caso B). A rollback is not a separate kind: it is the same operation with
-// direction ROLLBACK.
+// direction ROLLBACK. REVERT (DEV-943) is its own operation: it starts on a free
+// service and moves the live aliases back to the versions of an earlier generation;
+// it is FORWARD, closes SUCCEEDED with a new generation, and a person who wants it
+// finished after a cut runs `revert` again (it is not a deploy: resume refuses it).
 const (
 	OpKindDeploy  OpKind = "DEPLOY"
 	OpKindOnboard OpKind = "ONBOARD"
 	OpKindAdopt   OpKind = "ADOPT"
 	// OpKindExit records that the service went back to Serverless (DEV-964).
-	OpKindExit OpKind = "EXIT"
+	OpKindExit   OpKind = "EXIT"
+	OpKindRevert OpKind = "REVERT"
 )
 
 // OpStatus is OP.status. A failure that stopped with no traffic change and
@@ -32,8 +36,8 @@ const (
 // leaves the op BLOCKED until someone decides.
 type OpStatus string
 
-// Operation statuses. SUCCEEDED, ROLLED_BACK, CANCELLED, ADOPTED and FAILED are
-// final.
+// Operation statuses. SUCCEEDED, ROLLED_BACK, CANCELLED, ADOPTED, FAILED and NOOP
+// are final.
 const (
 	OpPending     OpStatus = "PENDING"
 	OpRunning     OpStatus = "RUNNING"
@@ -49,12 +53,16 @@ const (
 	// nobody has to decide: a new deploy can start. Reached only through
 	// CanFail (PENDING or RUNNING, direction FORWARD). See CONTRACTS, "OP FAILED".
 	OpFailed OpStatus = "FAILED"
+	// OpNoop: a re-run of the package that is already live found nothing to change (every
+	// function NOOP, no step). The service is AVAILABLE again and generation and baseline are
+	// untouched, so `revert` still goes to the last real release. See CONTRACTS, "OP NOOP".
+	OpNoop OpStatus = "NOOP"
 )
 
 // IsFinal reports whether no further transition is allowed.
 func (s OpStatus) IsFinal() bool {
 	switch s {
-	case OpSucceeded, OpRolledBack, OpCancelled, OpAdopted, OpFailed:
+	case OpSucceeded, OpRolledBack, OpCancelled, OpAdopted, OpFailed, OpNoop:
 		return true
 	}
 	return false
@@ -126,10 +134,15 @@ const (
 	// AND every alias of the run was verified unmoved: no function has a moved
 	// alias that was not restored. Whoever writes it owes both facts.
 	FailVerifiedNotApplied FailReason = "VERIFIED_NOT_APPLIED"
+	// FailPreflightRefused: a REVERT refused to start because a version it would go
+	// back to no longer exists or its code hash differs. It is written only while the
+	// ledger of the operation holds no UPDATE_ALIAS at all, so no alias moved; whoever
+	// writes it owes that fact (the preflight only reads AWS).
+	FailPreflightRefused FailReason = "PREFLIGHT_REFUSED"
 )
 
 // Valid reports whether r is one of the defined reasons.
-func (r FailReason) Valid() bool { return r == FailVerifiedNotApplied }
+func (r FailReason) Valid() bool { return r == FailVerifiedNotApplied || r == FailPreflightRefused }
 
 // Classification is FUNCTION.classification.
 type Classification string

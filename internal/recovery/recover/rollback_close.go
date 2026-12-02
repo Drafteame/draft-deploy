@@ -103,11 +103,15 @@ func createdKey(name string) string { return "created:" + name }
 // observation is repeated once it is READY, so that the baseline carries the RevisionIds
 // of after it.
 func (r *rollbacker) observeFinal() (model.Snapshot, error) {
-	targets := r.finalTargets()
+	return r.observeSettled(r.finalTargets())
+}
+
+// observeSettled is observeFinal for the targets given (`revert` observes the functions it moved).
+func (r *rollbacker) observeSettled(targets []observe.Target) (model.Snapshot, error) {
 	pendingTries, provisionedReads := 0, 0
 	reobserve := false // the observation that first saw READY read the versions before it: read again
 	for {
-		snap, err := observe.Observe(r.work, r.d.Clients.reader(), r.in.aliasName(), targets)
+		snap, err := r.d.observeFn()(r.work, r.in.aliasName(), targets)
 		if err != nil {
 			return snap, err
 		}

@@ -57,3 +57,23 @@ func TestOpReleaseSHARoundTripOmitAndOldRow(t *testing.T) {
 		t.Fatalf("old row: %+v (%v)", o, err)
 	}
 }
+
+// The ledger never recorded the rollout strategy, but a row, step or JSON document that carries a strategy attribute
+// ("canary", written by an older build or by a tool) still decodes: unknown attributes are ignored, so the retirement of the
+// canary strategy cannot make an old operation unreadable (status, resume, rollback and revert read it as before).
+func TestOpWithARetiredStrategyAttributeStillDecodes(t *testing.T) {
+	t.Parallel()
+	row := map[string]types.AttributeValue{
+		"kind": &types.AttributeValueMemberS{Value: string(OpKindDeploy)}, "status": &types.AttributeValueMemberS{Value: string(OpRunning)},
+		"direction": &types.AttributeValueMemberS{Value: string(DirectionForward)}, "revision": &types.AttributeValueMemberN{Value: "3"},
+		"strategy": &types.AttributeValueMemberS{Value: "canary"},
+	}
+	var op Op
+	if err := attributevalue.UnmarshalMap(row, &op); err != nil || op.Kind != OpKindDeploy || op.Status != OpRunning || op.Revision != 3 {
+		t.Fatalf("op = %+v (%v)", op, err)
+	}
+	var jb Op
+	if err := json.Unmarshal([]byte(`{"strategy":"canary","releaseSha":"abc"}`), &jb); err != nil || jb.ReleaseSHA != "abc" {
+		t.Fatalf("json op = %+v (%v)", jb, err)
+	}
+}
