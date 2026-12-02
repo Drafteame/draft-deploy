@@ -47,6 +47,9 @@ type RevertRefusedError struct {
 
 // Error implements error.
 func (e *RevertRefusedError) Error() string {
+	if e.OpID == "" { // refused before any operation was created
+		return fmt.Sprintf("%v: %s", ErrRevertRefused, strings.Join(e.Problems, "; "))
+	}
 	return fmt.Sprintf("%v: the revert of operation %s to generation %d was refused before moving anything: %s",
 		ErrRevertRefused, e.OpID, e.Target, strings.Join(e.Problems, "; "))
 }

@@ -161,6 +161,9 @@ func (v *reverter) resolveFresh(ctx context.Context) error {
 			return err
 		}
 	case gen == 0:
+		if err := v.refuseSecondRevert(ctx); err != nil {
+			return err
+		}
 		gen = v.state.Generation - 1
 	}
 	return v.loadTarget(ctx, gen, v.in.Function)
@@ -185,7 +188,7 @@ func (v *reverter) loadTarget(ctx context.Context, gen int64, function string) e
 	if current.Generation != cur {
 		return fmt.Errorf("%w: STATE is at generation %d but its baseline %s holds generation %d", baseline.ErrIntegrity, cur, v.state.BaselineRef, current.Generation)
 	}
-	ref, err := v.find.Find(ctx, v.in.Service, v.in.Stage, gen)
+	ref, err := v.refOfGeneration(ctx, gen)
 	if err != nil {
 		return fmt.Errorf("%w: the baseline of generation %d: %w", ErrRevertTarget, gen, err)
 	}
@@ -207,6 +210,37 @@ func (v *reverter) loadTarget(ctx context.Context, gen int64, function string) e
 		return fmt.Errorf("%w: generation %d recorded no function that existed: there is nothing to move", ErrRevertInput, gen)
 	}
 	return nil
+}
+
+// refOfGeneration locates the baseline of a past generation. The OP row that closed it records the exact key and
+// hash of the baseline it wrote (contract-16): no listing of S3. An operation closed before that field existed has
+// none, and then the prefix search of baseline.Finder is the fallback (several candidates is an error naming the keys).
+func (v *reverter) refOfGeneration(ctx context.Context, gen int64) (baseline.Ref, error) {
+	ops, err := v.d.Store.ListOpsClosedAt(ctx, v.pk, gen)
+	if err != nil {
+		return baseline.Ref{}, fmt.Errorf("recover: read the operation that closed generation %d: %w", gen, err)
+	}
+	if len(ops) == 1 && ops[0].BaselineRef != "" && ops[0].BaselineSHA256 != "" {
+		return baseline.Ref{URI: ops[0].BaselineRef, SHA256: ops[0].BaselineSHA256}, nil
+	}
+	return v.find.Find(ctx, v.in.Service, v.in.Stage, gen)
+}
+
+// refuseSecondRevert: without a target, revert goes to the generation before the current one, and when the current
+// generation was closed by a revert that is the BROKEN release's: it would bring it back. It refuses (before any
+// lease or write) and names the generation to pass explicitly.
+func (v *reverter) refuseSecondRevert(ctx context.Context) error {
+	ops, err := v.d.Store.ListOpsClosedAt(ctx, v.pk, v.state.Generation)
+	if err != nil {
+		return fmt.Errorf("recover: read the operation that closed generation %d: %w", v.state.Generation, err)
+	}
+	if len(ops) != 1 || ops[0].Kind != model.OpKindRevert {
+		return nil
+	}
+	op := ops[0]
+	return &RevertRefusedError{Target: v.state.Generation - 1, Problems: []string{fmt.Sprintf(
+		"generation %d was reverted from generation %d (operation %s went back to generation %d); without a target revert would go to generation %d and bring the reverted release back: pass --to-generation %d to go to %d explicitly, or the generation you want",
+		v.state.Generation, op.BaseGeneration, opIDOf(op), op.RevertToGeneration, v.state.Generation-1, op.RevertToGeneration, op.RevertToGeneration)}}
 }
 
 func liveKeys(s model.Snapshot) []string {

@@ -134,9 +134,10 @@ version you go back to is already in Lambda and already carried its code and env
 
 Target: --to-generation N, or --to-sha <commit> (the full commit: the generation its closed,
 successful deploy left the service at; none or several is an error that says what was found),
-or, with neither, the generation before the current one. After a revert the current
-generation holds the reverted state, so a second revert without a target goes back to the
-release you just reverted: say the generation you want.
+or, with neither, the generation before the current one. A revert is itself a new
+generation, so when the current generation was closed by a revert, revert without a target
+REFUSES (nothing written, exit 1): the generation before it is the broken release and it would
+bring it back. The message names the generation to pass with --to-generation.
 
 What it does: it takes the lease as a new operation (the service must be free: busy is exit
 5, blocked by another operation is exit 2), reads the baseline of the target generation, and
@@ -171,8 +172,10 @@ ended), continues the target it recorded (a different target is refused), resolv
 left pending, moves no alias twice and closes. This process is identified by --run-id and
 --run-attempt (default GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT).
 
-Needs --state-table and --package-bucket (or their environment variables), GITHUB_TOKEN, and
-an AWS role that may list the package bucket (s3:ListBucket) besides what rollback needs.
+Needs --state-table and --package-bucket (or their environment variables) and GITHUB_TOKEN.
+The baseline of a generation is found from the operation that closed it, which records its
+key and hash; only generations closed by an older version of draft-deploy are found by
+listing the bucket, and for those the AWS role needs s3:ListBucket on baselines/*.
 
 Exit codes (those of rollback): 0 reverted, 1 any other error (a refused preflight included),
 2 the service is blocked (see the reason), 4 the lease was lost and the operation is still open

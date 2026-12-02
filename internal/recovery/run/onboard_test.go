@@ -208,7 +208,7 @@ func (e *onbEnv) requireOnboarded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetOp op-0: %v", err)
 	}
-	if op.Kind != model.OpKindOnboard || op.Status != model.OpAdopted || op.BaseGeneration != model.OnboardGeneration || op.ClosedGeneration != model.OnboardGeneration || op.ObservedRef != st.BaselineRef {
+	if op.Kind != model.OpKindOnboard || op.Status != model.OpAdopted || op.BaseGeneration != model.OnboardGeneration || op.ClosedGeneration != model.OnboardGeneration || op.ObservedRef != st.BaselineRef || op.BaselineRef != st.BaselineRef || op.BaselineSHA256 != st.BaselineSHA256 {
 		t.Fatalf("op-0 = %+v", op)
 	}
 }

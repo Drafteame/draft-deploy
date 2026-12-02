@@ -1431,10 +1431,14 @@ rollback healthcheck and the close of S5; nothing in it is a second implementati
 - **Who starts**: only an AVAILABLE service. BUSY is busy (exit 5), BLOCKED by another operation is blocked (exit 2), written
   nothing. The only open operation `revert` enters is a REVERT of its own, by `takeover` (the lease must have expired and GitHub must
   say the run ended), and only with the target it recorded.
-- **Baseline lookup**: the baseline of a generation that is not the current one has no Ref in STATE. `baseline.Finder.Find` lists
-  `baselines/<service>/<stage>/<generation>-` and returns the only object; none is `ErrNotFound`, several (the orphan a failed close
-  leaves, contract-13) is `ErrAmbiguous` naming every key: nobody guesses which is the real one. Reading uses `Get` with the hash.
-  It needs `s3:ListBucket` on `baselines/*`.
+- **Baseline lookup**: the baseline of a generation that is not the current one has no Ref in STATE. It is found from the OP row that
+  closed that generation (`ListOpsClosedAt`), which records the exact key and hash (contract-16, next section); no S3 listing. Only an op
+  closed before contract-16 has none: then `baseline.Finder.Find` lists `baselines/<service>/<stage>/<generation>-` and returns the only
+  object; none is `ErrNotFound`, several (the orphan a failed close leaves, contract-13) is `ErrAmbiguous` naming every key: nobody
+  guesses which is the real one. Reading always uses `Get` with the hash. Only the fallback needs `s3:ListBucket` on `baselines/*`.
+- **Second revert**: with no target, `revert` goes to the generation before the current one. When the current generation was closed by a
+  REVERT that is the broken release's, so it refuses (`RevertRefusedError`, exit 1, before any lease or write) and names the generation to
+  pass with `--to-generation` (the one the revert went back to).
 - **`--to-sha`**: `store.ListOpsByReleaseSHA` returns the operations created from the commit; the generation is the `closedGeneration` of
   the one DEPLOY that is SUCCEEDED. None or several is an error that names what was found (never a guess).
 - **PREFLIGHT (reads only)**: every target version of the selected functions must exist and its code hash must be the one the snapshot
@@ -1454,3 +1458,17 @@ rollback healthcheck and the close of S5; nothing in it is a second implementati
   invocation, tags) are compared with the observation after the move (the concurrency numbers; asynchronous invocation and tags by key only, never a value).
 - **Telemetry**: `deploy.command = revert` (`telemetry.CommandRevert`) on `recovery.run`; outcome `closed`, `blocked`, `busy` or `failed`.
 - **Exit codes**: those of rollback (0, 1, 2, 4, 5, 6); a warning never changes the code.
+
+## Baseline recorded in the OP row (contract-16, DEV-943)
+
+(Numbered 16: "contract-15" is the lanes adjustment above.) Every close that writes a baseline records, in the OP row it closes, the exact S3 URI
+and the SHA-256 of that baseline: `OP.baselineRef` and `OP.baselineSha256`, both `omitempty`.
+
+- **Where**: in `store.CloseWrites`, so it is the SAME fenced transaction as the STATE update and the status change, for every closer that goes
+  through it (deploy, rollback, adopt, revert, resume); `store.FinishOnboard` writes them on `OP#op-0`. They are the same values the close puts in
+  `STATE.baselineRef` / `baselineSha256`; the key is the content-addressed one of contract-13. `OpChanges` may not set them (the close owns them).
+- **Not written** by a FAILED or CANCELLED close: no baseline exists. Old rows decode unchanged (absent = closed before this contract).
+- **Reader**: `ListOpsClosedAt(generation)` gives the op that closed a generation; with the fields present `baseline.Get(Ref{URI, SHA256})` reads it,
+  hash checked. Without them (an older op) a reader falls back to listing the prefix; several candidates is an error listing the keys.
+- **Why**: finding the baseline of a past generation without `s3:ListBucket` and without ambiguity when a failed close left an orphan under the same
+  generation: the orphan is not the one the OP names.

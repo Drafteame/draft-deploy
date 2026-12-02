@@ -89,6 +89,12 @@ type Op struct {
 	// when the operation is created: the generation whose baseline the aliases go back
 	// to and the function key it was limited to ("" = the whole service). A revert that
 	// was cut and is run again continues THIS target, whatever the flags of the new run say.
+	// BaselineRef and BaselineSHA256 (contract-16) are the exact S3 URI and the SHA-256 of the baseline the
+	// operation wrote when it closed (ClosedGeneration), set in the same fenced close transaction. They let a
+	// reader find the baseline of any past generation from its OP row without listing S3. Absent on an op closed
+	// before the field existed, and on an op that wrote no baseline (FAILED, CANCELLED).
+	BaselineRef        string `dynamodbav:"baselineRef,omitempty"`
+	BaselineSHA256     string `dynamodbav:"baselineSha256,omitempty"`
 	RevertToGeneration int64  `dynamodbav:"revertToGeneration,omitempty"`
 	RevertFunction     string `dynamodbav:"revertFunction,omitempty"`
 }

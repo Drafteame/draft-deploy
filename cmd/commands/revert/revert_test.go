@@ -232,3 +232,39 @@ func TestRevertCommandExitsWithTheCodeOfTheError(t *testing.T) {
 		t.Fatalf("exit code = %d, output %q, want 5 with the reason", code, out.String())
 	}
 }
+
+// A second revert without a target is refused with exit 1 (nothing written) and the message names what to pass.
+func TestRevertCommandSecondRevertRefusalIsExitOneWithTheGenerationToPass(t *testing.T) {
+	oldRun, oldExit := revertFn, exit
+	t.Cleanup(func() { revertFn, exit = oldRun, oldExit })
+	revertFn = func(context.Context, recoverpkg.RevertDeps, recoverpkg.RevertInput) (recoverpkg.RevertResult, error) {
+		return recoverpkg.RevertResult{}, &recoverpkg.RevertRefusedError{Problems: []string{"generation 3 was reverted from generation 2 (operation op-9 went back to generation 1); pass --to-generation 1 to go to 1 explicitly"}}
+	}
+	called := false
+	exit = func(int) { called = true }
+	for _, k := range []string{"GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"} {
+		t.Setenv(k, ciEnv[k])
+	}
+	oldDeps := newDeps
+	t.Cleanup(func() { newDeps = oldDeps })
+	newDeps = func(context.Context, options) (deps, error) { return deps{}, nil }
+	cmd := newCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"--service-name", "svc", "--skip-healthcheck"})
+	err := cmd.ExecuteContext(t.Context())
+	if err == nil || exitCodeFor(err) != 1 || called || !strings.Contains(err.Error(), "pass --to-generation 1") {
+		t.Fatalf("err = %v, exit called = %t: want a plain exit-1 error naming the generation to pass", err, called)
+	}
+}
+
+func TestRevertHelpSaysASecondRevertWithoutTargetIsRefused(t *testing.T) {
+	help := newCmd().Long
+	if !strings.Contains(help, "REFUSES") || strings.Contains(help, "goes back to the\nrelease you just reverted") {
+		t.Fatal("the help must say that a revert without a target after a revert is refused")
+	}
+	if !strings.Contains(help, "s3:ListBucket on baselines/*") || !strings.Contains(help, "closed by an older version") {
+		t.Fatal("the help must say that only old generations need s3:ListBucket")
+	}
+}

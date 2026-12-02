@@ -700,12 +700,16 @@ draft-deploy revert --service-name "$SERVICE" --stage "$STAGE" --to-sha "$COMMIT
 
 The first command is `status` (READ): the service must be `AVAILABLE`. The next four are the same `revert` with a different scope or target (run ONE of
 them, not all; `7` is an example generation, read the real ones from the ledger or from the CHANGELOG of the service). In CI it is the **Recover service** workflow with the action `revert` (DEV-841, DEV-842); from a laptop it needs `GITHUB_TOKEN`,
-`GITHUB_REPOSITORY`, `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT` like `rollback`, and the S3 permissions of section 3 (`s3:ListBucket` on `baselines/*` is how
-it finds the baseline of a generation).
+`GITHUB_REPOSITORY`, `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT` like `rollback`, and the S3 permissions of section 3. The baseline of a generation is found from the operation that closed it, which records its key and hash
+(contract-16): generations closed by this version or later need **no** `s3:ListBucket`. Only generations closed by an older version have no record and are
+found by listing `baselines/<service>/<stage>/<generation>-`, which needs `s3:ListBucket` on `baselines/*`; if that finds several objects it is an error that
+names the keys (a leftover of a failed close, section 11).
 
 Target: `--to-generation N`, or `--to-sha <commit>` (the full commit: the generation the closed, successful deploy of that commit left the service at; no
 deploy of it, or several, is an error that names what was found), or, with neither, the generation before the current one. **A revert is itself a new
-generation**, so a second `revert` with no target goes back to the release you just reverted: name the generation you want.
+generation**, so when the current generation was closed by a `revert`, a `revert` with no target **refuses** (exit **1**, nothing written): the generation
+before it is the broken release's and it would bring it back. The message says which generation was reverted from which and which one to pass:
+`generation X was reverted from generation Y ... pass --to-generation Z to go to Z explicitly`.
 
 What it does, in order:
 

@@ -9,6 +9,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
@@ -320,7 +321,7 @@ func TestRevertRefusesWhatIsNotAValidTarget(t *testing.T) {
 
 func TestRevertAmbiguousBaselineIsAnError(t *testing.T) {
 	f := twoReleases(t)
-	// A close that failed after its Put left a second object for generation 1.
+	// A close that failed after its Put left a second object for generation 1 (the onboarding has no OP row: listing).
 	snap := f.baseSnap
 	fs := snap.Functions["a"]
 	fs.Tags = map[string]string{"stray": "1"}
@@ -411,5 +412,161 @@ func TestResumeRefusalNamesRevertForAnInterruptedRevert(t *testing.T) {
 	err := CheckResume(st, model.Op{Kind: model.OpKindRevert, Status: model.OpRunning, Direction: model.DirectionForward})
 	if !errors.Is(err, ErrResumeNotDeploy) || !strings.Contains(err.Error(), "draft-deploy revert") {
 		t.Fatalf("err = %v, want a refusal that sends the person to `revert`", err)
+	}
+}
+
+func TestRevertSecondRevertWithoutTargetIsRefusedNamingTheGenerations(t *testing.T) {
+	f := twoReleases(t) // generation 2 is the broken release
+	res, err := f.revert(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.requireReverted(t, res, res.OpID, 2, 1) // generation 3 holds the state of generation 1
+	lw, writes, st := f.lambdaWrites(), f.db.writes.Load(), f.state()
+	_, err = f.revert(nil)
+	var re *RevertRefusedError
+	if !errors.Is(err, ErrRevertRefused) || !errors.As(err, &re) {
+		t.Fatalf("err = %v, want ErrRevertRefused", err)
+	}
+	for _, w := range []string{"generation 3 was reverted from generation 2", "went back to generation 1", "pass --to-generation 1"} {
+		if !strings.Contains(err.Error(), w) {
+			t.Fatalf("err = %v, want %q", err, w)
+		}
+	}
+	if f.lambdaWrites() != lw || f.db.writes.Load() != writes || f.state().Generation != st.Generation || f.alias("a") != "1" {
+		t.Fatal("a refused second revert must write nothing")
+	}
+	// Explicit targets still work, including the one the message names.
+	if res, err := f.revert(func(in *RevertInput) { in.ToGeneration = 2 }); err != nil || f.alias("a") != "2" {
+		t.Fatalf("explicit target: res = %+v, err = %v", res, err)
+	}
+}
+
+// listCountingS3 counts the listings the baseline store makes.
+type listCountingS3 struct {
+	*fakes.S3
+	lists int
+}
+
+func (c *listCountingS3) ListObjectsV2(ctx context.Context, in *s3.ListObjectsV2Input, o ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
+	c.lists++
+	return c.S3.ListObjectsV2(ctx, in, o...)
+}
+
+// forgetBaselineRef makes the operation that closed generation gen look like one closed before contract-16.
+func (f *rbFx) forgetBaselineRef(gen int64) {
+	f.t.Helper()
+	ops, err := f.st.ListOpsClosedAt(f.t.Context(), rbPK, gen)
+	if err != nil || len(ops) != 1 {
+		f.t.Fatalf("ops of generation %d: %v, %v", gen, ops, err)
+	}
+	if ops[0].BaselineRef == "" {
+		f.t.Fatal("the close did not record the baseline (contract-16)")
+	}
+	if err := f.st.Do(f.t.Context(), store.UpdateRow(ops[0].Key, ops[0].Revision, []store.Change{store.Set("phase", model.PhaseDone), store.Remove("baselineRef"), store.Remove("baselineSha256")})); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// strayBaseline puts a second object under the prefix of generation gen (what a close that failed after its Put leaves).
+func (f *rbFx) strayBaseline(gen int64) {
+	f.t.Helper()
+	doc := f.baselineOf(gen)
+	fs := doc.Snapshot.Functions["a"]
+	fs.Tags = map[string]string{"stray": "1"}
+	doc.Snapshot.Functions["a"] = fs
+	if _, err := f.bl.Put(f.t.Context(), "svc", "dev", gen, doc.Snapshot); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// baselineOf reads the baseline of a past generation through the OP row that closed it.
+func (f *rbFx) baselineOf(gen int64) baseline.Doc {
+	f.t.Helper()
+	ops, err := f.st.ListOpsClosedAt(f.t.Context(), rbPK, gen)
+	if err != nil || len(ops) != 1 {
+		f.t.Fatalf("ops of generation %d: %v, %v", gen, ops, err)
+	}
+	d, err := f.bl.Get(f.t.Context(), "svc", "dev", baseline.Ref{URI: ops[0].BaselineRef, SHA256: ops[0].BaselineSHA256})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return d
+}
+
+func (f *rbFx) revertToCountingLists(gen int64) (*listCountingS3, RevertResult, error) {
+	c := &listCountingS3{S3: f.s3}
+	d := f.revertDeps()
+	d.Baseline = baseline.NewS3(c, "pkg")
+	in := f.revertIn(f.owner("exec-rv"))
+	in.ToGeneration = gen
+	res, err := Revert(f.t.Context(), d, in)
+	return c, res, err
+}
+
+// threeReleases: generations 2 (release B) and 3 (release C); revert goes back to generation 2.
+func threeReleases(t *testing.T) *rbFx {
+	t.Helper()
+	f := twoReleases(t)
+	f.release(rvRelease{op: "op-C", sha: rvSHA2})
+	return f
+}
+
+func TestRevertUsesTheBaselineRecordedInTheOPRowAndNeverListsS3(t *testing.T) {
+	f := threeReleases(t)
+	f.strayBaseline(2) // an orphan in the same generation: a listing would be ambiguous
+	c, res, err := f.revertToCountingLists(2)
+	if err != nil {
+		t.Fatalf("revert: %v", err)
+	}
+	if c.lists != 0 {
+		t.Fatalf("S3 was listed %d times: the OP row records the baseline", c.lists)
+	}
+	f.requireReverted(t, res, res.OpID, 3, 2)
+	if f.alias("a") != "2" {
+		t.Fatalf("alias a = %s, want the version of generation 2", f.alias("a"))
+	}
+}
+
+func TestRevertFallsBackToThePrefixSearchForAnOpClosedBeforeContract16(t *testing.T) {
+	f := threeReleases(t)
+	f.forgetBaselineRef(2)
+	c, res, err := f.revertToCountingLists(2)
+	if err != nil {
+		t.Fatalf("revert: %v", err)
+	}
+	if c.lists != 1 {
+		t.Fatalf("S3 listed %d times, want exactly the one fallback listing", c.lists)
+	}
+	f.requireReverted(t, res, res.OpID, 3, 2)
+}
+
+func TestRevertOldOpWithSeveralCandidatesIsAnErrorListingTheKeys(t *testing.T) {
+	f := threeReleases(t)
+	f.strayBaseline(2) // before forgetting the ref, so the helper can read the real baseline
+	f.forgetBaselineRef(2)
+	_, _, err := f.revertToCountingLists(2)
+	if !errors.Is(err, ErrRevertTarget) || !errors.Is(err, baseline.ErrAmbiguous) || strings.Count(err.Error(), "baselines/svc/dev/2-") < 2 {
+		t.Fatalf("err = %v, want ErrRevertTarget with both keys of generation 2", err)
+	}
+	if f.alias("a") != "3" || f.state().ActiveOperationID != "" {
+		t.Fatal("an ambiguous baseline must move and write nothing")
+	}
+}
+
+func TestCloseRecordsTheBaselineInTheOPRow(t *testing.T) {
+	f := twoReleases(t)
+	res, err := f.revert(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"op-B", res.OpID} {
+		op, st := f.opOf(id), f.state()
+		if op.BaselineRef == "" || op.BaselineSHA256 == "" {
+			t.Fatalf("%s did not record its baseline: %+v", id, op)
+		}
+		if id == res.OpID && (op.BaselineRef != st.BaselineRef || op.BaselineSHA256 != st.BaselineSHA256) {
+			t.Fatalf("the OP of the last close records %s, STATE has %s", op.BaselineRef, st.BaselineRef)
+		}
 	}
 }
