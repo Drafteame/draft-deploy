@@ -239,7 +239,16 @@ func TestChaos_CH04_1_two_deploys_reserve_at_once(t *testing.T) {
 	h := seededOneFunction("code-a2")(e)
 	reps, errs := e.racers(h, "", "x1", "x2")
 	win, lose := splitWinner(t, reps, errs)
-	requireBusy(t, reps[lose], errs[lose])
+	// The loser is told the service is busy, or, when the winner had already closed by the time the loser looked again,
+	// that its package is stale (the generation moved): either way it stopped before any effect, and the outcome check
+	// below proves that only the winner touched Lambda.
+	if errors.Is(errs[lose], planner.ErrStalePackage) {
+		if reps[lose].ExitCode == ExitOK {
+			t.Fatalf("loser report = %+v, a stale package must not exit 0", reps[lose])
+		}
+	} else {
+		requireBusy(t, reps[lose], errs[lose])
+	}
 	if reps[win].ClosedGeneration != 2 {
 		t.Fatalf("winner report = %+v, want generation 2", reps[win])
 	}
