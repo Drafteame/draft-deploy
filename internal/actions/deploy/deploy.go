@@ -203,6 +203,9 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 	}
 
 	log.Infof("Service: %s (%d functions)", svcCfg.Name, len(svcCfg.Functions))
+	if len(svcCfg.Skipped) > 0 {
+		log.Infof("skipped (disabled for stage %s): %s", svcCfg.Stage, strings.Join(svcCfg.Skipped, ", "))
+	}
 
 	funcs, err := selectFunctions(svcCfg, opts.Function)
 	if err != nil {
@@ -498,6 +501,9 @@ func selectFunctions(svcCfg *config.ServiceConfig, only string) ([]string, error
 		return keys, nil
 	}
 
+	if svcCfg.IsSkipped(only) {
+		return nil, svcCfg.SkippedError(only)
+	}
 	if _, ok := svcCfg.Functions[only]; !ok {
 		return nil, fmt.Errorf("function %q not found in service config (available: %v)", only, keys)
 	}

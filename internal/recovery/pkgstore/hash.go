@@ -51,6 +51,12 @@ func ComputeHash(m model.Manifest) (string, error) {
 		writeField(h, "scope")
 		writeField(h, m.Scope)
 	}
+	if len(m.Skipped) > 0 { // an executor that ignores the field fails the hash instead of deleting them
+		writeField(h, "skipped")
+		for _, key := range slices.Sorted(slices.Values(m.Skipped)) {
+			writeField(h, key)
+		}
+	}
 	for _, key := range slices.Sorted(maps.Keys(m.Functions)) {
 		fn := m.Functions[key]
 		cfg, err := json.Marshal(fn.Config)

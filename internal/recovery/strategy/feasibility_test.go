@@ -8,7 +8,7 @@ import (
 )
 
 // Pins the arithmetic of the feasibility condition rps * pct * (cap - ingestionP95) >= minInvocations for the prod
-// defaults (minInvocations 50): canary [10] with a 120 s cap and gradual [10,50] with 180 s holds.
+// defaults (minInvocations 50): a 10% stage with a 120 s cap (the reference of the classification) and gradual [10,50] with 180 s holds.
 func TestMinFeasibleRPSTable(t *testing.T) {
 	cases := []struct {
 		name string
@@ -17,8 +17,8 @@ func TestMinFeasibleRPSTable(t *testing.T) {
 		ing  time.Duration
 		want float64
 	}{
-		{"canary 10% 120s, first datapoint 18s", 10, 120 * time.Second, IngestionFirstDatapointP95, 50 / (0.1 * 102)},
-		{"canary 10% 120s, bucket complete 64s", 10, 120 * time.Second, IngestionBucketCompleteP95, 50 / (0.1 * 56)},
+		{"10% 120s, first datapoint 18s", 10, 120 * time.Second, IngestionFirstDatapointP95, 50 / (0.1 * 102)},
+		{"10% 120s, bucket complete 64s", 10, 120 * time.Second, IngestionBucketCompleteP95, 50 / (0.1 * 56)},
 		{"gradual 10% 180s, first datapoint 18s", 10, 180 * time.Second, IngestionFirstDatapointP95, 50 / (0.1 * 162)},
 		{"gradual 10% 180s, bucket complete 64s", 10, 180 * time.Second, IngestionBucketCompleteP95, 50 / (0.1 * 116)},
 		{"gradual 50% 180s, first datapoint 18s", 50, 180 * time.Second, IngestionFirstDatapointP95, 50 / (0.5 * 162)},
@@ -73,7 +73,7 @@ func TestRequiredBlueInvocationsTable(t *testing.T) {
 		req300 float64
 		req180 float64
 	}{
-		{"canary [10] 120 s", 10, 120 * time.Second, "11.10", 3331, 1999},
+		{"reference 10% 120 s", 10, 120 * time.Second, "11.10", 3331, 1999},
 		{"gradual [10,50] first stage 10% 180 s", 10, 180 * time.Second, "5.36", 1608, 965},
 		{"gradual 50% stage 180 s", 50, 180 * time.Second, "1.07", 322, 193},
 	} {
@@ -133,7 +133,7 @@ func TestRequiredBlueInvocationsEdges(t *testing.T) {
 }
 
 // The classification does not follow the plan that runs: the progressive plan (5%, 45 s holds, below the 64 s ingestion
-// latency, so a rate derived from it would be infinite) and the canary [10] / 120 s classify with the same fixed reference.
+// latency, so a rate derived from it would be infinite) and the 10% / 120 s reference classify with the same fixed reference.
 func TestRequiredBlueInvocationsReferenceIsIndependentOfThePlan(t *testing.T) {
 	if got := RequiredBlueInvocationsReference(300*time.Second, 50); got != 3331 {
 		t.Errorf("300 s: %v, want 3331", got)

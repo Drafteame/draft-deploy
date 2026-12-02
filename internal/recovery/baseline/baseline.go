@@ -90,6 +90,19 @@ type Baseline interface {
 	Get(ctx context.Context, service, stage string, ref Ref) (Doc, error)
 }
 
+// Finder locates the baseline of a generation that is NOT the current one (so
+// STATE has no Ref for it): `revert` reads it by the generation number.
+type Finder interface {
+	// Find lists the objects under baselines/<service>/<stage>/<generation>- and returns the
+	// Ref of the only one. ErrNotFound when there is none; ErrAmbiguous (naming every key)
+	// when there are several: a close that failed after its Put leaves an object nobody
+	// references, and which of the two is the real one cannot be guessed.
+	Find(ctx context.Context, service, stage string, generation int64) (Ref, error)
+}
+
+// ErrAmbiguous means more than one baseline object exists for one generation.
+var ErrAmbiguous = errors.New("more than one baseline for the generation")
+
 // Key returns baselines/<service>/<stage>/<generation>-<sha256>.json, where
 // sha256 is the hex SHA-256 of the document bytes (see Encode).
 func Key(service, stage string, generation int64, sha256Hex string) string {
@@ -161,7 +174,10 @@ type S3Baseline struct {
 	bucket string
 }
 
-var _ Baseline = (*S3Baseline)(nil)
+var (
+	_ Baseline = (*S3Baseline)(nil)
+	_ Finder   = (*S3Baseline)(nil)
+)
 
 // NewS3 returns a Baseline that stores documents in bucket.
 func NewS3(client awsapi.S3, bucket string) *S3Baseline {
@@ -254,6 +270,46 @@ func (s *S3Baseline) Get(ctx context.Context, service, stage string, ref Ref) (d
 		return Doc{}, fmt.Errorf("%w: %s holds %s/%s/%d", ErrIntegrity, ref.URI, d.Service, d.Stage, d.Generation)
 	}
 	return d, nil
+}
+
+// Find implements Finder. The prefix ends in "-": generation 5 never matches 50-...
+// It needs a client that can list (the production *s3.Client can).
+func (s *S3Baseline) Find(ctx context.Context, service, stage string, generation int64) (Ref, error) {
+	if err := validate(service, stage, generation); err != nil {
+		return Ref{}, err
+	}
+	lister, ok := s.client.(awsapi.S3Lister)
+	if !ok {
+		return Ref{}, fmt.Errorf("%w: the S3 client of this baseline cannot list objects", ErrInvalidInput)
+	}
+	prefix := fmt.Sprintf("baselines/%s/%s/%d-", service, stage, generation)
+	var keys []string
+	var token *string
+	for {
+		out, err := lister.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String(s.bucket), Prefix: aws.String(prefix), ContinuationToken: token})
+		if err != nil {
+			return Ref{}, fmt.Errorf("list baselines %s: %w", prefix, err)
+		}
+		for _, o := range out.Contents {
+			keys = append(keys, aws.ToString(o.Key))
+		}
+		if !aws.ToBool(out.IsTruncated) || out.NextContinuationToken == nil {
+			break
+		}
+		token = out.NextContinuationToken
+	}
+	switch len(keys) {
+	case 0:
+		return Ref{}, fmt.Errorf("%w: no baseline of generation %d under s3://%s/%s", ErrNotFound, generation, s.bucket, prefix)
+	case 1:
+		uri := "s3://" + s.bucket + "/" + keys[0]
+		loc, err := ParseURI(uri)
+		if err != nil {
+			return Ref{}, err
+		}
+		return Ref{URI: uri, SHA256: loc.SHA256}, nil
+	}
+	return Ref{}, fmt.Errorf("%w: generation %d has %d objects (%s): one of them is the leftover of a close that failed; remove the unreferenced one(s) or use --to-generation of a neighbouring generation", ErrAmbiguous, generation, len(keys), strings.Join(keys, ", "))
 }
 
 // readRaw returns the bytes and clean ETag of an object; a missing one is ErrNotFound.

@@ -8,10 +8,12 @@ import (
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
+	ebtypes "github.com/aws/aws-sdk-go-v2/service/eventbridge/types"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/lambda/types"
 
 	"github.com/Drafteame/draft-deploy/internal/config"
+	"github.com/Drafteame/draft-deploy/internal/pkg/eventrule"
 )
 
 // LambdaAPI is the Lambda read surface of the plan (the limited client of lambdaclient satisfies it).
@@ -24,9 +26,16 @@ type LambdaAPI interface {
 	GetPolicy(ctx context.Context, in *lambda.GetPolicyInput, opts ...func(*lambda.Options)) (*lambda.GetPolicyOutput, error)
 }
 
+// EventBridgeAPI is the EventBridge read surface of the plan (*eventbridge.Client satisfies it).
+type EventBridgeAPI interface {
+	ListRules(ctx context.Context, in *eventbridge.ListRulesInput, opts ...func(*eventbridge.Options)) (*eventbridge.ListRulesOutput, error)
+	DescribeRule(ctx context.Context, in *eventbridge.DescribeRuleInput, opts ...func(*eventbridge.Options)) (*eventbridge.DescribeRuleOutput, error)
+	ListTargetsByRule(ctx context.Context, in *eventbridge.ListTargetsByRuleInput, opts ...func(*eventbridge.Options)) (*eventbridge.ListTargetsByRuleOutput, error)
+}
+
 type LambdaReader struct {
 	Client      LambdaAPI
-	EventBridge *eventbridge.Client
+	EventBridge EventBridgeAPI
 }
 
 // ReadLambda performs only Lambda read operations. The unqualified function
@@ -139,16 +148,35 @@ func (r LambdaReader) ReadAliasPolicy(ctx context.Context, name, alias string) (
 	return []byte(awssdk.ToString(out.Policy)), nil
 }
 
+// ReadEventRules reads the rules the config declares, by name (an explicit
+// ruleName may not share the function's prefix), and the other rules whose name
+// starts with the function's and that send events to its alias: the candidates for
+// removal and the ones to warn about.
 func (r LambdaReader) ReadEventRules(ctx context.Context, function config.ResolvedFunction) ([]ObservedEventRule, error) {
 	if r.EventBridge == nil {
 		return nil, fmt.Errorf("EventBridge reader is not configured")
 	}
 	namePrefix := function.AWSName + "-"
 	buses := map[string]bool{"": true}
+	seen := map[string]bool{}
+	var result []ObservedEventRule
 	for _, rule := range DesiredEventRules(function) {
 		buses[rule.EventBus] = true
+		described, err := r.EventBridge.DescribeRule(ctx, &eventbridge.DescribeRuleInput{Name: awssdk.String(rule.Name), EventBusName: optionalEventBus(rule.EventBus)})
+		if err != nil {
+			var missing *ebtypes.ResourceNotFoundException
+			if errors.As(err, &missing) {
+				continue
+			}
+			return nil, fmt.Errorf("describing EventBridge rule %s: %w", rule.Name, err)
+		}
+		observed, err := r.observeRule(ctx, function, rule.Name, rule.EventBus, described.Arn, described.EventBusName, described.EventPattern, described.ScheduleExpression)
+		if err != nil {
+			return nil, err
+		}
+		seen[eventrule.BusName(rule.EventBus)+"|"+rule.Name] = true
+		result = append(result, observed)
 	}
-	var result []ObservedEventRule
 	for bus := range buses {
 		var token *string
 		for {
@@ -158,16 +186,18 @@ func (r LambdaReader) ReadEventRules(ctx context.Context, function config.Resolv
 			}
 			for _, rule := range out.Rules {
 				name := awssdk.ToString(rule.Name)
-				targets, targetErr := r.EventBridge.ListTargetsByRule(ctx, &eventbridge.ListTargetsByRuleInput{Rule: awssdk.String(name), EventBusName: optionalEventBus(bus)})
-				if targetErr != nil {
-					return nil, fmt.Errorf("listing targets for rule %s: %w", name, targetErr)
+				if seen[eventrule.BusName(bus)+"|"+name] {
+					continue
 				}
-				for _, target := range targets.Targets {
-					if sameTarget(awssdk.ToString(target.Arn), functionAliasARN(function)) {
-						result = append(result, ObservedEventRule{Name: name, EventBus: awssdk.ToString(rule.EventBusName), Pattern: parseJSON(rule.EventPattern), Schedule: awssdk.ToString(rule.ScheduleExpression), Input: parseJSON(target.Input), TargetARN: awssdk.ToString(target.Arn)})
-						break
-					}
+				observed, err := r.observeRule(ctx, function, name, bus, rule.Arn, rule.EventBusName, rule.EventPattern, rule.ScheduleExpression)
+				if err != nil {
+					return nil, err
 				}
+				if observed.TargetARN == "" {
+					continue // not sent to this function's alias: not ours to report
+				}
+				seen[eventrule.BusName(bus)+"|"+name] = true
+				result = append(result, observed)
 			}
 			if awssdk.ToString(out.NextToken) == "" {
 				break
@@ -176,6 +206,30 @@ func (r LambdaReader) ReadEventRules(ctx context.Context, function config.Resolv
 		}
 	}
 	return result, nil
+}
+
+// observeRule reads every target of a rule. TargetARN and Input are those of the
+// target that points at the alias (the one adoption keeps), "" when there is none.
+func (r LambdaReader) observeRule(ctx context.Context, function config.ResolvedFunction, name, bus string, arn, busName, pattern, schedule *string) (ObservedEventRule, error) {
+	observed := ObservedEventRule{Name: name, ARN: awssdk.ToString(arn), EventBus: awssdk.ToString(busName), Pattern: parseJSON(pattern), Schedule: awssdk.ToString(schedule)}
+	var token *string
+	for {
+		out, err := r.EventBridge.ListTargetsByRule(ctx, &eventbridge.ListTargetsByRuleInput{Rule: awssdk.String(name), EventBusName: optionalEventBus(bus), NextToken: token})
+		if err != nil {
+			return ObservedEventRule{}, fmt.Errorf("listing targets for rule %s: %w", name, err)
+		}
+		for _, target := range out.Targets {
+			observed.Targets = append(observed.Targets, ObservedTarget{ID: awssdk.ToString(target.Id), ARN: awssdk.ToString(target.Arn)})
+			if observed.TargetARN == "" && sameTarget(awssdk.ToString(target.Arn), functionAliasARN(function)) {
+				observed.TargetARN = awssdk.ToString(target.Arn)
+				observed.Input = parseJSON(target.Input)
+			}
+		}
+		if awssdk.ToString(out.NextToken) == "" {
+			return observed, nil
+		}
+		token = out.NextToken
+	}
 }
 
 func optionalEventBus(bus string) *string {

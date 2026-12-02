@@ -129,6 +129,8 @@ func CloseWrites(in CloseInput) ([]Write, error) {
 		Set("status", final),
 		Set("phase", model.PhaseDone),
 		Set("closedGeneration", next),
+		Set("baselineRef", in.Baseline.URI), // contract-16: where the baseline of this generation is
+		Set("baselineSha256", in.Baseline.SHA256),
 	}, in.OpChanges...)
 	op := UpdateRow(opKey, in.OpRevision, opChanges,
 		Eq("direction", in.Direction), Eq("status", from), Eq("baseGeneration", in.BaseGeneration))
@@ -267,7 +269,7 @@ func (in CloseInput) validate() error {
 	}
 	for _, ch := range in.OpChanges {
 		switch ch.attr {
-		case "status", "phase", "closedGeneration", "revision", "direction", "baseGeneration":
+		case "status", "phase", "closedGeneration", "revision", "direction", "baseGeneration", "baselineRef", "baselineSha256":
 			return bad("OpChanges cannot change %q: the close owns it", ch.attr)
 		}
 	}

@@ -162,8 +162,8 @@ func (p *proc) lanes(ctx context.Context, n int, f func(fn int) error) {
 }
 
 // RunRecoverable simulates one recoverable deploy of svc with the lanes of the
-// design: build every function (B1), move the aliases (canary: to 10 percent,
-// one hold, then to 100), then validate, observe and close. Call it inside a
+// design: build every function (B1), move the aliases (progressive: the first stage,
+// then a hold and a move per later stage, ending at 100), then validate, observe and close. Call it inside a
 // synctest bubble.
 func RunRecoverable(ctx context.Context, svc Service, cfg ProcessConfig) ProcResult {
 	p := &proc{cfg: cfg, rng: newRand(cfg.Seed, cfg.ID), sdk: newSDKClient()}

@@ -291,6 +291,7 @@ func runSeam(t *testing.T, mutate func(*Deps)) seamRun {
 		Runtime: "provided.al2023", Architecture: "arm64", Timeout: 30, MemorySize: 256, LogRetention: 14, Alias: "live",
 		Environment: map[string]string{"LOG_LEVEL": "info"}, Tags: map[string]string{"service": "svc", "stage": "dev"},
 		Functions: map[string]config.FunctionConfig{"handler": {Concurrency: &zero, AllowUnsafeDeploy: true}},
+		Skipped:   []string{"nightly"}, // disabled for the stage by the PKL
 	}
 	var mu sync.Mutex
 	run := seamRun{e: e}
@@ -473,6 +474,9 @@ func TestEnabledRecoveryRunsTheHookInsteadOfTheDefaultDeploy(t *testing.T) {
 	raw, err := os.ReadFile(resultFile)
 	if err != nil || !strings.Contains(string(raw), `"result": "BLOCKED"`) || !strings.Contains(string(raw), `"traceId": "t"`) {
 		t.Fatalf("result file %q: %v", raw, err)
+	}
+	if !strings.Contains(string(raw), `"skippedFunctions": [`) || !strings.Contains(string(raw), `"nightly"`) {
+		t.Fatalf("the result file does not list the function the stage disables: %s", raw)
 	}
 	if run.e.seen("lambda.") == 0 {
 		t.Fatal("no Lambda request reached the endpoint (the role check): the check would pass vacuously")

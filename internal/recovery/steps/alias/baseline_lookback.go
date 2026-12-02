@@ -11,8 +11,8 @@ import (
 const trafficEndDelay = 60 * time.Second
 
 // baselineMetrics reads what Baseline classifies the traffic of the blue version with. With a TrafficLookback (the
-// recoverable canary and gradual) it is the Invocations Sum, period 60, over the last lookback ending trafficEndDelay
-// ago: the total over the lookback and the number of datapoints, independent of the canary's evaluation window and of how
+// recoverable gradual) it is the Invocations Sum, period 60, over the last lookback ending trafficEndDelay
+// ago: the total over the lookback and the number of datapoints, independent of the evaluation window and of how
 // the 1-minute buckets align with it. Without one (the classic path, direct) it is the evaluation window as always.
 // window is the span the answer covers (persisted as Baseline.WindowS).
 func (c *Controller) baselineMetrics(ctx context.Context, function, alias, version string) (m metrics, window time.Duration, err error) {

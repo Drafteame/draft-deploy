@@ -18,7 +18,7 @@ import (
 
 // CheckSplitAliases is the part of the split-alias preflight that a resume cannot judge from the alias alone. The preflight of
 // the deploy refuses an alias that already splits traffic (deployer.RoleCompatibilityError with SplitAlias); a resume of a
-// canary or gradual rollout finds exactly that alias, because the dead process left it at a stage. The split is the operation's
+// gradual rollout finds exactly that alias, because the dead process left it at a stage. The split is the operation's
 // OWN when a rollout step of this operation explains it: an UPDATE_ALIAS row of the function, CONFIRMED or still pending (the
 // resume verifies a pending one), whose version is the live version and whose weight on the base version is what the percentage
 // of the step leaves. Any other split is somebody else's and is refused with the same error the preflight gives.

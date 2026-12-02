@@ -33,7 +33,7 @@ import (
 // The kill matrix: a service of four functions in mixed states (a: code change, b: code and configuration change, c: unchanged,
 // d: new function) deployed in parallel (concurrency 4), the process killed at EVERY ledger step (whatever its kind) and at five
 // points of it (before the INTENT, after it, after the AWS call, before the CONFIRM, right after the CONFIRM), for direct,
-// canary and the 5-stage progressive plan (prod defaults). A kill writes nothing more: the table refuses every write and the hook stops the steps that have not started. Then the
+// a one-step gradual (dev) and the 5-stage progressive plan (prod defaults). A kill writes nothing more: the table refuses every write and the hook stops the steps that have not started. Then the
 // operation is finished with `resume` (through the same split-alias check the command makes) or taken back with `rollback`.
 
 const phaseAfterConfirm = "after_confirm"
@@ -86,12 +86,17 @@ func matrixService(t *testing.T, strat string) *matrix {
 	}
 	// "progressive" is the prod plan: gradual with the stage defaults of a strict stage (5, 20, 50, 75, 100 and a 45 s hold per
 	// stage); its blue traffic is above the threshold of the classification so every function enters the plan.
-	stage, name := "dev", strat
-	if strat == "progressive" {
+	// "one-step" is a gradual with a single stage (10 percent) on dev.
+	stage, name, flags := "dev", strat, strategy.Flags{}
+	switch strat {
+	case "progressive":
 		stage, name = "prod", "gradual"
 		cw.baseline = 6000
+	case "one-step":
+		name, flags.Steps = "gradual", []int{10}
 	}
-	r, err := strategy.Resolve(stage, nil, strategy.Flags{Strategy: name})
+	flags.Strategy = name
+	r, err := strategy.Resolve(stage, nil, flags)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +215,7 @@ func (m *matrix) requireQuietLedger(t *testing.T, opID string) {
 
 // Resume after a kill at every step: SUCCEEDED, with the AWS state, generation and baseline of the uncut deploy.
 func TestKillMatrixResume(t *testing.T) {
-	for _, strat := range []string{"direct", "canary", "progressive"} {
+	for _, strat := range []string{"direct", "one-step", "progressive"} {
 		t.Run(strat, func(t *testing.T) {
 			ref := matrixService(t, strat)
 			rep, err := Deploy(t.Context(), ref.d, ref.in)
@@ -301,7 +306,7 @@ func TestKillMatrixResume(t *testing.T) {
 
 // Rollback after the same kills: ROLLED_BACK, every function that existed back on its previous version, nothing pending.
 func TestKillMatrixRollback(t *testing.T) {
-	for _, strat := range []string{"direct", "canary", "progressive"} {
+	for _, strat := range []string{"direct", "one-step", "progressive"} {
 		t.Run(strat, func(t *testing.T) {
 			ref := matrixService(t, strat)
 			rep, err := Deploy(t.Context(), ref.d, ref.in)

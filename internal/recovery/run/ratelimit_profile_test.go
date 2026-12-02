@@ -48,7 +48,7 @@ var profileMethods = []string{
 }
 
 // TestRateLimitProfile measures how many Lambda calls a recoverable deploy makes
-// per function (code-only change, direct and canary) and compares them with the
+// per function (code-only change, direct and the 5-stage progressive plan) and compares them with the
 // profile the rate limiter simulation uses (ratelimit/sim.MeasuredProfile, the
 // numbers of docs/recovery/RATE-LIMIT.md). The calls scale linearly with the
 // number of functions. If this test fails, the executor made more or fewer calls
@@ -56,9 +56,16 @@ var profileMethods = []string{
 // (go test -v -run TestReleaseTable ./internal/recovery/ratelimit/sim) before
 // trusting the limiter numbers.
 func TestRateLimitProfile(t *testing.T) {
-	for _, strat := range []deployer.RolloutStrategy{deployer.RolloutStrategyDirect, deployer.RolloutStrategyCanary} {
+	for _, sc := range []struct {
+		strat deployer.RolloutStrategy
+		sim   sim.Strategy
+		steps []int
+	}{
+		{deployer.RolloutStrategyDirect, sim.Direct, []int{100}},
+		{deployer.RolloutStrategyGradual, sim.Progressive, []int{5, 20, 50, 75, 100}},
+	} {
 		for _, n := range []int{1, 3} {
-			t.Run(fmt.Sprintf("%s/%d functions", strat, n), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/%d functions", sc.sim, n), func(t *testing.T) {
 				e := newEnv(t)
 				e.realSHA = true // the observation and the steps see the same code hashes
 				var fns []pkgFn
@@ -72,11 +79,8 @@ func TestRateLimitProfile(t *testing.T) {
 					fns = append(fns, pkgFn{key: k, code: "code2-" + k})
 				}
 				in := e.execInput(e.uploadPkg(i64(1), fns...), "x1")
-				in.Strategy = strat
-				in.Rollout.Steps = []int{100}
-				if strat == deployer.RolloutStrategyCanary {
-					in.Rollout.Steps = []int{10, 100}
-				}
+				in.Strategy = sc.strat
+				in.Rollout.Steps = sc.steps
 				before := map[string]int{}
 				for _, m := range profileMethods {
 					before[m] = e.lam.CallCount(m)
@@ -96,7 +100,7 @@ func TestRateLimitProfile(t *testing.T) {
 					}
 				}
 				want := map[string]int{}
-				for op, c := range sim.MeasuredProfile(sim.Strategy(strat)) {
+				for op, c := range sim.MeasuredProfile(sc.sim) {
 					want[op] = c * n
 				}
 				for op, c := range sim.MeasuredPerDeploy() {
@@ -106,11 +110,11 @@ func TestRateLimitProfile(t *testing.T) {
 					t.Fatalf("calls per deploy = %v, sim.MeasuredProfile x %d = %v", got, n, want)
 				}
 				// The budget: control plane calls per function (GetFunction and GetPolicy have
-				// their own buckets and do not count).
+				// their own buckets and do not count; what a deploy makes once, ListTags, is not per function).
 				control := 0
 				for op, c := range got {
 					if ratelimit.ClassOf(op) == ratelimit.ClassControl {
-						control += c
+						control += c - sim.MeasuredPerDeploy()[op]
 					}
 				}
 				if per := float64(control) / float64(n); per > maxControlCallsPerFunction {

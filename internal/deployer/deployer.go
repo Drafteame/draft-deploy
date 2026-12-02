@@ -12,7 +12,6 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
-	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/lambda/types"
 
@@ -66,7 +65,7 @@ type DeployResult struct {
 
 type Deployer struct {
 	lambda      awsclient.LambdaAPI
-	eventbridge *eventbridge.Client
+	eventbridge eventBridgeAPI
 	cloudwatch  *cloudwatch.Client
 	logs        logGroupClient
 }

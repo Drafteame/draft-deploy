@@ -8,8 +8,9 @@
 //
 //   - Sync (mode "apply"): creates or updates the event source mappings (SQS,
 //     Kinesis), the EventBridge and schedule rules, their targets (the alias ARN)
-//     and the invoke permission. Nothing is deleted. Unknown event types are
-//     skipped, as today.
+//     and the invoke permission. No mapping or rule is deleted; the only thing it
+//     removes is a redundant target of the same function on a rule it manages (see
+//     "Adoption"). Unknown event types are skipped, as today.
 //   - RemoveStale (mode "remove_stale"): deletes the mappings and the
 //     EventBridge rules the package no longer declares (today's
 //     removeStaleEventSourceMappings and removeStaleEventBridgeRules). Deleting a
@@ -23,6 +24,22 @@
 //     step (verify found it not applied) does not dirty the ledger: it is
 //     repeatable and only deletes what is not declared. Behavior difference from
 //     today: the stale cleanup moves after the validation of the service.
+//
+// # Adoption of a rule that Serverless created
+//
+// An eventBridge or schedule event may carry "ruleName", the FULL rule name used
+// instead of "<function>-eb-<name>" / "<function>-schedule-<name>". The rule is then
+// updated in place (PutRule). Its target: an existing target that already points
+// at the alias keeps its id (Serverless has its own); only when there is none is
+// "<rule>-target" created; other targets of the same function (the unqualified
+// function, a second alias target) are removed after the alias target is put, so
+// the rule never delivers twice. Its permission: when the policy of the alias
+// already has a statement for events.amazonaws.com with the rule ARN as source,
+// whatever its Sid, nothing is added. RemoveStale only deletes rules whose "eb-"
+// statement names a rule draft-deploy builds ("<function>-eb-..." or
+// "<function>-schedule-..."); an adopted rule is never deleted, even when the
+// config stops declaring it. "ruleName" is part of the events digest, so changing
+// it changes the step.
 //
 // A function with no events does nothing (today's syncEvents is not even called):
 // no step, zero Result. Rule parity: stale EventBridge rules are only removed when
@@ -104,6 +121,7 @@ import (
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 	"github.com/aws/smithy-go"
 
+	"github.com/Drafteame/draft-deploy/internal/pkg/eventrule"
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
@@ -237,14 +255,24 @@ type kinesisConfig struct {
 
 type ebConfig struct {
 	Name     string         `json:"name"`
+	RuleName string         `json:"ruleName,omitempty"`
 	EventBus string         `json:"eventBus,omitempty"`
 	Pattern  map[string]any `json:"pattern"`
 }
 
 type scheduleConfig struct {
-	Name  string         `json:"name"`
-	Rate  string         `json:"rate"`
-	Input map[string]any `json:"input,omitempty"`
+	Name     string         `json:"name"`
+	RuleName string         `json:"ruleName,omitempty"`
+	Rate     string         `json:"rate"`
+	Input    map[string]any `json:"input,omitempty"`
+}
+
+func (c ebConfig) rule(function string) string {
+	return eventrule.EventBridgeName(function, c.Name, c.RuleName)
+}
+
+func (c scheduleConfig) rule(function string) string {
+	return eventrule.ScheduleName(function, c.Name, c.RuleName)
 }
 
 // parsed is the event list after validation.
@@ -296,12 +324,16 @@ func (s SyncInput) parse() (parsed, error) {
 			case "eventBridge":
 				var c ebConfig
 				if perr = json.Unmarshal(b, &c); perr == nil {
-					p.eb, p.rules[s.Function+"-eb-"+c.Name] = append(p.eb, c), true
+					if perr = eventrule.ValidateExplicit(c.RuleName); perr == nil {
+						p.eb, p.rules[c.rule(s.Function)] = append(p.eb, c), true
+					}
 				}
 			case "schedule":
 				var c scheduleConfig
 				if perr = json.Unmarshal(b, &c); perr == nil {
-					p.schedule, p.rules[s.Function+"-schedule-"+c.Name] = append(p.schedule, c), true
+					if perr = eventrule.ValidateExplicit(c.RuleName); perr == nil {
+						p.schedule, p.rules[c.rule(s.Function)] = append(p.schedule, c), true
+					}
 				}
 			default:
 				if !skippedEventTypes[kind] {
@@ -473,20 +505,20 @@ func (s *Steps) apply(ctx context.Context, in SyncInput, p parsed) error {
 		}
 	}
 	for _, c := range p.eb {
-		rule := in.Function + "-eb-" + c.Name
+		rule := c.rule(in.Function)
 		put := &eventbridge.PutRuleInput{Name: aws.String(rule), EventPattern: aws.String(jsonString(c.Pattern)), State: ebtypes.RuleStateEnabled}
 		if c.EventBus != "" {
 			put.EventBusName = aws.String(c.EventBus)
 		}
-		tgt := ebtypes.Target{Id: aws.String(rule + "-target"), Arn: aws.String(in.AliasARN)}
+		tgt := ebtypes.Target{Arn: aws.String(in.AliasARN)}
 		if err := s.putRule(ctx, in, put, tgt, c.EventBus, rule); err != nil {
 			return err
 		}
 	}
 	for _, c := range p.schedule {
-		rule := in.Function + "-schedule-" + c.Name
+		rule := c.rule(in.Function)
 		put := &eventbridge.PutRuleInput{Name: aws.String(rule), ScheduleExpression: aws.String(c.Rate), State: ebtypes.RuleStateEnabled}
-		tgt := ebtypes.Target{Id: aws.String(rule + "-target"), Arn: aws.String(in.AliasARN)}
+		tgt := ebtypes.Target{Arn: aws.String(in.AliasARN)}
 		if c.Input != nil {
 			tgt.Input = aws.String(jsonString(c.Input))
 		}
@@ -554,6 +586,10 @@ func (s *Steps) syncKinesis(ctx context.Context, in SyncInput, c kinesisConfig) 
 	return safe("CreateEventSourceMapping", err)
 }
 
+// putRule is PutRule, the target and the invoke permission of one rule. The
+// target is adopted: an existing target that already points at the alias keeps its
+// id (tgt carries no id; PlanTargets chooses it), and the other targets of the same
+// function are removed once the alias target is in place (see eventrule.PlanTargets).
 func (s *Steps) putRule(ctx context.Context, in SyncInput, put *eventbridge.PutRuleInput, tgt ebtypes.Target, bus, rule string) error {
 	if err := s.guard(); err != nil {
 		return err
@@ -562,6 +598,12 @@ func (s *Steps) putRule(ctx context.Context, in SyncInput, put *eventbridge.PutR
 	if err != nil {
 		return safe("PutRule", err)
 	}
+	existing, err := s.ruleTargets(ctx, rule, bus)
+	if err != nil {
+		return err
+	}
+	keepID, stale := eventrule.PlanTargets(toTargets(existing), rule, in.Function, in.Alias)
+	tgt.Id = aws.String(keepID)
 	targets := &eventbridge.PutTargetsInput{Rule: aws.String(rule), Targets: []ebtypes.Target{tgt}}
 	if bus != "" {
 		targets.EventBusName = aws.String(bus)
@@ -571,6 +613,29 @@ func (s *Steps) putRule(ctx context.Context, in SyncInput, put *eventbridge.PutR
 	}
 	if _, err := s.eb.PutTargets(ctx, targets, singleEventBridge); err != nil {
 		return safe("PutTargets", err)
+	}
+	if len(stale) > 0 {
+		rm := &eventbridge.RemoveTargetsInput{Rule: aws.String(rule), Ids: stale}
+		if bus != "" {
+			rm.EventBusName = aws.String(bus)
+		}
+		if err := s.guard(); err != nil {
+			return err
+		}
+		if _, err := s.eb.RemoveTargets(ctx, rm, singleEventBridge); err != nil && !isNotFound(err) {
+			return safe("RemoveTargets", err)
+		}
+	}
+	// The permission: kept as it is when a statement already allows this rule on
+	// this alias (Serverless wrote one for an adopted rule), whatever its Sid.
+	doc, err := s.policy(ctx, in)
+	if err != nil {
+		return err
+	}
+	for _, st := range doc.Statement {
+		if st.Sid == "eb-"+rule || st.AllowsRule(in.Function, in.Alias, aws.ToString(out.RuleArn)) {
+			return nil
+		}
 	}
 	add := &lambda.AddPermissionInput{
 		FunctionName: aws.String(in.Function), Qualifier: aws.String(in.Alias), StatementId: aws.String("eb-" + rule),
@@ -597,13 +662,37 @@ func (s *Steps) putRule(ctx context.Context, in SyncInput, put *eventbridge.PutR
 	return safe("AddPermission", perr)
 }
 
+// ruleTargets lists every target of a rule (all pages).
+func (s *Steps) ruleTargets(ctx context.Context, rule, bus string) ([]ebtypes.Target, error) {
+	var out []ebtypes.Target
+	var token *string
+	for {
+		req := &eventbridge.ListTargetsByRuleInput{Rule: aws.String(rule), NextToken: token}
+		if bus != "" {
+			req.EventBusName = aws.String(bus)
+		}
+		page, err := s.eb.ListTargetsByRule(ctx, req)
+		if err != nil {
+			return nil, safe("ListTargetsByRule", err)
+		}
+		out = append(out, page.Targets...)
+		if aws.ToString(page.NextToken) == "" {
+			return out, nil
+		}
+		token = page.NextToken
+	}
+}
+
+func toTargets(ts []ebtypes.Target) []eventrule.Target {
+	out := make([]eventrule.Target, 0, len(ts))
+	for _, t := range ts {
+		out = append(out, eventrule.Target{ID: aws.ToString(t.Id), ARN: aws.ToString(t.Arn)})
+	}
+	return out
+}
+
 type policyDoc struct {
-	Statement []struct {
-		Sid       string `json:"Sid"`
-		Condition struct {
-			ArnLike map[string]string `json:"ArnLike"`
-		} `json:"Condition"`
-	} `json:"Statement"`
+	Statement []eventrule.Statement
 }
 
 func (s *Steps) policy(ctx context.Context, in SyncInput) (policyDoc, error) {
@@ -616,9 +705,11 @@ func (s *Steps) policy(ctx context.Context, in SyncInput) (policyDoc, error) {
 		}
 		return doc, safe("GetPolicy", err)
 	}
-	if err := json.Unmarshal([]byte(aws.ToString(out.Policy)), &doc); err != nil {
+	st, err := eventrule.ParsePolicy(aws.ToString(out.Policy))
+	if err != nil {
 		return doc, fmt.Errorf("trigger steps: the function policy does not parse")
 	}
+	doc.Statement = st
 	return doc, nil
 }
 
@@ -652,10 +743,13 @@ func (s *Steps) removeStale(ctx context.Context, in SyncInput, p parsed) (mappin
 			continue
 		}
 		rule := strings.TrimPrefix(st.Sid, "eb-")
-		if p.rules[rule] {
+		// A declared rule is never stale (built or explicit name); a rule
+		// draft-deploy did not name (a Serverless rule, an explicit ruleName) is
+		// never deleted, even when it is no longer declared.
+		if p.rules[rule] || !eventrule.BuiltByDeploy(in.Function, rule) {
 			continue
 		}
-		bus := busFromRuleARN(st.Condition.ArnLike["AWS:SourceArn"])
+		bus := busFromRuleARN(st.SourceARN())
 		// A rule that is already gone (a cut left DeleteRule done and the permission
 		// pending) is "already removed": go on to the permission.
 		targets, err := s.eb.ListTargetsByRule(ctx, &eventbridge.ListTargetsByRuleInput{Rule: aws.String(rule), EventBusName: bus})
@@ -740,7 +834,7 @@ func (s *Steps) VerifySync(in SyncInput) engine.VerifyFunc {
 			return false, "", err
 		}
 		for _, c := range p.eb {
-			rule := in.Function + "-eb-" + c.Name
+			rule := c.rule(in.Function)
 			ok, err := s.ruleIs(ctx, in, doc, rule, c.EventBus, func(r *eventbridge.DescribeRuleOutput) bool {
 				return sameJSON(aws.ToString(r.EventPattern), c.Pattern)
 			}, "")
@@ -749,7 +843,7 @@ func (s *Steps) VerifySync(in SyncInput) engine.VerifyFunc {
 			}
 		}
 		for _, c := range p.schedule {
-			rule := in.Function + "-schedule-" + c.Name
+			rule := c.rule(in.Function)
 			input := ""
 			if c.Input != nil {
 				input = jsonString(c.Input)
@@ -782,9 +876,8 @@ func (s *Steps) mappingIs(ctx context.Context, in SyncInput, arn string, batch i
 
 func (s *Steps) ruleIs(ctx context.Context, in SyncInput, doc policyDoc, rule, bus string, same func(*eventbridge.DescribeRuleOutput) bool, input string) (bool, error) {
 	d := &eventbridge.DescribeRuleInput{Name: aws.String(rule)}
-	l := &eventbridge.ListTargetsByRuleInput{Rule: aws.String(rule)}
 	if bus != "" {
-		d.EventBusName, l.EventBusName = aws.String(bus), aws.String(bus)
+		d.EventBusName = aws.String(bus)
 	}
 	r, err := s.eb.DescribeRule(ctx, d)
 	if err != nil {
@@ -797,13 +890,19 @@ func (s *Steps) ruleIs(ctx context.Context, in SyncInput, doc policyDoc, rule, b
 	if r.State != ebtypes.RuleStateEnabled || !same(r) {
 		return false, nil
 	}
-	ts, err := s.eb.ListTargetsByRule(ctx, l)
+	existing, err := s.ruleTargets(ctx, rule, bus)
 	if err != nil {
-		return false, safe("ListTargetsByRule", err)
+		return false, err
+	}
+	// Exactly the target adoption would leave: nothing to remove, and the kept
+	// target is the alias (with the input, for a schedule).
+	keepID, stale := eventrule.PlanTargets(toTargets(existing), rule, in.Function, in.Alias)
+	if len(stale) > 0 {
+		return false, nil
 	}
 	found := false
-	for _, t := range ts.Targets {
-		if aws.ToString(t.Id) == rule+"-target" && aws.ToString(t.Arn) == in.AliasARN && (input == "" || sameJSON(aws.ToString(t.Input), jsonValue(input))) {
+	for _, t := range existing {
+		if aws.ToString(t.Id) == keepID && aws.ToString(t.Arn) == in.AliasARN && (input == "" || sameJSON(aws.ToString(t.Input), jsonValue(input))) {
 			found = true
 		}
 	}
@@ -811,7 +910,7 @@ func (s *Steps) ruleIs(ctx context.Context, in SyncInput, doc policyDoc, rule, b
 		return false, nil
 	}
 	for _, st := range doc.Statement {
-		if st.Sid == "eb-"+rule {
+		if st.Sid == "eb-"+rule || st.AllowsRule(in.Function, in.Alias, aws.ToString(r.Arn)) {
 			return true, nil
 		}
 	}
@@ -840,7 +939,7 @@ func (s *Steps) VerifyRemoveStale(in SyncInput) engine.VerifyFunc {
 				return false, "", err
 			}
 			for _, st := range doc.Statement {
-				if strings.HasPrefix(st.Sid, "eb-") && !p.rules[strings.TrimPrefix(st.Sid, "eb-")] {
+				if rule := strings.TrimPrefix(st.Sid, "eb-"); strings.HasPrefix(st.Sid, "eb-") && !p.rules[rule] && eventrule.BuiltByDeploy(in.Function, rule) {
 					return false, "", nil
 				}
 			}
