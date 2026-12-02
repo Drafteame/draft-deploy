@@ -24,8 +24,7 @@ const (
 
 // laterStages is how many stage moves follow the first one (each with its hold, GetFunction and UpdateAlias).
 func (s Strategy) laterStages() int {
-	switch s {
-	case Progressive:
+	if s == Progressive {
 		return 4
 	}
 	return 0

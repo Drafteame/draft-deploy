@@ -130,8 +130,7 @@ func defaults(st config.Strategy, strict bool) Rollout {
 	if st != config.StrategyDirect {
 		r.TrafficLookback = DefaultTrafficLookback
 	}
-	switch st {
-	case config.StrategyGradual:
+	if st == config.StrategyGradual {
 		if strict {
 			// The progressive plan: every stage dwells DefaultProdStageHold and the 100% step is the end of the plan (no bake).
 			r.Steps, r.Step = append([]int(nil), DefaultProdSteps...), DefaultProdStageHold
