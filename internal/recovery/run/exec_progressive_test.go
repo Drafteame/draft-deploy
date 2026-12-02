@@ -280,7 +280,7 @@ func TestProgressiveResumeMidPlanKeepsTheCumulativeRange(t *testing.T) {
 // Call budget of the progressive plan: the extra Lambda calls per function against a direct deploy of the same service. Every
 // stage after the first move is one more UpdateAlias (control plane) and one more GetFunction (its own bucket: the move's
 // precondition read); the alias read is cached (no extra GetAlias), the healthchecks are Invoke (not Lambda control calls) and
-// CloudWatch reads are not Lambda calls. So 4 more control calls per function than a direct deploy (3 more than canary [10]):
+// CloudWatch reads are not Lambda calls. So 4 more control calls per function than a direct deploy:
 // the steady-state code-only profile (10 control calls per function direct, plus ListTags once per deploy) becomes 14, above the
 // 14 budget (maxControlCallsPerFunction, raised from 12.6 for this plan; docs/recovery/RATE-LIMIT.md). GetFunction (own 100 req/s quota), GetPolicy (own 15 req/s)
 // and Invoke are not control plane calls and never count against that budget.

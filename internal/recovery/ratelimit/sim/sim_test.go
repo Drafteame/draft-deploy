@@ -25,7 +25,7 @@ func hugeAccount() AccountConfig {
 // by running the real executor (internal/recovery/run TestRateLimitProfile asserts
 // the same numbers against the fake Lambda), so the simulated load is the real load.
 func TestScriptMatchesTheMeasuredProfile(t *testing.T) {
-	for _, s := range []Strategy{Direct, Canary, Progressive} {
+	for _, s := range []Strategy{Direct, Progressive} {
 		synctest.Test(t, func(t *testing.T) {
 			acct := NewAccount(hugeAccount())
 			r := RunRecoverable(context.Background(), Service{Path: "x", Functions: 1}, ProcessConfig{
@@ -52,9 +52,6 @@ func TestScriptMatchesTheMeasuredProfile(t *testing.T) {
 func TestMeasuredControlPlaneCalls(t *testing.T) {
 	if got := ControlCalls(MeasuredProfile(Direct)); got != 10 {
 		t.Errorf("direct control plane calls = %d, want 10", got)
-	}
-	if got := ControlCalls(MeasuredProfile(Canary)); got != 11 {
-		t.Errorf("canary control plane calls = %d, want 11", got)
 	}
 	if got := ControlCalls(MeasuredProfile(Progressive)); got != 14 {
 		t.Errorf("progressive control plane calls = %d, want 14", got)
@@ -243,7 +240,7 @@ func TestReleaseTable(t *testing.T) {
 	logTable(t, "DIRECT, calibrated build stagger (release wall-clock includes the build)", runFamily(t, Direct, calibrated, seeds, 0))
 	logTable(t, "DIRECT, tight build stagger (heavy overlap of the deploy phases)", runFamily(t, Direct, tight, seeds, 0))
 	logTable(t, "DIRECT, no build: the first 30 jobs deploy at t=0 (worst case for the quota)", runFamily(t, Direct, aligned, seeds, 0))
-	logTable(t, "CANARY, calibrated build stagger", runFamily(t, Canary, calibrated, seeds, 0))
+	logTable(t, "PROGRESSIVE, calibrated build stagger", runFamily(t, Progressive, calibrated, seeds, 0))
 }
 
 // TestReleaseTableBackground is TestReleaseTable with OTHER callers on the account quota: they
@@ -257,17 +254,17 @@ func TestReleaseTableBackground(t *testing.T) {
 		logTable(t, fmt.Sprintf("DIRECT, calibrated build stagger, background %d%%", pct), runFamily(t, Direct, calibrated, seeds, bg))
 		logTable(t, fmt.Sprintf("DIRECT, tight build stagger, background %d%%", pct), runFamily(t, Direct, tight, seeds, bg))
 		logTable(t, fmt.Sprintf("DIRECT, no build (all 30 at t=0), background %d%%", pct), runFamily(t, Direct, aligned, seeds, bg))
-		logTable(t, fmt.Sprintf("CANARY, calibrated build stagger, background %d%%", pct), runFamily(t, Canary, calibrated, seeds, bg))
+		logTable(t, fmt.Sprintf("PROGRESSIVE, calibrated build stagger, background %d%%", pct), runFamily(t, Progressive, calibrated, seeds, bg))
 	}
 }
 
 // The same model with a quota nobody can exceed finishes every service, so the
 // failures of the other rows come from the quota and not from the model.
 func TestNoQuotaNoFailures(t *testing.T) {
-	for _, st := range []Strategy{Direct, Canary} {
+	for _, st := range []Strategy{Direct, Progressive} {
 		for _, d := range []design{designs[0], designs[7]} {
 			sc := scenario(d, st, Sample(APIServices, 46, 3), 3, calibrated, 0)
-			if d.name == designs[7].name && st == Canary {
+			if d.name == designs[7].name && st == Progressive {
 				continue // hours of virtual time, nothing new
 			}
 			synctest.Test(t, func(t *testing.T) {

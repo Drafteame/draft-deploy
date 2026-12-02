@@ -84,7 +84,7 @@ func (s *Stopper) Errors() error {
 	return errors.Join(s.all...)
 }
 
-// SleepOrStop is Clock.Sleep for a NON-MUTATING wait (a canary hold, the sleeps between health pings): it
+// SleepOrStop is Clock.Sleep for a NON-MUTATING wait (a stage hold, the sleeps between health pings): it
 // waits d, or returns ErrStopped as soon as stop is set, whichever comes first. It does not cancel
 // the context of the caller (the sleep runs on a child context that the stop cancels), so what the caller
 // does next, such as closing its step, still works. It returns ctx.Err() when ctx ends first (the lease

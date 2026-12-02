@@ -6,7 +6,7 @@ import (
 )
 
 func TestParseStrategy(t *testing.T) {
-	for _, ok := range []string{"direct", "canary", "gradual"} {
+	for _, ok := range []string{"direct", "gradual"} {
 		if _, err := ParseStrategy(ok); err != nil {
 			t.Errorf("%s: %v", ok, err)
 		}
@@ -15,6 +15,17 @@ func TestParseStrategy(t *testing.T) {
 		if _, err := ParseStrategy(bad); err == nil {
 			t.Errorf("%q accepted", bad)
 		}
+	}
+}
+
+// canary was retired: it is refused with the replacement and the way out of a deploy that began with it.
+func TestParseStrategyRefusesTheRetiredCanary(t *testing.T) {
+	_, err := ParseStrategy("canary")
+	if err == nil || !strings.Contains(err.Error(), "use gradual") || !strings.Contains(err.Error(), "run rollback") {
+		t.Fatalf("canary: %v", err)
+	}
+	if err := (&RolloutSettings{Strategy: "canary"}).Validate(); err == nil || !strings.Contains(err.Error(), "rollout.strategy") || !strings.Contains(err.Error(), "use gradual") {
+		t.Fatalf("pkl canary: %v", err)
 	}
 }
 

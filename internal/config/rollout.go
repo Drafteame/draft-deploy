@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"math"
 )
@@ -11,8 +12,6 @@ type Strategy string
 const (
 	// StrategyDirect: preflight, alias 100%, final pings a few seconds apart, no metrics window.
 	StrategyDirect Strategy = "direct"
-	// StrategyCanary: preflight, ONE intermediate step, ONE metrics window shared by the whole service, 100%.
-	StrategyCanary Strategy = "canary"
 	// StrategyGradual: preflight, one or more intermediate steps (the default of the strict stages is 5, 20, 50, 75), each held for its hold and judged from one polled, cumulative read of the new version across the stages, 100%, optional bake.
 	StrategyGradual Strategy = "gradual"
 )
@@ -23,14 +22,22 @@ const (
 	MaxConcurrency     = 25
 )
 
-// ParseStrategy accepts exactly "direct", "canary" or "gradual": anything else (a typo, another
-// case) is an error, never a silent default.
+// retiredCanary is the refusal of the retired canary strategy. A one-step gradual is what replaces it. The ledger does not
+// record the strategy of an operation, so a deploy that began as canary is resumed with the strategy the resume resolves;
+// when that is still canary (a flag or the service.pkl of the release checkout) it is refused with this message.
+const retiredCanary = `the canary strategy was retired: use gradual (a one-step gradual replaces it: --rollout gradual --rollout-steps 10); ` +
+	`to abandon a deploy that began as canary, run rollback`
+
+// ParseStrategy accepts exactly "direct" or "gradual": anything else (a typo, another case, the retired
+// "canary") is an error, never a silent default.
 func ParseStrategy(s string) (Strategy, error) {
 	switch st := Strategy(s); st {
-	case StrategyDirect, StrategyCanary, StrategyGradual:
+	case StrategyDirect, StrategyGradual:
 		return st, nil
+	case "canary":
+		return "", errors.New(retiredCanary)
 	}
-	return "", fmt.Errorf("unknown rollout strategy %q: use direct, canary or gradual", s)
+	return "", fmt.Errorf("unknown rollout strategy %q: use direct or gradual", s)
 }
 
 // RolloutSettings are the deploy-wide settings of a service that the recoverable mode reads
@@ -46,13 +53,13 @@ type RolloutSettings struct {
 	// Concurrency is how many functions of the service are built and released at once
 	// (default 10, 1..25).
 	Concurrency *int `json:"concurrency,omitempty"`
-	// Strategy is "direct", "canary" or "gradual". Absent: direct in dev and feature, gradual (the progressive plan) in the strict stages.
+	// Strategy is "direct" or "gradual". Absent: direct in dev and feature, gradual (the progressive plan) in the strict stages.
 	Strategy string `json:"strategy,omitempty"`
-	// Steps are the intermediate percentages (canary: exactly one, gradual: one or more).
+	// Steps are the intermediate percentages (gradual: one or more).
 	Steps []int `json:"steps,omitempty"`
-	// StepSeconds is the hold of each intermediate step (canary: the one shared hold).
+	// StepSeconds is the hold of each intermediate step (gradual: the dwell of every stage).
 	StepSeconds *int `json:"stepSeconds,omitempty"`
-	// BakeSeconds is the observation after 100% (gradual; canary and direct use 0).
+	// BakeSeconds is the observation after 100% (gradual; direct uses 0).
 	BakeSeconds *int `json:"bakeSeconds,omitempty"`
 	// WatchSeconds is the observation after 100% of `direct` ("direct + watch").
 	WatchSeconds *int `json:"watchSeconds,omitempty"`
@@ -63,11 +70,11 @@ type RolloutSettings struct {
 	// final pings of a direct release.
 	PingIntervalSeconds *int `json:"pingIntervalSeconds,omitempty"`
 	PingSpacingSeconds  *int `json:"pingSpacingSeconds,omitempty"`
-	// PollSeconds is how often a canary or gradual hold reads CloudWatch (one batched read for the service) to decide
+	// PollSeconds is how often a gradual hold reads CloudWatch (one batched read for the service) to decide
 	// as soon as every function with traffic has minInvocations; the hold is the cap. Default 15.
 	PollSeconds *int `json:"pollSeconds,omitempty"`
 	// TrafficLookbackSeconds is the lookback (default 300, minimum 180) over which the traffic of the blue version is
-	// classified in canary and gradual. It is a CloudWatch read, not a wait.
+	// classified in gradual. It is a CloudWatch read, not a wait.
 	TrafficLookbackSeconds *int `json:"trafficLookbackSeconds,omitempty"`
 	// ErrorThreshold is the maximum error rate of the new version (0..1); MinInvocations the
 	// invocation count below which a function counts as low traffic.

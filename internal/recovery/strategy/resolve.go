@@ -1,5 +1,5 @@
 // Package strategy decides HOW a service rolls out in the recoverable mode: which strategy
-// (direct, canary, gradual), with which waits, and, from the traffic class of its functions,
+// (direct, gradual), with which waits, and, from the traffic class of its functions,
 // what the executor actually does (a Plan). Everything here is pure: no AWS, no clock.
 //
 // Precedence of every setting: flag, then service.pkl (rollout block), then the default of the
@@ -35,7 +35,7 @@ const (
 // DefaultPoll is how often a stage hold reads CloudWatch (pollSeconds).
 const DefaultPoll = 15 * time.Second
 
-// Lookback of the traffic classification of the blue version (canary and gradual): a CloudWatch read, never a wait, so
+// Lookback of the traffic classification of the blue version (gradual): a CloudWatch read, never a wait, so
 // it does not count toward the limits of the waits of dev and feature.
 const (
 	DefaultTrafficLookback = 300 * time.Second
@@ -131,8 +131,6 @@ func defaults(st config.Strategy, strict bool) Rollout {
 		r.TrafficLookback = DefaultTrafficLookback
 	}
 	switch st {
-	case config.StrategyCanary:
-		r.Steps = []int{10}
 	case config.StrategyGradual:
 		if strict {
 			// The progressive plan: every stage dwells DefaultProdStageHold and the 100% step is the end of the plan (no bake).
@@ -146,7 +144,7 @@ func defaults(st config.Strategy, strict bool) Rollout {
 
 // Resolve merges the defaults of the stage, the `rollout` block of service.pkl (may be nil) and
 // the flags, and validates the result. A setting that does not apply to the strategy (steps with
-// direct, bake with canary) is an error when it comes from a flag or from a pkl whose strategy is
+// direct, a bake with direct) is an error when it comes from a flag or from a pkl whose strategy is
 // the effective one; a pkl value meant for another strategy is ignored when a flag overrides it.
 func Resolve(stage string, svc *config.RolloutSettings, f Flags) (Rollout, error) {
 	if err := svc.Validate(); err != nil {
@@ -207,7 +205,6 @@ func Resolve(stage string, svc *config.RolloutSettings, f Flags) (Rollout, error
 		{"pollSeconds", p.PollSeconds, nil, &r.PollInterval, st != config.StrategyDirect},
 		{"trafficLookbackSeconds", p.TrafficLookbackSeconds, f.TrafficLookbackSeconds, &r.TrafficLookback, st != config.StrategyDirect},
 	}
-	stepFromSetting := false
 	for _, s := range settings {
 		v, src := s.pkl, "service.pkl rollout."+s.name
 		if s.flg != nil {
@@ -223,13 +220,6 @@ func Resolve(stage string, svc *config.RolloutSettings, f Flags) (Rollout, error
 			return Rollout{}, invalid("%s does not apply to the %s strategy", src, st)
 		}
 		*s.dst = secs(*v)
-		if s.name == "stepSeconds" {
-			stepFromSetting = true
-		}
-	}
-	// A canary holds ONE shared window: unless it is set, the hold is the delay plus the window.
-	if st == config.StrategyCanary && !stepFromSetting {
-		r.Step = r.MetricsDelay + r.EvaluationWindow
 	}
 
 	steps, src := p.Steps, "service.pkl rollout.steps"
@@ -290,9 +280,6 @@ func (r Rollout) validate() error {
 	if r.PollInterval < time.Second {
 		return invalid("the poll interval must be at least 1 s")
 	}
-	if r.Strategy == config.StrategyCanary && len(r.Steps) != 1 {
-		return invalid("canary takes exactly one step, got %v: use gradual for several", r.Steps)
-	}
 	windowed := r.Strategy != config.StrategyDirect || r.Watch > 0
 	if windowed {
 		floor, what := time.Second, "1 s"
@@ -307,13 +294,7 @@ func (r Rollout) validate() error {
 		}
 	}
 	need := r.MetricsDelay + r.EvaluationWindow
-	switch r.Strategy {
-	case config.StrategyCanary:
-		// ONE shared window judged at the end of the hold: the hold must cover the delay and the window.
-		if r.Step < need {
-			return invalid("the hold of a step (%s) must cover the metrics delay plus the evaluation window (%s)", r.Step, need)
-		}
-	case config.StrategyGradual:
+	if r.Strategy == config.StrategyGradual {
 		// The stages are judged cumulatively from polled reads, not from a window of their own: a hold only has to be long
 		// enough for one poll (the delay and the window belong to the bake).
 		if r.Step < r.PollInterval {

@@ -79,7 +79,7 @@ type Report struct {
 	TraceID          string   `json:"traceId,omitempty"`
 	ClosedGeneration int64    `json:"closedGeneration,omitempty"`
 	Warnings         []string `json:"warnings,omitempty"`
-	// Measurements are the canary-metrics lines (CloudWatch ingestion latency study), see Result.Measurements.
+	// Measurements are the stage-metrics lines (CloudWatch ingestion latency study), see Result.Measurements.
 	Measurements []string `json:"measurements,omitempty"`
 	// ExitCode is what the process should exit with. Not part of the file.
 	ExitCode int `json:"-"`

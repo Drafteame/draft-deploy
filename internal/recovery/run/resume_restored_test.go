@@ -261,7 +261,7 @@ func TestResumeBlocksWhenTheAliasServesAThirdVersion(t *testing.T) {
 	}
 }
 
-// An alias that splits traffic (a canary left by somebody) behind a validated ledger is not a finished rollout.
+// An alias that splits traffic (a stage left by somebody) behind a validated ledger is not a finished rollout.
 func TestResumeBlocksWhenAValidatedLedgerHasAWeightedAlias(t *testing.T) {
 	c, _ := killedAfterTheValidation(t, chiNoEvents)
 	if _, err := c.e.lam.UpdateAlias(t.Context(), &lambdaAliasUpdate{FunctionName: ptr(c.e.names["a"]), Name: ptr("live"),
