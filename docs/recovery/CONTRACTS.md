@@ -32,7 +32,9 @@ The recoverable mode runs only when BOTH are configured:
 1. Call `recovery.Resolve(recovery.Flags, os.Getenv)` and `recovery.Activate` at the start of `deploy.Exec`; when
    `Activate` returns nil the deploy must continue exactly as today.
 2. Harden `TestDeployWithoutStateTableIsUnchanged`: inject a counting client factory into `deploy.Exec` (no DynamoDB or
-   S3 client built when disabled) and compare the deploy output against a golden file captured before the change.
+   S3 client built when disabled). The golden comparison against main that ran for this (REG-1) was green on 5ac7bb0 and was
+   retired; what guards it now is `TestNoFlagsExecCreatesNoRecoveryClients` and the half-configured, outside-CI and hook-takeover
+   tests in `internal/actions/deploy/exec_seam_test.go`.
 3. L4 obligation (`planner.CheckManifestGeneration`): before ANY effect (no AWS write, no row written), G1 calls
    `planner.CheckManifestGeneration(manifest, current)` with the `STATE.generation` it read. It then creates the OP with
    `baseGeneration=base` (`planner.ManifestBase`) and the condition `STATE.generation==current`. It stops with
