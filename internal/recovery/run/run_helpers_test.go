@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -47,21 +46,31 @@ var rPK = model.PartitionKey(rAccount, rRegion, rService, rStage)
 // waits. The Store uses the same clock.
 //
 // The lease renewer does NOT sleep through Sleep (Deps.RenewSleep is renewSleep):
-// it waits for the virtual time to pass, never moves it, and Advance does not
+// it waits for the virtual time to pass and never moves it. Advance keeps it in
+// step: before the clock moves it waits until every renewer it knows is parked
+// (one that is in the middle of a renewal finishes it first, so the time that
+// passes while it works is not lost to it), and after the clock moves it does not
 // return until every renewer that fell due has renewed (or stopped). A virtual
 // minute therefore always has its renewal, however loaded the machine is, which
 // is what the real renewer guarantees in real time.
 type vclock struct {
-	mu      sync.Mutex
-	t       time.Time
-	sleeps  []time.Duration // every Sleep, in order
-	waiters []*renewWait    // renewers waiting for the virtual time to pass
-	rearm   map[context.Context]chan struct{}
+	mu        sync.Mutex
+	t         time.Time
+	sleeps    []time.Duration // every Sleep, in order
+	renewers  map[context.Context]*renewState
+	starting  int           // renewers started (renewerStarting) that have not parked yet
+	renewGate time.Duration // bound of every real-time wait for a renewer (0: renewGateTimeout)
+}
+
+// renewState is one renewer, known from its first wait on.
+type renewState struct {
+	parked *renewWait    // nil while it is renewing
+	rearm  chan struct{} // closed when it parks again after being woken
+	stuck  bool          // it did not answer in time: Advance does not wait for it until it parks again
 }
 
 // renewWait is one renewer's wait: due is closed when the clock reaches target.
 type renewWait struct {
-	ctx    context.Context
 	target time.Time
 	due    chan struct{}
 }
@@ -74,34 +83,74 @@ func newVClock() *vclock { return &vclock{t: time.Date(2026, 11, 25, 10, 0, 0, 0
 
 func (c *vclock) Now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
 
+func (c *vclock) gate() time.Duration {
+	if c.renewGate > 0 {
+		return c.renewGate
+	}
+	return renewGateTimeout
+}
+
+// renewerStarting is Deps.RenewerStarting in the tests: a renewer will park soon, and the clock must not move before it has.
+func (c *vclock) renewerStarting() { c.mu.Lock(); c.starting++; c.mu.Unlock() }
+
+// settle waits until every live renewer is parked: one that is renewing, or that has not parked for the first time, is let finish.
+func (c *vclock) settle() {
+	deadline := time.Now().Add(c.gate())
+	for {
+		c.mu.Lock()
+		busy := c.starting > 0
+		if busy && time.Now().After(deadline) {
+			c.starting = 0 // it never came (the run ended before): stop waiting for it
+		}
+		for ctx, st := range c.renewers {
+			if ctx.Err() != nil {
+				delete(c.renewers, ctx)
+				continue
+			}
+			if st.parked == nil && !st.stuck {
+				busy = true
+				if time.Now().After(deadline) {
+					st.stuck = true
+				}
+			}
+		}
+		c.mu.Unlock()
+		if !busy {
+			return
+		}
+		time.Sleep(20 * time.Microsecond)
+	}
+}
+
 // Advance moves the clock and waits for the renewers that fell due to renew.
 func (c *vclock) Advance(d time.Duration) {
+	c.settle()
 	c.mu.Lock()
 	c.t = c.t.Add(d)
-	var woken []*renewWait
-	var rearmed []chan struct{}
-	kept := c.waiters[:0]
-	for _, w := range c.waiters {
-		if w.target.After(c.t) {
-			kept = append(kept, w)
+	type woken struct {
+		ctx   context.Context
+		st    *renewState
+		rearm chan struct{}
+	}
+	var ws []woken
+	for ctx, st := range c.renewers {
+		if st.parked == nil || st.parked.target.After(c.t) {
 			continue
 		}
-		woken = append(woken, w)
-		if c.rearm == nil {
-			c.rearm = map[context.Context]chan struct{}{}
-		}
-		ch := make(chan struct{})
-		c.rearm[w.ctx] = ch
-		rearmed = append(rearmed, ch)
-		close(w.due)
+		st.rearm = make(chan struct{})
+		ws = append(ws, woken{ctx, st, st.rearm})
+		close(st.parked.due)
+		st.parked = nil
 	}
-	c.waiters = kept
 	c.mu.Unlock()
-	for i, w := range woken {
+	for _, w := range ws {
 		select {
-		case <-rearmed[i]: // it renewed and is waiting again
+		case <-w.rearm: // it renewed and is waiting again
 		case <-w.ctx.Done(): // it was stopped
-		case <-time.After(renewGateTimeout):
+		case <-time.After(c.gate()):
+			c.mu.Lock()
+			w.st.stuck = true
+			c.mu.Unlock()
 		}
 	}
 }
@@ -118,7 +167,16 @@ func (c *vclock) Sleep(ctx context.Context, d time.Duration) error {
 }
 
 // parked reports whether a renewer is waiting for the virtual time to pass.
-func (c *vclock) parked() bool { c.mu.Lock(); defer c.mu.Unlock(); return len(c.waiters) > 0 }
+func (c *vclock) parked() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for ctx, st := range c.renewers {
+		if st.parked != nil && ctx.Err() == nil {
+			return true
+		}
+	}
+	return false
+}
 
 // waitParked waits, in real time (bounded), until a renewer is parked in its sleep. The renewer starts in its own goroutine:
 // a clock moved before it parked would be moved past the minute it is going to wait for, and it would never fall due.
@@ -153,23 +211,41 @@ func (c *vclock) advanceUntil(t *testing.T, step time.Duration, what string, con
 
 // renewSleep is Deps.RenewSleep in the tests: it returns when the virtual clock has moved d.
 func (c *vclock) renewSleep(ctx context.Context, d time.Duration) error {
-	if err := ctx.Err(); err != nil {
+	w := &renewWait{due: make(chan struct{})}
+	c.mu.Lock()
+	if c.renewers == nil {
+		c.renewers = map[context.Context]*renewState{}
+	}
+	st := c.renewers[ctx]
+	if st == nil {
+		if c.starting > 0 {
+			c.starting--
+		}
+		if err := ctx.Err(); err != nil { // the run ended before the renewer parked
+			c.mu.Unlock()
+			return err
+		}
+		st = &renewState{}
+		c.renewers[ctx] = st
+	} else if err := ctx.Err(); err != nil {
+		delete(c.renewers, ctx)
+		c.mu.Unlock()
 		return err
 	}
-	c.mu.Lock()
-	if ch, ok := c.rearm[ctx]; ok {
-		close(ch)
-		delete(c.rearm, ctx)
+	if st.rearm != nil {
+		close(st.rearm)
+		st.rearm = nil
 	}
-	w := &renewWait{ctx: ctx, target: c.t.Add(d), due: make(chan struct{})}
-	c.waiters = append(c.waiters, w)
+	st.stuck = false
+	w.target = c.t.Add(d)
+	st.parked = w
 	c.mu.Unlock()
 	select {
 	case <-w.due:
 		return nil
 	case <-ctx.Done():
 		c.mu.Lock()
-		c.waiters = slices.DeleteFunc(c.waiters, func(x *renewWait) bool { return x == w })
+		delete(c.renewers, ctx)
 		c.mu.Unlock()
 		return ctx.Err()
 	}
@@ -463,7 +539,7 @@ func (e *env) uploadPkg(base *int64, fns ...pkgFn) string {
 func (e *env) deps() Deps {
 	return Deps{
 		Store: e.store, Packages: e.pkgs, Bucket: rBucket, Baseline: e.bl, CFN: fakes.NewCloudFormation(),
-		Clients: e.allClients(), Sleep: e.clk.Sleep, RenewSleep: e.clk.renewSleep, Observe: e.observe,
+		Clients: e.allClients(), Sleep: e.clk.Sleep, RenewSleep: e.clk.renewSleep, RenewerStarting: e.clk.renewerStarting, Observe: e.observe,
 	}
 }
 
