@@ -4,8 +4,8 @@ name: Pull Request
 #   Unit             every pull request   go test -timeout 20m -skip TestChaos ./...
 #   Chaos            every pull request   go test -race -timeout 20m -run TestChaos ./internal/recovery/...
 #   Fault injection  merge queue          go test -race -tags=faultinject -timeout 40m ./internal/recovery/...
-#   Parity           merge queue          go test -tags=parity ./...
-#   REG-1            merge queue          go test -tags=regression -timeout 20m ./internal/recovery/regression/
+#   Recoverable parity        merge queue   go test -tags=parity ./...
+#   Classic deploy unchanged  merge queue   go test -tags=regression -timeout 20m ./internal/recovery/regression/
 # The merge queue is Aviator: it opens a draft pull request whose head branch starts with mq-bot- and tests it before merging.
 # The last three lines run only for those branches and on workflow_dispatch, which uses the ref it is dispatched on
 # (gh workflow run pull_request.yml --ref <branch>).
@@ -199,7 +199,7 @@ jobs:
           cache-key: ${{ steps.nix.outputs.primary-key }}
 
   parity:
-    name: Parity
+    name: Recoverable parity
     if: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'mq-bot-') }}
     runs-on: blacksmith-4vcpu-ubuntu-2204
     permissions:
@@ -245,7 +245,7 @@ jobs:
           cache-key: ${{ steps.nix.outputs.primary-key }}
 
   reg1:
-    name: REG-1
+    name: Classic deploy unchanged
     if: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'mq-bot-') }}
     runs-on: blacksmith-4vcpu-ubuntu-2204
     permissions:

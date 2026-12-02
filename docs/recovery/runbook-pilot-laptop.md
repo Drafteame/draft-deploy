@@ -724,18 +724,18 @@ Always: do not edit the state table by hand, do not move an alias while `status`
 | Unit | `go test -timeout 20m -skip TestChaos ./...` | every pull request |
 | Chaos | `go test -race -timeout 20m -run TestChaos ./internal/recovery/...` | every pull request |
 | Fault injection | `go test -race -tags=faultinject -timeout 40m ./internal/recovery/...` | head branch starting with `mq-bot-`, or `workflow_dispatch` |
-| Parity | `go test -tags=parity ./...` | same as Fault injection |
-| REG-1 | `go test -tags=regression -timeout 20m ./internal/recovery/regression/` | same as Fault injection |
+| Recoverable parity | `go test -tags=parity ./...` | same as Fault injection |
+| Classic deploy unchanged | `go test -tags=regression -timeout 20m ./internal/recovery/regression/` | same as Fault injection |
 
-REG-1 (`internal/recovery/regression`, the guard that a deploy without the recoverable flags makes the same AWS calls as `main`) takes about 7 minutes, so its slow golden tests carry the build tag `regression` and do not run with `go test ./...`; its fast rules (for example `TestRecoveryImportersAreAllowlisted`) stay in Unit. `regen-golden.sh` and `exec-mutations.sh` pass the tag. The three slow lines are meant for the merge queue (Aviator opens `mq-bot-*` draft pull requests); draft-deploy does not use Aviator yet, so they have no automatic trigger today.
+**Fault injection** cuts every step of a deploy at every point (a lost response, a timeout, a kill) and checks that the deploy ends in one of the allowed outcomes. **Recoverable parity** (`go test -tags=parity`): the recoverable mode covers the capabilities of `main` (the matrix of `PARITY.md`). **Classic deploy unchanged** (the REG-1 suite, `internal/recovery/regression`): without the recovery flags the deploy makes exactly the same AWS calls as `main` (44 scenarios against goldens captured from `main`); it takes about 7 minutes, so its slow golden tests carry the build tag `regression` and do not run with `go test ./...`; its fast rules (for example `TestRecoveryImportersAreAllowlisted`) stay in Unit. `regen-golden.sh` and `exec-mutations.sh` pass the tag. The three slow lines are meant for the merge queue (Aviator opens `mq-bot-*` draft pull requests); draft-deploy does not use Aviator yet, so they have no automatic trigger today.
 
-**Merge checklist (until Aviator is enabled):** before merging, dispatch the three slow lines on the branch to merge and wait for them to pass:
+**Merge checklist (until Aviator is enabled):** before merging, dispatch the three slow lines on the branch to merge and wait for Fault injection, Recoverable parity and Classic deploy unchanged to pass:
 
 ```
 gh workflow run pull_request.yml --ref <branch>
 ```
 
-`workflow_dispatch` takes the ref it is dispatched on and has no inputs. The Unit and Chaos lines run on the pull request itself.
+`workflow_dispatch` takes the ref it is dispatched on and has no inputs. The dispatched run does not appear in the checks of the pull request: look for it in the Actions tab (Pull Request workflow) and put the link of the green run in the body of the pull request. The Unit and Chaos lines run on the pull request itself.
 
 ### 4.0 Rollout defaults per stage
 
