@@ -15,11 +15,15 @@ type OpKind string
 
 // Operation kinds. ONBOARD is the first-deploy registration (SPEC paso 0,
 // caso B). A rollback is not a separate kind: it is the same operation with
-// direction ROLLBACK.
+// direction ROLLBACK. REVERT (DEV-943) is its own operation: it starts on a free
+// service and moves the live aliases back to the versions of an earlier generation;
+// it is FORWARD, closes SUCCEEDED with a new generation, and a person who wants it
+// finished after a cut runs `revert` again (it is not a deploy: resume refuses it).
 const (
 	OpKindDeploy  OpKind = "DEPLOY"
 	OpKindOnboard OpKind = "ONBOARD"
 	OpKindAdopt   OpKind = "ADOPT"
+	OpKindRevert  OpKind = "REVERT"
 )
 
 // OpStatus is OP.status. A failure that stopped with no traffic change and
@@ -121,10 +125,15 @@ const (
 	// AND every alias of the run was verified unmoved: no function has a moved
 	// alias that was not restored. Whoever writes it owes both facts.
 	FailVerifiedNotApplied FailReason = "VERIFIED_NOT_APPLIED"
+	// FailPreflightRefused: a REVERT refused to start because a version it would go
+	// back to no longer exists or its code hash differs. It is written only while the
+	// ledger of the operation holds no UPDATE_ALIAS at all, so no alias moved; whoever
+	// writes it owes that fact (the preflight only reads AWS).
+	FailPreflightRefused FailReason = "PREFLIGHT_REFUSED"
 )
 
 // Valid reports whether r is one of the defined reasons.
-func (r FailReason) Valid() bool { return r == FailVerifiedNotApplied }
+func (r FailReason) Valid() bool { return r == FailVerifiedNotApplied || r == FailPreflightRefused }
 
 // Classification is FUNCTION.classification.
 type Classification string

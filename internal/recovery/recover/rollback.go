@@ -12,6 +12,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/lifecycle"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
@@ -175,6 +176,19 @@ type RollbackDeps struct {
 	PollEvery, WaitMax time.Duration
 	// TakeoverSleep replaces takeover's sleep (tests).
 	TakeoverSleep func(ctx context.Context, d time.Duration) error
+	// Observe reads AWS for the observation that becomes the new baseline (default: observe.Observe over the
+	// Reader). It is the seam run.Deps.Observe is for the deploy: a test whose fake reports less than AWS does
+	// gives the SAME function to the deploy and to this, so both write comparable baselines.
+	Observe func(ctx context.Context, aliasName string, targets []observe.Target) (model.Snapshot, error)
+}
+
+func (d RollbackDeps) observeFn() func(context.Context, string, []observe.Target) (model.Snapshot, error) {
+	if d.Observe != nil {
+		return d.Observe
+	}
+	return func(ctx context.Context, aliasName string, targets []observe.Target) (model.Snapshot, error) {
+		return observe.Observe(ctx, d.Clients.reader(), aliasName, targets)
+	}
 }
 
 func (d RollbackDeps) clock() engine.Clock {

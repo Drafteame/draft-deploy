@@ -109,6 +109,8 @@ func FinishOnboardWrites(pk string, res OnboardReservation, ref baseline.Ref, ob
 		ClosedGeneration: model.OnboardGeneration,
 		ObservedRef:      observedRef,
 		ReleaseSHA:       releaseSHA,
+		BaselineRef:      ref.URI,
+		BaselineSHA256:   ref.SHA256,
 	}
 	return []Write{
 		UpdateState(pk, res.Fence(), []Change{

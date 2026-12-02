@@ -140,7 +140,7 @@ func TestActivateBuildsClientsOnlyWhenEnabled(t *testing.T) {
 // still a stub must return recovery.ErrNotImplemented, see the stub files).
 // Subtests are sequential: cobra's Find mutates shared flag sets.
 func TestRecoveryCommandsAreRegistered(t *testing.T) {
-	for _, name := range []string{"prepare", "status", "cancel", "takeover", "resume", "rollback", "adopt", "reauthorize"} {
+	for _, name := range []string{"prepare", "status", "cancel", "takeover", "resume", "rollback", "revert", "adopt", "reauthorize"} {
 		t.Run(name, func(t *testing.T) {
 			c, _, err := GetCmd().Find([]string{name})
 			if err != nil || c.Name() != name {
