@@ -15,21 +15,16 @@ import (
 // Strategy is the rollout strategy of the simulated deploy.
 type Strategy string
 
-// The strategies. Gradual of main's legacy deployer (steps 10, 50, 100) is the
-// same traffic path as Canary here; only the hold differs (see Legacy).
+// The strategies.
 const (
 	Direct Strategy = "direct"
-	Canary Strategy = "canary"
 	// Progressive is the 5-stage plan of the strict stages (5, 20, 50, 75, 100): four stages after the first move.
 	Progressive Strategy = "progressive"
 )
 
 // laterStages is how many stage moves follow the first one (each with its hold, GetFunction and UpdateAlias).
 func (s Strategy) laterStages() int {
-	switch s {
-	case Canary:
-		return 1
-	case Progressive:
+	if s == Progressive {
 		return 4
 	}
 	return 0
@@ -135,7 +130,7 @@ type Timing struct {
 	LedgerStep    time.Duration // DynamoDB write of INTENT + close
 	Close         time.Duration // K fixed part
 	ClosePerFn    time.Duration // K per function
-	Hold          time.Duration // canary hold, once per service (recoverable) or per interval (legacy)
+	Hold          time.Duration // stage hold, once per service (recoverable) or per interval (legacy)
 }
 
 // DefaultTiming returns design.md 7.1.

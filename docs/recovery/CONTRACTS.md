@@ -195,6 +195,15 @@ persisted: not in S3, not in DynamoDB, not in spans, not in logs. This is a rule
   `AddPermission`/`RemovePermission`, `UpdateAlias`. T0 measures which of them really change it (the scenario is added by the T0 agent);
   until then L1/L3 treat the list as suspects, not as facts.
 
+## OP NOOP (DEV-963)
+
+A re-run of the package that closed the current generation (`planner.IsRerunOfLastRelease`: same package ref, `SUCCEEDED` at any distance or
+`ROLLED_BACK` one generation ahead) whose plan has nothing to change (every function NOOP, only the service validation left) ends `NOOP`,
+final, written ONLY by `store.CloseNoop`: the lease is released as in a FAILED close, `generation` and the baseline are untouched,
+`closedGeneration` is not set (so the NOOP is never "the operation that closed generation N"), nothing is called in AWS and no baseline is
+written. The result file reports `SUCCEEDED` with `noChange: true` and exit 0. A plan with any step is a reconcile and closes
+`baseGeneration + 1` as any deploy. A, then B, then A again stays stale. The same request id answers the stored NOOP.
+
 ## OP FAILED (rd/k0-contract-12, DEV-895)
 
 Decision of Nico: a deploy that fails WITHOUT having changed traffic is not blocked. The step ends FAILED, the op ends FAILED,
@@ -236,7 +245,7 @@ alias moved, below. The proof each needs is below.
 - **Status**: `model.OpFailed = "FAILED"`, final (`IsFinal`): nobody resumes, takes over, cancels or adopts it; a new deploy is a new op.
 - **Transition** (`model.CanFail(from, dir)`): only FORWARD, only from PENDING or RUNNING. A ROLLBACK that fails still BLOCKS
   (half restored), BLOCKED and ROLLING_BACK ops are a person's, final ops never change. The direction stays FORWARD.
-- **Reason**: `OP.failReason` (`FailVerifiedNotApplied` = `VERIFIED_NOT_APPLIED`, the ONLY reason) and `OP.failedStep` (ledger step to blame, 0 = none). Both `omitempty`, written only
+- **Reason**: `OP.failReason` (`FailVerifiedNotApplied` = `VERIFIED_NOT_APPLIED`; since DEV-943 also `FailPreflightRefused` = `PREFLIGHT_REFUSED`, see "REVERT operation") and `OP.failedStep` (ledger step to blame, 0 = none). Both `omitempty`, written only
   with FAILED; old rows decode unchanged.
 - **Who writes it**: S5, with ONE function, `store.CloseFailed` (rd/s5-close), in one fenced transaction. G1 (`run`) calls it
   and R4 reuses it; nobody writes status FAILED any other way. The writer owes the proof of "no traffic change" (neither
@@ -244,8 +253,8 @@ alias moved, below. The proof each needs is below.
   an alias moved and not restored) AND either the failed `UPDATE_ALIAS` step was verified NOT applied (X2 Verify with the lease
   Guard, closed FAILED) or no alias was touched at all and the failure is a definite rejection (routing rule above). Anything else (a step FAILED after an alias moved, an undecidable verify, a rollback) rolls back (G1)
   or blocks. G1-B mandatory tests: a failure with any moved alias never calls `CloseFailed`; an undecidable verify blocks.
-  The `failReason` set is closed to this one reason on purpose (a "step rejected" reason was dropped because the model cannot
-  check it; adding one is a K0 change with its own proof).
+  The `failReason` set is closed on purpose (a "step rejected" reason was dropped because the model cannot
+  check it; adding one is a K0 change with its own proof: DEV-943 added `PREFLIGHT_REFUSED` with the proof described in "REVERT operation").
 - **What does NOT change**: `STATE.generation` (no +1), `baselineRef` / `baselineSha256` (no new baseline is written, none is
   put in S3), traffic (aliases). `leaseEpoch` is kept as in any release. STATE ends AVAILABLE with leaseOwner, leaseExpiresAt,
   leaseRunId and activeOperationId removed, the same release as S2's `Lease.ReleaseWrite`.
@@ -1247,7 +1256,7 @@ Closes the L4 hole (DEV-821): a package prepared before another deploy must be r
 - A repeated `prepare` of a package that already exists in S3 does NOT refresh `baseGeneration`: the manifest is never overwritten. If the service moved on, the deploy comes out stale until `--reauthorize` or a code change (new hash). This is safe and deliberate.
 - It is **not** part of `Manifest.Hash`: same code and config keep the same hash.
 - The new OP takes `baseGeneration` from the manifest (G1/L4). If the generation moved (another deploy committed in between), L4 returns `StalePackageError`; it passes with `--reauthorize`. A second reauthorization of the same OP returns `ErrAuthorizationRecorded`.
-- **Exception: re-run of the same package after its own ROLLED_BACK** (`planner.IsRerunAfterRollback`, applied in `run` where L4 returns `StalePackageError`). A package with base generation N is accepted when `STATE.generation == N+1` AND the OP that closed generation N+1 (OP row with `closedGeneration == N+1`, read with `Store.ListOpsClosedAt`; exactly one row) has status `ROLLED_BACK` AND its `packageRef` equals the `packageRef` of the package being run (the manifest URI, which carries the package hash; `baseGeneration` is not part of the hash, so a repeated `prepare` of the same code yields the same identity). Any other jump keeps returning `StalePackageError`: another package, a last OP that is `SUCCEEDED` or `ADOPTED`, `STATE.generation >= N+2`, no or several OP rows for N+1. (`FAILED` and `CANCELLED` OPs never close a generation, so they have no `closedGeneration` and can never match; they do not move `STATE.generation` and are not part of this rule.) Safety: the rollback close writes the baseline of N+1 from what was OBSERVED in AWS after the rollback (traffic back on the previous versions), which is normally the content of generation N; with `rollback --accept-irreversible` and deleted functions the live state may differ from N. Either way the package does not carry a plan: it is computed against the CURRENT baseline (`STATE.baselineRef`/`baselineSha256`) and the observed state, the drift gate applies, and the new OP is created with `baseGeneration = N+1` and the reservation condition `generation = N+1`, so it closes N+2. No new field in STATE, OP or REQUEST is needed. A re-run with the same request id is answered by the request (stored `ROLLED_BACK`, exit 3) before this check is reached; a new request id reaches it.
+- **Exception: re-run of the package that closed the current generation** (`planner.IsRerunOfLastRelease`, applied in `run` where L4 returns `StalePackageError`). A package with base generation N is accepted when the OP that closed the current generation G > N (OP row with `closedGeneration == G`, read with `Store.ListOpsClosedAt`; exactly one row) has a `packageRef` equal to the `packageRef` of the package being run (the manifest URI, which carries the package hash) AND either it is `SUCCEEDED` (DEV-963: the package is the last release; at any distance; an all-NOOP plan then ends `NOOP`, see "OP NOOP") or it is `ROLLED_BACK` with `G == N+1`. Before DEV-963 only the `ROLLED_BACK` case existed, with this text: the OP that closed generation N+1 has status `ROLLED_BACK` AND its `packageRef` equals the `packageRef` of the package being run (the manifest URI, which carries the package hash; `baseGeneration` is not part of the hash, so a repeated `prepare` of the same code yields the same identity). Any other jump keeps returning `StalePackageError`: another package (A, B, A), a last OP that is `ADOPTED`, a `ROLLED_BACK` close two or more generations ahead, no or several OP rows for the generation. (`FAILED` and `CANCELLED` OPs never close a generation, so they have no `closedGeneration` and can never match; they do not move `STATE.generation` and are not part of this rule.) Safety: the rollback close writes the baseline of N+1 from what was OBSERVED in AWS after the rollback (traffic back on the previous versions), which is normally the content of generation N; with `rollback --accept-irreversible` and deleted functions the live state may differ from N. Either way the package does not carry a plan: it is computed against the CURRENT baseline (`STATE.baselineRef`/`baselineSha256`) and the observed state, the drift gate applies, and the new OP is created with `baseGeneration = N+1` and the reservation condition `generation = N+1`, so it closes N+2. No new field in STATE, OP or REQUEST is needed. A re-run with the same request id is answered by the request (stored `ROLLED_BACK`, exit 3) before this check is reached; a new request id reaches it.
 - Without table or without the field (older prepare): current behavior, the OP takes the generation current at its start. Documented limitation.
 
 ## Contract adjustment: log retention in the recoverable deploy (rd/pilot-log-retention)
@@ -1270,10 +1279,9 @@ Additive. The recoverable deploy now applies `logRetentionDays`, as the non-reco
 Cancel audit fields (additive; no existing signature or behavior changes). `cancel` now writes `cancelReason` and `cancelActor` in the same fenced transaction that closes the op as CANCELLED (no extra write); a refusal or an invalid request writes neither. `recover.CancelRequest` and `recover.CancelOptions` gain `Actor telemetry.Actor` (the type only builds a hash or a role; the zero value writes no `cancelActor`), and `recover.CancelActorFromEnv(getenv)` derives it: `telemetry.ActorHash` of `GITHUB_TRIGGERING_ACTOR`, else `GITHUB_ACTOR` (the same sources adopt reads), else `role:operator` (a laptop). The login is never stored. `--reason` stays required and now goes through `ValidateAdoptReason` (one plain line, at most `MaxAdoptReasonBytes` = 512 bytes) before the turn is taken, so an invalid reason writes nothing, not even the turn; the error still wraps `ErrCancelInput` (and, because it comes from that validator, `ErrAdoptInput`). The reason and the actor reach the OP row only: `recovery.run` and `recovery.cancel` carry neither (a test captures spans and logs with an email-like and a name-like identity and a recognizable reason).
 
 ## Contract adjustment (contract-15): parallel functions inside one operation
-Note (stage hold, owner decision): the shared hold of a canary or gradual stage is a CAP, not a fixed wait. It polls one batched `GetMetricData` every
-`pollSeconds` and ends as soon as every function with traffic has `minInvocations` of the new version; at the cap a function without enough data fails
-closed in prod and is "inconclusive" (pings only, warning) in dev and feature. No ledger change: still one VALIDATE_STAGE row per function. See
-STRATEGIES.md, "Early decision of a stage hold".
+Note (stage hold, owner decision): the shared hold of a gradual stage dwells its whole hold and judges cumulatively: it polls one batched `GetMetricData` every
+`pollSeconds` from the move of the first stage and a bad read ends the hold at once; having no data is not a failure. No ledger change: still one VALIDATE_STAGE row per function.
+The ledger records no strategy (the retired `canary` left nothing in it). See STRATEGIES.md, "Progressive plan" and "The retired `canary`".
 Decision D16 of the M1-1 design (decisions D1-D17 confirmed by the owner). The functions of ONE service operation may now be deployed in
 parallel. This section is the contract; the Go code follows it in later branches. Docs only: no schema, enum, key or exit code changes.
 Everything in this document that says "one open step", "steps run one at a time", "the previous step" or "the first step" means, from
@@ -1324,7 +1332,7 @@ and listed in `Result.Warnings` and in `status` (function names only, no values)
 ### Cooperative stop (fail-fast) versus lease loss
 - When a lane fails, the run sets ONE stop flag (the first cause wins; later failures are appended as warnings). It is NOT a context cancel.
 - The flag is checked: before the next function starts, between the steps of each lane, in `Engine.Run` BEFORE the INTENT is written (the call
-  returns `ErrStopped`, no row), and inside NON-MUTATING waits (canary hold, health ping sleeps, spaced final pings, settle rounds, the judging of a
+  returns `ErrStopped`, no row), and inside NON-MUTATING waits (stage hold, health ping sleeps, spaced final pings, settle rounds, the judging of a
   VALIDATE_STAGE). An aborted wait closes its step FAILED with result `{"aborted":"stop"}` (no effect on AWS); `failedStep` ignores such rows when
   choosing the cause.
 - A MUTATING call already in flight (UPDATE_CODE with its wait for ACTIVE, PUBLISH_VERSION, UPDATE_ALIAS, field, configuration, tag, CREATE and
@@ -1355,7 +1363,7 @@ not reverted. `independent` (each function succeeds or rolls back alone) needs a
 OP, STATE, REQUEST, FUNCTION and STEP schemas and key formats; every enum (status, phase, block and fail reasons, class, step kinds); `Desired` and
 `Result` shapes; the exit code table; lease duration, renewal and fence; the race rules; one OP per deploy; one generation per operation; one
 baseline per close; idempotency per request; the legacy (no `--state-table`) path. Barriers between phases are NOT ledger steps (B1: "every function
-built and preflighted, nobody moved"; in canary also B2: "every alias at the stage, one hold, one metrics read"); both are derived on resume from rows
+built and preflighted, nobody moved"; in a gradual rollout also B2: "every alias at the stage, one hold, one metrics read"); both are derived on resume from rows
 plus AWS, and a cut during a hold re-runs the hold in full. Planner order (build all, B1, release) is not frozen by this contract.
 
 ### `--function` scope (recoverable `deploy`)
@@ -1364,11 +1372,23 @@ Exact parity with main (decision D11; main rejects `--function` when the service
 - Functions not selected are OUT OF SCOPE: they are not read, not built, not touched, get no FUNCTION row and no steps, and drift outside the scope
   is ignored.
 - No deletes (a function absent from the one-function manifest never reaches `ClassDelete`), no `RemoveStale`, no touching of orphan triggers.
-- The ledger has exactly the lane of the selected function(s) plus the global steps that apply. Strategy (direct/canary) applies to the selected
+- The ledger has exactly the lane of the selected function(s) plus the global steps that apply. Strategy (direct/gradual) applies to the selected
   function(s). The lease is still per service: a `--function` deploy blocks any other deploy of the same service.
 - Baseline: rewritten at close with the selected function(s) as deployed and the rest CARRIED from the previous baseline (not re-observed);
   generation + 1 as any close. Untouched functions are therefore not validated by this operation.
 - Rollback of the operation restores only the moved aliases of the selected lanes.
+
+### Functions disabled for the stage (`enabled`)
+`FunctionConfig.enabled` (`Mapping<String, Boolean>?` in the PKL, keyed by stage; a missing stage means enabled) removes a function from the
+desired set of that stage. Full rules in `docs/function-enabled.md`.
+- `Manifest.skipped` (additive, `omitempty`, sorted) lists the disabled function keys. They are not in `Manifest.functions`; the hash covers the
+  list only when it is not empty. Verification rejects a key that is also in `functions` and a `--function` package that lists any.
+- The run sees them as out of scope, with the same mechanism as `--function`: not observed, not read from the baseline, no FUNCTION row, no steps,
+  never `ClassDelete`, drift on them ignored, and their previous baseline entries CARRIED to the new baseline untouched.
+- Nothing in AWS is deleted or changed for them (function, alias, triggers, permissions stay). The HTTP API is reimported without their routes.
+- The result file has `skippedFunctions` (additive, `omitempty`), the `plan` result has `skippedFunctions` (same), and the deploy output lists
+  `skipped (disabled for stage <stage>)`.
+- `--function <disabled>` is refused by `prepare` and `deploy` before anything is built or written.
 
 ### Concurrency configuration and rate limit
 - `rollout.concurrency` in `service.pkl` (additive, optional) and `--concurrency` on `deploy`, `resume` and `rollback` (recoverable only; `resume`
@@ -1412,6 +1432,74 @@ Exact parity with main (decision D11; main rejects `--function` when the service
 - **Lenient validation after a restore.** The VALIDATE_STAGE-free VALIDATE_SERVICE that follows a restore treats a non-2xx HTTP status or a
   non-HTTP answer of the restored (old) version as `unverifiable`: CONFIRMED with `{"healthcheck":"unverifiable","status":N}`. A function
   error, a failed invocation or a timeout still fail. An unverifiable row is not a passed healthcheck (X5 and X8 never delete behind it).
-- **Barrier B2 (canary/gradual).** All aliases at the stage percentage, one shared hold, one batched metrics read, one VALIDATE_STAGE row per
+- **Barrier B2 (gradual).** All aliases at the stage percentage, one shared hold, one batched metrics read, one VALIDATE_STAGE row per
   function and stage (`ValidateStageFromWindow`: pings to the new version by qualifier plus the judgment of the shared window; a function
   judged by the healthcheck only has no metrics). Not a ledger step; see STRATEGIES.md.
+
+## REVERT operation (DEV-943)
+
+`draft-deploy revert` moves the live aliases back to the versions of an earlier generation. It is its own kind of operation
+and reuses the lease, the fence, the ledger, the engine, `alias.Controller.RollbackAlias` (the move rollback restores with), the
+rollback healthcheck and the close of S5; nothing in it is a second implementation of those.
+
+- **Kind and direction**: `OP.kind = REVERT` (`model.OpKindRevert`), direction FORWARD, status RUNNING, phase RESTORING. It closes
+  SUCCEEDED through `store.Close` with direction FORWARD: generation +1 and a baseline that is the observation made AFTER the move
+  (the functions it did not move are carried over from the baseline the service was at, `Snapshot.CarryOver`).
+- **Target on the OP row**: `OP.revertToGeneration` and `OP.revertFunction` (empty: the whole service), written once when the
+  operation is created in the same transaction as the lease (`AcquireWrite`, as adopt does for a free service). They are what a
+  re-run continues. `releaseSha` is NOT written: a revert has no package and `resume` must not apply to it.
+- **Who starts**: only an AVAILABLE service. BUSY is busy (exit 5), BLOCKED by another operation is blocked (exit 2), written
+  nothing. The only open operation `revert` enters is a REVERT of its own, by `takeover` (the lease must have expired and GitHub must
+  say the run ended), and only with the target it recorded.
+- **Baseline lookup**: the baseline of a generation that is not the current one has no Ref in STATE. It is found from the OP row that
+  closed that generation (`ListOpsClosedAt`), which records the exact key and hash (contract-16, next section); no S3 listing. Only an op
+  closed before contract-16 has none: then `baseline.Finder.Find` lists `baselines/<service>/<stage>/<generation>-` and returns the only
+  object; none is `ErrNotFound`, several (the orphan a failed close leaves, contract-13) is `ErrAmbiguous` naming every key: nobody
+  guesses which is the real one. Reading always uses `Get` with the hash. Only the fallback needs `s3:ListBucket` on `baselines/*`.
+- **Second revert**: with no target, `revert` goes to the generation before the current one. When the current generation was closed by a
+  REVERT that is the broken release's, so it refuses (`RevertRefusedError`, exit 1, before any lease or write) and names the generation to
+  pass with `--to-generation` (the one the revert went back to).
+- **`--to-sha`**: `store.ListOpsByReleaseSHA` returns the operations created from the commit; the generation is the `closedGeneration` of
+  the one DEPLOY that is SUCCEEDED. None or several is an error that names what was found (never a guess).
+- **PREFLIGHT (reads only)**: every target version of the selected functions must exist and its code hash must be the one the snapshot
+  recorded (`versionCodeSha256`, else the alias target's `publishedCodeSha256`; none recorded means no check); every alias must exist.
+  All problems are collected and reported together. With nothing moved the operation ends FAILED with `failReason = PREFLIGHT_REFUSED`
+  (`store.CloseFailed`, the lease released, generation and baseline untouched). The proof the writer owes: the ledger holds no
+  UPDATE_ALIAS (`ledgerView.moves` is empty). A run that finds an earlier process already moved some alias BLOCKS instead (a person decides).
+- **Execution**: one UPDATE_ALIAS per function in the pool, each reading the alias first and moving nothing when it is already on its
+  target (so a re-run never moves twice), the step left INTENT/UNKNOWN by a cut resolved with X2's verify (the same
+  `rollbacker.resolvePending`). Informative healthcheck of every function; a failure is exit 6 and moves nothing.
+- **Interrupted revert**: run `revert` again. `resume` is not used (it rebuilds a plan from a package and a commit; a revert has neither)
+  and refuses a REVERT naming `revert`. `rollback` refuses it too (only a deploy can be rolled back); `adopt` can close a BLOCKED one.
+- **What it does not revert** is part of the contract and of the output (`recover.NotReverted`): IAM permissions, triggers, the HTTP API,
+  configuration outside the version, data and schema changes, functions created after the target generation. The snapshot does not
+  record triggers, the HTTP API or IAM, so they cannot be read from it. The ledger records the DESIRED configuration each deploy applied: the
+  `eventsDigest` of a function's SYNC_TRIGGERS (apply), the `openapiHash` of RECONCILE_HTTP_API and the whole `desired` of ENSURE_IAM
+  (a digest per policy). `revert` compares the value in force at the target generation (the latest record at or before it, reading the operations
+  from the target down) with the later operations, and warns **only when the desired value changed**, naming the first generation that
+  changed it; a deploy that ran the same steps with the same values says nothing. A trigger removal that deleted something counts as a
+  change. A `Note:` appears ONLY when the comparison is impossible: a generation whose operation or steps cannot be read, or a history longer
+  than 25 generations; never otherwise. AWS itself is never compared for these. Fields the snapshot does record (reserved and provisioned concurrency,
+  asynchronous invocation, tags) are compared with the observation after the move (the concurrency numbers; async and tags by key only, never a value).
+- **Result file**: `revert` writes `DRAFT_DEPLOY_RESULT_FILE` with the same writer and schema as deploy (`run.WriteResultFile`, `run.Report`,
+  schemaVersion 1), for every outcome, after removing a stale file first: `result` SUCCEEDED, FAILED (`failReason` PREFLIGHT_REFUSED when the
+  preflight or the second-revert rule refused; `operationId` only when an operation was opened), BLOCKED (`reason`, `failedStep`), BUSY or IN_PROGRESS;
+  `operationId`, `closedGeneration` (only when it closed) and `warnings` as deploy. Added additively (`omitempty`, no schema bump):
+  `fromGeneration` (where the service was), `toGeneration` (the generation whose versions the aliases went back to) and `revertedFunctions`
+  (the functions put on them, by AWS name, sorted). A healthcheck failure is SUCCEEDED in the file with exit code 6.
+- **Telemetry**: `deploy.command = revert` (`telemetry.CommandRevert`) on `recovery.run`; outcome `closed`, `blocked`, `busy` or `failed`.
+- **Exit codes**: those of rollback (0, 1, 2, 4, 5, 6); a warning never changes the code.
+
+## Baseline recorded in the OP row (contract-16, DEV-943)
+
+(Numbered 16: "contract-15" is the lanes adjustment above.) Every close that writes a baseline records, in the OP row it closes, the exact S3 URI
+and the SHA-256 of that baseline: `OP.baselineRef` and `OP.baselineSha256`, both `omitempty`.
+
+- **Where**: in `store.CloseWrites`, so it is the SAME fenced transaction as the STATE update and the status change, for every closer that goes
+  through it (deploy, rollback, adopt, revert, resume); `store.FinishOnboard` writes them on `OP#op-0`. They are the same values the close puts in
+  `STATE.baselineRef` / `baselineSha256`; the key is the content-addressed one of contract-13. `OpChanges` may not set them (the close owns them).
+- **Not written** by a FAILED or CANCELLED close: no baseline exists. Old rows decode unchanged (absent = closed before this contract).
+- **Reader**: `ListOpsClosedAt(generation)` gives the op that closed a generation; with the fields present `baseline.Get(Ref{URI, SHA256})` reads it,
+  hash checked. Without them (an older op) a reader falls back to listing the prefix; several candidates is an error listing the keys.
+- **Why**: finding the baseline of a past generation without `s3:ListBucket` and without ambiguity when a failed close left an orphan under the same
+  generation: the orphan is not the one the OP names.

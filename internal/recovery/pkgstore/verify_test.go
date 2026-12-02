@@ -468,3 +468,17 @@ func TestVerifyInconsistentContentLengthWithCorrectShaPasses(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestVerifyRejectsASkippedFunctionThatIsAlsoInThePackage(t *testing.T) {
+	t.Parallel()
+	f := newVFake()
+	m := model.Manifest{Version: model.ManifestVersion, Service: "svc", Stage: "dev", Account: "1", Region: "r",
+		Skipped: []string{"a"}, Functions: map[string]model.ManifestFunction{"a": {Name: "n", ZipSHA256: "x"}}}
+	h, _ := pkgstore.ComputeHash(m)
+	m.Hash = h
+	body, _ := json.Marshal(m)
+	f.put(pkgstore.ManifestKey("svc", "dev", h), body)
+	if _, err := pkgstore.New(f, "b").Verify(t.Context(), "svc", "dev", "1", "r", h); !errors.Is(err, pkgstore.ErrManifestTampered) {
+		t.Fatalf("got %v", err)
+	}
+}

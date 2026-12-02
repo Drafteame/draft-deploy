@@ -10,7 +10,7 @@ import (
 )
 
 // The healthcheck rule of the recoverable deploy, as the code does it: dev and feature need none with
-// direct; canary and gradual need one at any stage (validateHealthPolicy, today's rule); prod (and any
+// direct; gradual needs one at any stage (validateHealthPolicy, today's rule); prod (and any
 // strict stage) needs one for EVERY strategy. allowUnsafeDeploy is the exception at all of them. It is an
 // input error: it comes out of input(), before prepare and before any client or AWS call.
 func TestHealthcheckRequirementPerStageAndStrategy(t *testing.T) {
@@ -22,11 +22,9 @@ func TestHealthcheckRequirementPerStageAndStrategy(t *testing.T) {
 	}{
 		{"dev", "direct", false, false},
 		{"feature", "direct", false, false},
-		{"dev", "canary", false, true},
 		{"dev", "gradual", false, true},
-		{"dev", "canary", true, false},
+		{"dev", "gradual", true, false},
 		{"prod", "direct", false, true},
-		{"prod", "canary", false, true},
 		{"prod", "gradual", false, true},
 		{"prod", "direct", true, false},
 		{"staging", "direct", false, true},
@@ -54,6 +52,38 @@ func TestHealthcheckRequirementPerStageAndStrategy(t *testing.T) {
 		}
 		if err != nil && !strings.Contains(err.Error(), "healthcheck") {
 			t.Errorf("%+v: err = %v", tc, err)
+		}
+	}
+}
+
+// A function the stage disables needs no healthcheck there: prod still refuses it where it is enabled
+// and the strict rules for the functions that stay are unchanged.
+func TestStrictStageDoesNotAskAHealthcheckOfADisabledFunction(t *testing.T) {
+	dir, base := healthService(t)
+	cron := base.Functions["cron"]
+	for stage, wantRefused := range map[string]bool{"prod": false, "dev": true} {
+		cfg := *base
+		cfg.Stage = stage
+		cfg.Functions = map[string]config.FunctionConfig{"cron": cron}
+		cfg.Skipped = nil
+		if !wantRefused {
+			cfg.Functions = map[string]config.FunctionConfig{}
+			cfg.Skipped = []string{"cron"}
+		}
+		ro, err := strategy.Resolve(stage, nil, strategy.Flags{Strategy: "gradual", Steps: []int{10}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pol := ro.Policy()
+		r := &Recovery{Getenv: func(string) string { return "" }}
+		var funcs []string
+		for k := range cfg.Functions {
+			funcs = append(funcs, k)
+		}
+		rr := recoveryRun{svcCfg: &cfg, serviceDir: dir, funcs: funcs, policy: &pol, rollout: ro}
+		_, err = r.input(t.Context(), rr, store.Owner{Name: "1/1/x", RunID: "1/1"}, 1, "req")
+		if (err != nil) != wantRefused {
+			t.Errorf("%s: err = %v, refused want %v", stage, err, wantRefused)
 		}
 	}
 }

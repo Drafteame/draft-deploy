@@ -60,7 +60,7 @@ func lookbackPolicy(window time.Duration) deployer.RolloutConfig {
 	return c
 }
 
-// The classification reads its OWN lookback: the canary's evaluation window (30 s, 60 s, 20 s) no longer changes it,
+// The classification reads its OWN lookback: the evaluation window (30 s, 60 s, 20 s) no longer changes it,
 // whatever the alignment of the 1-minute buckets is.
 func TestBaselineTrafficUsesTheLookbackNotTheEvaluationWindow(t *testing.T) {
 	t.Parallel()
@@ -84,13 +84,13 @@ func TestBaselineTrafficUsesTheLookbackNotTheEvaluationWindow(t *testing.T) {
 	}
 }
 
-// The blue version must have gathered ceil(rps_95 * lookback) invocations to enter the canary: 3331 in 300 s for a canary
-// [10] with a 120 s cap (about 11.1 rps), not minInvocations. 5 rps (1500) is low traffic and goes to the healthcheck only;
+// The blue version must have gathered ceil(rps_95 * lookback) invocations to enter a rollout: 3331 in 300 s for the reference
+// stage (10 percent, 120 s cap) (about 11.1 rps), not minInvocations. 5 rps (1500) is low traffic and goes to the healthcheck only;
 // 3330 is still low, 3331 has traffic. The total is spread over two buckets.
 func TestBaselineTrafficTotalOverTheLookback(t *testing.T) {
 	t.Parallel()
-	canary := lookbackPolicy(30 * time.Second)
-	canary.Steps, canary.Interval, canary.Strict = []int{10, 100}, 120*time.Second, true
+	strict := lookbackPolicy(30 * time.Second)
+	strict.Steps, strict.Interval, strict.Strict = []int{10, 100}, 120*time.Second, true
 	for _, tc := range []struct {
 		name  string
 		total float64
@@ -107,7 +107,7 @@ func TestBaselineTrafficTotalOverTheLookback(t *testing.T) {
 		cw := &bucketCW{buckets: map[time.Time]float64{
 			now.Add(-2 * time.Minute): tc.total - 10, now.Add(-4 * time.Minute): 10,
 		}}
-		b := e.baselineWith(t, cw, canary)
+		b := e.baselineWith(t, cw, strict)
 		if b.Traffic != tc.want || b.Invocations != int64(tc.total) {
 			t.Fatalf("%s: %+v", tc.name, b)
 		}
@@ -148,7 +148,7 @@ func TestBaselineWithoutLookbackKeepsTheEvaluationWindow(t *testing.T) {
 }
 
 // The rps_95 rule applies to strict stages only. 100 invocations in the lookback are above minInvocations (50) and below the
-// prod threshold (3331 for a canary [10] with a 120 s cap): dev and feature classify them with traffic, prod as low.
+// prod threshold (3331 for the reference stage of 10 percent with a 120 s cap): dev and feature classify them with traffic, prod as low.
 func TestBaselineClassificationRuleByStage(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -166,7 +166,7 @@ func TestBaselineClassificationRuleByStage(t *testing.T) {
 	} {
 		t.Run(fmt.Sprintf("%s/%v", tc.stage, tc.total), func(t *testing.T) {
 			t.Parallel()
-			r, err := strategy.Resolve(tc.stage, nil, strategy.Flags{Strategy: "canary"})
+			r, err := strategy.Resolve(tc.stage, nil, strategy.Flags{Strategy: "gradual"})
 			if err != nil {
 				t.Fatal(err)
 			}

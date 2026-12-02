@@ -6,6 +6,8 @@ import (
 	"crypto/md5" //nolint:gosec // ETags are MD5 in S3; this is not a security use.
 	"fmt"
 	"io"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -234,6 +236,28 @@ func (s *S3) HeadObject(_ context.Context, in *s3.HeadObjectInput, _ ...func(*s3
 	}
 	if obj.VersionID != "" {
 		out.VersionId = aws.String(obj.VersionID)
+	}
+	return out, nil
+}
+
+// ListObjectsV2 implements awsapi.S3Lister: the keys with the prefix, sorted, in one page.
+func (s *S3) ListObjectsV2(_ context.Context, in *s3.ListObjectsV2Input, _ ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, err := s.bucket(in.Bucket)
+	if err != nil {
+		return nil, err
+	}
+	var keys []string
+	for k, v := range b.objects {
+		if len(v) > 0 && strings.HasPrefix(k, aws.ToString(in.Prefix)) {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	out := &s3.ListObjectsV2Output{KeyCount: aws.Int32(int32(len(keys)))}
+	for _, k := range keys {
+		out.Contents = append(out.Contents, types.Object{Key: aws.String(k)})
 	}
 	return out, nil
 }

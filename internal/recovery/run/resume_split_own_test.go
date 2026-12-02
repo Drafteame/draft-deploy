@@ -70,9 +70,9 @@ func TestCheckSplitAliasesWithoutAStoreRefuses(t *testing.T) {
 	}
 }
 
-// A canary move cut before its CONFIRM (the row is INTENT, the alias is already split in AWS) is verified against the routing the
+// A stage move cut before its CONFIRM (the row is INTENT, the alias is already split in AWS) is verified against the routing the
 // row asked for, base version 90 and new version 10 percent: AWS has exactly that, so the move is CONFIRMED and not sent again.
-func TestResumeConfirmsAPendingCanaryMoveThatAWSHas(t *testing.T) {
+func TestResumeConfirmsAPendingStageMoveThatAWSHas(t *testing.T) {
 	e, in, cw, d := pollService(t, 2, "dev", healthy(15*time.Second))
 	sleep := d.Sleep
 	s := cutAtPoll(t, e, in, d, cw, 1)
@@ -97,7 +97,7 @@ func TestResumeConfirmsAPendingCanaryMoveThatAWSHas(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got.Status != model.StepConfirmed {
-		t.Fatalf("the pending canary move is %s, want CONFIRMED (AWS has the split it asked for)", got.Status)
+		t.Fatalf("the pending stage move is %s, want CONFIRMED (AWS has the split it asked for)", got.Status)
 	}
 	if n := e.lam.CallCount("UpdateAlias") - moves; n != 2 {
 		t.Fatalf("the resume sent %d UpdateAlias, want 2 (the move to 100 percent of each function; none to 10 again)", n)

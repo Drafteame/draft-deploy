@@ -38,7 +38,7 @@ func (e *env) aliasShape(t *testing.T, key string) (string, map[string]float64) 
 }
 
 // requireRealSplit: the alias has the shape the dev smoke found after the kill: FunctionVersion = the new version and
-// AdditionalVersionWeights = {blue: 0.9} (10 percent canary).
+// AdditionalVersionWeights = {blue: 0.9} (10 percent stage).
 func (e *env) requireRealSplit(t *testing.T, key, blue, green string) {
 	t.Helper()
 	v, w := e.aliasShape(t, key)
@@ -72,7 +72,7 @@ func (e *env) setAlias(t *testing.T, key, version string, weights map[string]flo
 	}
 }
 
-// The bug of the dev smoke: a canary killed after UPDATE_ALIAS 10 percent was CONFIRMED left the alias split, and the
+// The bug of the dev smoke: a staged rollout killed after UPDATE_ALIAS 10 percent was CONFIRMED left the alias split, and the
 // preflight of resume refused it as foreign. The split of a step of the operation is its own: the check lets it through and the
 // resume finishes the rollout, judging the hold from the CONFIRMED time of that step.
 func TestResumeRecognizesTheSplitOfItsOwnConfirmedStep(t *testing.T) {

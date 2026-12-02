@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"github.com/Drafteame/draft-deploy/cmd/commands"
 	"github.com/Drafteame/draft-deploy/cmd/commands/deploy"
@@ -57,6 +58,7 @@ var ddRequired = map[string][]string{
 	"status": {"service-name", "stage", "region", "state-table", "package-bucket"},
 	"adopt":  {"service-name", "stage", "alias", "region", "state-table", "package-bucket", "reason"},
 	"deploy": {"service-name", "stage", "state-table", "package-bucket", "request-id"},
+	"revert": {"service-name", "stage", "state-table", "package-bucket"},
 }
 
 // words splits a command line like a shell would for quotes (no expansion) and
@@ -170,7 +172,7 @@ func checkDoc(doc string) []string {
 			}
 		}
 	}
-	for _, want := range []string{"status", "adopt", "deploy"} {
+	for _, want := range []string{"status", "adopt", "deploy", "revert"} {
 		if !seenDD[want] {
 			bad("the runbook no longer shows `draft-deploy %s`", want)
 		}
@@ -241,6 +243,13 @@ func checkDD(r *cobra.Command, line string, w []string, seen map[string]bool, ba
 		bad("no such draft-deploy subcommand: %q (%v)", line, err)
 		return
 	}
+	// Each line is parsed on its own: what an earlier line set must not count (mutually exclusive flags).
+	c.Flags().VisitAll(func(f *pflag.Flag) {
+		if f.Changed {
+			_ = f.Value.Set(f.DefValue)
+			f.Changed = false
+		}
+	})
 	if err := c.ParseFlags(rest); err != nil {
 		bad("%q: %v", line, err)
 		return
@@ -302,6 +311,8 @@ func TestRunbookCheckCatchesMutations(t *testing.T) {
 		"invented subcommand":         {strings.ReplaceAll(doc, "draft-deploy adopt --service-name", "draft-deploy adpt --service-name"), "no such draft-deploy subcommand"},
 		"adopt without reason":        {strings.Replace(doc, `--reason "alias moved by hand to v$GOOD_VERSION after <incident>, see <ticket>"`, `--profile x`, 1), "--reason"},
 		"status without service-name": {appendFence("bash", `draft-deploy status --stage dev --region r --state-table t --package-bucket b`), "must show --service-name"},
+		"revert without state-table":  {appendFence("bash", `draft-deploy revert --service-name s --stage dev --package-bucket b`), "must show --state-table"},
+		"revert with two targets":     {appendFence("bash", `draft-deploy revert --service-name s --stage dev --state-table t --package-bucket b --to-generation 2 --to-sha abc`), "none of the others can be"},
 		"status without region":       {appendFence("bash", `draft-deploy status --service-name s --stage dev --state-table t --package-bucket b`), "must show --region"},
 		"invented aws flag":           {appendFence("bash", get+` --nope x`), "flag --nope is not valid"},
 		"update-alias lost revision":  {strings.Replace(doc, `--revision-id "$ALIAS_REVISION_ID"`, `--revison-id "$ALIAS_REVISION_ID"`, 1), "flag --revison-id is not valid"},

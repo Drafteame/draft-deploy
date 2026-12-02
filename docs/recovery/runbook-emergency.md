@@ -7,7 +7,7 @@ Source of truth: SPEC "Deploy urgente con drift" (last row: "only going back is 
 move the alias by hand and run `adopt` afterwards"), SPEC "Adoptar" and "Tomar el control" (takeover), and the code
 (`cmd/commands/adopt`, `internal/recovery/recover/adopt*.go`, `internal/recovery/run/result.go`).
 
-> **Scope of this version.** It documents `status`, `takeover`, `adopt`, `rollback`, `resume` and
+> **Scope of this version.** It documents `status`, `takeover`, `adopt`, `rollback`, `revert`, `resume` and
 > `deploy --adopt-drift --reason` as they behave in this tree. `rollback` and `resume` are real commands and are the preferred way out
 > (section 1); section 14 lists what they do that matters during an emergency. `reauthorize` is still one of the **stubs**
 > (it returns `ErrNotImplemented`). Every `draft-deploy` command below
@@ -23,6 +23,9 @@ Legend:
 
 Prefer, in this order:
 
+0. `draft-deploy revert` when the release **finished** (the deploy ended `SUCCEEDED`, every check passed) and turns out to be broken:
+   `rollback` has nothing to go back from in that case, `revert` goes back to the versions of an earlier generation in one
+   command, no console, no build (section 16, which also says what it does NOT revert).
 1. `draft-deploy rollback` when the service is BLOCKED by a deploy and the baseline is still good: it
    goes back with the ledger, the lease and the telemetry (section 14).
 2. `draft-deploy resume` when the block says the deploy can continue (`AWS_ERROR`,
@@ -305,7 +308,7 @@ From a laptop there is no CI run, but the run id is **not** free text. For a BLO
 - Use a **real, COMPLETED** run id of the **same** `GITHUB_REPOSITORY`, different from the blocked run (for example a finished
   `workflow_dispatch` run). An invented id fails with `cannot confirm that the previous run ended: run attempt not found`; the
   blocked run's own id fails with `the lease belongs to this same run attempt`.
-- **A failure after the takeover costs time.** If anything fails later (a canary not cleared, a function `Failed`, unstable AWS,
+- **A failure after the takeover costs time.** If anything fails later (a stage not cleared, a function `Failed`, unstable AWS,
   an orphan baseline) the service stays BLOCKED and the reservation stays in the name of **your** run id for 5 minutes. An
   immediate retry exits 3 with `lease has not expired yet`; after 5 minutes the same run id exits 3 with `the lease belongs to
   this same run attempt` **forever**. Every retry needs **another** real, completed run id.
@@ -457,7 +460,7 @@ objects in dev and onboard again. This is a dev-only reset, not an incident proc
 
 `adopt` exits **0** (adopted), **3** (nothing taken: another process or run not confirmed; retry later) or **1** (anything
 else). `deploy` (and `deploy --adopt-drift`) and `resume` use the exit codes of the recoverable deploy (`run/result.go`); `rollback` uses the
-same set plus **6** (the table below; `rollback` never returns 3):
+same set plus **6** (the table below; `rollback` never returns 3). `revert` uses the table of `rollback` (section 16):
 
 | Exit | Meaning | What to do |
 |---|---|---|
@@ -465,9 +468,9 @@ same set plus **6** (the table below; `rollback` never returns 3):
 | 1 | Failed or invalid input: missing `--reason` / actor / run id / token, unstable AWS, an alias that splits traffic, a FAILED or final operation (a `deploy` that was definitely rejected before any alias moved ends FAILED with exit 1 and the service free: section 12.1), a lost reservation. Nothing was written, except after a BLOCKED takeover (section 7): then the TAKEOVER step and the reservation in the name of your run id stay written. | Read the message and use sections 6 and 7. `adopt` with a lost reservation (`the reservation is not ours`): run `status` and start again. |
 | 2 | BLOCKED. For `deploy --adopt-drift`: the service is blocked by a previous deploy. | `status`, then `adopt` (this runbook) or `rollback`. |
 | 3 | `resume`: the interrupted onboarding was finished but the package was not deployed. `adopt`: another process holds the service, its lease has not expired, the blocked run is still running after the cancel, GitHub does not confirm its run ended (`run attempt not found`: wrong run id or repository), or the lease belongs to your own run id (use another completed run). `deploy`: the request ended without making this package live (ROLLED_BACK, ADOPTED, CANCELLED). | `adopt`: wait for `expired` and retry. `deploy`: use a new request id (section 10). |
-| 4 | `deploy` and `resume`: an operation is still open and nobody runs it. `rollback`: the lease was lost before the block could be written; the operation is still open. | `status`, then `takeover` and `resume`, or `rollback`. `resume` refuses without writing if `GITHUB_SHA` is not the operation's `releaseSha`: run it from the SHA its message names, or use `rollback` / `adopt` if that SHA cannot be reproduced (section 14). |
-| 5 | `deploy` and `resume`: BUSY, another run holds the service (or the previous run is not confirmed ended). This includes the loser of two first deploys of a just-migrated service (`onboarding: the service is already being onboarded by another run`): same answer as a busy STATE, re-run it. `rollback`: the service is busy, nothing changed. | Wait. Never move the alias meanwhile (section 2). |
-| 6 | **`rollback` only**: the rollback closed `ROLLED_BACK` (every alias is back on its previous version) but at least one restored function failed its informative healthcheck. Nothing was moved again; the report names the functions. No deploy or resume path returns 6. | The service is rolled back and free. Look at the functions named, they are unhealthy on the previous version too. `--skip-healthcheck` (section 14) turns the check off. |
+| 4 | `deploy` and `resume`: an operation is still open and nobody runs it. `rollback`: the lease was lost before the block could be written; the operation is still open. `revert`: the same; run `revert` again. | `status`, then `takeover` and `resume`, or `rollback`. `resume` refuses without writing if `GITHUB_SHA` is not the operation's `releaseSha`: run it from the SHA its message names, or use `rollback` / `adopt` if that SHA cannot be reproduced (section 14). |
+| 5 | `deploy` and `resume`: BUSY, another run holds the service (or the previous run is not confirmed ended). This includes the loser of two first deploys of a just-migrated service (`onboarding: the service is already being onboarded by another run`): same answer as a busy STATE, re-run it. `rollback` and `revert`: the service is busy, nothing changed. | Wait. Never move the alias meanwhile (section 2). |
+| 6 | **`rollback` and `revert` only**: the rollback closed `ROLLED_BACK` (the revert `SUCCEEDED`; every alias is back on its previous or target version) but at least one restored function failed its informative healthcheck. Nothing was moved again; the report names the functions. No deploy or resume path returns 6. | The service is rolled back and free. Look at the functions named, they are unhealthy on the previous version too. `--skip-healthcheck` (section 14) turns the check off. |
 
 ### 12.1 A deploy that fails before any alias moved
 
@@ -503,12 +506,19 @@ request id** (for example after the transient cause, such as S3 or CloudWatch, i
 it does not need `reauthorize`, and it does not need a new `prepare`. The new operation is based on generation `N+1`, the plan is
 computed against the current baseline and the live state (the drift check applies), and a successful run closes generation `N+2`.
 
-The exception is narrow. A package prepared against `N` is accepted at `N+1` only when the operation that closed `N+1` is the
-`ROLLED_BACK` operation of that same package. It is still rejected with `ErrStalePackage` when the generation was moved by another
-package, when the last close was `SUCCEEDED` or `ADOPTED`, or when the service is two or more generations ahead (two rollbacks in a
-row). Re-running with the **same request id** is unchanged: it answers with the stored `ROLLED_BACK` result (exit 3) and does not run.
+The exception is narrow. A package is accepted behind the current generation only when the operation that closed the current generation
+is an operation of that same package: `ROLLED_BACK` with the service exactly one generation ahead (`N+1`), or `SUCCEEDED` at any distance (the
+package is the last release). It is still rejected with `ErrStalePackage` when the generation was moved by another package (A, then B,
+then A again: use `reauthorize` or `revert`), when the last close was `ADOPTED`, or when the service is two or more generations ahead after
+rollbacks. Re-running with the **same request id** is unchanged: it answers with the stored `ROLLED_BACK` result (exit 3) and does not run.
 
-**When a cut leaves the alias splitting traffic (a canary).** If the run was cut while an alias still sends part of the traffic to
+**Redeploying the package that is already live (DEV-963).** The same package again, with a new request id, when it is the last release:
+the plan is computed against the current baseline and AWS. If every function is NOOP the operation ends `NOOP` (the result file says
+`SUCCEEDED` with `noChange: true`, exit 0): nothing is called in AWS, the generation and the baseline do not move, so `revert` still goes
+to the last real release. If AWS differs from the package (a field changed by hand that is not drift), the difference is reconciled and
+the deploy closes a new generation with a new baseline, as any deploy does.
+
+**When a cut leaves the alias splitting traffic (a rollout stage).** If the run was cut while an alias still sends part of the traffic to
 the new version, `adopt` is refused with `ErrAdoptIncomplete` (the observation cannot become a baseline, because the alias does not
 serve one version). The only way out is `rollback`, which moves every alias back to 100% on the baseline version. Do not try to
 `adopt` until the alias serves a single version.
@@ -680,3 +690,73 @@ function (section 4) before `resume`.
 and `resume` has nothing to resume. A plain `deploy` of a package for a service that was never deployed (a package with no base
 generation) finds no STATE and re-onboards the service as a new one: it reads what AWS holds, records it as generation 1 (`OP#op-0`,
 `ADOPTED`) and deploys over it. The history of the old operations is lost; Lambda is untouched.
+
+## 16. `revert`: go back to an earlier generation after a release that finished
+
+Use it when a deploy ended `SUCCEEDED` (it passed its checks) and the release turns out to be broken. `rollback` cannot help there: it needs an
+open, blocked or stopped deploy and goes back to **its** baseline, which here is the broken one. `revert` moves the live alias of the service, or of
+one function, back to the versions an earlier generation recorded. No build, no publish, no AWS console.
+
+```bash
+draft-deploy status --service-name "$SERVICE" --stage "$STAGE" --region "$REGION" --state-table "$STATE_TABLE" --package-bucket "$BUCKET"
+draft-deploy revert --service-name "$SERVICE" --stage "$STAGE" --state-table "$STATE_TABLE" --package-bucket "$BUCKET"
+draft-deploy revert --service-name "$SERVICE" --stage "$STAGE" --function "$FUNCTION" --state-table "$STATE_TABLE" --package-bucket "$BUCKET"
+draft-deploy revert --service-name "$SERVICE" --stage "$STAGE" --to-generation 7 --state-table "$STATE_TABLE" --package-bucket "$BUCKET"
+draft-deploy revert --service-name "$SERVICE" --stage "$STAGE" --to-sha "$COMMIT_SHA" --state-table "$STATE_TABLE" --package-bucket "$BUCKET"
+```
+
+The first command is `status` (READ): the service must be `AVAILABLE`. The next four are the same `revert` with a different scope or target (run ONE of
+them, not all; `7` is an example generation, read the real ones from the ledger or from the CHANGELOG of the service). In CI it is the **Recover service** workflow with the action `revert` (DEV-841, DEV-842); from a laptop it needs `GITHUB_TOKEN`,
+`GITHUB_REPOSITORY`, `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT` like `rollback`, and the S3 permissions of section 3. The baseline of a generation is found from the operation that closed it, which records its key and hash
+(contract-16): generations closed by this version or later need **no** `s3:ListBucket`. Only generations closed by an older version have no record and are
+found by listing `baselines/<service>/<stage>/<generation>-`, which needs `s3:ListBucket` on `baselines/*`; if that finds several objects it is an error that
+names the keys (a leftover of a failed close, section 11).
+
+Target: `--to-generation N`, or `--to-sha <commit>` (the full commit: the generation the closed, successful deploy of that commit left the service at; no
+deploy of it, or several, is an error that names what was found), or, with neither, the generation before the current one. **A revert is itself a new
+generation**, so when the current generation was closed by a `revert`, a `revert` with no target **refuses** (exit **1**, nothing written): the generation
+before it is the broken release's and it would bring it back. The message says which generation was reverted from which and which one to pass:
+`generation X was reverted from generation Y ... pass --to-generation Z to go to Z explicitly`.
+
+What it does, in order:
+
+1. It takes the lease as a **new operation** (kind `REVERT`) through the same lease, fence, takeover and ledger as any operation. The service must be free:
+   BUSY is exit **5** and BLOCKED by another operation is exit **2** (then `rollback` or `adopt`, sections 1 and 7); nothing is written in either case.
+2. **Preflight, which changes nothing.** Every target version of the selected functions must still exist in Lambda (the prune step keeps only the most
+   recent ones) and its code hash must be the one the baseline recorded, and every alias must exist. If one is not, nothing is touched, the operation ends
+   `FAILED` (`PREFLIGHT_REFUSED`, the service is free again) and the exit code is **1**; the message names each function and version. Then the way back is
+   another generation (`--to-generation`), `rollback` if applicable, or section 5 by hand if a version has to be rebuilt.
+3. Each alias goes **straight** to its target version at 100%: no gradual shift, no wait, no metrics window (that version served traffic before).
+4. Each function is invoked once with its configured healthcheck. It is informative: if it fails nothing is moved again and the exit code is **6**.
+   `--skip-healthcheck` turns it off (emergencies).
+5. It closes `SUCCEEDED` as a **new generation** whose baseline is what AWS holds after the move, so the next deploy does not read the revert as drift. With
+   `--function` only that function moves; the rest of the baseline is carried over untouched.
+
+**What `revert` does NOT revert.** Read this before you rely on it; the command prints it after every success and in `--help`:
+
+- the **IAM permissions** of the broken release (they stay; a later deploy removes them);
+- its **triggers**: event source mappings, filters and batch sizes;
+- its **HTTP API**: routes, integrations and stage;
+- **configuration that lives outside the version**: reserved and provisioned concurrency, asynchronous invocation, tags (the version carries code, runtime,
+  handler, memory, timeout, layers, environment variable values and the other version-level settings; it does not carry these);
+- **data or schema changes** (a migration, events already processed, messages already published);
+- **functions created after the target generation**: they are not touched and keep the new code.
+
+The command compares what it can and prints a `Warning:` with each concrete difference (the exit code stays **0**): the reserved and provisioned
+concurrency, asynchronous invocation and tags the target generation recorded against what AWS holds after the move, the functions that did not exist at
+the target generation, and, from the ledger, whether the **desired** triggers, HTTP API routes or IAM permissions changed between the target generation and
+the current one (it names the first generation that changed them). The baseline does not record those, so the ledger (the digest of each function's events, the
+hash of the compiled API, the policy digests each deploy applied) is the evidence: a deploy that applied the same values again produces **no** warning, and
+a `Note:` appears only when the ledger cannot answer (a generation whose operation cannot be read). If the release changed a trigger or a route that the old
+code does not understand, fix it forward (a deploy of the old commit, or by hand) after the revert; `revert` has put the code back, not the wiring.
+
+If the revert is **cut** (the process is killed, the runner is canceled, the lease expires), the operation stays open and holds the service. Run the same
+`revert` command again from another run: it takes the lease over (the old lease must have expired and GitHub must say the old run ended: a live one is exit
+**5**), continues the **target it recorded** (a different `--to-generation`, `--to-sha` or `--function` is refused, nothing written), resolves the alias step the
+cut left pending by reading AWS, moves no alias twice and closes. `resume` is not used for it (it needs a package and a commit; a revert has neither) and says
+so. If a version disappeared meanwhile: with no alias moved the operation ends `FAILED`; with some moved it blocks and `adopt` (section 7) records whatever AWS has.
+
+`revert` writes the result file (`DRAFT_DEPLOY_RESULT_FILE`) like deploy: `result`, `operationId`, `closedGeneration`, plus `fromGeneration`, `toGeneration` and
+`revertedFunctions` (CONTRACTS, "REVERT operation").
+
+Verify afterwards (READ): `status` shows the service `AVAILABLE` at the new generation, and section 4 shows each alias on the version you expected.

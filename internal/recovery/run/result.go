@@ -48,7 +48,7 @@ const (
 // ExitCodeOf is the exit code for the status an operation ended with.
 func ExitCodeOf(status model.OpStatus) int {
 	switch status {
-	case model.OpSucceeded:
+	case model.OpSucceeded, model.OpNoop:
 		return ExitOK
 	case model.OpBlocked:
 		return ExitBlocked
@@ -68,6 +68,9 @@ type Report struct {
 	// Result is SUCCEEDED, BLOCKED, ROLLED_BACK, ADOPTED, CANCELLED, IN_PROGRESS,
 	// BUSY or FAILED.
 	Result string `json:"result"`
+	// NoChange is true when the package was already live and the deploy had nothing to do
+	// (the operation is NOOP): Result is SUCCEEDED and no generation was closed.
+	NoChange bool `json:"noChange,omitempty"`
 	// Reason is the block reason code (model.BlockReason) when there is one.
 	Reason string `json:"reason,omitempty"`
 	// FailReason and FailedStep describe an operation that ended FAILED (no traffic
@@ -79,7 +82,16 @@ type Report struct {
 	TraceID          string   `json:"traceId,omitempty"`
 	ClosedGeneration int64    `json:"closedGeneration,omitempty"`
 	Warnings         []string `json:"warnings,omitempty"`
-	// Measurements are the canary-metrics lines (CloudWatch ingestion latency study), see Result.Measurements.
+	// SkippedFunctions are the functions the service config disables for the stage: not
+	// built, published or wired, and left as they are in AWS.
+	SkippedFunctions []string `json:"skippedFunctions,omitempty"`
+	// FromGeneration, ToGeneration and RevertedFunctions are written by `revert` only (additive, omitempty; schemaVersion
+	// stays 1): the generation the service was at before the revert, the generation whose versions the aliases went back
+	// to, and the functions put on them (moved by this run or already there).
+	FromGeneration    int64    `json:"fromGeneration,omitempty"`
+	ToGeneration      int64    `json:"toGeneration,omitempty"`
+	RevertedFunctions []string `json:"revertedFunctions,omitempty"`
+	// Measurements are the stage-metrics lines (CloudWatch ingestion latency study), see Result.Measurements.
 	Measurements []string `json:"measurements,omitempty"`
 	// ExitCode is what the process should exit with. Not part of the file.
 	ExitCode int `json:"-"`
@@ -181,10 +193,13 @@ func Deploy(ctx context.Context, d Deps, in Input) (rep Report, err error) {
 	switch s.Disposition {
 	case DispositionDone:
 		rep = reportOfStatus(s.Op.Status, s.Op.BlockReason, s.Op.SK, traceID)
-		if s.Op.Status != model.OpSucceeded {
+		if s.Op.Status != model.OpSucceeded && s.Op.Status != model.OpNoop {
 			err = &NotDeployedError{OpID: opIDOf(s.Op.SK), Status: s.Op.Status}
 		}
 		return rep, err
+	case DispositionNoop:
+		// Reported as SUCCEEDED (exit 0) with noChange: the consumers of the result file know no other word.
+		return Report{SchemaVersion: 1, Result: string(model.OpSucceeded), NoChange: true, OperationID: opIDOf(s.Op.SK), TraceID: traceID, ExitCode: ExitOK}, nil
 	case DispositionFailed:
 		rep = Report{SchemaVersion: 1, Result: string(model.OpFailed), FailReason: string(s.Op.FailReason), FailedStep: s.Op.FailedStep,
 			OperationID: opIDOf(s.Op.SK), TraceID: traceID, ExitCode: ExitFailed}
@@ -207,6 +222,9 @@ func reportOfStatus(status model.OpStatus, reason model.BlockReason, sk, traceID
 	rep := Report{SchemaVersion: 1, Result: string(status), Reason: string(reason), OperationID: opIDOf(sk), TraceID: traceID, ExitCode: ExitCodeOf(status)}
 	if rep.ExitCode == ExitInProgress {
 		rep.Result = "IN_PROGRESS"
+	}
+	if status == model.OpNoop {
+		rep.Result, rep.NoChange = string(model.OpSucceeded), true
 	}
 	return rep
 }

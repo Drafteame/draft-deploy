@@ -55,9 +55,9 @@ func TestResolveGradualDefaults(t *testing.T) {
 	if p := r.Policy(); !slices.Equal(p.Steps, []int{5, 20, 50, 75, 100}) || p.Interval != sec(45) {
 		t.Fatalf("prod policy: %+v", p)
 	}
-	// the prod canary keeps its single stage and shared 120 s hold; the bake of a gradual stays opt-in
-	if c, err := Resolve("prod", nil, Flags{Strategy: "canary"}); err != nil || !slices.Equal(c.Steps, []int{10}) || c.Step != sec(120) {
-		t.Fatalf("prod canary: %+v %v", c, err)
+	// a one-step gradual is what replaces the retired canary; the bake of a gradual stays opt-in
+	if c, err := Resolve("prod", nil, Flags{Strategy: "gradual", Steps: []int{10}}); err != nil || !slices.Equal(c.Steps, []int{10}) || c.Step != sec(45) || c.Bake != 0 {
+		t.Fatalf("prod one-step gradual: %+v %v", c, err)
 	}
 	if b, err := Resolve("prod", nil, Flags{BakeSeconds: ip(120)}); err != nil || b.Bake != sec(120) {
 		t.Fatalf("prod bake: %+v %v", b, err)
@@ -104,25 +104,28 @@ func TestResolveErrors(t *testing.T) {
 		want  string
 	}{
 		{"typo flag", "dev", nil, Flags{Strategy: "canry"}, `unknown rollout strategy "canry"`},
+		{"retired canary flag", "dev", nil, Flags{Strategy: "canary"}, "canary strategy was retired: use gradual"},
+		{"retired canary flag in prod", "prod", nil, Flags{Strategy: "canary"}, "--rollout: the canary strategy was retired"},
+		{"retired canary pkl", "prod", &config.RolloutSettings{Strategy: "canary"}, Flags{}, "rollout.strategy: the canary strategy was retired"},
+		{"retired canary names rollback", "dev", nil, Flags{Strategy: "canary"}, "run rollback"},
+		{"retired canary pkl, flag gradual", "prod", &config.RolloutSettings{Strategy: "canary"}, Flags{Strategy: "gradual"}, "canary strategy was retired"},
 		{"case flag", "dev", nil, Flags{Strategy: "Direct"}, "unknown rollout strategy"},
 		{"typo pkl", "dev", &config.RolloutSettings{Strategy: "gradul"}, Flags{}, "rollout.strategy"},
 		{"concurrency 0", "dev", nil, Flags{Concurrency: ip(0)}, "--concurrency must be between 1 and 25"},
 		{"concurrency 26", "dev", nil, Flags{Concurrency: ip(26)}, "between 1 and 25"},
 		{"pkl concurrency", "dev", &config.RolloutSettings{Concurrency: ip(30)}, Flags{}, "concurrency"},
 		{"steps with direct", "dev", nil, Flags{Steps: []int{10}}, "does not apply to the direct"},
-		{"bake with canary", "prod", nil, Flags{Strategy: "canary", BakeSeconds: ip(120)}, "does not apply to the canary"},
+		{"bake with direct", "dev", nil, Flags{BakeSeconds: ip(120)}, "does not apply to the direct"},
 		{"pkl steps with direct", "dev", &config.RolloutSettings{Strategy: "direct", Steps: []int{10}}, Flags{}, "does not apply"},
-		{"canary two steps", "prod", nil, Flags{Strategy: "canary", Steps: []int{10, 50}}, "exactly one step"},
 		{"steps not increasing", "prod", nil, Flags{Strategy: "gradual", Steps: []int{50, 10}}, "strictly increasing"},
 		{"prod window 30", "prod", nil, Flags{EvaluationSeconds: ip(30)}, "evaluation window must be at least 60 s"},
 		{"prod delay 30", "prod", nil, Flags{MetricsDelaySeconds: ip(30)}, "metrics delay must be at least 60 s"},
-		{"prod canary hold short", "prod", nil, Flags{Strategy: "canary", StepSeconds: ip(90)}, "must cover the metrics delay plus"},
 		{"prod gradual hold below a poll", "prod", nil, Flags{StepSeconds: ip(10)}, "at least one poll interval"},
 		{"prod bake short", "prod", nil, Flags{Strategy: "gradual", BakeSeconds: ip(60)}, "bake"},
 		{"dev watch over the wait limit", "dev", nil, Flags{WatchSeconds: ip(61)}, "no wait may exceed"},
-		{"dev wait over 60", "dev", nil, Flags{Strategy: "canary", StepSeconds: ip(90), EvaluationSeconds: ip(30), MetricsDelaySeconds: ip(30)}, "no wait may exceed"},
+		{"dev wait over 60", "dev", nil, Flags{Strategy: "gradual", StepSeconds: ip(90), EvaluationSeconds: ip(30), MetricsDelaySeconds: ip(30)}, "no wait may exceed"},
 		{"dev total over 240", "dev", nil, Flags{Strategy: "gradual", Steps: []int{10, 20, 50, 75, 90}, StepSeconds: ip(60), EvaluationSeconds: ip(30), MetricsDelaySeconds: ip(30)}, "in total"},
-		{"dev window 0", "dev", nil, Flags{Strategy: "canary", EvaluationSeconds: ip(0), StepSeconds: ip(30), MetricsDelaySeconds: ip(30)}, "evaluation window"},
+		{"dev window 0", "dev", nil, Flags{Strategy: "gradual", EvaluationSeconds: ip(0), StepSeconds: ip(30), MetricsDelaySeconds: ip(30)}, "evaluation window"},
 		{"negative", "dev", nil, Flags{WatchSeconds: ip(-1)}, "cannot be negative"},
 		{"threshold", "dev", nil, Flags{ErrorThreshold: fp(2)}, "error threshold"},
 	}
@@ -153,8 +156,8 @@ func TestResolveDevAllowsTheFiveStagePlan(t *testing.T) {
 }
 
 func TestResolveRelaxedAllowsShortWaits(t *testing.T) {
-	r, err := Resolve("dev", nil, Flags{Strategy: "canary", EvaluationSeconds: ip(5), MetricsDelaySeconds: ip(5)})
-	if err != nil || r.Step != sec(10) {
+	r, err := Resolve("dev", nil, Flags{Strategy: "gradual", EvaluationSeconds: ip(5), MetricsDelaySeconds: ip(5)})
+	if err != nil || r.EvaluationWindow != sec(5) || r.MetricsDelay != sec(5) {
 		t.Fatalf("%+v %v", r, err)
 	}
 	r, err = Resolve("dev", nil, Flags{WatchSeconds: ip(60), EvaluationSeconds: ip(30), MetricsDelaySeconds: ip(30)})
@@ -162,7 +165,7 @@ func TestResolveRelaxedAllowsShortWaits(t *testing.T) {
 		t.Fatalf("watch: %+v %v", r, err)
 	}
 	// the prod defaults are valid in prod and pass in a custom strict setup
-	if _, err = Resolve("prod", &config.RolloutSettings{Strategy: "canary", EvaluationSeconds: ip(90)}, Flags{}); err != nil {
+	if _, err = Resolve("prod", &config.RolloutSettings{Strategy: "gradual", EvaluationSeconds: ip(90)}, Flags{}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -186,7 +189,7 @@ func TestClassifyTraffic(t *testing.T) {
 
 func TestBuildPlan(t *testing.T) {
 	hi, lo := model.TrafficWithTraffic, model.TrafficLow
-	canary, _ := Resolve("prod", nil, Flags{Strategy: "canary"})
+	oneStep, _ := Resolve("prod", nil, Flags{Strategy: "gradual", Steps: []int{10}})
 	gradual, _ := Resolve("prod", nil, Flags{Strategy: "gradual", BakeSeconds: ip(180)})
 	direct, _ := Resolve("dev", nil, Flags{WatchSeconds: ip(0)})
 	prod, _ := Resolve("prod", nil, Flags{})
@@ -204,9 +207,9 @@ func TestBuildPlan(t *testing.T) {
 	}{
 		{"direct", direct, map[string]model.TrafficClass{"a": hi}, config.StrategyDirect, false, 0, false, nil, 0},
 		{"prod default", prod, map[string]model.TrafficClass{"a": hi, "b": lo}, config.StrategyGradual, false, 4, true, []string{"b"}, 0},
-		{"canary with traffic", canary, map[string]model.TrafficClass{"a": hi, "b": lo}, config.StrategyCanary, false, 1, true, []string{"b"}, 0},
-		{"canary all low", canary, map[string]model.TrafficClass{"a": lo, "b": ""}, config.StrategyDirect, true, 0, false, []string{"a", "b"}, 0},
-		{"canary none", canary, nil, config.StrategyDirect, true, 0, false, nil, 0},
+		{"one-step gradual with traffic", oneStep, map[string]model.TrafficClass{"a": hi, "b": lo}, config.StrategyGradual, false, 1, true, []string{"b"}, 0},
+		{"one-step gradual all low", oneStep, map[string]model.TrafficClass{"a": lo, "b": ""}, config.StrategyDirect, true, 0, false, []string{"a", "b"}, 0},
+		{"one-step gradual none", oneStep, nil, config.StrategyDirect, true, 0, false, nil, 0},
 		{"gradual", gradual, map[string]model.TrafficClass{"a": hi}, config.StrategyGradual, false, 4, true, nil, sec(180)},
 		{"gradual all low", gradual, map[string]model.TrafficClass{"a": lo}, config.StrategyDirect, true, 0, false, []string{"a"}, 0},
 		{"direct watch traffic", watch, map[string]model.TrafficClass{"a": hi}, config.StrategyDirect, false, 0, true, nil, 0},
@@ -228,7 +231,7 @@ func TestBuildPlan(t *testing.T) {
 			t.Errorf("%s: pings", c.name)
 		}
 	}
-	if p, _ := Build(canary, map[string]model.TrafficClass{"a": hi}); p.Stages[0] != (Stage{Percent: 10, Hold: sec(120), Window: true}) {
+	if p, _ := Build(oneStep, map[string]model.TrafficClass{"a": hi}); p.Stages[0] != (Stage{Percent: 10, Hold: sec(45), Window: true}) {
 		t.Errorf("stage: %+v", p.Stages)
 	}
 	if _, err := Build(Rollout{}, nil); err == nil {
@@ -236,28 +239,28 @@ func TestBuildPlan(t *testing.T) {
 	}
 }
 
-// canary is allowed in dev and feature (so the canary path can be tested there) with every wait <= 60 s.
-func TestCanaryIsAllowedInDevWithShortWaits(t *testing.T) {
+// A one-step gradual (the replacement of the retired canary) is allowed in dev and feature with every wait <= 60 s.
+func TestOneStepGradualIsAllowedInDevWithShortWaits(t *testing.T) {
 	for _, stage := range []string{"dev", "feature"} {
-		r, err := Resolve(stage, nil, Flags{Strategy: "canary"})
-		if err != nil || r.Step != sec(60) || !slices.Equal(r.Steps, []int{10}) {
-			t.Fatalf("%s default canary: %+v %v", stage, r, err)
+		r, err := Resolve(stage, nil, Flags{Strategy: "gradual", Steps: []int{10}})
+		if err != nil || r.Step != sec(45) || !slices.Equal(r.Steps, []int{10}) {
+			t.Fatalf("%s default one-step gradual: %+v %v", stage, r, err)
 		}
-		if _, err = Resolve(stage, &config.RolloutSettings{Strategy: "canary", StepSeconds: ip(60), EvaluationSeconds: ip(30), MetricsDelaySeconds: ip(30)}, Flags{}); err != nil {
-			t.Fatalf("%s pkl canary 60 s: %v", stage, err)
+		if _, err = Resolve(stage, &config.RolloutSettings{Strategy: "gradual", Steps: []int{10}, StepSeconds: ip(60), EvaluationSeconds: ip(30), MetricsDelaySeconds: ip(30)}, Flags{}); err != nil {
+			t.Fatalf("%s pkl one-step gradual 60 s: %v", stage, err)
 		}
-		if _, err = Resolve(stage, nil, Flags{Strategy: "canary", StepSeconds: ip(61), EvaluationSeconds: ip(30), MetricsDelaySeconds: ip(30)}); err == nil {
+		if _, err = Resolve(stage, nil, Flags{Strategy: "gradual", Steps: []int{10}, StepSeconds: ip(61), EvaluationSeconds: ip(30), MetricsDelaySeconds: ip(30)}); err == nil {
 			t.Fatalf("%s: a 61 s wait was accepted", stage)
 		}
 	}
 }
 
 // The hold of a stage polls CloudWatch (default 15 s, pollSeconds) and the hold is its cap; the plan carries the poll, the
-// minimum and the stage rule for the cap: strict fails closed, dev and feature are inconclusive.
-func TestPollIntervalCapAndInconclusiveRule(t *testing.T) {
+// minimum and the stage rule for the cap: strict fails closed, dev and feature judge by the pings.
+func TestPollIntervalCapAndStrictRule(t *testing.T) {
 	traffic := map[string]model.TrafficClass{"a": model.TrafficWithTraffic}
-	for stage, inconclusive := range map[string]bool{"dev": true, "feature": true, "prod": false, "staging": false} {
-		r, err := Resolve(stage, nil, Flags{Strategy: "canary"})
+	for stage, relaxed := range map[string]bool{"dev": true, "feature": true, "prod": false, "staging": false} {
+		r, err := Resolve(stage, nil, Flags{Strategy: "gradual", Steps: []int{10}})
 		if err != nil {
 			t.Fatalf("%s: %v", stage, err)
 		}
@@ -265,43 +268,43 @@ func TestPollIntervalCapAndInconclusiveRule(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if p.PollInterval != sec(15) || p.MinInvocations != 50 || p.Inconclusive() != inconclusive || p.Strict == inconclusive {
+		if p.PollInterval != sec(15) || p.MinInvocations != 50 || p.Strict == relaxed {
 			t.Errorf("%s: poll %s min %v strict %v", stage, p.PollInterval, p.MinInvocations, p.Strict)
 		}
 		if len(p.Stages) != 1 || p.Stages[0].Hold != r.Step {
 			t.Errorf("%s: the cap is the hold of the step: %+v", stage, p.Stages)
 		}
 	}
-	r, err := Resolve("dev", &config.RolloutSettings{PollSeconds: ip(5)}, Flags{Strategy: "canary"})
+	r, err := Resolve("dev", &config.RolloutSettings{PollSeconds: ip(5)}, Flags{Strategy: "gradual"})
 	if err != nil || r.PollInterval != sec(5) {
 		t.Fatalf("pollSeconds: %v %+v", err, r)
 	}
-	if _, err := Resolve("dev", &config.RolloutSettings{PollSeconds: ip(0)}, Flags{Strategy: "canary"}); !errors.Is(err, ErrInvalid) {
+	if _, err := Resolve("dev", &config.RolloutSettings{PollSeconds: ip(0)}, Flags{Strategy: "gradual"}); !errors.Is(err, ErrInvalid) {
 		t.Errorf("pollSeconds 0: %v", err)
 	}
 	if _, err := Resolve("dev", &config.RolloutSettings{Strategy: "direct", PollSeconds: ip(5)}, Flags{}); !errors.Is(err, ErrInvalid) {
 		t.Errorf("pollSeconds with direct: %v", err)
 	}
 	// Dev keeps its limits: the cap (the hold) may not exceed 60 s, a poll interval above it is refused too.
-	if _, err := Resolve("dev", &config.RolloutSettings{PollSeconds: ip(61)}, Flags{Strategy: "canary"}); !errors.Is(err, ErrInvalid) {
+	if _, err := Resolve("dev", &config.RolloutSettings{PollSeconds: ip(61)}, Flags{Strategy: "gradual"}); !errors.Is(err, ErrInvalid) {
 		t.Errorf("a poll above the dev wait limit: %v", err)
 	}
 }
 
-// The traffic lookback is its own setting, independent of the canary window flags and not a wait: default 300 s, minimum 180 s,
-// canary and gradual only, and the dev limits of the waits do not apply to it.
+// The traffic lookback is its own setting, independent of the window flags and not a wait: default 300 s, minimum 180 s,
+// gradual only, and the dev limits of the waits do not apply to it.
 func TestTrafficLookback(t *testing.T) {
-	r, err := Resolve("dev", nil, Flags{Strategy: "canary"})
+	r, err := Resolve("dev", nil, Flags{Strategy: "gradual"})
 	if err != nil || r.TrafficLookback != sec(300) || r.Policy().TrafficLookback != sec(300) {
 		t.Fatalf("default: %v %+v", err, r)
 	}
 	// The window flags do not change it.
-	r, err = Resolve("dev", nil, Flags{Strategy: "canary", EvaluationSeconds: ip(30), MetricsDelaySeconds: ip(30)})
+	r, err = Resolve("dev", nil, Flags{Strategy: "gradual", EvaluationSeconds: ip(30), MetricsDelaySeconds: ip(30)})
 	if err != nil || r.TrafficLookback != sec(300) {
 		t.Fatalf("window flags: %v %+v", err, r)
 	}
 	// A lookback above the dev wait limit (60 s) and the total (120 s) is fine: it is a read.
-	r, err = Resolve("dev", &config.RolloutSettings{TrafficLookbackSeconds: ip(600)}, Flags{Strategy: "canary"})
+	r, err = Resolve("dev", &config.RolloutSettings{TrafficLookbackSeconds: ip(600)}, Flags{Strategy: "gradual"})
 	if err != nil || r.TrafficLookback != sec(600) {
 		t.Fatalf("600 s: %v %+v", err, r)
 	}
@@ -309,7 +312,7 @@ func TestTrafficLookback(t *testing.T) {
 	if err != nil || r.TrafficLookback != sec(180) {
 		t.Fatalf("flag 180: %v %+v", err, r)
 	}
-	for _, f := range []Flags{{Strategy: "canary", TrafficLookbackSeconds: ip(179)}, {Strategy: "direct", TrafficLookbackSeconds: ip(300)}} {
+	for _, f := range []Flags{{Strategy: "gradual", TrafficLookbackSeconds: ip(179)}, {Strategy: "direct", TrafficLookbackSeconds: ip(300)}} {
 		if _, err := Resolve("dev", nil, f); !errors.Is(err, ErrInvalid) {
 			t.Errorf("%+v: %v", f, err)
 		}
@@ -321,16 +324,15 @@ func TestTrafficLookback(t *testing.T) {
 }
 
 // Regression of the old gap: the classification used to ask the blue version for only minInvocations over the lookback
-// (50 in 300 s is 0.17 rps), while a prod canary [10] with a 120 s cap needs about 11.1 rps (rps_95) for the NEW version to
-// reach minInvocations. Every blue rate between those was classified with traffic, entered the canary and failed closed.
+// (50 in 300 s is 0.17 rps), while the reference stage of a strict plan (10 percent, 120 s cap) needs about 11.1 rps (rps_95) for the NEW
+// version to reach minInvocations. Every blue rate between those was classified with traffic, entered the rollout and failed closed.
 // Now it is low traffic (healthcheck only) and the plan degrades to direct.
 func TestClassificationRequiresARateThatCanBeFeasible(t *testing.T) {
-	r, err := Resolve("prod", nil, Flags{Strategy: "canary"})
+	r, err := Resolve("prod", nil, Flags{Strategy: "gradual", Steps: []int{10}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	pol := r.Policy()
-	required := RequiredBlueInvocations(pol.Steps[0], pol.Interval, r.TrafficLookback, r.MinInvocations)
+	required := RequiredBlueInvocationsReference(r.TrafficLookback, r.MinInvocations)
 	if required != 3331 {
 		t.Fatalf("required %v invocations in %s, want 3331", required, r.TrafficLookback)
 	}
@@ -350,26 +352,26 @@ func TestClassificationRequiresARateThatCanBeFeasible(t *testing.T) {
 	if got := ClassifyTraffic(dp, 5*r.TrafficLookback.Seconds(), required); got != model.TrafficLow {
 		t.Errorf("5 rps: %s", got)
 	}
-	// Just above the threshold it enters the canary and the stage is feasible with 95% probability.
+	// Just above the threshold it enters the rollout and the stage is feasible with 95% probability.
 	if got := ClassifyTraffic(dp, required, required); got != model.TrafficWithTraffic {
 		t.Errorf("at the threshold: %s", got)
 	}
 	p, _ := Build(r, map[string]model.TrafficClass{"a": model.TrafficWithTraffic})
-	if p.Degraded || p.Strategy != config.StrategyCanary || p.Judge["a"] != JudgeMetrics {
+	if p.Degraded || p.Strategy != config.StrategyGradual || p.Judge["a"] != JudgeMetrics {
 		t.Errorf("with traffic: %+v", p)
 	}
 }
 
 // The rps_95 rule applies to strict stages only (Rollout.Strict). Dev and feature keep minInvocations as the requirement:
 // their caps are at most 60 s, below the 64 s ingestion latency, so the rule would be infinite there. A blue rate between
-// minInvocations and the prod threshold (100 invocations in the lookback) has traffic and enters the canary in dev and
+// minInvocations and the prod threshold (100 invocations in the lookback) has traffic and enters the rollout in dev and
 // feature, and is low traffic (healthcheck only) in prod; 5 rps is low in prod and the threshold has traffic.
 func TestClassificationRuleAppliesToStrictStagesOnly(t *testing.T) {
 	for _, tc := range []struct {
 		stage    string
 		strict   bool
 		strategy string
-	}{{"dev", false, "canary"}, {"feature", false, "canary"}, {"dev", false, "gradual"}, {"prod", true, "canary"}} {
+	}{{"dev", false, "gradual"}, {"feature", false, "gradual"}, {"prod", true, "gradual"}} {
 		t.Run(tc.stage+"/"+tc.strategy, func(t *testing.T) {
 			r, err := Resolve(tc.stage, nil, Flags{Strategy: tc.strategy})
 			if err != nil {
@@ -381,7 +383,7 @@ func TestClassificationRuleAppliesToStrictStagesOnly(t *testing.T) {
 			}
 			required := r.MinInvocations
 			if pol.Strict {
-				required = RequiredBlueInvocations(pol.Steps[0], pol.Interval, r.TrafficLookback, r.MinInvocations)
+				required = RequiredBlueInvocationsReference(r.TrafficLookback, r.MinInvocations)
 			}
 			dp := int(r.TrafficLookback / time.Minute)
 			want := model.TrafficWithTraffic

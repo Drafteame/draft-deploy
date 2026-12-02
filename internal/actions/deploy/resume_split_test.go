@@ -123,3 +123,30 @@ func TestResumeDefersOnlyTheSplitAliasRefusal(t *testing.T) {
 		t.Fatalf("err = %v (deployed %v), want the role compatibility refusal of the preflight", err, deployed)
 	}
 }
+
+// A deploy that began as canary before the strategy was retired is resumed from the checkout of its release: when that
+// checkout (service.pkl) or the command (--rollout) still says canary, the resume is refused before anything runs, with the
+// replacement and the way out (rollback). The ledger does not record the strategy, so nothing else is read from old rows.
+func TestResumeOfAnOperationThatBeganAsCanaryIsRefusedBeforeItRuns(t *testing.T) {
+	for name, fromFlag := range map[string]bool{"flag": true, "pkl": false} {
+		t.Run(name, func(t *testing.T) {
+			var deployed bool
+			deps, opts := splitDeps(t, false, true, &deployed) // a resume: the split alias refusal is deferred
+			if fromFlag {
+				opts.Rollout = "canary"
+			}
+			load := deps.LoadServiceConfig
+			deps.LoadServiceConfig = func(ctx context.Context, dir, stage, acct, region string) (*config.ServiceConfig, error) {
+				c, err := load(ctx, dir, stage, acct, region)
+				if err == nil && !fromFlag {
+					c.Rollout = &config.RolloutSettings{Strategy: "canary"}
+				}
+				return c, err
+			}
+			err := ExecWith(t.Context(), opts, deps)
+			if err == nil || !strings.Contains(err.Error(), "use gradual") || !strings.Contains(err.Error(), "run rollback") || deployed {
+				t.Fatalf("err = %v (deployed %v), want the refusal of the retired canary", err, deployed)
+			}
+		})
+	}
+}
