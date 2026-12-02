@@ -216,6 +216,18 @@ From `services/platform-test/serverless.yml` and `config/sls/deploymentSettings.
 - The Lambda functions also carry versions published by draft-deploy that CloudFormation does not know. Serverless prune
   (`serverless-prune-plugin`, 5 versions) will clean them up by its own rules.
 
+#### Limitation: the role and the queue have no owner while the service is on draft-deploy
+
+The Serverless config of a migrated service is generated from its PKL in the api repo (`mage sls:generate <service>`, DEV-946),
+except for the resources the PKL only references. The IAM role (`PlatformTestLambdaRole-<stage>`) and the SQS queue
+(`platform-test-trace-consumer-<stage>`) stay defined by hand in `services/<service>/config/sls/resources.yml`, which the
+generated `serverless.generated.yml` includes as is.
+
+While the service is deployed by draft-deploy those two resources have no owner: the Serverless stack is gone (they are retained,
+with no stack) and draft-deploy only references them by ARN. A change to the role policy or to the queue (retention, redrive,
+a new queue) therefore needs a manual step, and the Serverless way back only recreates what `resources.yml` says. Before going
+back, compare `resources.yml` with the live role and queue and fix whichever is stale. For MVP 2, Terraform owns both.
+
 ### 4.4 Recommendation (provisional until the rehearsal)
 
 - **Production service with traffic: way A, import**, with `exit-to-serverless.sh`. Recreate (way B) deletes the functions and the
@@ -301,8 +313,10 @@ placeholders DEV-905 has to complete with what really happened, the time each to
 
 - **H1. Produce the Serverless template.** In a clean checkout of the api commit that is deployed (the SAME commit and stage), with
   the service's `deploy.yml` hooks done (render the PKL app config and spread it into the `embed` folders), run
-  `sls package --stage <stage>`. It needs SSM and the AWS credentials of the stage, so it is a decision for the owner, and it does
-  not deploy. The output is `.serverless/cloudformation-template-update-stack.json`.
+  `mage sls:generate <service>` (generates the Serverless config from the PKL, with `STAGE=<stage>`) and then
+  `sls package --config serverless.generated.yml --stage <stage> --param=pklConfigUpload=disabled` (the param stops
+  serverless-plugin-pkl from writing the app config to S3 while packaging). It needs SSM and the AWS credentials of the stage, so
+  it is a decision for the owner, and it does not deploy. The output is `.serverless/cloudformation-template-update-stack.json`.
   Time: TO FILL AFTER THE REHEARSAL. Problems: TO FILL AFTER THE REHEARSAL.
 - **H2. Read the template report.** For every line under "NOT imported", "Dropped", and "Live resources with NO template
   resource", decide by hand and write the decision down. Anything that stays outside the stack must be something the first
@@ -311,7 +325,7 @@ placeholders DEV-905 has to complete with what really happened, the time each to
   it, and the first deploy will create a second mapping on the alias: two consumers on one queue. Delete the old one by hand
   right before the first deploy (`aws lambda delete-event-source-mapping --uuid ...`), as the onboarding runbook does in
   reverse. Whether it happened in the rehearsal: TO FILL AFTER THE REHEARSAL.
-- **H4. The first `sls deploy`.** By hand, on a branch with no code change, reading its change set before it executes. Expect the
+- **H4. The first `sls deploy`.** By hand, with `--config serverless.generated.yml` and WITHOUT `pklConfigUpload=disabled` (a real deploy must upload the app config), on a branch with no code change, reading its change set before it executes. Expect the
   items listed in 4.6; stop on any replacement of a Lambda or of the API. Time, what changed, whether traffic was interrupted:
   TO FILL AFTER THE REHEARSAL.
 - **H5. Freeze and unfreeze.** Freeze the service in CI and in draft-deploy before `cut-start`, and put `type: serverless-go`
