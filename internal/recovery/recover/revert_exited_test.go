@@ -11,7 +11,7 @@ import (
 // A service that left draft-deploy (DEV-964) refuses `revert` like every other command: nothing is moved and nothing is written.
 func TestRevertRefusesAnExitedService(t *testing.T) {
 	f := twoReleases(t)
-		st, err := f.st.GetStateRaw(t.Context(), rbPK)
+	st, err := f.st.GetStateRaw(t.Context(), rbPK)
 	if err != nil {
 		t.Fatal(err)
 	}
