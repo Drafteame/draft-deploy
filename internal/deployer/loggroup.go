@@ -57,3 +57,11 @@ func putLogRetention(ctx context.Context, client logGroupClient, name string, re
 	}
 	return true, nil
 }
+
+// SetLogRetention is putLogRetention for callers outside this package (the
+// recoverable deploy): the same PutRetentionPolicy call and the same handling of
+// a missing group, so both modes apply the retention identically. It reports
+// false when the group does not exist.
+func SetLogRetention(ctx context.Context, client logGroupClient, name string, retentionDays int) (bool, error) {
+	return putLogRetention(ctx, client, name, retentionDays)
+}

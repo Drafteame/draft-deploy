@@ -16,6 +16,9 @@ func (s *ServiceConfig) Validate() error {
 	if !stablePart.MatchString(s.Name) || !stablePart.MatchString(s.Stage) {
 		return fmt.Errorf("service name and stage must be non-empty stable identifiers")
 	}
+	if err := s.Rollout.Validate(); err != nil {
+		return err
+	}
 	if s.Resources == nil {
 		return nil
 	}

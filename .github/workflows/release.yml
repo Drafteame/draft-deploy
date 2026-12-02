@@ -27,7 +27,10 @@ jobs:
     # already out of the bump_pattern in .cz.toml, this just skips the job up
     # front instead of spending a nix build to reach the same conclusion.
     if: "!startsWith(github.event.head_commit.message, 'bump:') && !startsWith(github.event.head_commit.message, 'ci:')"
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: blacksmith-4vcpu-ubuntu-2204
+    permissions:
+      contents: write
+      actions: write  # required by configure-nix's cache post-step
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -46,8 +49,21 @@ jobs:
           path: _backend-ci
           token: ${{ secrets.ACCESS_TOKEN }}
 
-      - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@main
+      - name: Configure Nix
+        id: nix
+        uses: ./_backend-ci/.github/actions/configure-nix
+
+      - name: Setup Go module cache
+        uses: ./_backend-ci/.github/actions/setup-go-cache
+        with:
+          flake-path: ./_backend-ci
+
+      - name: Warm the devshell
+        run: |
+          mkdir -p "$HOME/.cache/nix-profiles"
+          nix develop ./_backend-ci#ci-deploy \
+            --profile "$HOME/.cache/nix-profiles/ci-deploy" \
+            --command true
 
       - name: Configure git user
         run: |
@@ -114,11 +130,19 @@ jobs:
         if: steps.version.outputs.version != ''
         run: git push origin main --follow-tags
 
+      - name: Save Nix cache
+        if: always() && steps.nix.outputs.hit-primary-key != 'true'
+        uses: ./_backend-ci/.github/actions/save-nix-cache
+        with:
+          cache-key: ${{ steps.nix.outputs.primary-key }}
+
   release:
     name: Publish release
     needs: bump_version
     if: needs.bump_version.outputs.version != ''
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: blacksmith-4vcpu-ubuntu-2204
+    permissions:
+      contents: write
     steps:
       - name: Checkout tagged main
         uses: actions/checkout@v7

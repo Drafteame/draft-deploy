@@ -2,6 +2,8 @@
 package deploy
 
 import (
+	"errors"
+
 	"github.com/spf13/cobra"
 
 	"github.com/Drafteame/draft-deploy/cmd/commands/internal/common"
@@ -48,7 +50,7 @@ func init() {
 	f.BoolVar(&opts.DryRun, "dry-run", false, "Print the resolved function config without deploying")
 	f.IntVar(&opts.Parallel, "parallel", 0, "Max parallel function deploys (default: min(numFunctions, numCPU))")
 	f.IntVar(&opts.KeepVersions, "keep-versions", 5, "Number of recent versions to keep per function (0 to disable pruning)")
-	f.StringVar(&opts.Rollout, "rollout", "", "Override rollout strategy (gradual, canary, or direct)")
+	f.StringVar(&opts.Rollout, "rollout", "", "Override rollout strategy (direct, canary or gradual; an unknown value is an error in the recoverable mode)")
 	f.StringVar(&opts.Source, "source", "local", "Deployment source (local or CI)")
 	f.StringVar(&opts.RolloutSteps, "rollout-steps", "", "Rollout percentages, comma-separated (e.g. 5,10,15,20); 100% is added after the last step")
 	f.IntVar(&opts.StepSeconds, "rollout-step-seconds", 0, "Seconds to wait after each rollout step")
@@ -57,6 +59,19 @@ func init() {
 	f.Float64Var(&opts.MinInvocations, "rollout-min-invocations", 0, "Invocation count below which blue is low traffic")
 	f.IntVar(&opts.EvaluationSeconds, "rollout-evaluation-seconds", 0, "CloudWatch evaluation window in seconds")
 	f.IntVar(&opts.MetricsDelaySeconds, "rollout-metrics-delay-seconds", 0, "CloudWatch metrics delay in seconds")
+	f.IntVar(&opts.TrafficLookbackSeconds, "rollout-traffic-lookback-seconds", 0, "Recoverable mode: lookback in seconds (default 300, minimum 180) to classify the traffic of the blue version in canary and gradual")
+	f.IntVar(&opts.WatchSeconds, "rollout-watch-seconds", 0, "Recoverable mode: seconds to watch after 100% of a direct release (0 disables)")
+	f.IntVar(&opts.Concurrency, "concurrency", 0, "Recoverable mode: functions of the service built and released at once (1..25; default 10, or rollout.concurrency in service.pkl)")
+
+	f.BoolVar(&opts.Reauthorize, "reauthorize", false, "Recoverable mode: deploy a package prepared against an older generation (records who and why)")
+	f.StringVar(&opts.ReauthorizeReason, "reauthorize-reason", "", "Reason recorded by --reauthorize")
+
+	f.BoolVar(&opts.AdoptDrift, "adopt-drift", false, "Recoverable mode: if AWS differs from the baseline (drift) and the service is free, adopt what AWS holds as the starting point and deploy on top of it (needs --reason)")
+	f.StringVar(&opts.AdoptReason, "reason", "", "Reason recorded by --adopt-drift or --allow-iam-removal (who acts is the CI actor, GITHUB_ACTOR)")
+
+	f.BoolVar(&opts.AllowIAMRemoval, "allow-iam-removal", false, "Recoverable mode: a separate deploy that may only REMOVE IAM permissions (no code or configuration change; needs --reason)")
+
+	f.IntVar(&opts.ParallelDeploys, "parallel-deploys", 0, "Recoverable mode: how many deploys of the release (the CI matrix size) share the Lambda API quota of the account; sets the request rate of this process (default 1, or DRAFT_DEPLOY_PARALLEL_DEPLOYS, or rollout.parallelDeploys in service.pkl)")
 
 	deployCmd.MarkFlagsOneRequired("service-dir", "service-name")
 	deployCmd.MarkFlagsMutuallyExclusive("service-dir", "service-name")
@@ -65,17 +80,26 @@ func init() {
 func run(cmd *cobra.Command, _ []string) {
 	common.ChDir(cmd)
 	for name, set := range map[string]*bool{
-		"rollout-step-seconds":          &opts.StepSecondsSet,
-		"rollout-bake-seconds":          &opts.BakeSecondsSet,
-		"rollout-error-threshold":       &opts.ErrorThresholdSet,
-		"rollout-min-invocations":       &opts.MinInvocationsSet,
-		"rollout-evaluation-seconds":    &opts.EvaluationSecondsSet,
-		"rollout-metrics-delay-seconds": &opts.MetricsDelaySecondsSet,
+		"rollout-step-seconds":             &opts.StepSecondsSet,
+		"rollout-bake-seconds":             &opts.BakeSecondsSet,
+		"rollout-error-threshold":          &opts.ErrorThresholdSet,
+		"rollout-min-invocations":          &opts.MinInvocationsSet,
+		"rollout-evaluation-seconds":       &opts.EvaluationSecondsSet,
+		"rollout-metrics-delay-seconds":    &opts.MetricsDelaySecondsSet,
+		"rollout-watch-seconds":            &opts.WatchSecondsSet,
+		"rollout-traffic-lookback-seconds": &opts.TrafficLookbackSecondsSet,
+		"concurrency":                      &opts.ConcurrencySet,
 	} {
 		*set = cmd.Flags().Changed(name)
 	}
 
-	if err := deployaction.Exec(cmd.Context(), opts); err != nil {
+	deps := deployaction.DefaultDeps()
+	deps.Recovery = recoveryHook() // inert without --state-table and --package-bucket
+	if err := deployaction.ExecWith(cmd.Context(), opts, deps); err != nil {
+		var exit *deployaction.ExitError
+		if errors.As(err, &exit) {
+			log.Exitf(exit.Code, "deploy failed: %v", err)
+		}
 		log.Exitf(1, "deploy failed: %v", err)
 	}
 }

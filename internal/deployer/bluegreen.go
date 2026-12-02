@@ -44,6 +44,12 @@ type RolloutConfig struct {
 	MetricsDelay       time.Duration
 	ErrorRateThreshold float64
 	MinInvocations     float64
+	// TrafficLookback, when positive, is the lookback the recoverable mode classifies the traffic of the blue version
+	// with, independent of the evaluation window. Zero keeps the evaluation window (the classic deploy never sets it).
+	TrafficLookback time.Duration
+	// Strict is set for the strict stages (prod and any other that is not dev or feature): only there the recoverable mode
+	// classifies the traffic of the blue version with the rate that can reach MinInvocations (strategy.RequiredBlueInvocations).
+	Strict bool
 }
 
 func DefaultRolloutConfig() RolloutConfig {

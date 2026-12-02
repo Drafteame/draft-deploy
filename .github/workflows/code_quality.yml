@@ -15,7 +15,10 @@ jobs:
   static-analysis:
     name: Static Analysis
     if: ${{ !github.event.pull_request.draft || startsWith(github.head_ref, 'mq-bot-') }}
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: blacksmith-4vcpu-ubuntu-2204
+    permissions:
+      contents: read
+      actions: write  # required by configure-nix's cache post-step
     steps:
       - name: Checkout
         uses: useblacksmith/checkout@v1
@@ -33,16 +36,31 @@ jobs:
 
       - name: Checkout backend-ci
         if: steps.changed-files.outputs.any_modified == 'true'
-        uses: actions/checkout@v7
+        uses: useblacksmith/checkout@v1
         with:
           repository: Drafteame/backend-ci
           ref: v0
           path: _backend-ci
           token: ${{ secrets.ACCESS_TOKEN }}
 
-      - name: Install Nix
+      - name: Configure Nix
         if: steps.changed-files.outputs.any_modified == 'true'
-        uses: DeterminateSystems/nix-installer-action@main
+        id: nix
+        uses: ./_backend-ci/.github/actions/configure-nix
+
+      - name: Setup Go module cache
+        if: steps.changed-files.outputs.any_modified == 'true'
+        uses: ./_backend-ci/.github/actions/setup-go-cache
+        with:
+          flake-path: ./_backend-ci
+
+      - name: Warm the devshell
+        if: steps.changed-files.outputs.any_modified == 'true'
+        run: |
+          mkdir -p "$HOME/.cache/nix-profiles"
+          nix develop ./_backend-ci#ci-deploy \
+            --profile "$HOME/.cache/nix-profiles/ci-deploy" \
+            --command true
 
       - name: Run Go quality checks
         if: steps.changed-files.outputs.any_modified == 'true'
@@ -58,3 +76,9 @@ jobs:
       - name: No Go changes
         if: steps.changed-files.outputs.any_modified == 'false'
         run: echo "No Go changes, skipping quality checks"
+
+      - name: Save Nix cache
+        if: always() && steps.changed-files.outputs.any_modified == 'true' && steps.nix.outputs.hit-primary-key != 'true'
+        uses: ./_backend-ci/.github/actions/save-nix-cache
+        with:
+          cache-key: ${{ steps.nix.outputs.primary-key }}

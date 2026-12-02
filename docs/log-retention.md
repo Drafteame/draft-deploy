@@ -51,6 +51,18 @@ Other rules:
   permission, the log shows a warning and the deploy continues: the function is
   already deployed.
 
+## Recoverable deploys
+
+A recoverable deploy (`--state-table`) applies the retention the same way, with
+the same rules above: one `PutRetentionPolicy` per function with
+`logRetentionDays` greater than 0, a missing log group skipped and a failure only
+a warning (it appears in the report warnings and the deploy still ends
+`SUCCEEDED`, with the same exit code). It runs after the last step of the plan and
+before the operation closes, and it is not a recorded step: there is nothing to
+retry or roll back. A deploy that does not succeed (failed, blocked or rolled
+back) does not apply it; `resume` applies it when it finishes the deploy forward.
+The retention is never reported as drift and never blocks a deploy.
+
 ## Dry run
 
 `--dry-run` shows the resolved retention of each function that has one.

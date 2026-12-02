@@ -1,0 +1,27 @@
+package deploy
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/Drafteame/draft-deploy/internal/recovery/recover"
+)
+
+// iamRemovalReason validates the flags of `deploy --allow-iam-removal --reason "..."`
+// (SPEC L5) and returns the trimmed reason. The flag needs a reason, and the reason is
+// the one --adopt-drift uses, so the two cannot be combined: one reason would answer two
+// different questions. The reason is held to the same rule as an adopt reason (one plain
+// line, bounded) because it is written to the CI log.
+func iamRemovalReason(opts Options) (string, error) {
+	if opts.AdoptDrift {
+		return "", fmt.Errorf("--allow-iam-removal cannot be combined with --adopt-drift: they share --reason and each is a deploy of its own")
+	}
+	reason := strings.TrimSpace(opts.AdoptReason)
+	if reason == "" {
+		return "", fmt.Errorf("--allow-iam-removal needs --reason: permissions are not removed without saying why")
+	}
+	if err := recover.ValidateAdoptReason(opts.AdoptReason); err != nil {
+		return "", fmt.Errorf("--allow-iam-removal: %w", err)
+	}
+	return reason, nil
+}

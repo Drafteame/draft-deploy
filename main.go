@@ -22,7 +22,12 @@ func main() {
 	cmd.AddCommand(deploy.GetCmd())
 	cmd.AddCommand(plancommand.GetCmd())
 
-	if err := cmd.ExecuteContext(ctx); err != nil {
+	// One line per API the Lambda limiter saw, when the process closes (see the function).
+	deploy.LogLimiterSummaryAtExit()
+
+	err := cmd.ExecuteContext(ctx)
+	log.RunAtExit()
+	if err != nil {
 		log.Exit(1, err.Error())
 	}
 }
