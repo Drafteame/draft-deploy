@@ -28,6 +28,9 @@ func WriteHuman(w io.Writer, result Result) error {
 			fmt.Fprintf(w, "  %s: %s → %s\n", diff.Field, display(diff.Observed), display(diff.Desired))
 		}
 	}
+	if len(result.SkippedFunctions) > 0 {
+		fmt.Fprintf(w, "\nSkipped (disabled for stage %s): %s\n", result.Header.Stage, strings.Join(result.SkippedFunctions, ", "))
+	}
 	if len(result.Warnings) > 0 {
 		fmt.Fprintln(w, "\nWarnings:")
 		for _, warning := range result.Warnings {

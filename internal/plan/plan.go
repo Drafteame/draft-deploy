@@ -89,6 +89,9 @@ type Result struct {
 	Warnings      []Warning      `json:"warnings,omitempty"`
 	Errors        []ReadError    `json:"errors,omitempty"`
 	Verifications []Verification `json:"verifications,omitempty"`
+	// SkippedFunctions are the functions the service config disables for the
+	// stage: not read, compared or planned.
+	SkippedFunctions []string `json:"skippedFunctions,omitempty"`
 }
 
 func (r *Result) Sort() {
