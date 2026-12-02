@@ -28,6 +28,12 @@ func WriteHuman(w io.Writer, result Result) error {
 			fmt.Fprintf(w, "  %s: %s → %s\n", diff.Field, display(diff.Observed), display(diff.Desired))
 		}
 	}
+	if len(result.Unchanged) > 0 {
+		fmt.Fprintln(w)
+		for _, resource := range result.Unchanged {
+			fmt.Fprintf(w, "UNCHANGED %s %s\n", resource.Type, resource.Name)
+		}
+	}
 	if len(result.Warnings) > 0 {
 		fmt.Fprintln(w, "\nWarnings:")
 		for _, warning := range result.Warnings {
