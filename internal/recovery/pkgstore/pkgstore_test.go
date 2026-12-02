@@ -311,3 +311,20 @@ func TestUploadRejectsZipKeyOutsidePrefix(t *testing.T) {
 		t.Fatalf("err=%v puts=%d", err, f.Puts())
 	}
 }
+
+func TestComputeHashCoversSkippedOnlyWhenSet(t *testing.T) {
+	t.Parallel()
+	base, _ := pkgstore.ComputeHash(manifest())
+	m := manifest()
+	m.Skipped = []string{"x", "y"}
+	withSkipped, _ := pkgstore.ComputeHash(m)
+	m.Skipped = []string{"y", "x"}
+	reordered, _ := pkgstore.ComputeHash(m)
+	if withSkipped == base || withSkipped != reordered {
+		t.Fatalf("base %q skipped %q reordered %q", base, withSkipped, reordered)
+	}
+	m.Skipped = nil
+	if again, _ := pkgstore.ComputeHash(m); again != base {
+		t.Fatal("an empty list must not move the hash")
+	}
+}

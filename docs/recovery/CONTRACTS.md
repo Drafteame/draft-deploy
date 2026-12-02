@@ -1369,6 +1369,18 @@ Exact parity with main (decision D11; main rejects `--function` when the service
   generation + 1 as any close. Untouched functions are therefore not validated by this operation.
 - Rollback of the operation restores only the moved aliases of the selected lanes.
 
+### Functions disabled for the stage (`enabled`)
+`FunctionConfig.enabled` (`Mapping<String, Boolean>?` in the PKL, keyed by stage; a missing stage means enabled) removes a function from the
+desired set of that stage. Full rules in `docs/function-enabled.md`.
+- `Manifest.skipped` (additive, `omitempty`, sorted) lists the disabled function keys. They are not in `Manifest.functions`; the hash covers the
+  list only when it is not empty. Verification rejects a key that is also in `functions` and a `--function` package that lists any.
+- The run sees them as out of scope, with the same mechanism as `--function`: not observed, not read from the baseline, no FUNCTION row, no steps,
+  never `ClassDelete`, drift on them ignored, and their previous baseline entries CARRIED to the new baseline untouched.
+- Nothing in AWS is deleted or changed for them (function, alias, triggers, permissions stay). The HTTP API is reimported without their routes.
+- The result file has `skippedFunctions` (additive, `omitempty`), the `plan` result has `skippedFunctions` (same), and the deploy output lists
+  `skipped (disabled for stage <stage>)`.
+- `--function <disabled>` is refused by `prepare` and `deploy` before anything is built or written.
+
 ### Concurrency configuration and rate limit
 - `rollout.concurrency` in `service.pkl` (additive, optional) and `--concurrency` on `deploy`, `resume` and `rollback` (recoverable only; `resume`
   must repeat it like the other rollout flags). Integer, default 10, valid 1 to 25 (outside: input error before anything is written). `1` reproduces
