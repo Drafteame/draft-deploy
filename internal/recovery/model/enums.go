@@ -27,8 +27,8 @@ const (
 // leaves the op BLOCKED until someone decides.
 type OpStatus string
 
-// Operation statuses. SUCCEEDED, ROLLED_BACK, CANCELLED, ADOPTED and FAILED are
-// final.
+// Operation statuses. SUCCEEDED, ROLLED_BACK, CANCELLED, ADOPTED, FAILED and NOOP
+// are final.
 const (
 	OpPending     OpStatus = "PENDING"
 	OpRunning     OpStatus = "RUNNING"
@@ -44,12 +44,16 @@ const (
 	// nobody has to decide: a new deploy can start. Reached only through
 	// CanFail (PENDING or RUNNING, direction FORWARD). See CONTRACTS, "OP FAILED".
 	OpFailed OpStatus = "FAILED"
+	// OpNoop: a re-run of the package that is already live found nothing to change (every
+	// function NOOP, no step). The service is AVAILABLE again and generation and baseline are
+	// untouched, so `revert` still goes to the last real release. See CONTRACTS, "OP NOOP".
+	OpNoop OpStatus = "NOOP"
 )
 
 // IsFinal reports whether no further transition is allowed.
 func (s OpStatus) IsFinal() bool {
 	switch s {
-	case OpSucceeded, OpRolledBack, OpCancelled, OpAdopted, OpFailed:
+	case OpSucceeded, OpRolledBack, OpCancelled, OpAdopted, OpFailed, OpNoop:
 		return true
 	}
 	return false

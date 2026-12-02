@@ -503,10 +503,17 @@ request id** (for example after the transient cause, such as S3 or CloudWatch, i
 it does not need `reauthorize`, and it does not need a new `prepare`. The new operation is based on generation `N+1`, the plan is
 computed against the current baseline and the live state (the drift check applies), and a successful run closes generation `N+2`.
 
-The exception is narrow. A package prepared against `N` is accepted at `N+1` only when the operation that closed `N+1` is the
-`ROLLED_BACK` operation of that same package. It is still rejected with `ErrStalePackage` when the generation was moved by another
-package, when the last close was `SUCCEEDED` or `ADOPTED`, or when the service is two or more generations ahead (two rollbacks in a
-row). Re-running with the **same request id** is unchanged: it answers with the stored `ROLLED_BACK` result (exit 3) and does not run.
+The exception is narrow. A package is accepted behind the current generation only when the operation that closed the current generation
+is an operation of that same package: `ROLLED_BACK` with the service exactly one generation ahead (`N+1`), or `SUCCEEDED` at any distance (the
+package is the last release). It is still rejected with `ErrStalePackage` when the generation was moved by another package (A, then B,
+then A again: use `reauthorize` or `revert`), when the last close was `ADOPTED`, or when the service is two or more generations ahead after
+rollbacks. Re-running with the **same request id** is unchanged: it answers with the stored `ROLLED_BACK` result (exit 3) and does not run.
+
+**Redeploying the package that is already live (DEV-963).** The same package again, with a new request id, when it is the last release:
+the plan is computed against the current baseline and AWS. If every function is NOOP the operation ends `NOOP` (the result file says
+`SUCCEEDED` with `noChange: true`, exit 0): nothing is called in AWS, the generation and the baseline do not move, so `revert` still goes
+to the last real release. If AWS differs from the package (a field changed by hand that is not drift), the difference is reconciled and
+the deploy closes a new generation with a new baseline, as any deploy does.
 
 **When a cut leaves the alias splitting traffic (a canary).** If the run was cut while an alias still sends part of the traffic to
 the new version, `adopt` is refused with `ErrAdoptIncomplete` (the observation cannot become a baseline, because the alias does not
