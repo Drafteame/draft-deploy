@@ -93,3 +93,30 @@ func TestListOpsClosedAt(t *testing.T) {
 		}
 	})
 }
+
+func TestListOpsByReleaseSHA(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s, _, _ := newTestStore(t)
+	s.pageSize = 2
+	withSHA := func(id string, status model.OpStatus, sha string) model.Op {
+		op := closedOp(id, 2, status)
+		op.ReleaseSHA = sha
+		return op
+	}
+	mustDo(t, s, Create(withSHA("op-a", model.OpSucceeded, "aaaa")))
+	mustDo(t, s, Create(withSHA("op-b", model.OpBlocked, "aaaa")))
+	mustDo(t, s, Create(withSHA("op-c", model.OpSucceeded, "bbbb")))
+	mustDo(t, s, Create(testOp("op-none", 1, model.OpRunning))) // no commit recorded
+	mustDo(t, s, Create(testStep("op-a", 1, model.StepConfirmed)))
+	ops, err := s.ListOpsByReleaseSHA(ctx, testPK, "aaaa")
+	if err != nil || len(ops) != 2 {
+		t.Fatalf("aaaa: %v, %v, want op-a and op-b (any status; the caller picks)", opIDs(ops), err)
+	}
+	if ops, err := s.ListOpsByReleaseSHA(ctx, testPK, "cccc"); err != nil || len(ops) != 0 {
+		t.Fatalf("cccc: %v, %v, want none", opIDs(ops), err)
+	}
+	if _, err := s.ListOpsByReleaseSHA(ctx, testPK, ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("empty sha: %v, want ErrInvalidInput", err)
+	}
+}
