@@ -415,7 +415,8 @@ def fqs($inv; $arn): [($inv.eventRules // [])[] | select(.arn == $arn) | .target
                           or (.type == "AWS::Lambda::Permission" and (.draft == true or .eb == true))))
    + $dupRules) as $left
 | {
-    template: (($T | del(.Resources) | del(.Outputs)) + {Resources: $newRes} + (if ($outs | length) > 0 then {Outputs: $outs} else {} end)),
+    # An IMPORT change set cannot add or change Outputs (CloudFormation: "As part of the import operation, you cannot modify or add [Outputs]"): they are dropped here and the first sls deploy adds them back.
+    template: (($T | del(.Resources) | del(.Outputs)) + {Resources: $newRes}),
     toImport: ($matched | map({ResourceType: .type, LogicalResourceId: .id, ResourceIdentifier: .identifier})),
     dangling: $dangling,
     notImported: $notImported,

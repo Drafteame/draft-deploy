@@ -53,7 +53,7 @@ check "template: BucketPolicy dropped, Bucket kept" jq -e '(.Resources|has("Serv
 check "template: every resource has DeletionPolicy Retain" jq -e '[.Resources[]|.DeletionPolicy]|all(.=="Retain")' "$T"
 check "template: alias FunctionVersion is the live literal" jq -e '.Resources.TracehttpLambdaAliasLive.Properties.FunctionVersion=="7" and .Resources.TraceconsumerLambdaAliasLive.Properties.FunctionVersion=="4"' "$T"
 check "template: DependsOn on dropped resources removed, kept ones stay" jq -e '(.Resources.TracehttpLambdaFunction.DependsOn==["PlatformTestLambdaRole"]) and (.Resources.TraceconsumerLambdaFunction.DependsOn==["PlatformTestLambdaRole"])' "$T"
-check "template: outputs on dropped resources removed" jq -e '(.Outputs|has("ServerlessDeploymentBucketName")) and (.Outputs|has("HttpApiUrl")) and (.Outputs|has("TracehttpLambdaFunctionQualifiedArn")|not)' "$T"
+check "template: no Outputs at all (an IMPORT change set cannot add them: real CloudFormation error)" jq -e 'has("Outputs")|not' "$T"
 check "template: all 14 importable resources matched" jq -e 'length==14' "$I"
 # shellcheck disable=SC2016  # the filter is jq, not shell
 check "template: identifiers from the inventory" jq -e '
