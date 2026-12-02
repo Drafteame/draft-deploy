@@ -10,12 +10,17 @@
 #   exit-to-serverless.sh <command> --service S [--stage dev] [--region R] [--profile P] [--dir D] [options]
 #
 # Commands:
-#   inventory    READ. Describes what exists in AWS for the service and writes <dir>/inventory.json.
+#   inventory    READ. Describes what exists in AWS for the service and writes <dir>/inventory.json. EventBridge: lists the
+#                event buses and, in each one, the rules that target each function and alias (list-rule-names-by-target),
+#                then describe-rule and list-targets-by-rule. Needs events:ListEventBuses, ListRuleNamesByTarget,
+#                DescribeRule and ListTargetsByRule. A target's Input is kept in inventory.json (it is not a secret by
+#                itself, but read it before sharing the file).
 #   template     LOCAL (no AWS). Cuts the template a human produced with `sls package` for the SAME commit and stage
 #                (--sls-template .serverless/cloudformation-template-update-stack.json) down to the importable
 #                resources that exist: DeletionPolicy Retain, Alias FunctionVersion = the live literal version,
 #                Version resources dropped. Writes <dir>/import-template.json, <dir>/resources-to-import.json and
 #                <dir>/template-report.txt. Add --strict to fail when an importable resource could not be matched.
+#                Also writes <dir>/imported-rules.json (the EventBridge rules imported: verify reads it).
 #                Two cases that draft-deploy makes ambiguous are resolved by rule (listed under "Resolved by rule" in the
 #                report, with what stays live under "Left live and unmanaged"):
 #                  - ApiGatewayV2::Integration: draft-deploy creates ONE integration PER ROUTE, Serverless ONE per
@@ -23,9 +28,19 @@
 #                    by the route that sorts FIRST by RouteKey is imported (ties: the lowest integration id). The
 #                    others stay live and unmanaged; the routes keep their Target Ref to the template integration and
 #                    the first sls deploy points them at the imported one.
-#                  - Lambda::Permission: statements whose sid starts with `draft-deploy-` are never imported. If
-#                    exactly one other statement matches (function, alias, principal), it is imported; two or more
-#                    stay ambiguous, as for every other resource type.
+#                  - Lambda::Permission: statements whose sid starts with `draft-deploy-` or `eb-` (draft-deploy's own statement
+#                    for an EventBridge rule) are never imported when another one exists. If exactly one other statement
+#                    matches (function, alias, principal), it is imported; two or more stay ambiguous, as for every other
+#                    resource type. For the events.amazonaws.com principal with several statements (one per rule), the rule
+#                    in the SourceArn tells them apart when the template names it. If the only statement is an `eb-` one,
+#                    it is imported whatever its sid.
+#                EventBridge: AWS::Events::Rule is imported (DeletionPolicy Retain, targets inline as Serverless wrote them).
+#                A rule with a Name (Serverless: <function>-rule-<N>) is matched by Name and, when the template says which
+#                one, by event bus. A rule WITHOUT a Name (Serverless schedule rules) is matched by event bus +
+#                ScheduleExpression + EventPattern + the function:alias of its targets; several candidates stay ambiguous.
+#                The identifier is {Arn, RuleName}; `changeset` cuts it down to the keys get-template-summary returns
+#                (UNVERIFIED format: confirm in the rehearsal). Custom event buses and the destination queue of
+#                AWS::Lambda::EventInvokeConfig are not part of the stack and are not imported.
 #                Every other ambiguous case is NOT resolved: it is reported and, when something points at it, the
 #                command stops. The import template keeps the properties as `sls package` produced them, including
 #                function environment values: it holds resolved values (see scrub).
@@ -40,9 +55,13 @@
 #                integrations and policies again from AWS and deletes only what draft-deploy left unused: an
 #                integration that NO route references and whose function has another integration that a route does
 #                reference; a `draft-deploy-` permission statement whose function, alias, principal and API are also
-#                covered by a Serverless statement. Prints what it will delete. Needs --yes AND
+#                covered by a Serverless statement; an `eb-<rule>` permission statement (principal events.amazonaws.com)
+#                whose function, alias and rule ARN are also covered by a Serverless statement (read again right before
+#                deleting). It NEVER deletes a rule or a target. Prints what it will delete. Needs --yes AND
 #                --confirm cleanup-<service>-<stage>. Writes each step to the timings.
-#   verify       READ. Stack status, every imported resource present, alias versions, optional --url health check.
+#   verify       READ. Stack status, every imported resource present, alias versions, each imported EventBridge rule (state
+#                ENABLED, exactly one target to its alias, exactly one permission statement for it on the alias; the counts
+#                are printed), optional --url health check.
 #   cut-start    Marker: the service is frozen (start of the service cut).
 #   cut-end      Marker: first healthy request after the import AND the first Serverless deploy. Prints the cut time.
 #   timings      Prints the table of phase durations and the cut time.
@@ -171,6 +190,13 @@ def fnparts: split(":") as $a | {name: $a[6], qual: ($a[7] // "")};
                queueName: (.EventSourceArn | split(":") | last), state: .State}],
   eventInvokeConfigs: [$invoke[] | .function as $f | (.data.FunctionEventInvokeConfigs // [])[]
             | (.FunctionArn | fnparts) as $p | {function: $f, qualifier: $p.qual}],
+  eventRules: [$events[] | .rule as $r | (.targets.Targets // []) as $t
+            | {name: $r.Name, bus: ($r.EventBusName // .bus), arn: $r.Arn, state: $r.State,
+               eventPattern: (if ($r.EventPattern // null) == null then null else ($r.EventPattern | fromjson) end),
+               scheduleExpression: ($r.ScheduleExpression // null),
+               targets: [$t[] | (if ((.Arn // "") | split(":")[2]) == "lambda" then (.Arn | fnparts) else {name: null, qual: ""} end) as $p
+                         | {id: .Id, arn: .Arn, function: $p.name, qualifier: $p.qual}
+                           + (if has("Input") then {input: .Input} else {} end)]}],
   roles: [$F | map(.roleName) | unique | .[] | {name: .}],
   queues: [($queues[0].QueueUrls // [])[] | {url: ., name: (split("/") | last)}],
   layers: [$F | map(.layers[]) | unique | .[] | split(":") as $a | {arn: ., name: $a[6], version: $a[7]}],
@@ -219,6 +245,26 @@ def target($R): . as $v | refid as $id
     elif (($R[$id].Type) // "") == "AWS::Lambda::Alias"
       then {fn: (($R[$id].Properties.FunctionName) | target($R) | .fn), qual: $R[$id].Properties.Name}
     else null end;
+# The event bus NAME of a rule's EventBusName: absent = default; a literal name or ARN; an Fn::Sub string ending in the name.
+# null when it cannot be known without deploying (Ref, ImportValue, ...): the bus is then not used to match.
+def busname: if . == null then "default"
+  elif type == "string" then (split("/") | last)
+  elif type == "object" and has("Fn::Sub") and ((.["Fn::Sub"] | type) == "string")
+    then (.["Fn::Sub"] | split("/") | last | if contains("${") then null else . end)
+  else null end;
+# A flat string of an expression (Join, Sub, literal); every reference becomes "${?}".
+def flat: if type == "string" then .
+  elif type == "object" then
+    (if has("Fn::Join") then (.["Fn::Join"] as $j | ($j[1] | map(flat)) | join($j[0]))
+     elif has("Fn::Sub") then (.["Fn::Sub"] | if type == "array" then .[0] else . end)
+     else "${?}" end)
+  else "${?}" end;
+# The rule name a Lambda permission's SourceArn points at: the Name of a template rule it references, or the last segment of
+# the literal ARN. null when it cannot be known.
+def rulehint($R): if . == null then null else
+  (anyref($R)) as $id
+  | if $id != null and (($R[$id].Type) // "") == "AWS::Events::Rule" then (if (($R[$id].Properties.Name) | type) == "string" then $R[$id].Properties.Name else null end)
+    else (flat | split("/") | last | if contains("${") or . == "" then null else . end) end end;
 def apiok($R; $inv): . as $a | ($a | refid) as $id
   | ($inv.api != null) and ((($R[$id].Properties.Name) // "") == $inv.api.name);
 # Candidates for one template resource: null when the type is not importable, else a list of
@@ -231,9 +277,20 @@ def cands($inv; $R): . as $r | ($r.Properties // {}) as $p
       | [$inv.aliases[] | select(.function == $t.fn and .name == $p.Name) | {identifier: {AliasArn: .arn}, version: .version}]
     elif $r.Type == "AWS::Lambda::Permission" then
       ($p.FunctionName | target($R)) as $t
+      | ($p.SourceArn | rulehint($R)) as $h0
+      | ($p.SourceArn | anyref($R)) as $rid
+      # a reference to a rule without a Name (a schedule): the live rule that matched it, when exactly one did
+      | (if $h0 == null and $rid != null and (($R[$rid].Type) // "") == "AWS::Events::Rule"
+         then (($R[$rid] | cands($inv; $R)) as $rc | if ($rc | length) == 1 then $rc[0].identifier.RuleName else null end)
+         else $h0 end) as $hint
       | [$inv.permissions[] | select(.function == $t.fn and .qualifier == $t.qual and .principal == $p.Principal)
          | {identifier: {FunctionName: (if .qualifier == "" then .function else (.function + ":" + .qualifier) end), Id: .sid},
-            sid: .sid, draft: (.sid | startswith("draft-deploy-"))}]
+            sid: .sid, draft: (.sid | startswith("draft-deploy-")), eb: (.sid | startswith("eb-")),
+            rule: ((.sourceArn // "") | split("/") | last)}] as $all
+      # Several events statements on one function and alias (one per rule): the rule in the SourceArn tells them apart.
+      # Only used when the plain match is ambiguous: one statement is imported whatever it is called.
+      | (if ($all | length) > 1 and $p.Principal == "events.amazonaws.com" and $hint != null
+         then [$all[] | select(.rule == $hint)] else $all end)
     elif $r.Type == "AWS::Lambda::EventSourceMapping" then
       ($p.FunctionName | target($R)) as $t
       | ($p.EventSourceArn | refid) as $q
@@ -243,6 +300,15 @@ def cands($inv; $R): . as $r | ($r.Properties // {}) as $p
       ($p.FunctionName | target($R)) as $t
       | ($p.Qualifier | if type == "object" then (target($R) | .qual) else . end) as $q
       | [$inv.eventInvokeConfigs[] | select(.function == $t.fn and .qualifier == $q) | {identifier: {FunctionName: .function, Qualifier: .qualifier}}]
+    elif $r.Type == "AWS::Events::Rule" then
+      ($p.EventBusName | busname) as $bus
+      | ([($p.Targets // [])[] | .Arn | select(type == "object" or ((. // "") | tostring | contains("function:"))) | target($R) | select(. != null)]) as $tt
+      | [($inv.eventRules // [])[] | . as $l
+         | select($bus == null or $l.bus == $bus)
+         | select(if (($p.Name | type) == "string") then $l.name == $p.Name
+                  else (($p.ScheduleExpression // null) == $l.scheduleExpression) and (($p.EventPattern // null) == $l.eventPattern)
+                       and ($tt | length) > 0 and all($tt[]; . as $x | any($l.targets[]; .function == $x.fn and .qualifier == $x.qual)) end)
+         | {identifier: {Arn: .arn, RuleName: .name}}]
     elif $r.Type == "AWS::Lambda::LayerVersion" then
       [$inv.layers[] | select(.name == $p.LayerName) | {identifier: {LayerVersionArn: .arn}}]
     elif $r.Type == "AWS::IAM::Role" then
@@ -274,10 +340,11 @@ def cands($inv; $R): . as $r | ($r.Properties // {}) as $p
 def liveAll($inv):
   [$inv.functions[] | {type: "AWS::Lambda::Function", label: .name, identifier: {FunctionName: .name}}]
   + [$inv.aliases[] | {type: "AWS::Lambda::Alias", label: (.function + ":" + .name), identifier: {AliasArn: .arn}}]
-  + [$inv.permissions[] | {type: "AWS::Lambda::Permission", label: (.function + ":" + .qualifier + " " + .sid), draft: (.sid | startswith("draft-deploy-")),
+  + [$inv.permissions[] | {type: "AWS::Lambda::Permission", label: (.function + ":" + .qualifier + " " + .sid), draft: (.sid | startswith("draft-deploy-")), eb: (.sid | startswith("eb-")),
       identifier: {FunctionName: (if .qualifier == "" then .function else (.function + ":" + .qualifier) end), Id: .sid}}]
   + [$inv.eventSourceMappings[] | {type: "AWS::Lambda::EventSourceMapping", label: (.function + ":" + .qualifier + " <- " + .queueName), identifier: {Id: .uuid}}]
   + [$inv.eventInvokeConfigs[] | {type: "AWS::Lambda::EventInvokeConfig", label: (.function + ":" + .qualifier), identifier: {FunctionName: .function, Qualifier: .qualifier}}]
+  + [($inv.eventRules // [])[] | {type: "AWS::Events::Rule", label: (.bus + "/" + .name), name: .name, identifier: {Arn: .arn, RuleName: .name}}]
   + [$inv.layers[] | {type: "AWS::Lambda::LayerVersion", label: .arn, identifier: {LayerVersionArn: .arn}}]
   + [$inv.roles[] | {type: "AWS::IAM::Role", label: .name, identifier: {RoleName: .name}}]
   + [$inv.queues[] | {type: "AWS::SQS::Queue", label: .name, identifier: {QueueUrl: .url}}]
@@ -290,6 +357,9 @@ def liveAll($inv):
       + [$inv.api.routes[] | {type: "AWS::ApiGatewayV2::Route", label: .key, identifier: {ApiId: $inv.api.id, RouteId: .id}}]
     end);
 
+# The function:alias pairs the live rule with this ARN targets.
+def fqs($inv; $arn): [($inv.eventRules // [])[] | select(.arn == $arn) | .targets[] | select(.function != null) | .function + ":" + .qualifier];
+
 . as $T
 | $inv[0] as $inv
 | ($T.Resources // {}) as $R
@@ -301,11 +371,15 @@ def liveAll($inv):
       (.cands | sort_by([(.rk == null), (.rk // ""), .id])) as $s
       | .cands = [$s[0]]
       | .rule = {kind: "integration", function: $s[0].fn, chosen: $s[0].id, routeKey: $s[0].rk, live: ($s | length), left: [$s[1:][] | .id]}
-    elif (.cands | type) == "array" and .type == "AWS::Lambda::Permission" and any(.cands[]; .draft) then
-      (.cands | map(select(.draft | not))) as $nd
-      | (.cands | map(select(.draft) | .sid)) as $dr
-      | .cands = $nd
-      | (if ($nd | length) == 1 then .rule = {kind: "permission", chosen: $nd[0].sid, left: $dr} else . end)
+    elif (.cands | type) == "array" and .type == "AWS::Lambda::Permission" and any(.cands[]; .draft or .eb) then
+      (.cands | map(select((.draft or .eb) | not))) as $nd
+      | (.cands | map(select(.draft or .eb) | .sid)) as $dr
+      | if ($nd | length) == 0 and (.cands | length) == 1 and .cands[0].eb then
+          .rule = {kind: "permission", chosen: .cands[0].sid, left: [], only: true}
+        else
+          .cands = $nd
+          | (if ($nd | length) == 1 then .rule = {kind: "permission", chosen: $nd[0].sid, left: $dr} else . end)
+        end
     else . end)) as $all
 | ($all | map(select((.cands | type) == "array" and (.cands | length) == 1)
      | {id, type, identifier: .cands[0].identifier, version: .cands[0].version})) as $matched
@@ -331,8 +405,15 @@ def liveAll($inv):
      | from_entries) as $outs
 | liveAll($inv) as $live
 | ([$live[] | . as $l | select(any($matched[]; (.identifier | tojson) == ($l.identifier | tojson)) | not)]) as $unmatched
+# A live rule named like draft-deploy names its rules (-eb- or -schedule-) that targets the same function and alias as a
+# matched Serverless rule: reported, never deleted.
+| ($unmatched | map(select(.type == "AWS::Events::Rule") | . as $l
+     | select((.name | test("-(eb|schedule)-")) and any($matched[]; .type == "AWS::Events::Rule"
+         and any(fqs($inv; .identifier.Arn)[]; . as $x | any(fqs($inv; $l.identifier.Arn)[]; . == $x))))
+     | .label += "  (draft-deploy rule next to a Serverless-managed one: left as it is, cleanup never deletes a rule)")) as $dupRules
 | ($unmatched | map(select(.type == "AWS::ApiGatewayV2::Integration" or .type == "AWS::Lambda::Function"
-                          or (.type == "AWS::Lambda::Permission" and .draft == true)))) as $left
+                          or (.type == "AWS::Lambda::Permission" and (.draft == true or .eb == true))))
+   + $dupRules) as $left
 | {
     template: (($T | del(.Resources) | del(.Outputs)) + {Resources: $newRes} + (if ($outs | length) > 0 then {Outputs: $outs} else {} end)),
     toImport: ($matched | map({ResourceType: .type, LogicalResourceId: .id, ResourceIdentifier: .identifier})),
@@ -341,7 +422,7 @@ def liveAll($inv):
     dropped: $dropped,
     rules: $rules,
     leftLive: $left,
-    liveNotImported: [$unmatched[] | . as $l | select(any($left[]; (.identifier | tojson) == ($l.identifier | tojson)) | not)]
+    liveNotImported: [$unmatched[] | . as $l | select(any($left[]; (.identifier | tojson) == ($l.identifier | tojson) and .type == $l.type) | not)]
   }
 JQ
 }
@@ -372,6 +453,24 @@ jq_identifier_check() {
 JQ
 }
 
+# Stdin: resources-to-import. Arg: --slurpfile summary. For AWS::Events::Rule the keys CloudFormation expects are taken from the
+# summary and filled from the live rule (Arn, RuleName / Name, EventBusName, all read from the rule ARN). A key that cannot be
+# filled leaves the identifier as it is: the identifier check then reports it.
+jq_rule_identifier_project() {
+  cat <<'JQ'
+map(if .ResourceType == "AWS::Events::Rule" and (.ResourceIdentifier.Arn // null) != null then
+      . as $i
+      | ([$summary[0][] | select(any(.LogicalResourceIds[]; . == $i.LogicalResourceId))] | .[0]) as $s
+      | ($i.ResourceIdentifier.Arn | split(":")[5] | split("/")) as $p
+      | ($p | last) as $name
+      | {Arn: $i.ResourceIdentifier.Arn, RuleName: $name, Name: $name, EventBusName: (if ($p | length) == 3 then $p[1] else "default" end)} as $facts
+      | if $s != null and all($s.ResourceIdentifiers[]; $facts[.] != null)
+        then .ResourceIdentifier = ($s.ResourceIdentifiers | map({(.): $facts[.]}) | add)
+        else . end
+    else . end)
+JQ
+}
+
 # Stdin: a list of Lambda function configurations. Replaces every environment variable value, so that no file this
 # script writes holds one.
 jq_redact_env() {
@@ -386,13 +485,14 @@ jq_cleanup_plan() {
   cat <<'JQ'
 def apiof: (.sourceArn // "") | split("/")[0];
 def isdraft: (.sid // "") | startswith("draft-deploy-");
+def iseb: (.sid // "") | startswith("eb-");
 $live[0] as $v
 | ($v.api) as $api
-| if $api == null then {api: null, integrations: [], permissions: []} else
-  ([$api.routes[] | (.target // "") | select(startswith("integrations/")) | ltrimstr("integrations/")]) as $ref
-  | {
-      api: $api.id,
-      integrations: [$api.integrations[] | select(.function != null) | . as $i
+| {
+    api: (if $api == null then null else $api.id end),
+    integrations: (if $api == null then [] else
+      ([$api.routes[] | (.target // "") | select(startswith("integrations/")) | ltrimstr("integrations/")]) as $ref
+      | [$api.integrations[] | select(.function != null) | . as $i
         | if ($ref | index($i.id)) != null
           then {id: $i.id, function: $i.function, qualifier: $i.qualifier, action: "keep", why: "a route still references it"}
           else ([$api.integrations[] | select(.function == $i.function and .qualifier == $i.qualifier) | select(. as $j | ($ref | index($j.id)) != null) | .id]) as $tw
@@ -400,16 +500,26 @@ $live[0] as $v
               then {id: $i.id, function: $i.function, qualifier: $i.qualifier, action: "delete", replacedBy: $tw[0]}
               else {id: $i.id, function: $i.function, qualifier: $i.qualifier, action: "keep", why: "no integration of the same function is referenced by a route"}
               end
-          end],
-      permissions: [$v.permissions[] | select(isdraft) | . as $p
-        | ([$v.permissions[] | select(.function == $p.function and .qualifier == $p.qualifier and .principal == $p.principal
+          end] end),
+    permissions: [$v.permissions[] | select(isdraft or iseb) | . as $p
+      | if isdraft then
+          ([$v.permissions[] | select(.function == $p.function and .qualifier == $p.qualifier and .principal == $p.principal
               and (isdraft | not) and (apiof == ($p | apiof))) | .sid]) as $tw
-        | if ($tw | length) > 0
-          then {function: $p.function, qualifier: $p.qualifier, sid: $p.sid, action: "delete", replacedBy: $tw[0]}
-          else {function: $p.function, qualifier: $p.qualifier, sid: $p.sid, action: "keep", why: "no Serverless statement covers the same function, alias, principal and API"}
-          end]
-    }
-  end
+          | if ($tw | length) > 0
+            then {function: $p.function, qualifier: $p.qualifier, sid: $p.sid, action: "delete", replacedBy: $tw[0]}
+            else {function: $p.function, qualifier: $p.qualifier, sid: $p.sid, action: "keep", why: "no Serverless statement covers the same function, alias, principal and API"}
+            end
+        else
+          # draft-deploy's own statement for an EventBridge rule (eb-<rule>): deleted only when a Serverless statement exists for the
+          # same function, alias, principal and rule ARN. The rule and its targets are never touched.
+          ([$v.permissions[] | select(.function == $p.function and .qualifier == $p.qualifier and .principal == $p.principal
+              and ((isdraft or iseb) | not) and $p.sourceArn != null and .sourceArn == $p.sourceArn) | .sid]) as $tw
+          | if $p.principal == "events.amazonaws.com" and ($tw | length) > 0
+            then {function: $p.function, qualifier: $p.qualifier, sid: $p.sid, action: "delete", replacedBy: $tw[0], rule: $p.sourceArn}
+            else {function: $p.function, qualifier: $p.qualifier, sid: $p.sid, action: "keep", why: "no Serverless statement covers the same function, alias, principal and rule"}
+            end
+        end]
+  }
 JQ
 }
 
@@ -438,7 +548,8 @@ capture_optional() {
 
 # Normalise the raw AWS answers in <rawdir> into the inventory (stdout).
 build_inventory() {
-  local raw="$1"
+  local raw="$1" ev="$1/events.jsonl"
+  [ -f "$ev" ] || ev=/dev/null
   run_jq jq_inventory -n \
     --arg service "$SERVICE" --arg stage "$STAGE" --arg region "$REGION" \
     --slurpfile identity "$raw/identity.json" --slurpfile functions "$raw/functions.json" \
@@ -447,16 +558,16 @@ build_inventory() {
     --slurpfile queues "$raw/queues.json" --slurpfile apis "$raw/apis.json" \
     --slurpfile stages "$raw/api-stages.jsonl" --slurpfile integrations "$raw/api-integrations.jsonl" \
     --slurpfile routes "$raw/api-routes.jsonl" --slurpfile logs "$raw/loggroups.json" \
-    --slurpfile buckets "$raw/buckets.json"
+    --slurpfile buckets "$raw/buckets.json" --slurpfile events "$ev"
 }
 
 # ---------------------------------------------------------------- commands
 
 # READ: the raw answers of AWS for the service into <rawdir>. Function environment values are redacted as they are written.
 collect_raw() {
-  local raw="$1" fn al id tmp prefix="$SERVICE-$STAGE-"
+  local raw="$1" fn al id tmp tmp2 prefix="$SERVICE-$STAGE-" bus rule arns pairs
   rm -rf "$raw"; mkdir -p "$raw"
-  tmp="$raw/.tmp.json"
+  tmp="$raw/.tmp.json"; tmp2="$raw/.tmp2.json"
   : >"$raw/aliases.jsonl"; : >"$raw/policies.jsonl"; : >"$raw/invokecfg.jsonl"
   : >"$raw/api-stages.jsonl"; : >"$raw/api-integrations.jsonl"; : >"$raw/api-routes.jsonl"
   "${AWS[@]}" sts get-caller-identity --output json >"$raw/identity.json"
@@ -475,6 +586,23 @@ collect_raw() {
       jq -c -n --arg function "$fn" --arg qualifier "$al" --slurpfile d "$tmp" '{function: $function, qualifier: $qualifier, data: $d[0]}' >>"$raw/policies.jsonl"
     done
   done
+  # EventBridge: the rules that target a function or one of its aliases. The buses are listed (default, custom, partner) and
+  # each one is asked per target ARN: it does not depend on the Serverless template, which does not exist yet at this step.
+  "${AWS[@]}" events list-event-buses --output json >"$raw/event-buses.json"
+  : >"$raw/events.jsonl"
+  pairs="$raw/.rules.tsv"; : >"$pairs"
+  arns="$(jq -r '.[].FunctionArn' "$raw/functions.json"; jq -r '.data.Aliases[]?.AliasArn' "$raw/aliases.jsonl")"
+  for bus in $(jq -r '.EventBuses[]?.Name' "$raw/event-buses.json"); do
+    for al in $arns; do
+      capture_optional "$tmp" "${AWS[@]}" events list-rule-names-by-target --target-arn "$al" --event-bus-name "$bus" --output json
+      jq -r --arg b "$bus" '(.RuleNames // [])[] | [$b, .] | @tsv' "$tmp" >>"$pairs"
+    done
+  done
+  while IFS=$'\t' read -r bus rule; do
+    "${AWS[@]}" events describe-rule --name "$rule" --event-bus-name "$bus" --output json </dev/null >"$tmp"
+    "${AWS[@]}" events list-targets-by-rule --rule "$rule" --event-bus-name "$bus" --output json </dev/null >"$tmp2"
+    jq -c -n --arg bus "$bus" --slurpfile r "$tmp" --slurpfile t "$tmp2" '{bus: $bus, rule: $r[0], targets: $t[0]}' >>"$raw/events.jsonl"
+  done < <(sort -u "$pairs")
   "${AWS[@]}" sqs list-queues --queue-name-prefix "$SERVICE-" --output json >"$raw/queues.json" 2>/dev/null || true
   [ -s "$raw/queues.json" ] || echo '{}' >"$raw/queues.json"
   "${AWS[@]}" apigatewayv2 get-apis --query "Items[?Name=='$STAGE-$SERVICE']" --output json >"$raw/apis.json"
@@ -488,7 +616,7 @@ collect_raw() {
   done
   "${AWS[@]}" logs describe-log-groups --log-group-name-prefix "/aws/lambda/$prefix" --output json >"$raw/loggroups.json"
   "${AWS[@]}" s3api list-buckets --output json >"$raw/buckets.json"
-  rm -f "$tmp"
+  rm -f "$tmp" "$tmp2" "$pairs"
 }
 
 cmd_inventory() {
@@ -499,8 +627,9 @@ cmd_inventory() {
   build_inventory "$raw" >"$DIR/inventory.json"
   phase_end
   echo "Inventory written to $DIR/inventory.json (raw answers in $raw)"
-  jq -r '"functions \(.functions|length), aliases \(.aliases|length), permissions \(.permissions|length), event source mappings \(.eventSourceMappings|length), invoke configs \(.eventInvokeConfigs|length), roles \(.roles|length), queues \(.queues|length), layers \(.layers|length), log groups \(.logGroups|length), buckets \(.buckets|length), api \(if .api == null then "none" else .api.name end)"' "$DIR/inventory.json"
+  jq -r '"functions \(.functions|length), aliases \(.aliases|length), permissions \(.permissions|length), event source mappings \(.eventSourceMappings|length), invoke configs \(.eventInvokeConfigs|length), event rules \(.eventRules|length), roles \(.roles|length), queues \(.queues|length), layers \(.layers|length), log groups \(.logGroups|length), buckets \(.buckets|length), api \(if .api == null then "none" else .api.name end)"' "$DIR/inventory.json"
   jq -r '.aliases[] | "  live alias \(.function):\(.name) -> version \(.version)"' "$DIR/inventory.json"
+  jq -r '.eventRules[] | "  event rule \(.bus)/\(.name) \(.state) -> \([.targets[] | .arn] | join(", "))"' "$DIR/inventory.json"
   echo "Next: run 'sls package --stage $STAGE' for the SAME commit that is deployed, then: $0 template --sls-template <file>"
 }
 
@@ -516,6 +645,8 @@ cmd_template() {
   jq 'del(.template)' "$DIR/.template-result.tmp" >"$res"
   rm -f "$DIR/.template-result.tmp"
   jq '.toImport' "$res" >"$DIR/resources-to-import.json"
+  # the rules imported (verify reads them); the identifier of a rule in resources-to-import.json may be cut down by changeset
+  jq '[.toImport[] | select(.ResourceType == "AWS::Events::Rule") | {logical: .LogicalResourceId, arn: .ResourceIdentifier.Arn, name: .ResourceIdentifier.RuleName}]' "$res" >"$DIR/imported-rules.json"
   {
     echo "Template report for $SERVICE-$STAGE"
     echo
@@ -525,7 +656,9 @@ cmd_template() {
     echo "Resolved by rule ($(jq '.rules | length' "$res")):"
     jq -r '.rules[] | if .kind == "integration"
         then "  \(.id)  imported integration \(.chosen) of \(.function): targeted by the route \(.routeKey // "(none)"), first by RouteKey among \(.live) live integrations; left live, unmanaged: \(.left | join(", "))"
-        else "  \(.id)  imported statement \(.chosen): the draft-deploy- statements are never imported; left live, unmanaged: \(.left | join(", "))" end' "$res"
+        elif .only == true
+        then "  \(.id)  imported statement \(.chosen): the only statement for the function, alias and principal, imported whatever its sid"
+        else "  \(.id)  imported statement \(.chosen): the draft-deploy- and eb- statements are never imported when another one exists; left live, unmanaged: \(.left | join(", "))" end' "$res"
     echo
     echo "Importable type but NOT imported (the first sls deploy will create these; read each one):"
     jq -r '.notImported[] | "  \(.type)  \(.id)  \(.reason)"' "$res"
@@ -533,7 +666,7 @@ cmd_template() {
     echo "Dropped from the template (not importable, created by the first sls deploy):"
     jq -r '.dropped[] | "  \(.type)  \(.id)  \(.reason)"' "$res"
     echo
-    echo "Left live and unmanaged (draft-deploy integrations and permissions, functions without a template resource; cleanup removes the unused integrations and permissions after the first sls deploy):"
+    echo "Left live and unmanaged (draft-deploy integrations, permissions and rules, functions without a template resource; cleanup removes the unused integrations and permissions after the first sls deploy, never a rule):"
     jq -r '.leftLive[] | "  \(.type)  \(.label)"' "$res"
     echo
     echo "Live resources with NO template resource (they stay as they are; decide by hand):"
@@ -601,6 +734,13 @@ cmd_changeset() {
   summary="$DIR/template-summary.json"
   "${AWS[@]}" cloudformation get-template-summary "${TEMPLATE_ARGS[@]}" --query ResourceIdentifierSummaries --output json >"$summary"
   local bad
+  if jq -e 'any(.[]; .ResourceType == "AWS::Events::Rule")' "$DIR/resources-to-import.json" >/dev/null; then
+    run_jq jq_rule_identifier_project --slurpfile summary "$summary" <"$DIR/resources-to-import.json" >"$DIR/.import-projected.json"
+    if ! cmp -s "$DIR/.import-projected.json" "$DIR/resources-to-import.json"; then
+      say "the identifier of each AWS::Events::Rule was cut down to the keys CloudFormation expects: $(jq -c '[.[] | select(.ResourceType == "AWS::Events::Rule") | .ResourceIdentifier | keys] | unique' "$DIR/.import-projected.json")"
+    fi
+    mv "$DIR/.import-projected.json" "$DIR/resources-to-import.json"
+  fi
   bad="$(run_jq jq_identifier_check -c --slurpfile summary "$summary" --slurpfile imp "$DIR/resources-to-import.json" -n)"
   if [ "$bad" != "[]" ]; then
     echo "$bad" | jq .
@@ -664,6 +804,45 @@ cmd_drift() {
   echo "Differences are what the first sls deploy will change. NOT_CHECKED (for example event source mappings) has no drift detection: compare by hand."
 }
 
+# READ: every imported EventBridge rule is ENABLED, has exactly one target (the function alias it had) and exactly one
+# permission statement for that rule on the alias. Needs imported-rules.json (template) and inventory.json. Uses and
+# updates $fails and $st of cmd_verify (dynamic scope).
+verify_rules() {
+  local logical arn name bus tfn tq tarn rule st_state n_t n_p n_eb tmp="$DIR/.verify-rule.json"
+  while IFS=$'\t' read -r logical arn name; do
+    bus="$(jq -rn --arg a "$arn" '$a | split(":")[5] | split("/") | if length == 3 then .[1] else "default" end')"
+    # the function and alias the rule had before the import
+    read -r tfn tq tarn < <(jq -r --arg a "$arn" '[.eventRules[] | select(.arn == $a) | .targets[] | select(.function != null)] | .[0] | "\(.function) \(.qualifier | if . == "" then "-" else . end) \(.arn)"' "$DIR/inventory.json")
+    [ "$tq" != "-" ] || tq=""
+    rule="rule $bus/$name ($logical)"
+    st_state="$("${AWS[@]}" events describe-rule --name "$name" --event-bus-name "$bus" --query State --output text 2>/dev/null || echo missing)"
+    if [ "$st_state" = ENABLED ]; then echo "PASS $rule state ENABLED"; else echo "FAIL $rule state $st_state"; fails=$((fails + 1)); fi
+    "${AWS[@]}" events list-targets-by-rule --rule "$name" --event-bus-name "$bus" --output json >"$tmp" 2>/dev/null || echo '{}' >"$tmp"
+    n_t="$(jq '(.Targets // []) | length' "$tmp")"
+    if [ "$n_t" = 1 ] && [ "$(jq -r '.Targets[0].Arn' "$tmp")" = "$tarn" ]; then
+      echo "PASS $rule targets: $n_t (to $tfn:$tq)"
+    else
+      echo "FAIL $rule targets: $n_t, want exactly 1 to $tarn"; fails=$((fails + 1))
+    fi
+    if [ -n "$tq" ]; then
+      "${AWS[@]}" lambda get-policy --function-name "$tfn" --qualifier "$tq" --output json >"$tmp" 2>/dev/null || echo '{}' >"$tmp"
+    else
+      "${AWS[@]}" lambda get-policy --function-name "$tfn" --output json >"$tmp" 2>/dev/null || echo '{}' >"$tmp"
+    fi
+    # statements of events.amazonaws.com whose source is this rule, and how many of them are draft-deploy's eb- ones
+    n_p="$(jq -r --arg a "$arn" '((.Policy // "{\"Statement\":[]}") | fromjson | (.Statement // [])) | map(select((.Principal.Service // "") == "events.amazonaws.com" and ((.Condition.ArnLike["AWS:SourceArn"]? // .Condition.ArnEquals["AWS:SourceArn"]? // "") == $a))) | length' "$tmp")"
+    n_eb="$(jq -r --arg a "$arn" '((.Policy // "{\"Statement\":[]}") | fromjson | (.Statement // [])) | map(select((.Principal.Service // "") == "events.amazonaws.com" and ((.Condition.ArnLike["AWS:SourceArn"]? // .Condition.ArnEquals["AWS:SourceArn"]? // "") == $a) and (.Sid | startswith("eb-")))) | length' "$tmp")"
+    if [ "$n_p" = 1 ]; then
+      echo "PASS $rule permission statements on $tfn:$tq: $n_p"
+    elif [ "$st" = IMPORT_COMPLETE ] && [ "$n_p" = 2 ] && [ "$n_eb" = 1 ]; then
+      echo "INFO $rule permission statements on $tfn:$tq: $n_p (one is a draft-deploy eb- statement: cleanup removes it after the first sls deploy; verify again then)"
+    else
+      echo "FAIL $rule permission statements on $tfn:$tq: $n_p (eb-: $n_eb), want exactly 1"; fails=$((fails + 1))
+    fi
+  done < <(jq -r '.[] | [.logical, .arn, .name] | @tsv' "$DIR/imported-rules.json")
+  rm -f "$tmp"
+}
+
 cmd_verify() {
   guard_account
   phase_begin verify
@@ -690,6 +869,7 @@ cmd_verify() {
       fi
     done < <(jq -r '.aliases[] | "\(.function) \(.name) \(.version)"' "$DIR/inventory.json")
   fi
+  if [ -f "$DIR/imported-rules.json" ] && [ -f "$DIR/inventory.json" ]; then verify_rules; fi
   if [ -n "$URL" ]; then
     code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 "$URL" || echo 000)"
     case "$code" in 2??) echo "PASS $URL answered $code" ;; *) echo "FAIL $URL answered $code"; fails=$((fails + 1)) ;; esac
@@ -701,7 +881,7 @@ cmd_verify() {
 
 cmd_cleanup() {
   guard_account
-  local st plan live="$DIR/cleanup-live.json" want="cleanup-$SERVICE-$STAGE" api id n_int n_perm f q sid tmp
+  local st plan live="$DIR/cleanup-live.json" want="cleanup-$SERVICE-$STAGE" api id n_int n_perm f q sid rule tw tmp
   st="$(stack_status)"
   [ "$st" = "UPDATE_COMPLETE" ] || die "stack $STACK is $st: cleanup runs after the first sls deploy (UPDATE_COMPLETE)."
   phase_begin cleanup-plan
@@ -711,10 +891,9 @@ cmd_cleanup() {
   run_jq jq_cleanup_plan -n --slurpfile live "$live" >"$plan"
   phase_end
   api="$(jq -r '.api // empty' "$plan")"
-  [ -n "$api" ] || die "no HTTP API named $STAGE-$SERVICE found: nothing to clean."
   n_int="$(jq '[.integrations[] | select(.action == "delete")] | length' "$plan")"
   n_perm="$(jq '[.permissions[] | select(.action == "delete")] | length' "$plan")"
-  echo "Cleanup plan for $STACK (API $api, read from AWS just now):"
+  echo "Cleanup plan for $STACK (HTTP API ${api:-none}, read from AWS just now):"
   echo "Will delete $n_int integration(s):"
   jq -r '.integrations[] | select(.action == "delete") | "  integration \(.id)  function \(.function):\(.qualifier)  (replaced by \(.replacedBy), referenced by routes)"' "$plan"
   echo "Will delete $n_perm permission statement(s):"
@@ -724,19 +903,36 @@ cmd_cleanup() {
          (.permissions[] | select(.action == "keep") | "  permission  \(.function):\(.qualifier)  sid \(.sid)  \(.why)")' "$plan"
   if [ $((n_int + n_perm)) = 0 ]; then echo "Nothing to delete."; return 0; fi
   require_yes "delete $n_int unused integration(s) and $n_perm draft-deploy permission statement(s) listed above (apigatewayv2 delete-integration, lambda remove-permission)" \
-    "Serverless statements and every integration a route references are never touched"
+    "Serverless statements, every integration a route references, and every EventBridge rule and target are never touched"
   if [ "$CONFIRM" != "$want" ]; then
     echo "Refusing to run without --confirm $want" >&2
     exit 2
   fi
   # the routes are read once more right before deleting: an integration a route points at now is never deleted
   tmp="$DIR/cleanup-routes.json"
-  "${AWS[@]}" apigatewayv2 get-routes --api-id "$api" --output json >"$tmp"
-  for id in $(jq -r '.integrations[] | select(.action == "delete") | .id' "$plan"); do
-    if jq -e --arg id "$id" '[(.Items // [])[] | .Target] | any(. == ("integrations/" + $id))' "$tmp" >/dev/null; then
-      die "integration $id is referenced by a route now. Nothing was deleted; run cleanup again."
+  if [ -n "$api" ]; then
+    "${AWS[@]}" apigatewayv2 get-routes --api-id "$api" --output json >"$tmp"
+    for id in $(jq -r '.integrations[] | select(.action == "delete") | .id' "$plan"); do
+      if jq -e --arg id "$id" '[(.Items // [])[] | .Target] | any(. == ("integrations/" + $id))' "$tmp" >/dev/null; then
+        die "integration $id is referenced by a route now. Nothing was deleted; run cleanup again."
+      fi
+    done
+  fi
+  # the eb- statements are read once more too: each one must still exist next to the Serverless statement that replaces it,
+  # for the same rule
+  tmp="$DIR/cleanup-policy.json"
+  while IFS=$'\t' read -r f q sid rule tw; do
+    if [ -n "$q" ]; then
+      capture_optional "$tmp" "${AWS[@]}" lambda get-policy --function-name "$f" --qualifier "$q" --output json
+    else
+      capture_optional "$tmp" "${AWS[@]}" lambda get-policy --function-name "$f" --output json
     fi
-  done
+    if ! jq -e --arg sid "$sid" --arg tw "$tw" --arg rule "$rule" '((.Policy // "{\"Statement\":[]}") | fromjson | (.Statement // []))
+         | (any(.[]; .Sid == $sid and ((.Condition.ArnLike["AWS:SourceArn"]? // .Condition.ArnEquals["AWS:SourceArn"]? // "") == $rule)))
+           and (any(.[]; .Sid == $tw and ((.Condition.ArnLike["AWS:SourceArn"]? // .Condition.ArnEquals["AWS:SourceArn"]? // "") == $rule)))' "$tmp" >/dev/null; then
+      die "the policy of $f:$q changed since the plan (statement $sid or its Serverless twin $tw is not there for the same rule now). Nothing was deleted; run cleanup again."
+    fi
+  done < <(jq -r '.permissions[] | select(.action == "delete" and (.sid | startswith("eb-"))) | [.function, .qualifier, .sid, .rule, .replacedBy] | @tsv' "$plan")
   for id in $(jq -r '.integrations[] | select(.action == "delete") | .id' "$plan"); do
     phase_begin "cleanup-delete-integration-$id"
     "${AWS[@]}" apigatewayv2 delete-integration --api-id "$api" --integration-id "$id" </dev/null

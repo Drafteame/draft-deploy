@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Tests of docs/recovery/exit-to-serverless.sh: jq filters against the fixtures in tests/fixtures, the guards, and the
 # refusals. A fake `aws` on PATH fails the test if the script ever reaches AWS. Run: bash docs/recovery/tests/exit-to-serverless_test.sh
+# shellcheck disable=SC2016  # the jq filters are single-quoted on purpose
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -216,6 +217,18 @@ case "$svc $cmd" in
   "logs describe-log-groups") cat "$R/loggroups.json" ;;
   "s3api list-buckets") cat "$R/buckets.json" ;;
   "cloudformation describe-stacks") echo "$FAKE_STACK" ;;
+  "events list-event-buses") if [ -f "$R/event-buses.json" ]; then cat "$R/event-buses.json"; else echo '{"EventBuses":[]}'; fi ;;
+  "events list-rule-names-by-target")
+    if [ -f "$R/events.jsonl" ]; then
+      jq -c -n --arg b "$(opt --event-bus-name)" --arg a "$(opt --target-arn)" '{RuleNames: [inputs | select(.bus == $b and any(.targets.Targets[]?; .Arn == $a)) | .rule.Name]}' "$R/events.jsonl"
+    else echo '{"RuleNames":[]}'; fi ;;
+  "events describe-rule")
+    if [ "$(opt --query)" = "State" ]; then jq -r --arg b "$(opt --event-bus-name)" --arg n "$(opt --name)" 'select(.bus == $b and .rule.Name == $n) | .rule.State' "$R/events.jsonl"
+    else jq -c --arg b "$(opt --event-bus-name)" --arg n "$(opt --name)" 'select(.bus == $b and .rule.Name == $n) | .rule' "$R/events.jsonl"; fi ;;
+  "events list-targets-by-rule") jq -c --arg b "$(opt --event-bus-name)" --arg n "$(opt --rule)" 'select(.bus == $b and .rule.Name == $n) | .targets' "$R/events.jsonl" ;;
+  "cloudformation get-template-summary") cat "$FAKE_SUMMARY" ;;
+  "cloudformation list-stack-resources") if [ -n "${FAKE_STACKRES:-}" ]; then cat "$FAKE_STACKRES"; else exit 255; fi ;;
+  "lambda get-alias") echo "7" ;;
   "apigatewayv2 delete-integration" | "lambda remove-permission") exit 0 ;;
   *) echo "fake aws: unexpected call: $*" >&2; exit 99 ;;
 esac
@@ -301,6 +314,229 @@ refuse "cleanup: refused before the first sls deploy (stack IMPORT_COMPLETE)" fa
 refuse "cleanup: stage prod refused" fakerun "$TMP/c1/raw" 111111111111 UPDATE_COMPLETE cleanup --service platform-test --region us-east-2 --stage prod --dir "$TMP/c4" --yes --confirm cleanup-platform-test-prod
 refuse "cleanup: another stage needs --allow-stage" fakerun "$TMP/c1/raw" 111111111111 UPDATE_COMPLETE cleanup --service platform-test --region us-east-2 --stage feature --dir "$TMP/c4" --yes --confirm cleanup-platform-test-feature
 eq "cleanup: no delete call in the guard tests" 0 "$(( $(calls delete-integration) + $(calls remove-permission) ))"
+
+# 13. EventBridge (usertracking: rule + target + permission on a custom bus, redacted fixtures)
+UT="$FX/usertracking"
+RULE=usertracking-dev-track-event-rule-1
+RARN=arn:aws:events:us-east-2:111111111111:rule/user-tracking-dev/$RULE
+SSID=usertracking-dev-TrackDasheventEventBridgeLambdaPermission1-AbCdEfGhIjKl
+: >"$FAKE_LOG"
+fakerun "$UT/raw" 111111111111 NONE inventory --service usertracking --region us-east-2 --dir "$TMP/ut" >"$TMP/ut.log" 2>&1 || { cat "$TMP/ut.log"; bad "usertracking inventory ran against the fake aws"; }
+UI="$TMP/ut/inventory.json"
+check "events inventory: the rule on the custom bus with its state, pattern (as an object) and target alias" jq -e --arg arn "$RARN" '.eventRules|length==1 and .[0].name=="usertracking-dev-track-event-rule-1" and .[0].bus=="user-tracking-dev" and .[0].arn==$arn and .[0].state=="ENABLED" and .[0].eventPattern=={source:["user.tracking"]} and .[0].scheduleExpression==null and (.[0].targets|length)==1 and .[0].targets[0].function=="usertracking-dev-track-event" and .[0].targets[0].qualifier=="live" and (.[0].targets[0]|has("input")|not)' "$UI"
+check "events inventory: every bus is asked (default and custom), per function and alias ARN" bash -c "grep -c 'events list-rule-names-by-target' '$FAKE_LOG' | grep -qx 8 && grep -q 'list-rule-names-by-target --target-arn arn:aws:lambda:us-east-2:111111111111:function:usertracking-dev-track-event:live --event-bus-name user-tracking-dev' '$FAKE_LOG' && grep -q -- '--event-bus-name default' '$FAKE_LOG'"
+check "events inventory: describe-rule and list-targets-by-rule for the rule found" bash -c "grep -q 'events describe-rule --name $RULE --event-bus-name user-tracking-dev' '$FAKE_LOG' && grep -q 'events list-targets-by-rule --rule $RULE --event-bus-name user-tracking-dev' '$FAKE_LOG'"
+check "events inventory: the Serverless permission of the rule is read with its source ARN" jq -e --arg sid "$SSID" --arg arn "$RARN" '[.permissions[]|select(.principal=="events.amazonaws.com")]|length==1 and .[0].sid==$sid and .[0].qualifier=="live" and .[0].sourceArn==$arn' "$UI"
+check "events inventory: no write call, and the summary line counts the rule" bash -c "! grep -qE ' (delete|remove|create|update|put|enable|disable)-' '$FAKE_LOG' && grep -q 'event rules 1' '$TMP/ut.log'"
+mkdir -p "$TMP/evraw"; cp -R "$UT/raw/." "$TMP/evraw/"
+jq -c '.targets.Targets[0].Input="{\"k\":1}"' "$UT/raw/events.jsonl" >"$TMP/evraw/events.jsonl"
+build_inventory "$TMP/evraw" >"$TMP/ev-input.json"
+check "events inventory: a target Input is kept (it is not a secret by itself)" jq -e '.eventRules[0].targets[0].input=="{\"k\":1}"' "$TMP/ev-input.json"
+
+utpl() { # utpl <outdir> <inventory> [extra args]
+  local out="$1" inv="$2"; shift 2
+  bash "$SCRIPT" template --service usertracking --dir "$out" --sls-template "${SLS:-$UT/sls-template.json}" --inventory "$inv" "$@" >"$out.log" 2>&1
+}
+utpl "$TMP/u1" "$UI" || { cat "$TMP/u1.log"; bad "usertracking template ran"; }
+UIMP="$TMP/u1/resources-to-import.json"; UTPL="$TMP/u1/import-template.json"; UREP="$TMP/u1/template-report.txt"
+check "events template: 11 importable resources (bucket, role, layer, 2 functions, 2 aliases, rule, permission, invoke config, mapping)" jq -e 'length==11' "$UIMP"
+# shellcheck disable=SC2016  # the filter is jq, not shell
+check "events template: the rule is imported by Name, bus and Arn, identifier {Arn, RuleName}" jq -e --arg arn "$RARN" '
+  (map({(.LogicalResourceId): .}) | add) as $m
+  | $m.Usertrackingdevtrackeventrule1EventBridgeRule.ResourceType=="AWS::Events::Rule"
+  and $m.Usertrackingdevtrackeventrule1EventBridgeRule.ResourceIdentifier=={Arn:$arn,RuleName:"usertracking-dev-track-event-rule-1"}' "$UIMP"
+# shellcheck disable=SC2016
+check "events template: the rule keeps DeletionPolicy Retain and its properties as Serverless wrote them (targets inline)" jq -e '
+  .Resources.Usertrackingdevtrackeventrule1EventBridgeRule as $r
+  | $r.DeletionPolicy=="Retain" and $r.Properties.Name=="usertracking-dev-track-event-rule-1" and $r.Properties.State=="ENABLED"
+  and $r.Properties.EventBusName=="arn:aws:events:us-east-2:111111111111:event-bus/user-tracking-dev"
+  and $r.Properties.EventPattern=={source:["user.tracking"]}
+  and $r.Properties.Targets==[{Id:"usertracking-dev-track-event-rule-1-target",Arn:{Ref:"TrackDasheventLambdaFunctionAliaslive"}}]' "$UTPL"
+# shellcheck disable=SC2016
+check "events template: the rule permission is imported with the alias in the function name (qualifier live) and its sid" jq -e --arg sid "$SSID" '
+  (map({(.LogicalResourceId): .ResourceIdentifier}) | add).TrackDasheventEventBridgeLambdaPermission1=={FunctionName:"usertracking-dev-track-event:live",Id:$sid}' "$UIMP"
+check "events template: the invoke config (queue not in the stack) is imported, the Version and bucket policy are dropped" jq -e '
+  (map(.LogicalResourceId)|index("TrackDasheventLambdaEvConf")) != null and ((map(.LogicalResourceId)|map(startswith("TrackDasheventLambdaVersion")))|any|not)' "$UIMP"
+check "events template: no dangling reference, rule no longer reported as dropped" bash -c "sed -n '/^Dangling references/,\$p' '$UREP' | grep -c -- '->' | grep -qx 0 && ! grep -q 'Usertrackingdevtrackeventrule1EventBridgeRule' <(sed -n '/^Dropped from/,/^Left live/p' '$UREP')"
+check "events template: imported-rules.json lists the rule for verify" jq -e --arg arn "$RARN" '.==[{logical:"Usertrackingdevtrackeventrule1EventBridgeRule",arn:$arn,name:"usertracking-dev-track-event-rule-1"}]' "$TMP/u1/imported-rules.json"
+check "events template: a template without events resources is unchanged (platform-test still 23)" jq -e 'length==23' "$PI"
+
+# an eb- statement next to the Serverless one (draft-deploy added it): the Serverless sid is imported, the eb- one is left live
+ebst() { jq --arg sid "$1" --arg arn "$RARN" '.permissions += [{function:"usertracking-dev-track-event",qualifier:"live",sid:$sid,principal:"events.amazonaws.com",action:"lambda:InvokeFunction",sourceArn:$arn}]' "$UI"; }
+ebst "eb-$RULE" >"$TMP/ut-two.json"
+utpl "$TMP/u2" "$TMP/ut-two.json" || { cat "$TMP/u2.log"; bad "two statements template ran"; }
+check "events two statements: the Serverless sid is imported, not the eb- one" jq -e --arg sid "$SSID" '(map({(.LogicalResourceId): .ResourceIdentifier})|add).TrackDasheventEventBridgeLambdaPermission1.Id==$sid and ([.[]|select(.ResourceType=="AWS::Lambda::Permission")]|length)==1' "$TMP/u2/resources-to-import.json"
+check "events two statements: reported under Resolved by rule" grep -q "TrackDasheventEventBridgeLambdaPermission1  imported statement $SSID.*left live, unmanaged: eb-$RULE" "$TMP/u2/template-report.txt"
+check "events two statements: the eb- statement is listed as left live and unmanaged" bash -c "sed -n '/^Left live and unmanaged/,/^Live resources/p' '$TMP/u2/template-report.txt' | grep -q 'AWS::Lambda::Permission  usertracking-dev-track-event:live eb-$RULE'"
+check "events two statements: the eb- statement is not in the live-but-not-imported list" bash -c "! sed -n '/^Live resources with NO/,/^Dangling/p' '$TMP/u2/template-report.txt' | grep -q 'eb-$RULE'"
+# the only statement, whatever its sid
+jq '.permissions|=map(if .principal=="events.amazonaws.com" then .sid="custom-sid-1" else . end)' "$UI" >"$TMP/ut-one.json"
+utpl "$TMP/u3" "$TMP/ut-one.json" || { cat "$TMP/u3.log"; bad "one statement template ran"; }
+check "events one statement: imported whatever its sid" jq -e '(map({(.LogicalResourceId): .ResourceIdentifier})|add).TrackDasheventEventBridgeLambdaPermission1.Id=="custom-sid-1"' "$TMP/u3/resources-to-import.json"
+check "events one statement: not reported as resolved by rule" bash -c "! grep -q 'TrackDasheventEventBridgeLambdaPermission1  imported statement' '$TMP/u3/template-report.txt'"
+# the only statement is draft-deploy's eb-: it is imported (nothing else exists) and reported
+ebst "eb-$RULE" | jq '.permissions|=map(select(.sid!="'"$SSID"'"))' >"$TMP/ut-ebonly.json"
+utpl "$TMP/u4" "$TMP/ut-ebonly.json" || { cat "$TMP/u4.log"; bad "eb only template ran"; }
+check "events eb- only: imported as the only statement and said so in the report" bash -c "jq -e '(map({(.LogicalResourceId): .ResourceIdentifier})|add).TrackDasheventEventBridgeLambdaPermission1.Id==\"eb-$RULE\"' '$TMP/u4/resources-to-import.json' && grep -q 'imported statement eb-$RULE: the only statement' '$TMP/u4/template-report.txt'"
+# several non-draft statements for the same rule stay ambiguous
+ebst "usertracking-dev-TrackDasheventEventBridgeLambdaPermission1-zzzzzzzzzzzz" >"$TMP/ut-amb.json"
+refuse "events ambiguous: two Serverless statements for the same rule exit non-zero with --strict" utpl "$TMP/u5" "$TMP/ut-amb.json" --strict
+check "events ambiguous: reported with 2 live candidates and not imported" bash -c "grep -q 'AWS::Lambda::Permission  TrackDasheventEventBridgeLambdaPermission1  ambiguous (2 live candidates)' '$TMP/u5/template-report.txt' && ! jq -e 'any(.[]; .LogicalResourceId==\"TrackDasheventEventBridgeLambdaPermission1\")' '$TMP/u5/resources-to-import.json'"
+
+# two rules on one function: each permission is matched to its own statement through the SourceArn
+RULE2=usertracking-dev-track-event-rule-2
+RARN2=arn:aws:events:us-east-2:111111111111:rule/user-tracking-dev/$RULE2
+jq --arg r "$RULE2" --arg a "$RARN2" '
+  .eventRules += [(.eventRules[0] | .name=$r | .arn=$a | .targets[0].id=($r+"-target"))]
+  | .permissions += [{function:"usertracking-dev-track-event",qualifier:"live",sid:"usertracking-dev-TrackDasheventEventBridgeLambdaPermission2-QrStUvWxYzAb",principal:"events.amazonaws.com",action:"lambda:InvokeFunction",sourceArn:$a}]' "$UI" >"$TMP/ut-two-rules.json"
+jq --arg r "$RULE2" '
+  .Resources.Usertrackingdevtrackeventrule2EventBridgeRule=(.Resources.Usertrackingdevtrackeventrule1EventBridgeRule | .Properties.Name=$r | .Properties.Targets[0].Id=($r+"-target"))
+  | .Resources.TrackDasheventEventBridgeLambdaPermission2=(.Resources.TrackDasheventEventBridgeLambdaPermission1 | .Properties.SourceArn={"Fn::GetAtt":["Usertrackingdevtrackeventrule2EventBridgeRule","Arn"]})' "$UT/sls-template.json" >"$TMP/sls-two-rules.json"
+SLS="$TMP/sls-two-rules.json" utpl "$TMP/u6" "$TMP/ut-two-rules.json" || { cat "$TMP/u6.log"; bad "two rules template ran"; }
+# shellcheck disable=SC2016
+check "events two rules: each permission gets its own statement (by literal rule name and by reference to the rule)" jq -e '
+  (map({(.LogicalResourceId): .ResourceIdentifier})|add) as $m
+  | ($m.TrackDasheventEventBridgeLambdaPermission1.Id|test("Permission1-")) and ($m.TrackDasheventEventBridgeLambdaPermission2.Id|test("Permission2-"))
+  and ($m.Usertrackingdevtrackeventrule2EventBridgeRule.RuleName=="usertracking-dev-track-event-rule-2")' "$TMP/u6/resources-to-import.json"
+
+# a rule on another bus with the same name does not match when the template names the bus
+jq '.eventRules += [(.eventRules[0] | .bus="default" | .arn="arn:aws:events:us-east-2:111111111111:rule/usertracking-dev-track-event-rule-1")]' "$UI" >"$TMP/ut-samename.json"
+utpl "$TMP/u7" "$TMP/ut-samename.json" || { cat "$TMP/u7.log"; bad "same name template ran"; }
+check "events bus: same rule name on the default bus does not make the match ambiguous" jq -e --arg arn "$RARN" '(map({(.LogicalResourceId): .ResourceIdentifier})|add).Usertrackingdevtrackeventrule1EventBridgeRule.Arn==$arn' "$TMP/u7/resources-to-import.json"
+# the bus cannot be known (a Ref): the same name on two buses is ambiguous, and the permission that points at it dangles
+jq '.Resources.Usertrackingdevtrackeventrule1EventBridgeRule.Properties.EventBusName={Ref:"BusParam"}
+    | .Resources.TrackDasheventEventBridgeLambdaPermission1.Properties.SourceArn={"Fn::GetAtt":["Usertrackingdevtrackeventrule1EventBridgeRule","Arn"]}' "$UT/sls-template.json" >"$TMP/sls-busref.json"
+SLS="$TMP/sls-busref.json" refuse "events ambiguous: a rule that matches two live rules stops the template (the permission that points at it would dangle)" utpl "$TMP/u8" "$TMP/ut-samename.json"
+check "events ambiguous: the report names the rule and the reference" bash -c "grep -q 'AWS::Events::Rule  Usertrackingdevtrackeventrule1EventBridgeRule  ambiguous (2 live candidates)' '$TMP/u8/template-report.txt' && grep -q 'TrackDasheventEventBridgeLambdaPermission1 -> Usertrackingdevtrackeventrule1EventBridgeRule' '$TMP/u8/template-report.txt' && grep -q 'dangling references' '$TMP/u8.log'"
+
+# a schedule rule without Name: matched by bus + schedule + target alias
+SRULE=usertracking-dev-TrackDasheventEventsRuleSchedule1-1A2B3C4D5E6F
+SARN=arn:aws:events:us-east-2:111111111111:rule/$SRULE
+jq --arg r "$SRULE" --arg a "$SARN" '
+  .eventRules += [{name:$r,bus:"default",arn:$a,state:"ENABLED",eventPattern:null,scheduleExpression:"rate(5 minutes)",targets:[{id:"usertracking-dev-track-event-schedule-target",arn:"arn:aws:lambda:us-east-2:111111111111:function:usertracking-dev-track-event:live",function:"usertracking-dev-track-event",qualifier:"live"}]}]
+  | .permissions += [{function:"usertracking-dev-track-event",qualifier:"live",sid:"usertracking-dev-TrackDasheventEventsRuleSchedule1LambdaPermission-MnOpQrStUvWx",principal:"events.amazonaws.com",action:"lambda:InvokeFunction",sourceArn:$a}]' "$UI" >"$TMP/ut-sched.json"
+jq '.Resources.TrackDasheventEventsRuleSchedule1=({Type:"AWS::Events::Rule",Properties:{ScheduleExpression:"rate(5 minutes)",State:"ENABLED",Targets:[{Id:"usertracking-dev-track-event-schedule-target",Arn:{Ref:"TrackDasheventLambdaFunctionAliaslive"}}]}})
+    | .Resources.TrackDasheventEventsRuleSchedule1LambdaPermission=(.Resources.TrackDasheventEventBridgeLambdaPermission1 | .Properties.SourceArn={"Fn::GetAtt":["TrackDasheventEventsRuleSchedule1","Arn"]})' "$UT/sls-template.json" >"$TMP/sls-sched.json"
+SLS="$TMP/sls-sched.json" utpl "$TMP/u9" "$TMP/ut-sched.json" || { cat "$TMP/u9.log"; bad "schedule template ran"; }
+# shellcheck disable=SC2016
+check "events schedule: a rule without Name is matched by schedule and target, on the default bus" jq -e --arg a "$SARN" '(map({(.LogicalResourceId): .ResourceIdentifier})|add) as $m | $m.TrackDasheventEventsRuleSchedule1=={Arn:$a,RuleName:"usertracking-dev-TrackDasheventEventsRuleSchedule1-1A2B3C4D5E6F"} and $m.Usertrackingdevtrackeventrule1EventBridgeRule.RuleName=="usertracking-dev-track-event-rule-1"' "$TMP/u9/resources-to-import.json"
+check "events schedule: its permission (SourceArn is a GetAtt of a rule with no Name) gets the statement of the live rule it matched" jq -e '(map({(.LogicalResourceId): .ResourceIdentifier})|add).TrackDasheventEventsRuleSchedule1LambdaPermission.Id|test("Schedule1LambdaPermission-")' "$TMP/u9/resources-to-import.json"
+check "events schedule: no dangling reference" bash -c "sed -n '/^Dangling references/,\$p' '$TMP/u9/template-report.txt' | grep -c -- '->' | grep -qx 0"
+# another schedule: no live rule
+jq '.eventRules|=map(if .scheduleExpression != null then .scheduleExpression="rate(10 minutes)" else . end)' "$TMP/ut-sched.json" >"$TMP/ut-sched2.json"
+SLS="$TMP/sls-sched.json" utpl "$TMP/u10" "$TMP/ut-sched2.json" --strict >/dev/null 2>&1 || true
+check "events schedule: another schedule expression does not match" grep -q "AWS::Events::Rule  TrackDasheventEventsRuleSchedule1  no live resource" "$TMP/u10/template-report.txt"
+# another target alias: no match
+jq '.eventRules|=map(if .scheduleExpression != null then .targets[0].qualifier="other" else . end)' "$TMP/ut-sched.json" >"$TMP/ut-sched3.json"
+SLS="$TMP/sls-sched.json" utpl "$TMP/u11" "$TMP/ut-sched3.json" >/dev/null 2>&1 || true
+check "events schedule: another target alias does not match" grep -q "AWS::Events::Rule  TrackDasheventEventsRuleSchedule1  no live resource" "$TMP/u11/template-report.txt"
+# two live rules with the same bus, schedule and target: ambiguous, stop
+jq --arg a "arn:aws:events:us-east-2:111111111111:rule/usertracking-dev-track-event-schedule-copy" '.eventRules += [(.eventRules[-1] | .name="usertracking-dev-track-event-schedule-copy" | .arn=$a)]' "$TMP/ut-sched.json" >"$TMP/ut-schedamb.json"
+SLS="$TMP/sls-sched.json" refuse "events schedule: two candidates stop the template with --strict" utpl "$TMP/u12" "$TMP/ut-schedamb.json" --strict
+check "events schedule: reported as ambiguous with 2 live candidates and not imported" bash -c "grep -q 'AWS::Events::Rule  TrackDasheventEventsRuleSchedule1  ambiguous (2 live candidates)' '$TMP/u12/template-report.txt' && ! jq -e 'any(.[]; .LogicalResourceId==\"TrackDasheventEventsRuleSchedule1\")' '$TMP/u12/resources-to-import.json'"
+# a draft-deploy rule (-eb- / -schedule- in the name) next to a Serverless-managed one is reported, never imported
+jq --arg a "arn:aws:events:us-east-2:111111111111:rule/user-tracking-dev/usertracking-dev-track-event-eb-1" '.eventRules += [(.eventRules[0] | .name="usertracking-dev-track-event-eb-1" | .arn=$a | .targets[0].id="eb-1")]' "$UI" >"$TMP/ut-dupr.json"
+utpl "$TMP/u13" "$TMP/ut-dupr.json" || { cat "$TMP/u13.log"; bad "draft-deploy rule template ran"; }
+check "events draft rule: left live and unmanaged, with the reason" bash -c "sed -n '/^Left live and unmanaged/,/^Live resources/p' '$TMP/u13/template-report.txt' | grep -q 'AWS::Events::Rule  user-tracking-dev/usertracking-dev-track-event-eb-1  (draft-deploy rule next to a Serverless-managed one'"
+check "events draft rule: not imported and the Serverless rule is still the one imported" jq -e --arg arn "$RARN" 'length==11 and ((map({(.LogicalResourceId): .ResourceIdentifier})|add).Usertrackingdevtrackeventrule1EventBridgeRule.Arn==$arn)' "$TMP/u13/resources-to-import.json"
+jq '.eventRules |= map(select(.name != "usertracking-dev-track-event-rule-1"))' "$TMP/ut-dupr.json" >"$TMP/ut-dupr2.json"
+utpl "$TMP/u14" "$TMP/ut-dupr2.json" >/dev/null 2>&1 || true
+check "events draft rule: with no Serverless rule next to it, it is only listed as a live resource with no template resource" bash -c "! sed -n '/^Left live and unmanaged/,/^Live resources/p' '$TMP/u14/template-report.txt' | grep -q 'AWS::Events::Rule' && sed -n '/^Live resources with NO/,/^Dangling/p' '$TMP/u14/template-report.txt' | grep -q 'AWS::Events::Rule  user-tracking-dev/usertracking-dev-track-event-eb-1'"
+
+# identifier keys against get-template-summary (the format is UNVERIFIED against AWS: the keys come from the summary)
+mksummary() { # mksummary <resources-to-import> <rule keys as a JSON array>
+  jq --argjson rk "$2" '[.[] | {ResourceType, LogicalResourceIds: [.LogicalResourceId], ResourceIdentifiers: (if .ResourceType == "AWS::Events::Rule" then $rk else (.ResourceIdentifier | keys) end)}]' "$1"
+}
+chg() { # chg <name> <rule keys> : copies the template output of u1 and runs changeset without --yes against the fake get-template-summary
+  mkdir -p "$TMP/$1"; cp "$TMP/u1/import-template.json" "$TMP/u1/resources-to-import.json" "$TMP/u1/imported-rules.json" "$TMP/$1/"
+  mksummary "$TMP/$1/resources-to-import.json" "$2" >"$TMP/$1.summary.json"
+  FAKE_SUMMARY="$TMP/$1.summary.json" fakerun "$UT/raw" 111111111111 NONE changeset --service usertracking --region us-east-2 --dir "$TMP/$1" >"$TMP/$1.log" 2>&1
+}
+: >"$FAKE_LOG"
+refuse "identifiers: changeset without --yes stops before creating anything (keys Arn, RuleName)" chg k1 '["Arn","RuleName"]'
+check "identifiers: Arn and RuleName: the identifier is sent as is" jq -e '[.[]|select(.ResourceType=="AWS::Events::Rule")|.ResourceIdentifier|keys]==[["Arn","RuleName"]]' "$TMP/k1/resources-to-import.json"
+check "identifiers: the check passed (it got as far as asking for --yes)" grep -q "Refusing to run without --yes" "$TMP/k1.log"
+refuse "identifiers: summary with only Arn (still stops at --yes)" chg k2 '["Arn"]'
+check "identifiers: summary with only Arn: the identifier is cut down to Arn, filled from the live rule" jq -e --arg arn "$RARN" '[.[]|select(.ResourceType=="AWS::Events::Rule")|.ResourceIdentifier]==[{Arn:$arn}] and ([.[]|select(.ResourceType=="AWS::Lambda::Function")|.ResourceIdentifier|keys]|.[0]==["FunctionName"])' "$TMP/k2/resources-to-import.json"
+check "identifiers: it passed the check after cutting it down, and says it did" bash -c "grep -q 'cut down to the keys CloudFormation expects' '$TMP/k2.log' && grep -q 'Refusing to run without --yes' '$TMP/k2.log'"
+refuse "identifiers: summary with Name and EventBusName" chg k3 '["EventBusName","Name"]'
+check "identifiers: Name and EventBusName are filled from the rule ARN" jq -e '[.[]|select(.ResourceType=="AWS::Events::Rule")|.ResourceIdentifier]==[{EventBusName:"user-tracking-dev",Name:"usertracking-dev-track-event-rule-1"}]' "$TMP/k3/resources-to-import.json"
+refuse "identifiers: a key the script cannot fill (Id) is reported, not guessed" chg k4 '["Id"]'
+check "identifiers: the mismatch names the rule and what CloudFormation expects" bash -c "grep -q 'identifier keys differ' '$TMP/k4.log' && grep -q 'Usertrackingdevtrackeventrule1EventBridgeRule' '$TMP/k4.log' && grep -q '\"Id\"' '$TMP/k4.log'"
+check "identifiers: no change set was created by any of these runs" bash -c "! grep -q 'create-change-set' '$FAKE_LOG' && grep -q 'get-template-summary' '$FAKE_LOG'"
+# the check keeps failing for the other types as before
+mkdir -p "$TMP/k5"; cp "$TMP/u1/import-template.json" "$TMP/u1/resources-to-import.json" "$TMP/u1/imported-rules.json" "$TMP/k5/"
+mksummary "$TMP/k5/resources-to-import.json" '["Arn","RuleName"]' | jq 'map(if .ResourceType == "AWS::IAM::Role" then .ResourceIdentifiers=["Other"] else . end)' >"$TMP/k5.summary.json"
+refuse "identifiers: a wrong key of another type still fails" env FAKE_SUMMARY="$TMP/k5.summary.json" PATH="$TMP/fakebin:$PATH" FAKE_RAW="$UT/raw" FAKE_ACCOUNT=111111111111 FAKE_STACK=NONE EXIT_ALLOW_PROD= bash "$SCRIPT" changeset --service usertracking --region us-east-2 --dir "$TMP/k5" --yes
+check "identifiers: and it is the Role that is named" bash -c "env FAKE_SUMMARY='$TMP/k5.summary.json' PATH='$TMP/fakebin:$PATH' FAKE_RAW='$UT/raw' FAKE_ACCOUNT=111111111111 FAKE_STACK=NONE EXIT_ALLOW_PROD= bash '$SCRIPT' changeset --service usertracking --region us-east-2 --dir '$TMP/k5' --yes 2>&1 | grep -q 'AWS::IAM::Role'"
+
+# cleanup: the eb- statement goes, the Serverless one, the rule and its target never
+mkdir -p "$TMP/e1"; cp -R "$UT/raw" "$TMP/e1/raw"
+jq -c --arg sid "eb-$RULE" --arg arn "$RARN" 'if .function=="usertracking-dev-track-event" and .qualifier=="live" then .data={Policy:(.data.Policy|fromjson|.Statement+=[{Sid:$sid,Effect:"Allow",Principal:{Service:"events.amazonaws.com"},Action:"lambda:InvokeFunction",Resource:"x",Condition:{ArnLike:{"AWS:SourceArn":$arn}}}]|tojson)} else . end' "$UT/raw/policies.jsonl" >"$TMP/e1/raw/policies.jsonl"
+UCL=(cleanup --service usertracking --region us-east-2)
+: >"$FAKE_LOG"
+refuse "events cleanup: refuses without --yes and --confirm" fakerun "$TMP/e1/raw" 111111111111 UPDATE_COMPLETE "${UCL[@]}" --dir "$TMP/e1a"
+refuse "events cleanup: refuses with --yes and a wrong confirmation" fakerun "$TMP/e1/raw" 111111111111 UPDATE_COMPLETE "${UCL[@]}" --dir "$TMP/e1a" --yes --confirm cleanup-usertracking-prod
+eq "events cleanup: nothing deleted by the refusals" 0 "$(calls remove-permission)"
+fakerun "$TMP/e1/raw" 111111111111 UPDATE_COMPLETE "${UCL[@]}" --dir "$TMP/e1a" >"$TMP/e1a.plan" 2>&1 || true
+check "events cleanup: the plan lists the eb- statement to delete and the Serverless one that replaces it (no HTTP API needed)" bash -c "grep -q 'HTTP API none' '$TMP/e1a.plan' && grep -q 'permission  usertracking-dev-track-event:live  sid eb-$RULE  (replaced by $SSID)' '$TMP/e1a.plan'"
+: >"$FAKE_LOG"
+fakerun "$TMP/e1/raw" 111111111111 UPDATE_COMPLETE "${UCL[@]}" --dir "$TMP/e1b" --yes --confirm cleanup-usertracking-dev >"$TMP/e1b.log" 2>&1 || { cat "$TMP/e1b.log"; bad "events cleanup ran"; }
+eq "events cleanup: exactly one statement removed" 1 "$(calls 'lambda remove-permission')"
+check "events cleanup: it is the eb- one, with the alias qualifier" grep -q "remove-permission --function-name usertracking-dev-track-event --statement-id eb-$RULE --qualifier live" "$FAKE_LOG"
+check "events cleanup: the Serverless statement is not removed" bash -c "! grep remove-permission '$FAKE_LOG' | grep -q 'TrackDasheventEventBridgeLambdaPermission1'"
+check "events cleanup: never a rule or a target: no events write call, no integration deleted" bash -c "! grep -qE 'events (delete-rule|remove-targets|put-rule|put-targets|disable-rule|enable-rule)' '$FAKE_LOG' && ! grep -q 'delete-integration' '$FAKE_LOG' && ! grep -qE '^events (delete|remove|put)' '$FAKE_LOG'"
+check "events cleanup: the policy is read again right before deleting" bash -c "[ \"\$(grep -c 'lambda get-policy --function-name usertracking-dev-track-event --qualifier live' '$FAKE_LOG')\" -ge 2 ]"
+check "events cleanup: the removal is a phase in the timings" grep -q "cleanup-remove-permission-usertracking-dev-track-event-eb-$RULE" "$TMP/e1b/timings.tsv"
+# an eb- statement with no Serverless twin for the same rule is kept
+mkdir -p "$TMP/e2"; cp -R "$TMP/e1/raw" "$TMP/e2/raw"
+jq -c --arg sid "$SSID" 'if .function=="usertracking-dev-track-event" and .qualifier=="live" then .data={Policy:(.data.Policy|fromjson|.Statement|=map(select(.Sid!=$sid))|tojson)} else . end' "$TMP/e1/raw/policies.jsonl" >"$TMP/e2/raw/policies.jsonl"
+: >"$FAKE_LOG"
+fakerun "$TMP/e2/raw" 111111111111 UPDATE_COMPLETE "${UCL[@]}" --dir "$TMP/e2o" --yes --confirm cleanup-usertracking-dev >"$TMP/e2o.log" 2>&1 || { cat "$TMP/e2o.log"; bad "events cleanup without twin ran"; }
+check "events cleanup: an eb- statement with no Serverless twin is kept and says why" bash -c "[ \"\$(grep -c remove-permission '$FAKE_LOG')\" = 0 ] && grep -q 'no Serverless statement covers the same function, alias, principal and rule' '$TMP/e2o.log'"
+# the Serverless statement belongs to ANOTHER rule: not a twin
+jq -c --arg a "$RARN2" 'if .function=="usertracking-dev-track-event" and .qualifier=="live" then .data={Policy:(.data.Policy|fromjson|.Statement|=map(if (.Sid|startswith("eb-")|not) then .Condition.ArnLike["AWS:SourceArn"]=$a else . end)|tojson)} else . end' "$TMP/e1/raw/policies.jsonl" >"$TMP/e2/raw/policies.jsonl"
+: >"$FAKE_LOG"
+fakerun "$TMP/e2/raw" 111111111111 UPDATE_COMPLETE "${UCL[@]}" --dir "$TMP/e2p" --yes --confirm cleanup-usertracking-dev >"$TMP/e2p.log" 2>&1 || { cat "$TMP/e2p.log"; bad "events cleanup other rule ran"; }
+check "events cleanup: a Serverless statement of another rule is not a twin" bash -c "[ \"\$(grep -c remove-permission '$FAKE_LOG')\" = 0 ]"
+# guards still apply
+: >"$FAKE_LOG"
+refuse "events cleanup: refused on the prod account" fakerun "$TMP/e1/raw" 632258128187 UPDATE_COMPLETE "${UCL[@]}" --dir "$TMP/e3" --yes --confirm cleanup-usertracking-dev
+refuse "events cleanup: refused before the first sls deploy" fakerun "$TMP/e1/raw" 111111111111 IMPORT_COMPLETE "${UCL[@]}" --dir "$TMP/e3" --yes --confirm cleanup-usertracking-dev
+eq "events cleanup: no removal in the guard tests" 0 "$(calls remove-permission)"
+
+# verify: each imported rule is ENABLED, has exactly one target to its alias and exactly one statement
+vdir() { # vdir <name>: a work dir after the template of u1
+  mkdir -p "$TMP/$1"; cp "$TMP/u1/resources-to-import.json" "$TMP/u1/imported-rules.json" "$UI" "$TMP/$1/"
+  jq '{StackResourceSummaries: [.[] | {LogicalResourceId, ResourceStatus: "IMPORT_COMPLETE"}]}' "$TMP/u1/resources-to-import.json" >"$TMP/$1.res.json"
+}
+vrun() { # vrun <name> <raw> <stack status>
+  FAKE_STACKRES="$TMP/$1.res.json" fakerun "$2" 111111111111 "$3" verify --service usertracking --region us-east-2 --dir "$TMP/$1" >"$TMP/$1.log" 2>&1
+}
+vdir v1
+if vrun v1 "$UT/raw" IMPORT_COMPLETE; then ok "events verify: exit 0 for the usertracking fixtures"; else cat "$TMP/v1.log"; bad "events verify: exit 0 for the usertracking fixtures"; fi
+check "events verify: state ENABLED" grep -q "PASS rule user-tracking-dev/$RULE (Usertrackingdevtrackeventrule1EventBridgeRule) state ENABLED" "$TMP/v1.log"
+check "events verify: one target, to the alias" grep -q "PASS rule user-tracking-dev/$RULE .* targets: 1 (to usertracking-dev-track-event:live)" "$TMP/v1.log"
+check "events verify: one permission statement on the alias" grep -q "PASS rule user-tracking-dev/$RULE .* permission statements on usertracking-dev-track-event:live: 1" "$TMP/v1.log"
+mkdir -p "$TMP/v2raw"; cp -R "$UT/raw/." "$TMP/v2raw/"
+jq -c '.rule.State="DISABLED"' "$UT/raw/events.jsonl" >"$TMP/v2raw/events.jsonl"
+vdir v2; refuse "events verify: a DISABLED rule fails" vrun v2 "$TMP/v2raw" IMPORT_COMPLETE
+check "events verify: says DISABLED" grep -q "FAIL rule .* state DISABLED" "$TMP/v2.log"
+jq -c '.targets.Targets+=[{Id:"second",Arn:"arn:aws:lambda:us-east-2:111111111111:function:usertracking-dev-dlq-processor:live"}]' "$UT/raw/events.jsonl" >"$TMP/v2raw/events.jsonl"
+vdir v3; refuse "events verify: two targets fail" vrun v3 "$TMP/v2raw" IMPORT_COMPLETE
+check "events verify: says how many targets" grep -q "FAIL rule .* targets: 2, want exactly 1" "$TMP/v3.log"
+jq -c '.targets.Targets[0].Arn="arn:aws:lambda:us-east-2:111111111111:function:usertracking-dev-track-event"' "$UT/raw/events.jsonl" >"$TMP/v2raw/events.jsonl"
+vdir v4; refuse "events verify: a target that is not the alias fails" vrun v4 "$TMP/v2raw" IMPORT_COMPLETE
+cp "$UT/raw/events.jsonl" "$TMP/v2raw/events.jsonl"
+jq -c --arg sid "$SSID" 'if .function=="usertracking-dev-track-event" and .qualifier=="live" then .data={Policy:(.data.Policy|fromjson|.Statement|=[]|tojson)} else . end' "$UT/raw/policies.jsonl" >"$TMP/v2raw/policies.jsonl"
+vdir v5; refuse "events verify: no permission statement fails" vrun v5 "$TMP/v2raw" IMPORT_COMPLETE
+check "events verify: says 0 statements" grep -q "FAIL rule .* permission statements on usertracking-dev-track-event:live: 0" "$TMP/v5.log"
+cp "$TMP/e1/raw/policies.jsonl" "$TMP/v2raw/policies.jsonl"
+vdir v6
+if vrun v6 "$TMP/v2raw" IMPORT_COMPLETE; then ok "events verify: right after the import an eb- statement next to the Serverless one is INFO, not a failure"; else cat "$TMP/v6.log"; bad "events verify: INFO for the eb- statement at IMPORT_COMPLETE"; fi
+check "events verify: the INFO line gives the count (2) and says cleanup removes it" grep -q "INFO rule .* permission statements on usertracking-dev-track-event:live: 2 (one is a draft-deploy eb- statement" "$TMP/v6.log"
+vdir v7; refuse "events verify: after the first sls deploy (UPDATE_COMPLETE) two statements fail" vrun v7 "$TMP/v2raw" UPDATE_COMPLETE
+check "events verify: says 2 statements, 1 of them eb-" grep -q "FAIL rule .* permission statements on usertracking-dev-track-event:live: 2 (eb-: 1), want exactly 1" "$TMP/v7.log"
 
 echo
 echo "passed $PASS, failed $FAILN"
