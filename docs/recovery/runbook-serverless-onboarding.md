@@ -196,6 +196,24 @@ Check before starting (all READ):
    Step 3.5 (below) re-checks this decision against what draft-deploy resolves after the stack is gone. **If the
    decision is not taken, do not go to step 2.**
 
+**Keep CI from deploying the service while it has no stack (DEV-967).** Almost any merge to `main` of `api` deploys about
+29 services, because change detection follows Go imports. If CI runs `serverless deploy` on this service between the
+deletion of the stack (step 2) and the first draft-deploy deploy (step 4), it creates a junk stack that blocks the
+onboarding and the import. A merge freeze is not an option, so leave the service out of that stage with the repo
+variable `DEPLOY_SKIP_SERVICES` of the repository that deploys it (comma-separated `service:stage` pairs; backend-ci
+`setup_deploy` leaves each pair out of the matrix of that stage and logs `Skipping <service> ... DEPLOY_SKIP_SERVICES`):
+
+```bash
+# READ the current value first, then add the pair; do not overwrite other pairs.
+gh variable get DEPLOY_SKIP_SERVICES --repo Drafteame/api
+gh variable set DEPLOY_SKIP_SERVICES --repo Drafteame/api --body "platform-test:dev"   # MUTATES, before step 2
+gh variable set DEPLOY_SKIP_SERVICES --repo Drafteame/api --body ""                    # MUTATES, after step 4 and the `deploy.yml` change are merged
+```
+
+It needs no merge and works until the `deploy.yml` change (`type` is one value for every stage) is merged. A manual
+`force_deploy` does not override it. A malformed entry fails the setup instead of deploying. Without the variable
+nothing changes.
+
 ## 1. Last Serverless deploy with `Retain` (MUTATES)
 
 Goal: every resource of the stack carries `DeletionPolicy: Retain`, so deleting the stack in step 2 deletes nothing
