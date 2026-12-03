@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
@@ -68,6 +69,10 @@ func (x *executor) closeWith(dir model.Direction, cause error) (*Result, error) 
 	cin := store.CloseInput{
 		PK: x.s.PK, OpID: x.opID, OpRevision: op.Revision, Fence: x.s.Lease.Fence(), BaseGeneration: op.BaseGeneration,
 		Baseline: ref, Direction: dir,
+	}
+	if in := x.r.in; in.AllowIAMRemoval && in.IAMReason != "" {
+		// DEV-904: the reason of the removal stays in the OP, in the transaction that closes it.
+		cin.OpChanges = append(cin.OpChanges, store.Set("iamRemovalReason", in.IAMReason), store.Set("iamRemovalActor", iamActor(in.IAMActor)))
 	}
 	_, err = retryWrite(x.ctx, x.r.clk, func() (store.WriteInfo, error) { return store.WriteInfo{}, x.r.d.Store.Close(x.ctx, cin) })
 	if err != nil {
@@ -394,4 +399,12 @@ func (g guardedDeleter) DeleteFunction(ctx context.Context, in *lambda.DeleteFun
 		return nil, err
 	}
 	return g.del.DeleteFunction(ctx, in, opts...)
+}
+
+// iamActor is who signs an IAM removal in the OP: the hash or role the caller passed, "operator" when it passed none.
+func iamActor(a string) string {
+	if strings.TrimSpace(a) == "" {
+		return telemetry.ActorRole(telemetry.RoleOperator).String()
+	}
+	return a
 }

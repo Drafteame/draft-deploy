@@ -151,8 +151,8 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 		return err
 	}
 	if in.AllowIAMRemoval {
-		// The SPEC gives the reason no storage of its own (the OP row has no field for it):
-		// the CI log is where it is kept. iamRemovalReason made it a single plain line.
+		// The reason is also written in the OP when the deploy closes it (iamRemovalReason). iamRemovalReason
+		// made it a single plain line.
 		log.Infof("--allow-iam-removal: this deploy may only remove IAM permissions; actor=%s reason=%q", r.env("GITHUB_ACTOR"), in.IAMReason)
 	}
 	if r.Package == nil {
@@ -308,6 +308,7 @@ func (r *Recovery) input(ctx context.Context, rr recoveryRun, owner store.Owner,
 			return run.Input{}, err
 		}
 		in.AllowIAMRemoval, in.IAMReason = true, reason
+		in.IAMActor = recover.CancelActorFromEnv(r.env).String()
 	}
 	for _, key := range rr.funcs {
 		resolved, err := svc.ResolveFunction(key)

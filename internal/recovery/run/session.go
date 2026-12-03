@@ -68,6 +68,8 @@ type Input struct {
 	IAM             *IAMDesired
 	AllowIAMRemoval bool
 	IAMReason       string
+	// IAMActor signs the reason in the OP (a hash or a role, never a name or an email): recover.CancelActorFromEnv.
+	IAMActor string
 	// HTTPAPI is the compiled HTTP API of the service; nil when it has none (the
 	// RECONCILE_HTTP_API step is then left out of the plan).
 	HTTPAPI *httpapisteps.ReconcileInput

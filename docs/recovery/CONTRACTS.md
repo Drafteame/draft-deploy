@@ -678,6 +678,7 @@ Secrets are never stored: only references (name and version in SSM or Secrets Ma
 | blockedAt | when it blocked, epoch milliseconds (UTC), written with blockReason; absent in rows from before the field (`status --blocked` shows it as `since`) | tells how long a service has been blocked (C4 alert age) | 1700000000123 |
 | cancelActor / cancelReason | who canceled and why; only if it ended CANCELLED. The actor is a hash or a role, never a name or email; the reason is short and without PII | cancel signs the closure for audit (R6); written in the same fenced transaction that closes the op as CANCELLED, never on a refusal | sha256:0123456789abcdef / stuck deploy |
 | adoptActor / adoptReason | who adopted and why; only if it ended ADOPTED | adopt accepts AWS as is; this signs it for audit | role/platform-oncall |
+| iamRemovalActor / iamRemovalReason | (DEV-904) who ran `deploy --allow-iam-removal` and why; written in the transaction that closes the op, only when the flag was used in the process that closed it. The actor is a hash or a role, never a name or email; the reason is one plain line of at most 512 bytes, validated like an adopt reason | the reason of a permission removal outlives the CI logs | sha256:0123456789abcdef / s3:PutObject is not used since v12 |
 
 ONBOARD ops additionally carry `observedRef` (`s3://.../observed-op-0.json`, the photo of AWS).
 
