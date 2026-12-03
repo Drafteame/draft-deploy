@@ -236,6 +236,14 @@ type SyncInput struct {
 	Events []map[string]any
 	// Retry is the explicit retry of a step that verify found not applied.
 	Retry bool
+	// Warn receives the warnings of the sync (a trigger left disabled). Optional.
+	Warn func(msg string) `json:"-"`
+}
+
+func (in SyncInput) warn(format string, args ...any) {
+	if in.Warn != nil {
+		in.Warn(fmt.Sprintf(format, args...))
+	}
 }
 
 type sqsConfig struct {
@@ -510,6 +518,9 @@ func (s *Steps) apply(ctx context.Context, in SyncInput, p parsed) error {
 		if c.EventBus != "" {
 			put.EventBusName = aws.String(c.EventBus)
 		}
+		if err := s.keepLiveState(ctx, in, put, c.EventBus, rule); err != nil {
+			return err
+		}
 		tgt := ebtypes.Target{Arn: aws.String(in.AliasARN)}
 		if err := s.putRule(ctx, in, put, tgt, c.EventBus, rule); err != nil {
 			return err
@@ -518,6 +529,9 @@ func (s *Steps) apply(ctx context.Context, in SyncInput, p parsed) error {
 	for _, c := range p.schedule {
 		rule := c.rule(in.Function)
 		put := &eventbridge.PutRuleInput{Name: aws.String(rule), ScheduleExpression: aws.String(c.Rate), State: ebtypes.RuleStateEnabled}
+		if err := s.keepLiveState(ctx, in, put, "", rule); err != nil {
+			return err
+		}
 		tgt := ebtypes.Target{Arn: aws.String(in.AliasARN)}
 		if c.Input != nil {
 			tgt.Input = aws.String(jsonString(c.Input))
@@ -547,6 +561,7 @@ func (s *Steps) syncSQS(ctx context.Context, in SyncInput, c sqsConfig) error {
 		return err
 	}
 	if len(existing) > 0 {
+		warnIfDisabled(in, existing[0])
 		_, err = s.lam.UpdateEventSourceMapping(ctx, &lambda.UpdateEventSourceMappingInput{
 			UUID: existing[0].UUID, FunctionName: aws.String(s.qualified(in)), BatchSize: aws.Int32(batch),
 			FunctionResponseTypes: types, ScalingConfig: scaling, MaximumBatchingWindowInSeconds: i32(c.MaximumBatchingWindow),
@@ -558,6 +573,13 @@ func (s *Steps) syncSQS(ctx context.Context, in SyncInput, c sqsConfig) error {
 		FunctionResponseTypes: types, ScalingConfig: scaling, MaximumBatchingWindowInSeconds: i32(c.MaximumBatchingWindow),
 	}, singleLambda)
 	return safe("CreateEventSourceMapping", err)
+}
+
+// warnIfDisabled: an update never sends Enabled, so a mapping someone disabled stays disabled.
+func warnIfDisabled(in SyncInput, m lambdatypes.EventSourceMappingConfiguration) {
+	if st := aws.ToString(m.State); st == "Disabled" || st == "Disabling" {
+		in.warn("trigger %s (%s) is %s in AWS and stays so: the deploy does not change the state of an existing trigger", aws.ToString(m.EventSourceArn), in.Function, strings.ToUpper(st))
+	}
 }
 
 func (s *Steps) syncKinesis(ctx context.Context, in SyncInput, c kinesisConfig) error {
@@ -574,6 +596,7 @@ func (s *Steps) syncKinesis(ctx context.Context, in SyncInput, c kinesisConfig) 
 		return err
 	}
 	if len(existing) > 0 {
+		warnIfDisabled(in, existing[0])
 		_, err = s.lam.UpdateEventSourceMapping(ctx, &lambda.UpdateEventSourceMappingInput{
 			UUID: existing[0].UUID, FunctionName: aws.String(s.qualified(in)), BatchSize: aws.Int32(batch), MaximumBatchingWindowInSeconds: i32(c.MaximumBatchingWindow),
 		}, singleLambda)
@@ -584,6 +607,31 @@ func (s *Steps) syncKinesis(ctx context.Context, in SyncInput, c kinesisConfig) 
 		StartingPosition: lambdatypes.EventSourcePosition(pos), Enabled: aws.Bool(true), MaximumBatchingWindowInSeconds: i32(c.MaximumBatchingWindow),
 	}, singleLambda)
 	return safe("CreateEventSourceMapping", err)
+}
+
+// keepLiveState makes PutRule leave the state of an existing rule as it is: a new rule is
+// created ENABLED, a rule that exists is put with the state it has (a rule someone disabled
+// stays disabled, with a warning). The state is not part of the package.
+func (s *Steps) keepLiveState(ctx context.Context, in SyncInput, put *eventbridge.PutRuleInput, bus, rule string) error {
+	d := &eventbridge.DescribeRuleInput{Name: aws.String(rule)}
+	if bus != "" {
+		d.EventBusName = aws.String(bus)
+	}
+	r, err := s.eb.DescribeRule(ctx, d, singleEventBridge)
+	if err != nil {
+		var nf *ebtypes.ResourceNotFoundException
+		if errors.As(err, &nf) {
+			return nil
+		}
+		return safe("DescribeRule", err)
+	}
+	if r.State != "" {
+		put.State = r.State
+	}
+	if r.State == ebtypes.RuleStateDisabled {
+		in.warn("trigger %s is DISABLED in AWS and stays disabled: the deploy does not change the state of an existing trigger", rule)
+	}
+	return nil
 }
 
 // putRule is PutRule, the target and the invoke permission of one rule. The
@@ -887,7 +935,8 @@ func (s *Steps) ruleIs(ctx context.Context, in SyncInput, doc policyDoc, rule, b
 		}
 		return false, safe("DescribeRule", err)
 	}
-	if r.State != ebtypes.RuleStateEnabled || !same(r) {
+	// The state is the live one: apply leaves an existing rule as it is, so any state is right.
+	if !same(r) {
 		return false, nil
 	}
 	existing, err := s.ruleTargets(ctx, rule, bus)

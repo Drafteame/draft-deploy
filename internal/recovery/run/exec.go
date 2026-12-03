@@ -714,7 +714,9 @@ func (x *executor) syncTriggers(ps PlanStep) error {
 		return &MissingClientError{Kind: ps.Kind, Client: "Lambda triggers"}
 	}
 	if !ps.Spec.RemoveStale {
-		_, err := x.kit.Triggers.Sync(x.ctx, *ps.Spec.Triggers)
+		in := *ps.Spec.Triggers
+		in.Warn = x.warn
+		_, err := x.kit.Triggers.Sync(x.ctx, in)
 		return err
 	}
 	_, err := x.kit.Triggers.RemoveStale(x.ctx, *ps.Spec.Triggers)
