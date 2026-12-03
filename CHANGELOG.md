@@ -1,3 +1,9 @@
+## v0.8.1 (2026-12-03)
+
+### Bug Fixes
+
+- **triggers**: keep the state of an existing trigger instead of enabling it [DEV-957] (#91)
+
 ## v0.8.0 (2026-12-03)
 
 ### Features
