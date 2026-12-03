@@ -134,6 +134,11 @@ type ClassifyFunction struct {
 	// architecture only through UpdateFunctionCode, so it plans UPDATE_CODE.
 	CodeChanged         bool
 	ArchitectureChanged bool
+	// LatestCodeStale: the alias already serves the desired code but a version
+	// is published and $LATEST holds other code (an earlier deploy that was
+	// reverted left it there). It makes CodeChanged true so UPDATE_CODE rewrites
+	// $LATEST before the publish.
+	LatestCodeStale bool
 	// ConfigFields: changed published-config fields, in a fixed order. When the
 	// function publishes a version it also holds LatestOnlyFields: publishing
 	// $LATEST as is would serve that configuration.
@@ -332,6 +337,13 @@ func classifyExisting(key string, d model.ManifestFunction, o model.FunctionSnap
 		cmp := func(a, b string) int { return order(a) - order(b) }
 		slices.SortFunc(f.ConfigFields, cmp)
 		slices.SortFunc(f.LatestOnlyFields, cmp)
+	}
+	// A publish snapshots $LATEST, code included. The alias serving the desired
+	// code does not prove $LATEST holds it: a revert moves the aliases and leaves
+	// the code of the reverted deploy in $LATEST. Rewrite it before publishing. A
+	// snapshot without the hash cannot prove it is stale.
+	if !f.CodeChanged && len(f.ConfigFields) > 0 && o.CodeSHA256 != "" && !model.SameCodeSHA256(d.ZipSHA256, o.CodeSHA256) {
+		f.CodeChanged, f.LatestCodeStale = true, true
 	}
 	if i := slices.Index(f.ConfigFields, ClassifyKeyArchitectures); i >= 0 {
 		f.ConfigFields = slices.Delete(f.ConfigFields, i, i+1)
