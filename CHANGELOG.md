@@ -1,3 +1,9 @@
+## v0.9.1 (2026-12-03)
+
+### Bug Fixes
+
+- **planner**: rewrite the code of $LATEST when it is published with other code [DEV-995] (#97)
+
 ## v0.9.0 (2026-12-03)
 
 ### Features
