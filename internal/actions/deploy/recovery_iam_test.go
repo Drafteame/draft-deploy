@@ -127,3 +127,19 @@ func TestExecPassesTheIAMRemovalToTheDeploy(t *testing.T) {
 		t.Fatalf("no flag: err %v input %v %q", err, got.AllowIAMRemoval, got.IAMReason)
 	}
 }
+
+// DEV-904: the actor that signs the reason in the OP is a hash of the CI actor, never the login; without a CI actor it
+// is the role operator.
+func TestInputSignsTheIAMRemovalWithAHashOrARole(t *testing.T) {
+	owner := store.Owner{Name: "1/1/x", RunID: "1/1"}
+	opts := Options{AllowIAMRemoval: true, AdoptReason: "drop s3:Put"}
+
+	in, err := (&Recovery{Getenv: adoptEnv(map[string]string{"GITHUB_ACTOR": "octocat"})}).input(t.Context(), iamRun(opts, managedRoleService("")), owner, 1, "req")
+	if err != nil || !strings.HasPrefix(in.IAMActor, "sha256:") || strings.Contains(in.IAMActor, "octocat") {
+		t.Fatalf("actor %q err %v, want a hash that does not contain the login", in.IAMActor, err)
+	}
+	in, err = (&Recovery{Getenv: func(string) string { return "" }}).input(t.Context(), iamRun(opts, managedRoleService("")), owner, 1, "req")
+	if err != nil || in.IAMActor != "role:operator" {
+		t.Fatalf("actor %q err %v, want role:operator", in.IAMActor, err)
+	}
+}
