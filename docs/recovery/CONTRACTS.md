@@ -723,6 +723,9 @@ None of them is a Lambda version.
 - Block reason: `DRIFT UNSUPPORTED_CHANGE AWS_RESULT_UNKNOWN AWS_ERROR CHECK_FAILED LEASE_LOST ARTIFACT_UNAVAILABLE INCOMPATIBLE_EXECUTOR CODE_STORAGE_QUOTA MANUAL_INTERVENTION`.
   Which one a failed DynamoDB write gets is in "DynamoDB writes: retry and block reasons".
 - Function class: `NOOP CODE_ONLY CONFIG_ONLY CODE_AND_CONFIG CREATE DELETE DRIFT UNSUPPORTED_CHANGE`.
+  A function whose alias already serves the desired code but that publishes a version for a configuration change is
+  planned CODE_AND_CONFIG, with UPDATE_CODE, when `$LATEST` holds other code (a revert moves the aliases and leaves the
+  code of the reverted deploy there): the publish snapshots `$LATEST`. A function that publishes nothing is not touched.
 - Manifest field action: `SET REMOVE (only when explicit) PRESERVE`.
 - Step kinds (`model.StepKind`): CREATE_FUNCTION, UPDATE_CODE, UPDATE_PUBLISHED_CONFIG, PUBLISH_VERSION,
   UPDATE_UNPUBLISHED_FIELD, PREFLIGHT, UPDATE_ALIAS, VALIDATE_STAGE, VALIDATE_SERVICE, ENSURE_IAM,

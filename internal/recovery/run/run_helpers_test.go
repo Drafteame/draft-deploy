@@ -404,6 +404,9 @@ type env struct {
 	// fake Lambda hashes with a toy function, so a function could never be
 	// "unchanged" otherwise.
 	realSHA bool
+	// latestCode, with realSHA, is the code a test says $LATEST of a function holds (key -> code). The fake cannot hash the
+	// code it takes from S3, so a test that needs $LATEST to differ from the alias says what it holds.
+	latestCode map[string]string
 	// published counts the extra versions a test made by hand (publish).
 	published int
 	// objMark is the number of objects in the bucket when markObjects was called.
@@ -558,6 +561,10 @@ func (e *env) observeOn(ctx context.Context, r awsapi.LambdaReader, aliasName st
 				sum := sha256.Sum256([]byte(e.codes[k]))
 				fs.PublishedCodeSHA256 = base64.StdEncoding.EncodeToString(sum[:])
 				fs.CodeSHA256 = fs.PublishedCodeSHA256
+				if c, ok := e.latestCode[k]; ok {
+					latest := sha256.Sum256([]byte(c))
+					fs.CodeSHA256 = base64.StdEncoding.EncodeToString(latest[:])
+				}
 			}
 			fs.Latest.EphemeralStorageMB, fs.Latest.Tracing = 512, "PassThrough"
 			if len(fs.Latest.Architectures) == 0 {
