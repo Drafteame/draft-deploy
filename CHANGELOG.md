@@ -1,3 +1,9 @@
+## v0.11.0 (2026-12-03)
+
+### Features
+
+- **otel**: export a deploy as phases and count AWS calls instead of spanning them [DEV-1005] (#99)
+
 ## v0.10.0 (2026-12-03)
 
 ### Features
