@@ -195,6 +195,7 @@ func (x *executor) start() error {
 			return err
 		}
 		x.baselines[ps.Function] = b
+		telemetry.SetFunctionPrevious(x.ctx, p.Function, b.BlueVersion)
 	}
 	// Persist every Baseline BEFORE the first alias of any function moves, so a crash
 	// after a move leaves what R3 and R4 need (CONTRACTS, contract-11).

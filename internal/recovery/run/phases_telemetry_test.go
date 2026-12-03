@@ -1,14 +1,19 @@
 package run
 
 import (
+	"context"
 	"slices"
 	"sort"
 	"strings"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	"github.com/aws/smithy-go"
 	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/Drafteame/draft-deploy/internal/deployer"
+	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry/telemetrytest"
@@ -107,8 +112,22 @@ func requireRun(t *testing.T, root telemetrytest.Span, strategy string) {
 	root.RequireAttr(t, "deploy.functions.code_and_config", int64(2))
 }
 
+// requireVersions checks that every function span shows the move "1 -> 2".
+func requireVersions(t *testing.T, rec *telemetrytest.Recorder) {
+	t.Helper()
+	fns := rec.Named(telemetry.SpanFunction)
+	if len(fns) != 2 {
+		t.Fatalf("%d function spans, want 2", len(fns))
+	}
+	for _, f := range fns {
+		f.RequireAttr(t, "lambda.version.previous", "1") // what the alias served before the deploy
+		f.RequireAttr(t, "lambda.version", "2")
+	}
+}
+
 func checkGradual(t *testing.T, rec *telemetrytest.Recorder, root telemetrytest.Span) {
 	requireRun(t, root, "gradual")
+	requireVersions(t, rec)
 	ro := rec.One(t, telemetry.SpanRollout)
 	ro.RequireAttr(t, "rollout.decision", "promote")
 	ro.RequireAttr(t, "rollout.preflight.ok", int64(2)) // one per function
@@ -137,6 +156,7 @@ func checkGradual(t *testing.T, rec *telemetrytest.Recorder, root telemetrytest.
 
 func checkDirect(t *testing.T, rec *telemetrytest.Recorder, root telemetrytest.Span) {
 	requireRun(t, root, "direct")
+	requireVersions(t, rec)
 	ro := rec.One(t, telemetry.SpanRollout)
 	ro.RequireAttr(t, "rollout.decision", "promote")
 	ro.RequireAttr(t, "rollout.preflight.ok", int64(2))
@@ -146,5 +166,63 @@ func checkDirect(t *testing.T, rec *telemetrytest.Recorder, root telemetrytest.S
 	}
 	if n := len(rec.Named(telemetry.SpanStage)); n != 0 {
 		t.Errorf("a direct rollout has %d deploy.stage spans, want none", n)
+	}
+}
+
+// failCodeLambda refuses the code update of one function with a definite error.
+type failCodeLambda struct {
+	awsapi.Lambda
+	name string
+}
+
+func (l failCodeLambda) UpdateFunctionCode(ctx context.Context, in *lambda.UpdateFunctionCodeInput, o ...func(*lambda.Options)) (*lambda.UpdateFunctionCodeOutput, error) {
+	if aws.ToString(in.FunctionName) == l.name {
+		return nil, &smithy.GenericAPIError{Code: "InvalidParameterValueException", Message: "bad package", Fault: smithy.FaultClient}
+	}
+	return l.Lambda.UpdateFunctionCode(ctx, in, o...)
+}
+
+// Golden of a failed publish: the failed step and its error hang from the
+// deploy.function of THAT function (not only from the run); the function that
+// published before it keeps a clean span and its own rollout.
+func TestFailedPublishStaysInTheFunctionSpan(t *testing.T) {
+	rec, ctx := telemetrytest.NewPhasesRecorder(t)
+	s := newSeq(t, 3)
+	cfg := baseConfig()
+	cfg["timeout"] = set(30)
+	h := s.e.uploadPkg(i64(s.e.cbvState(t).generation), pkgFn{key: "a", code: "code-a2", config: cfg}, pkgFn{key: "b", code: "code-b2", config: cfg})
+	in := withRequest(s.e.execInput(h, "x-fail"), "req-fail")
+	in.KeepVersions = s.keep
+	d := s.e.cbvDeps(cbvTraffic(0))
+	d.Clients.Aliases = seqAliases{s.e.lam}
+	d.Clients.Lambda = failCodeLambda{Lambda: d.Clients.Lambda, name: s.e.names["b"]}
+	rep, err := Deploy(ctx, d, in)
+	if err == nil && rep.Result == string(model.OpSucceeded) {
+		t.Fatalf("the deploy succeeded, want a failed publish: %+v", rep)
+	}
+
+	var failed, ok []telemetrytest.Span
+	for _, f := range rec.Named(telemetry.SpanFunction) {
+		if f.String("function.name") == s.e.names["b"] {
+			failed = append(failed, f)
+		} else {
+			ok = append(ok, f)
+		}
+	}
+	if len(failed) != 1 || len(ok) != 1 {
+		t.Fatalf("function spans: %d failed, %d ok, want one each:\n%s", len(failed), len(ok), rec.Tree())
+	}
+	f := failed[0]
+	f.RequireAttr(t, "step.kind", string(model.StepUpdateCode)) // the failed step is the last one the function ran
+	if v, has := f.Attr("error.type"); !has || v.AsString() == "" {
+		t.Errorf("deploy.function of the failed function has no error.type: %v", f.Attrs)
+	}
+	if v, has := f.Attr("error.message"); !has || v.AsString() == "" {
+		t.Errorf("deploy.function of the failed function has no error.message: %v", f.Attrs)
+	}
+	ok[0].RequireNoAttr(t, "error.message")
+	// One function at a time: a was published and rolled out (two stages) before b failed.
+	if n := len(rec.Named(telemetry.SpanStage)); n != 2 {
+		t.Errorf("%d deploy.stage spans, want the 2 of the function that published", n)
 	}
 }

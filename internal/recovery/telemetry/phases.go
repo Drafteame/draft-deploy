@@ -97,12 +97,13 @@ type phaseSet struct {
 	open    [phaseCount]*node
 	funcs   map[string]*node
 	classes map[string]string
+	prevs   map[string]string // function name -> version the alias served before the deploy
 }
 
 func newPhaseSet(rootCtx context.Context) (*phaseSet, context.Context) {
 	cnt := spanstat.New(nil)
 	rootCtx = spanstat.With(rootCtx, cnt)
-	return &phaseSet{root: rootCtx, rootCnt: cnt, funcs: map[string]*node{}, classes: map[string]string{}}, rootCtx
+	return &phaseSet{root: rootCtx, rootCnt: cnt, funcs: map[string]*node{}, classes: map[string]string{}, prevs: map[string]string{}}, rootCtx
 }
 
 func (ps *phaseSet) newNode(parent context.Context, parentCnt *spanstat.Counter, name SpanName, kv ...attribute.KeyValue) *node {
@@ -216,6 +217,9 @@ func (ps *phaseSet) function(fn string) *node {
 	kv := []attribute.KeyValue{AttrFunctionName.String(boundedString(fn))}
 	if c := ps.classes[fn]; c != "" {
 		kv = append(kv, AttrFunctionClass.String(c))
+	}
+	if v := ps.prevs[fn]; v != "" {
+		kv = append(kv, AttrLambdaVersionPrevious.String(v))
 	}
 	f := ps.newNode(pub.ctx, pub.cnt, SpanFunction, kv...)
 	ps.funcs[fn] = f
@@ -434,6 +438,23 @@ func (f *folded) addResult(r StepResult) {
 	f.n.throttled += r.ThrottledCount
 	f.n.waitMS += r.WaitMS
 	f.n.polls += r.WaitPolls
+}
+
+// SetFunctionPrevious tells the run which version the alias of function fn served
+// before the deploy, so its deploy.function span shows "previous -> lambda.version".
+// Call it once the baseline is known; a new alias has no previous version.
+func SetFunctionPrevious(ctx context.Context, fn, version string) {
+	defer func() { _ = recover() }()
+	st := runStateFrom(ctx)
+	if st == nil || st.ph == nil || version == "" {
+		return
+	}
+	st.ph.mu.Lock()
+	defer st.ph.mu.Unlock()
+	st.ph.prevs[fn] = version
+	if f, ok := st.ph.funcs[fn]; ok {
+		safeSet(f.sp, []attribute.KeyValue{AttrLambdaVersionPrevious.String(version)})
+	}
 }
 
 // SetFunctionClasses tells the run the planner class of each function, by name,
