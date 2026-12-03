@@ -1080,7 +1080,8 @@ deploy                                 service, stage, deploy.strategy (direct|g
                                        deploy.functions.<class> (count per planner class); aws.calls/retries/throttles of the whole run
 ├── deploy.prepare                     lease, package, observe, plan, baseline: plan.functions.* (count per class), lease.outcome, ...
 ├── deploy.publish                     IAM and steps without a function
-│   └── deploy.function                one per function: function.name, function.class, lambda.version, lambda.code_sha256,
+│   └── deploy.function                one per function: function.name, function.class, lambda.version, lambda.version.previous (what the
+│                                      alias served before the deploy: "51 → 52"), lambda.code_sha256,
 │                                      phase.steps, step.retry.count, step.throttled.count, aws.*; error on a failed step
 ├── deploy.rollout                     aliases, preflight, VALIDATE_SERVICE: rollout.decision (promote|rollback),
 │                                      rollout.preflight.ok/failed, rollout.pings.ok/failed (health invokes; in a direct

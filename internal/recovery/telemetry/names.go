@@ -157,6 +157,7 @@ var (
 	AttrLambdaRevisionBefore  = key("lambda.revision_id.before")
 	AttrLambdaRevisionAfter   = key("lambda.revision_id.after")
 	AttrLambdaVersion         = key("lambda.version")
+	AttrLambdaVersionPrevious = key("lambda.version.previous") // deploy.function: the version the alias served before the deploy
 	AttrLambdaCodeSHA256      = key("lambda.code_sha256")
 	AttrLambdaCodeSizeBytes   = key("lambda.code_size_bytes")
 	AttrLambdaMemoryMB        = key("lambda.memory_mb")

@@ -178,6 +178,7 @@ func (x *executor) startResume(rows []model.Step, validating bool) error {
 		}
 		if b.BlueVersion != "" {
 			x.baselines[ps.Function] = b
+			telemetry.SetFunctionPrevious(x.ctx, ps.Spec.Alias.Function, b.BlueVersion)
 			continue
 		}
 		// Not recorded. The baseline is persisted BEFORE the first alias moves, and resumePlan has already refused a function
@@ -190,6 +191,7 @@ func (x *executor) startResume(rows []model.Step, validating bool) error {
 			return err
 		}
 		computed[ps.Function], x.baselines[ps.Function] = nb, nb
+		telemetry.SetFunctionPrevious(x.ctx, ps.Spec.Alias.Function, nb.BlueVersion)
 	}
 	if len(computed) > 0 {
 		all := x.baselines
