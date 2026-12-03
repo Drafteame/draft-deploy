@@ -777,3 +777,8 @@ To bring the service back, prepare a package and run `deploy --reonboard`. It is
 must be gone), a new photo of what AWS holds as the baseline at generation `exitedGeneration + 1`, an `ONBOARD` operation linked to the `EXIT` one, `exited`
 cleared. The history stays and what Serverless changed is not drift, so no `adopt` is needed. If the process dies in the middle the service stays `BUSY` and
 exited; once the reservation (5 minutes) is over the same command takes it again and finishes.
+
+Before a deploy, CI can ask who owns the service: `draft-deploy check-owner --service-name S --stage ST --tool draft-deploy|serverless [--reonboard]` (DEV-972). It reads
+`STATE` (one GetItem) and, only if there is no row, the stack `S-ST` (one DescribeStacks); it writes nothing and fails closed. `--tool serverless` fails while the
+ledger is active; `--tool draft-deploy` fails when the service exited (unless `--reonboard`) and when there is no ledger but a Serverless stack exists. A new service
+(no ledger, no stack) passes: its first deploy is the onboarding. Each failure says what to do.
