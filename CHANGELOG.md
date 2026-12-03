@@ -1,3 +1,9 @@
+## v0.9.0 (2026-12-03)
+
+### Features
+
+- **recovery**: add check-owner to fail a deploy made with the wrong tool [DEV-972] (#93)
+
 ## v0.8.1 (2026-12-03)
 
 ### Bug Fixes
