@@ -1,3 +1,9 @@
+## v0.12.0 (2026-12-03)
+
+### Features
+
+- **otel**: show the previous version on deploy.function and pin the failed publish span [DEV-1005] (#100)
+
 ## v0.11.0 (2026-12-03)
 
 ### Features
