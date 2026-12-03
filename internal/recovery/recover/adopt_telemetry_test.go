@@ -11,7 +11,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry/telemetrytest"
 )
 
-// A successful adoption of a BLOCKED service: recovery.run (command adopt) >
+// A successful adoption of a BLOCKED service: deploy (command adopt) >
 // recovery.adopt > recovery.baseline.put and recovery.close, the common attributes
 // of the operation, closed outcome, and not a single secret in any span.
 func TestAdoptTelemetrySuccess(t *testing.T) {

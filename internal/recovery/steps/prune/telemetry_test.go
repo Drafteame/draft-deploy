@@ -47,7 +47,7 @@ func TestPruneSpanHangsFromRun(t *testing.T) {
 	f := &fakeLambda{versions: map[string][]string{"fn": versions(3)}}
 	Prune(ctx, f, f, []Function{obs(Function{Name: "fn"})})
 	endRun(nil)
-	if got, want := rec.Tree(), "recovery.run\n  recovery.prune\n"; got != want {
+	if got, want := rec.Tree(), "deploy\n  recovery.prune\n"; got != want {
 		t.Fatalf("tree:\n%s\nwant:\n%s", got, want)
 	}
 	rec.One(t, telemetry.SpanPrune).RequireAttr(t, "prune.deleted", 0)

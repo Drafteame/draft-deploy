@@ -211,7 +211,7 @@ const (
 // Session is the result of Run and the interface to G1-B.
 type Session struct {
 	Disposition Disposition
-	// Ctx is the WORK context: it carries the recovery.run span and it is canceled
+	// Ctx is the WORK context: it carries the deploy span and it is canceled
 	// (context.Cause says why) when the lease is lost or cannot be renewed, before
 	// it expires. Every AWS call must use it.
 	Ctx context.Context
@@ -248,7 +248,7 @@ func (s *Session) guardCall() error {
 	return s.Kit.Engine.GuardCall()
 }
 
-// Finish stops the renewal, cancels the work context and ends recovery.run. It
+// Finish stops the renewal, cancels the work context and ends deploy. It
 // does NOT release the lease nor change the OP: that is the close of G1-B (or a
 // block). Call it exactly once when the run ends; it is idempotent.
 func (s *Session) Finish(err error) {
@@ -298,7 +298,7 @@ func Run(ctx context.Context, d Deps, in Input) (sess *Session, err error) {
 		}
 	}
 	rctx, endRun := telemetry.StartRun(ctx, telemetry.RunInfo{
-		Command: telemetry.CommandDeploy, Service: in.Service, Stage: in.Stage, ReleaseID: in.ReleaseID, RunAttempt: in.RunAttempt,
+		Command: telemetry.CommandDeploy, Service: in.Service, Stage: in.Stage, ReleaseID: in.ReleaseID, RunAttempt: in.RunAttempt, Strategy: strategyLabel(in.Strategy),
 		RequestHash: hash, Resolution: resolutionOf(res.Class), OpID: res.OperationID, OpKind: model.OpKindDeploy, Direction: model.DirectionForward,
 	}, res.Op.TraceParent)
 	wctx, cancel := context.WithCancelCause(rctx)
@@ -683,6 +683,11 @@ func (r *runner) evaluate(ctx context.Context, s *Session, manifest model.Manife
 		return model.BlockCheckFailed, cerr
 	}
 	*info = planner.MergeTraceInfo(*info, planner.ClassifyTraceInfo(class))
+	classes := make(map[string]string, len(class.Functions))
+	for _, f := range class.Functions {
+		classes[f.Name] = string(f.Class)
+	}
+	telemetry.SetFunctionClasses(ctx, classes) // the function spans of the trace carry the class
 
 	plan := &Plan{Functions: class.Functions, Drift: drift}
 	if in.IAM != nil {
@@ -911,4 +916,12 @@ func (c storeClock) Sleep(ctx context.Context, d time.Duration) error {
 		return c.sleep(ctx, d)
 	}
 	return engine.RealClock{}.Sleep(ctx, d)
+}
+
+// strategyLabel is the rollout strategy as the run reports it: direct or gradual (an unset strategy is gradual).
+func strategyLabel(s deployer.RolloutStrategy) string {
+	if s == deployer.RolloutStrategyDirect {
+		return string(s)
+	}
+	return string(deployer.RolloutStrategyGradual)
 }

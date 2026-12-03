@@ -278,10 +278,10 @@ alias moved, below. The proof each needs is below.
 - **Step**: the blamed step is closed FAILED by the engine before the op (a closed step is never modified).
 - **Exit code** (G1 `run.ExitCodeOf`): `OpFailed` -> `ExitFailed` (1), Report.Result `FAILED`. WARNING: today `ExitCodeOf` has no
   case for it and the default returns `ExitInProgress` (4); G1 must add the case. The remaining codes do not change.
-- **Telemetry**: no new name. `deploy.outcome = failed` (`telemetry.OutcomeFailed`, already in the catalog) on `recovery.run`;
+- **Telemetry**: no new name. `deploy.outcome = failed` (`telemetry.OutcomeFailed`, already in the catalog) on `deploy`;
   the close uses the existing span `recovery.close` with `db.*` attributes (`db.own_write` implies `db.condition_failed`);
   `step.status = FAILED` and `error.class` on the step. No `deploy.block.*` (it did not block). Request to O0 (optional, NOT
-  invented here): an attribute for `failReason` on `recovery.run`/`recovery.close` (for example `deploy.fail.reason`) and
+  invented here): an attribute for `failReason` on `deploy`/`recovery.close` (for example `deploy.fail.reason`) and
   `recovery.close` outcome. Until then the reason is only in the OP row and the Report.
 - **Retry of the close (G1-B)**: a write failure of `CloseFailed` is almost always transient DynamoDB. G1-B retries the SAME
   call a bounded number of times before it gives up and blocks (`AWS_RESULT_UNKNOWN`/`LEASE_LOST`). It is safe: S5 builds
@@ -556,7 +556,7 @@ created it, and `resume` only runs from that commit.
     the result. A rollback from a newer checkout is the intended way out when the SHA of the op cannot be reproduced.
   - **R5 (adopt, `--adopt-drift`)**: NO; it accepts AWS as it is and applies nothing from the checkout.
   - **T2 / runbooks**: document the message of `resume` and that the way out when that SHA cannot be run is rollback or adopt.
-  - **Telemetry**: no new name; optional request to O0 (not invented here): an attribute for the op SHA on `recovery.run`.
+  - **Telemetry**: no new name; optional request to O0 (not invented here): an attribute for the op SHA on `deploy`.
 - **Compatibility**: additive and `omitempty`; tests `TestOpReleaseSHARoundTripOmitAndOldRow` (model: dynamodbav and json round trip, omitempty, old row).
 
 ## Exit code table (G1-B, reserved 6)
@@ -1031,7 +1031,7 @@ decision of a task.
    stack). A canceled context is recorded like any other error: status Error, `error.class=canceled`, `error.message` and
    `error.stack`, on the span where it is detected, so a deploy cut by SIGTERM or a runner timeout shows in Datadog's
    Errors tab (PLAN: status Error for every class). The result of the deploy is separate: G1 sets `deploy.outcome`
-   (`failed`, `blocked`, `canceled`...) on `recovery.run` itself; a span error does not decide it.
+   (`failed`, `blocked`, `canceled`...) on `deploy` itself; a span error does not decide it.
    Log an error once, at the edge, adding `telemetry.LogFields(ctx)`.
    String attribute values are bounded to 256 bytes (`MaxAttrStringBytes`, rune-safe, marked `…[truncated]`); this does not
    apply to `error.message` (1 KiB) and `error.stack` (4 KiB).
@@ -1062,19 +1062,63 @@ decision of a task.
    created and ended.
    Rule for the recorder: a span started in a test and never ended fails the test at cleanup.
 9. All AWS clients of the recoverable mode come from the SAME `aws.Config` returned by `internal/pkg/aws.LoadConfig`, so
-   they inherit the otelaws spans of #23, the retryer and the HTTP client. `recovery.NewClientFactory(cfg)` is the
+   they inherit the call counters (`aws.calls`, `aws.retries`, `aws.throttles`), the otelaws spans of #23 when the detail is `full`, the retryer and the HTTP client. `recovery.NewClientFactory(cfg)` is the
    production `ClientFactory` (DynamoDB, S3 via `NewFromConfig(cfg)`); `TestClientsComeFromTheSharedAWSConfig` pins it. P1
    (`s3.NewFromConfig(cfg)`), S4, observe, engine and the rest take the client from there or from the same `cfg`.
    K0 had no recovery client factory yet (nothing built a second config), so no fix was needed beyond the factory.
 
-### Span tree and owners
+### Detail: the phase model (default) and the full tree
 
-`recovery.run` is the span of ONE run of an operation; every command that acts on an operation opens it with `StartRun`
+`DRAFT_DEPLOY_OTEL_DETAIL` selects what a run exports. The default, `phases`, is the tree meant to be read in CI
+Visibility; `full` also exports every step, ledger write and AWS call. **`full` is a debug mode for one deploy run by
+hand: it exceeds the 200 spans CI Visibility keeps, so backend-ci and every pipeline must never set it.** The commands that
+execute steps (`deploy`, `resume`, `rollback`, `revert`) get the phase model; `takeover`, `adopt`, `reauthorize` and
+`cancel` are one short call and keep their own span in both.
+
+```text
+deploy                                 service, stage, deploy.strategy (direct|gradual), release.id (the commit), generation, outcome,
+                                       deploy.functions.<class> (count per planner class); aws.calls/retries/throttles of the whole run
+├── deploy.prepare                     lease, package, observe, plan, baseline: plan.functions.* (count per class), lease.outcome, ...
+├── deploy.publish                     IAM and steps without a function
+│   └── deploy.function                one per function: function.name, function.class, lambda.version, lambda.code_sha256,
+│                                      phase.steps, step.retry.count, step.throttled.count, aws.*; error on a failed step
+├── deploy.rollout                     aliases, preflight, VALIDATE_SERVICE: rollout.decision (promote|rollback),
+│                                      rollout.preflight.ok/failed, rollout.pings.ok/failed (health invokes; in a direct
+│                                      rollout the final pings live here, there is no span), lease.renewals, aws.*
+│   └── deploy.stage                   one per validated stage (gradual rollouts and the bake): traffic.percent,
+│                                      stage.kind (step|bake), validation.invocations, window_s, error_rate, threshold,
+│                                      decision (promote|rollback)
+└── deploy.finalize                    triggers, deletes, prune, close: prune.*, db.*, aws.*
+```
+
+Rules of the phase model:
+
+1. A phase span exists only if something happened in it (no empty span: no `deploy.stage` in a direct rollout), and
+   nothing hangs directly from `deploy` but the four phases.
+2. A phase lasts from its first contribution to its last, and phases may overlap: a deploy that runs one function at a
+   time publishes `a`, rolls it out, then publishes `b`.
+3. A ledger step is not a span: it adds to its function span (publish kinds), to a `deploy.stage` span (VALIDATE_STAGE) or
+   to its phase. Its INTENT/WAIT/VERIFY/CONFIRM phases and the ledger writes are not spans either; `StepResult` is added
+   up (`step.retry.count`, `step.retry.backoff_ms`, `step.throttled.count`, `step.wait_ms`, `step.wait.polls`) and
+   `phase.steps` counts the steps. Retries and throttles are still events (`retry`, `throttled`) of that span.
+4. No span per AWS call. The AWS client counts calls, retries and throttled attempts into the span that owns the call
+   (`aws.calls`, `aws.retries`, `aws.throttles`, `internal/pkg/spanstat`), and every span adds to its parent. A lease
+   renewal is the counter `lease.renewals` of the phase that is running.
+5. `recovery.validate` is not a span: its `validation.*` attributes go on the span that is current (the
+   `deploy.stage` of a stage, the phase otherwise, `deploy.prepare` for the baseline).
+6. The fine-grained names below (`recovery.step`, `recovery.observe`, ...) are the `full` detail and keep their contract.
+   The unit tests of each component assert on them (`telemetrytest.NewRecorder` records the full detail);
+   `telemetrytest.NewPhasesRecorder` records the default one. The tree of names is pinned by
+   `TestDeployExportsThePhaseTree`, the counters by `TestLedgerCallsAreCountedInTheFunctionSpan`.
+
+### Span tree and owners (full detail)
+
+`deploy` is the span of ONE run of an operation; every command that acts on an operation opens it with `StartRun`
 and sets `deploy.command` (`deploy`, `resume`, `rollback` (direction ROLLBACK), `takeover`, `adopt`, `reauthorize`,
 `cancel`). The dedicated `recovery.takeover|adopt|reauthorize|cancel` spans describe the action itself inside that run.
 
 ```text
-recovery.run
+deploy
 ├── recovery.package.fetch            P2 pkgstore.Verify
 ├── recovery.lease.acquire            S2 store (lease)
 ├── recovery.lease.renew              S2 store (lease), one per renewal
@@ -1100,7 +1144,7 @@ recovery.run
 
 | Span | Opened by | Attributes (`telemetry` helper) |
 |---|---|---|
-| `recovery.run` | `StartRun(ctx, RunInfo, op.TraceParent)` by G1 and by resume, rollback, takeover, adopt, reauthorize, cancel (R2-R6, L4) | common (below), `UpdateRun` as the run learns them, `FinishRun(RunResult)`: `deploy.outcome`, `deploy.block.reason`, `deploy.block.step` |
+| `deploy` | `StartRun(ctx, RunInfo, op.TraceParent)` by G1 and by resume, rollback, takeover, adopt, reauthorize, cancel (R2-R6, L4) | common (below), `UpdateRun` as the run learns them, `FinishRun(RunResult)`: `deploy.outcome`, `deploy.block.reason`, `deploy.block.step` |
 | `recovery.step` | `StartStep(ctx, StepInfo)` by X1 | `step.seq`, `step.kind`, `step.function`, a copy of the common attributes; at the end `Annotate(StepResult)` and the `lambda.*` attributes the step type contributes |
 | `recovery.step.intent`/`.confirm` | `Phase(ctx, PhaseIntent/PhaseConfirm)` by X1 | `Annotate(DBInfo)`: `db.condition_failed`, `db.own_write`, `db.transaction.items` |
 | `recovery.step.wait` | `Phase(ctx, PhaseWait)` by X1 | `step.wait_ms`, `step.wait.polls` (also in the step's `StepResult`) |
@@ -1118,14 +1162,14 @@ recovery.run
 | `recovery.reauthorize` | L4 `Start(ctx, SpanReauthorize, ReauthorizeInfo)` | `deploy.reauthorize.actor` (hash or role), `deploy.reauthorize.reason` (max 128 bytes, no PII) |
 | `recovery.takeover`, `.adopt` | their owners | the common attributes of the run are on the parent; add only what the action decides |
 
-Common attributes (written on `recovery.run`, copied to every `recovery.step`): `deploy.command` (addition),
+Common attributes (written on `deploy`, copied to every `recovery.step`): `deploy.command` (addition),
 `deploy.service`, `deploy.stage`, `deploy.op.id`, `deploy.op.kind`, `deploy.op.direction`, `deploy.request.hash`,
 `deploy.release.id`, `deploy.generation.base`, `deploy.generation.closed`, `deploy.lease.epoch`, `deploy.run.attempt`,
 `deploy.resumed`, `deploy.functions.count`, `deploy.steps.count`, and `deploy.request.resolution` (contract addition requested
 by S3: `new|resume|done|in_progress|orphan|package_mismatch|failed`, closed enum, `RunInfo.Resolution` (`failed` = the request belongs to an op that ended FAILED, contract-12; REQUEST TO O0: adopt `failed` in `rd/o0-*`, G1-B adds it to telemetry/attrs.go in its branch); a value outside the enum is not
 written). Zero values mean "not known yet" and are omitted;
 `deploy.resumed` is always written (`false` is a filter value) and is forced to `true` when the run has a previous
-traceparent. `deploy.outcome`, `deploy.block.reason`, `deploy.block.step` (`<op id>#STEP#<%012d>`) stay on `recovery.run`.
+traceparent. `deploy.outcome`, `deploy.block.reason`, `deploy.block.step` (`<op id>#STEP#<%012d>`) stay on `deploy`.
 `StepResult` always writes `step.status`, `step.attempts`, `step.retry.count`, `step.retry.backoff_ms`,
 `step.throttled.count` and `step.already_applied` (zero is queryable) and `step.wait_ms`/`step.wait.polls` only when the
 step waited.
@@ -1157,7 +1201,7 @@ attributes (`step.retry.count`) for queries; every occurrence is also an event s
 | `lease.lost` | `deploy.lease.epoch` | S2 only (the renewer), on `recovery.lease.renew`; G1 does not emit it |
 | `takeover` | `lease.holder.run_id`, `deploy.lease.epoch` | R3, on `recovery.takeover` |
 | `drift.detected` | `plan.drift.functions` | G1, on `recovery.plan` |
-| `blocked` | `deploy.block.reason`, `deploy.block.step` | G1, on `recovery.run`, where it writes the block |
+| `blocked` | `deploy.block.reason`, `deploy.block.step` | G1, on `deploy`, where it writes the block |
 | `own_write_recognized` | `db.own_write` | S1 (rule 4 is implemented once there), on the span in the ctx of the write |
 | `verify.already_applied` | `step.already_applied` | X1/X2, on `recovery.step.verify` |
 | `onboard.stack_gone` | none | S6/M1, on `recovery.onboard`: the stack is gone, onboarding allowed |
@@ -1167,7 +1211,7 @@ attributes (`step.retry.count`) for queries; every occurrence is also an event s
 
 Spans: `recovery.baseline.put`, `recovery.baseline.get` (S4), `recovery.takeover`, `recovery.adopt`, `recovery.reauthorize`,
 `recovery.cancel`. Attributes: `deploy.command`, `function.name`, `observe.functions.count`, `baseline.sha256`,
-`baseline.bytes`; event-only: `attempt`, `backoff_ms`. `recovery.run` is reused for rollback (direction ROLLBACK) and for
+`baseline.bytes`; event-only: `attempt`, `backoff_ms`. `deploy` is reused for rollback (direction ROLLBACK) and for
 every command that acts on an operation; there is no `recovery.rollback` span. The eleven events are the PLAN's addition
 requested by the orchestrator, not part of the original tree.
 
@@ -1219,10 +1263,10 @@ Every task from here on tests name, parent, mandatory attributes and `SetError` 
 
 ### Correlation across re-runs
 
-- `model.Op` gains `TraceParent string` (`dynamodbav:"traceParent,omitempty"`): the W3C traceparent of the `recovery.run` of the
+- `model.Op` gains `TraceParent string` (`dynamodbav:"traceParent,omitempty"`): the W3C traceparent of the `deploy` of the
   FIRST run of the operation. The first run stores `telemetry.TraceParent(ctx)` (after `StartRun`) when it creates or first
   writes the OP row; later runs (resume, takeover, re-run, rollback) never overwrite it and pass it as
-  `previousTraceParent` to `StartRun`, which links the new `recovery.run` to it. Empty without tracing.
+  `previousTraceParent` to `StartRun`, which links the new `deploy` to it. Empty without tracing.
 - `telemetry.TraceID(ctx)`, `TraceParent(ctx)`, `LinkFromTraceParent(tp)`, `LogFields(ctx)` (`trace_id`, `span_id`, and Datadog's
   decimal `dd.trace_id`, `dd.span_id`) are the correlation API.
 - Requirements for later tasks: R6 `status` prints the trace id of the op (`Op.TraceParent`'s trace id); G1 includes `traceId`
@@ -1263,7 +1307,7 @@ and S1 emits the `own_write_recognized` event itself. S1 also registers its sent
   `blocked[].traceId` (`--blocked`), the trace id of the FIRST run of the operation, taken from `Op.TraceParent`; omitted when the
   operation was recorded without tracing. `status --blocked --json` also gained `unreadable` (always an array of `{pk, error}`);
   the exit code is != 0 when it is not empty. WARNING for consumers of `status --blocked` (C4, the daily reminder of api): this is a BEHAVIOR change, not only an additive field. Before, an unreadable row aborted the whole command (exit != 0, no output); now the command prints every readable blocked service AND exits != 0 when some row is unreadable. A consumer that treats exit != 0 as "no data" must read stdout anyway and look at `unreadable`. Readers must ignore unknown fields. The text output prints `Trace:` when known.
-- `cancel` opens `recovery.run` (`deploy.command=cancel`, linked to `Op.TraceParent`) and `recovery.cancel` inside it, with the
+- `cancel` opens `deploy` (`deploy.command=cancel`, linked to `Op.TraceParent`) and `recovery.cancel` inside it, with the
   common attributes, `lease.outcome` (`acquired` or `busy`, `lease.holder.run_id`), `db.transaction.items` and
   `db.condition_failed`. It does not record the actor or the reason: the closed catalog has no attribute for them and free text
   could hold personal data. On success `deploy.outcome` is left unset (the catalog has no `canceled` outcome); busy and failed are
@@ -1297,7 +1341,7 @@ Additive. The recoverable deploy now applies `logRetentionDays`, as the non-reco
 
 `cancel` semantics (unchanged, now reachable): with the turn held it closes the open operation as CANCELLED and frees the service (AVAILABLE, no `activeOperationId`, lease removed, generation unchanged) in one fenced transaction, only if no step of kind other than PREFLIGHT exists. It works on BUSY with an expired lease, BLOCKED (expired or no lease) and AVAILABLE with an open operation. It refuses, writing nothing but the turn taken and given back: a live lease of another process (`ErrCancelBusy`), an operation with any non-PREFLIGHT step (`ErrCannotCancel`, even INTENT), an operation rolling back (`ErrCannotCancel`), a final operation or a service with no open operation (`ErrNothingToCancel`). On every error after taking the turn it gives it back with a context detached from the caller's (15 s bound), so a cancelled context does not leave the lease held; if even that fails, the lease expires on its own in `LeaseDuration` and is takeable.
 
-Cancel audit fields (additive; no existing signature or behavior changes). `cancel` now writes `cancelReason` and `cancelActor` in the same fenced transaction that closes the op as CANCELLED (no extra write); a refusal or an invalid request writes neither. `recover.CancelRequest` and `recover.CancelOptions` gain `Actor telemetry.Actor` (the type only builds a hash or a role; the zero value writes no `cancelActor`), and `recover.CancelActorFromEnv(getenv)` derives it: `telemetry.ActorHash` of `GITHUB_TRIGGERING_ACTOR`, else `GITHUB_ACTOR` (the same sources adopt reads), else `role:operator` (a laptop). The login is never stored. `--reason` stays required and now goes through `ValidateAdoptReason` (one plain line, at most `MaxAdoptReasonBytes` = 512 bytes) before the turn is taken, so an invalid reason writes nothing, not even the turn; the error still wraps `ErrCancelInput` (and, because it comes from that validator, `ErrAdoptInput`). The reason and the actor reach the OP row only: `recovery.run` and `recovery.cancel` carry neither (a test captures spans and logs with an email-like and a name-like identity and a recognizable reason).
+Cancel audit fields (additive; no existing signature or behavior changes). `cancel` now writes `cancelReason` and `cancelActor` in the same fenced transaction that closes the op as CANCELLED (no extra write); a refusal or an invalid request writes neither. `recover.CancelRequest` and `recover.CancelOptions` gain `Actor telemetry.Actor` (the type only builds a hash or a role; the zero value writes no `cancelActor`), and `recover.CancelActorFromEnv(getenv)` derives it: `telemetry.ActorHash` of `GITHUB_TRIGGERING_ACTOR`, else `GITHUB_ACTOR` (the same sources adopt reads), else `role:operator` (a laptop). The login is never stored. `--reason` stays required and now goes through `ValidateAdoptReason` (one plain line, at most `MaxAdoptReasonBytes` = 512 bytes) before the turn is taken, so an invalid reason writes nothing, not even the turn; the error still wraps `ErrCancelInput` (and, because it comes from that validator, `ErrAdoptInput`). The reason and the actor reach the OP row only: `deploy` and `recovery.cancel` carry neither (a test captures spans and logs with an email-like and a name-like identity and a recognizable reason).
 
 ## Contract adjustment (contract-15): parallel functions inside one operation
 Note (stage hold, owner decision): the shared hold of a gradual stage dwells its whole hold and judges cumulatively: it polls one batched `GetMetricData` every
@@ -1508,7 +1552,7 @@ rollback healthcheck and the close of S5; nothing in it is a second implementati
   `operationId`, `closedGeneration` (only when it closed) and `warnings` as deploy. Added additively (`omitempty`, no schema bump):
   `fromGeneration` (where the service was), `toGeneration` (the generation whose versions the aliases went back to) and `revertedFunctions`
   (the functions put on them, by AWS name, sorted). A healthcheck failure is SUCCEEDED in the file with exit code 6.
-- **Telemetry**: `deploy.command = revert` (`telemetry.CommandRevert`) on `recovery.run`; outcome `closed`, `blocked`, `busy` or `failed`.
+- **Telemetry**: `deploy.command = revert` (`telemetry.CommandRevert`) on `deploy`; outcome `closed`, `blocked`, `busy` or `failed`.
 - **Exit codes**: those of rollback (0, 1, 2, 4, 5, 6); a warning never changes the code.
 
 ## Baseline recorded in the OP row (contract-16, DEV-943)

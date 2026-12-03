@@ -481,7 +481,7 @@ func (x *executor) resumeUpdateAlias(ps PlanStep) error {
 				return x.rollbackIfMoved(ps.Function, p, b, err)
 			}
 		}
-		if err := x.kit.Alias.ValidateStage(x.ctx, p, b, cfg.Interval); err != nil {
+		if err := x.validateAt(p, b, int64(percent), false, cfg.Interval); err != nil {
 			return x.rollbackIfMoved(ps.Function, p, b, err)
 		}
 	}

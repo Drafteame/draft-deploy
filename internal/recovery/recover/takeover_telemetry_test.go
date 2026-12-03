@@ -16,7 +16,7 @@ func takeoverInfo() telemetry.RunInfo {
 	return telemetry.RunInfo{Service: "svc", Stage: "dev"}
 }
 
-// R2 opens recovery.run (deploy.command=takeover). recovery.takeover and the
+// R2 opens deploy (deploy.command=takeover). recovery.takeover and the
 // "takeover" event belong to R3 (CONTRACTS owners table), so none is emitted here.
 func TestRunTakeoverOpensTheRunSpan(t *testing.T) {
 	t.Parallel()

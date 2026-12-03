@@ -323,7 +323,7 @@ func nextStepSeq(steps []model.Step) int64 {
 	return highest + 1
 }
 
-// annotateTakeoverDB writes DBInfo on the span in ctx (the recovery.run of the
+// annotateTakeoverDB writes DBInfo on the span in ctx (the deploy of the
 // command) for a write that was sent. db.own_write implies db.condition_failed.
 func annotateTakeoverDB(ctx context.Context, info store.WriteInfo, err error) {
 	if info.Items == 0 {

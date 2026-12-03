@@ -39,7 +39,7 @@ func TestCancelTelemetrySuccess(t *testing.T) {
 	run := rec.One(t, telemetry.SpanRun)
 	cancel := rec.One(t, telemetry.SpanCancel)
 	if cancel.ParentID != run.SpanID || len(rec.Children(run)) != 1 {
-		t.Fatalf("tree must be recovery.run > recovery.cancel:\n%s", rec.Tree())
+		t.Fatalf("tree must be deploy > recovery.cancel:\n%s", rec.Tree())
 	}
 	run.RequireAttr(t, "deploy.command", "cancel")
 	run.RequireAttr(t, "deploy.service", "orders")

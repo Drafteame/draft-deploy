@@ -204,7 +204,7 @@ func cancelReadOnly(k model.StepKind) bool { return k == model.StepPreflight }
 // service, only if no step may have touched AWS. The OP and STATE change in one
 // transaction under the fence; the generation does not move (nothing deployed).
 //
-// Telemetry: it opens recovery.run (deploy.command=cancel, linked to the first
+// Telemetry: it opens deploy (deploy.command=cancel, linked to the first
 // run of the operation through Op.TraceParent) and, inside it, recovery.cancel.
 // Neither carries the reason or the actor (they go only to the OP row): a free
 // text could hold personal data.
@@ -238,7 +238,7 @@ func (c *Canceller) previousTraceParent(ctx context.Context, req CancelRequest) 
 	return op.TraceParent
 }
 
-// cancelFinishRun writes deploy.outcome on recovery.run for the cases the
+// cancelFinishRun writes deploy.outcome on deploy for the cases the
 // catalog can express: busy and failed. A successful cancel leaves it unset
 // (there is no "canceled" outcome in the catalog).
 func cancelFinishRun(ctx context.Context, err error) {

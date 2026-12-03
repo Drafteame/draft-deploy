@@ -63,11 +63,40 @@ type Span struct {
 
 // NewRecorder returns a recorder with its own provider and a context holding
 // the test root span. It ends the provider at cleanup.
+//
+// The run is recorded in the full detail (every step, phase and observation is
+// its own span), which is what the unit tests of each component assert on.
+// NewPhasesRecorder records what a deploy exports by default.
 func NewRecorder(t testing.TB) (*Recorder, context.Context) {
+	t.Helper()
+	d := telemetry.DetailFull
+	return newRecorder(t, &d)
+}
+
+// NewPhasesRecorder is NewRecorder for the default detail: the phase model
+// (deploy, prepare, publish, one span per function, rollout, finalize).
+func NewPhasesRecorder(t testing.TB) (*Recorder, context.Context) {
+	t.Helper()
+	d := telemetry.DetailPhases
+	return newRecorder(t, &d)
+}
+
+// NewEnvRecorder is NewRecorder without forcing the detail: DRAFT_DEPLOY_OTEL_DETAIL
+// decides, as in production.
+func NewEnvRecorder(t testing.TB) (*Recorder, context.Context) {
+	t.Helper()
+	return newRecorder(t, nil)
+}
+
+func newRecorder(t testing.TB, d *telemetry.Detail) (*Recorder, context.Context) {
 	t.Helper()
 	sr := tracetest.NewSpanRecorder()
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr), sdktrace.WithSampler(sdktrace.AlwaysSample()))
-	ctx, root := tp.Tracer("telemetrytest").Start(t.Context(), rootName)
+	base := t.Context()
+	if d != nil {
+		base = telemetry.WithDetail(base, *d)
+	}
+	ctx, root := tp.Tracer("telemetrytest").Start(base, rootName)
 	rec := &Recorder{sr: sr, tp: tp, root: root}
 	t.Cleanup(func() {
 		root.End()

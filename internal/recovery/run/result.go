@@ -177,7 +177,7 @@ func (e *OperationFailedError) Unwrap() error { return e.Cause }
 
 // Deploy is the whole recoverable deploy: Run (reserve, observe, plan), Execute
 // (steps, validation, prune, close, release) and Finish, in that order, for every
-// disposition: a session that is Done or Resume also ends its recovery.run span.
+// disposition: a session that is Done or Resume also ends its deploy span.
 // The Report is always filled (write it with WriteResultFile, exit with
 // Report.ExitCode); the error is nil only for a SUCCEEDED operation.
 func Deploy(ctx context.Context, d Deps, in Input) (rep Report, err error) {

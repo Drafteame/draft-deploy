@@ -100,9 +100,9 @@ type Op struct {
 	ReauthorizedBy             string `dynamodbav:"reauthorizedBy,omitempty"`
 	ReauthorizeReason          string `dynamodbav:"reauthorizeReason,omitempty"`
 	ReauthorizedFromGeneration int64  `dynamodbav:"reauthorizedFromGeneration,omitempty"`
-	// TraceParent is the W3C traceparent of the recovery.run span of the FIRST
+	// TraceParent is the W3C traceparent of the deploy span of the FIRST
 	// run of this operation. The first run stores it; every later run (resume,
-	// takeover, re-run) links its recovery.run span to it (O0, telemetry).
+	// takeover, re-run) links its deploy span to it (O0, telemetry).
 	TraceParent string `dynamodbav:"traceParent,omitempty"`
 	// RevertToGeneration and RevertFunction are the target of a REVERT, written once
 	// when the operation is created: the generation whose baseline the aliases go back

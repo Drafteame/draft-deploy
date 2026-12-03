@@ -12,6 +12,7 @@ import (
 
 	"github.com/Drafteame/draft-deploy/internal/pkg/awsclient"
 	"github.com/Drafteame/draft-deploy/internal/pkg/otel"
+	"github.com/Drafteame/draft-deploy/internal/pkg/spanstat"
 )
 
 // LoadConfig loads the SDK config once for the whole run. An empty profile
@@ -32,10 +33,16 @@ func LoadConfig(ctx context.Context, profile string) (awssdk.Config, error) {
 		return awssdk.Config{}, errors.New("AWS region not set: configure it in the profile or AWS_REGION")
 	}
 
-	// One client span per AWS API call (Lambda.UpdateFunctionCode,
-	// Lambda.PublishVersion, ...), nested under whatever span is in ctx.
+	// By default the calls are counted into the span that owns them (aws.calls,
+	// aws.retries, aws.throttles) and make no span of their own. With
+	// DRAFT_DEPLOY_OTEL_DETAIL=full each API call is also a client span
+	// (Lambda.UpdateFunctionCode, Lambda.PublishVersion, ...), nested under
+	// whatever span is in ctx.
 	if otel.Enabled() {
-		otelaws.AppendMiddlewares(&cfg.APIOptions)
+		otel.AppendCountingMiddlewares(&cfg.APIOptions)
+		if spanstat.Full() {
+			otelaws.AppendMiddlewares(&cfg.APIOptions)
+		}
 	}
 
 	return awsclient.Tune(cfg), nil

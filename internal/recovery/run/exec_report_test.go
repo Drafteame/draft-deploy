@@ -53,7 +53,7 @@ func TestDeploySpansReportAndNoValues(t *testing.T) {
 	}
 	for _, want := range []telemetry.SpanName{telemetry.SpanStep, telemetry.SpanPrune, telemetry.SpanClose} {
 		if children[want.String()] == 0 {
-			t.Errorf("recovery.run has no %s child: %v", want, children)
+			t.Errorf("deploy has no %s child: %v", want, children)
 		}
 	}
 	rec.One(t, telemetry.SpanClose).RequireAttr(t, string(telemetry.AttrDBTransactionItems), int64(2)) // STATE (fenced) and OP

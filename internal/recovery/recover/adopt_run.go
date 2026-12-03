@@ -34,7 +34,7 @@ type AdoptRequest struct {
 	Sleep              func(ctx context.Context, d time.Duration) error
 }
 
-// RunAdopt is the `adopt` command inside the recovery.run of the command
+// RunAdopt is the `adopt` command inside the deploy of the command
 // (deploy.command=adopt, linked to the first run of the operation through
 // Op.TraceParent). It takes the lease by the way the state of the service says:
 //
@@ -223,7 +223,7 @@ func abandonAdoptOp(ctx context.Context, st AdoptStore, pk, opID string, lease *
 	return err
 }
 
-// adoptFinishRun writes deploy.outcome on recovery.run: closed when the
+// adoptFinishRun writes deploy.outcome on deploy: closed when the
 // adoption was written; busy when somebody else holds the service (or takeover
 // cannot be confirmed yet); failed for anything else.
 func adoptFinishRun(ctx context.Context, err error) {

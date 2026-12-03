@@ -36,6 +36,6 @@ func TestFallsBackToTheGlobalProvider(t *testing.T) {
 		t.Fatalf("global provider recorded %d spans, want 2", len(ended))
 	}
 	if got := ended[1].Parent().TraceID(); got != tid {
-		t.Fatalf("recovery.run must be a child of the remote parent, trace %s", got)
+		t.Fatalf("deploy must be a child of the remote parent, trace %s", got)
 	}
 }

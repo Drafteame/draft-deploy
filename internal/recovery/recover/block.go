@@ -93,7 +93,7 @@ func isBlockable(s model.OpStatus) bool {
 //
 // An answer lost on the wire is recognised as our own write (S1, rule 4) and
 // returns nil. The db.* attributes are written on the span in ctx (the caller's,
-// recovery.run); Block opens no span of its own, and the `blocked` event with
+// deploy); Block opens no span of its own, and the `blocked` event with
 // deploy.block.* belongs to G1.
 func Block(ctx context.Context, s *store.Store, l *store.Lease, in BlockInput) (err error) {
 	if err := validate(in); err != nil {

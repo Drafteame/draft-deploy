@@ -146,7 +146,7 @@ func Exec(ctx context.Context, opts Options) error {
 // ExecWith is Exec with its dependencies supplied by the caller.
 func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 	// Root span of the run (a no-op without a provider, see internal/pkg/otel). The recoverable
-	// deploy's spans (recovery.run and below) and the AWS client spans nest under it.
+	// deploy's spans (deploy and below) and the AWS client spans nest under it.
 	ctx, span := otel.Tracer().Start(ctx, "draft-deploy deploy", trace.WithAttributes(
 		attribute.String("deploy.stage", opts.Stage),
 		attribute.String("deploy.source", opts.Source),

@@ -41,7 +41,7 @@ func noopEnd(error) {}
 // Deferred directly (defer end(nil)), it also notices a panic: it marks the
 // span as failed with the panic value, ends it and panics again with the same
 // value, so the program behaves as it would without telemetry.
-func newEnd(span trace.Span) func(error) {
+func newEnd(span trace.Span, pre ...func()) func(error) {
 	if !span.IsRecording() {
 		return noopEnd
 	}
@@ -50,6 +50,9 @@ func newEnd(span trace.Span) func(error) {
 		r := recover() // only effective when end itself is the deferred function
 		once.Do(func() {
 			defer func() { _ = recover() }() // telemetry never fails the caller
+			for _, f := range pre {
+				f()
+			}
 			if r != nil {
 				SetError(span, panicError{r})
 			} else if err != nil {
@@ -78,6 +81,14 @@ func (p panicError) Error() string { return "panic: " + sprint(p.v) }
 func Start(ctx context.Context, name SpanName, parts ...Attributer) (rctx context.Context, rend func(error)) {
 	rctx, rend = ctx, noopEnd
 	defer func() { _ = recover() }() // telemetry never fails the caller
+	if st := runStateFrom(ctx); st != nil && st.ph != nil {
+		if _, ok := foldTarget(name); ok || name == SpanLeaseRenew || name == SpanValidate {
+			return st.ph.startFolded(ctx, name, parts)
+		}
+		if trace.SpanFromContext(ctx) == st.span { // nothing hangs directly from the run span
+			ctx = st.ph.into(ctx, st.ph.phase(phasePrepare))
+		}
+	}
 	c, sp := startSpan(ctx, name)
 	rctx = c
 	if !sp.IsRecording() {
@@ -96,12 +107,13 @@ func safeSet(sp trace.Span, kv []attribute.KeyValue) {
 
 type runKey struct{}
 
-// runState is shared by every context below recovery.run, so the common
+// runState is shared by every context below deploy, so the common
 // attributes can grow as the run learns them (lease epoch, closed generation).
 type runState struct {
 	mu   sync.Mutex
 	span trace.Span
 	info RunInfo
+	ph   *phaseSet // nil in DetailFull and for commands without steps
 }
 
 func runStateFrom(ctx context.Context) *runState {
@@ -109,7 +121,7 @@ func runStateFrom(ctx context.Context) *runState {
 	return st
 }
 
-// StartRun opens recovery.run, the span of one run of an operation.
+// StartRun opens deploy, the span of one run of an operation.
 //
 // previousTraceParent is Op.TraceParent, the traceparent of the FIRST run of
 // the operation (empty on that first run). When valid, the new run gets a span
@@ -128,14 +140,20 @@ func StartRun(ctx context.Context, info RunInfo, previousTraceParent string) (rc
 	if !sp.IsRecording() {
 		return rctx, noopEnd
 	}
-	rend = newEnd(sp)
 	safeSet(sp, collect([]Attributer{info}))
-	rctx = context.WithValue(c, runKey{}, &runState{span: sp, info: info})
+	st := &runState{span: sp, info: info}
+	rctx = context.WithValue(c, runKey{}, st)
+	if detailOf(ctx) == DetailPhases && phasesFor(info.Command) {
+		st.ph, rctx = newPhaseSet(rctx)
+		rend = newEnd(sp, func() { st.ph.endAll(sp) })
+	} else {
+		rend = newEnd(sp)
+	}
 	return rctx, rend
 }
 
 // UpdateRun adds what the run learned after it started (non-zero fields only)
-// to recovery.run, and to every step started afterwards. Steps already started
+// to deploy, and to every step started afterwards. Steps already started
 // keep what they copied. It does nothing outside a run.
 func UpdateRun(ctx context.Context, info RunInfo) {
 	defer func() { _ = recover() }() // first: a nil ctx must not panic either
@@ -150,7 +168,7 @@ func UpdateRun(ctx context.Context, info RunInfo) {
 	st.span.SetAttributes(kv...)
 }
 
-// FinishRun writes deploy.outcome and the block reason on recovery.run. Call it
+// FinishRun writes deploy.outcome and the block reason on deploy. Call it
 // before ending the run.
 func FinishRun(ctx context.Context, res RunResult) {
 	defer func() { _ = recover() }()
@@ -174,6 +192,9 @@ func StartStep(ctx context.Context, step StepInfo) (rctx context.Context, rend f
 	rctx, rend = ctx, noopEnd
 	defer func() { _ = recover() }()
 	st := runStateFrom(ctx)
+	if st != nil && st.ph != nil {
+		return st.ph.startStep(ctx, step)
+	}
 	rctx, sp := startSpan(ctx, SpanStep)
 	if !sp.IsRecording() {
 		return rctx, noopEnd
@@ -203,6 +224,10 @@ var (
 
 // Phase opens a phase span under the step in ctx.
 func Phase(ctx context.Context, p PhaseName, parts ...Attributer) (context.Context, func(error)) {
+	if f := foldFrom(ctx); f != nil { // the phase model: the step is not a span, so neither are its phases
+		Annotate(ctx, parts...)
+		return ctx, noopEnd
+	}
 	return Start(ctx, p.span, parts...)
 }
 
@@ -215,6 +240,17 @@ func Annotate(ctx context.Context, parts ...Attributer) {
 		return
 	}
 	defer func() { _ = recover() }()
+	if f := foldFrom(ctx); f != nil { // totals of the steps, not the last step's value
+		rest := parts[:0:0]
+		for _, p := range parts {
+			if r, ok := p.(StepResult); ok {
+				f.addResult(r)
+				continue
+			}
+			rest = append(rest, p)
+		}
+		parts = rest
+	}
 	sp.SetAttributes(collect(parts)...)
 }
 

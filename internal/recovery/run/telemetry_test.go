@@ -38,7 +38,7 @@ func TestSpansRunPlanTree(t *testing.T) {
 	runSpan := rec.One(t, telemetry.SpanRun)
 	plan := rec.One(t, telemetry.SpanPlan)
 	if plan.ParentID != runSpan.SpanID {
-		t.Fatal("recovery.plan is not a child of recovery.run")
+		t.Fatal("recovery.plan is not a child of deploy")
 	}
 	runSpan.RequireAttr(t, string(telemetry.AttrDeployCommand), "deploy")
 	runSpan.RequireAttr(t, string(telemetry.AttrDeployRequestResolution), "new")
@@ -58,7 +58,7 @@ func TestSpansRunPlanTree(t *testing.T) {
 	}
 	for _, want := range []telemetry.SpanName{telemetry.SpanPackageFetch, telemetry.SpanLeaseAcquire, telemetry.SpanObserve, telemetry.SpanPlan} {
 		if !names[want.String()] {
-			t.Errorf("recovery.run has no %s child (has %v)", want, names)
+			t.Errorf("deploy has no %s child (has %v)", want, names)
 		}
 	}
 	acq := rec.One(t, telemetry.SpanLeaseAcquire)
@@ -91,7 +91,7 @@ func TestSpansDriftBlockCarriesErrorClassAndEvents(t *testing.T) {
 	runSpan.RequireAttr(t, string(telemetry.AttrDeployOutcome), "blocked")
 	runSpan.RequireAttr(t, string(telemetry.AttrDeployBlockReason), string(model.BlockDrift))
 	if len(runSpan.EventsNamed(telemetry.EventBlocked)) != 1 {
-		t.Fatal("no blocked event on recovery.run")
+		t.Fatal("no blocked event on deploy")
 	}
 	telemetrytest.AssertNoValue(t, rec, rSecret)
 }

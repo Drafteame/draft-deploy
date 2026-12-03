@@ -30,7 +30,7 @@ import (
 //     (Op.ReleaseSHA, recover.CheckRelease), and the package of the operation is verified (P2),
 //     both BEFORE taking anything: another commit, an operation with no recorded commit or a
 //     package that no longer matches its hash is refused and nothing was written;
-//  3. take the turn (R2: GitHub must say the previous run ended) under recovery.run and
+//  3. take the turn (R2: GitHub must say the previous run ended) under deploy and
 //     recovery.takeover, and start the renewal;
 //  4. free the operation (BLOCKED -> RUNNING, STATE BLOCKED -> BUSY);
 //  5. rebuild the plan from the state BEFORE the deploy (see resumePlan) and close the
