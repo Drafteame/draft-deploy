@@ -74,7 +74,12 @@ type Op struct {
 	// operational reason, without PII (telemetry bounds it to 128 bytes).
 	CancelActor  string `dynamodbav:"cancelActor,omitempty"`
 	CancelReason string `dynamodbav:"cancelReason,omitempty"`
-	ObservedRef  string `dynamodbav:"observedRef,omitempty"` // ONBOARD: s3://.../observed-<op>.json
+	// IAM removal audit (DEV-904, `deploy --allow-iam-removal --reason`): the reason (one plain line, at most
+	// MaxAdoptReasonBytes, validated like an adopt reason) and who ran it (a hash or a role, never a name or an
+	// email), written in the same transaction that closes the operation.
+	IAMRemovalActor  string `dynamodbav:"iamRemovalActor,omitempty"`
+	IAMRemovalReason string `dynamodbav:"iamRemovalReason,omitempty"`
+	ObservedRef      string `dynamodbav:"observedRef,omitempty"` // ONBOARD: s3://.../observed-<op>.json
 	// EXIT (DEV-964): who ran it, when (epoch milliseconds, UTC) and the CloudFormation stack that owns the
 	// service again; BaseGeneration is the generation it left at. A re-onboarding ONBOARD op links the EXIT op.
 	Actor    string `dynamodbav:"actor,omitempty"`

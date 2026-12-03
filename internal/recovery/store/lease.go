@@ -143,6 +143,26 @@ func (l *Lease) stateKey() model.Key { return model.Key{PK: l.PK, SK: model.SKSt
 // Guard is the guard before an AWS write (rule 5). It uses the store's clock.
 func (l *Lease) Guard() error { return l.GuardAt(l.s.Now()) }
 
+// GuardStrong is Guard plus a consistent read of STATE (DEV-898): the owner and the epoch there must still be this
+// process's. Use it right before a call that destroys something and that Lambda cannot fence with a RevisionId
+// (DeleteFunction, deleting a version, deleting an event source mapping): a process that froze and woke up after a
+// takeover passes Guard (it never calls DynamoDB) but not this. A refusal that proves another owner marks the lease
+// lost, like a refused write. A read that fails refuses too (fail closed), without marking anything lost.
+func (l *Lease) GuardStrong(ctx context.Context) error {
+	if err := l.Guard(); err != nil {
+		return err
+	}
+	st, err := l.s.GetStateRaw(ctx, l.PK)
+	if err != nil {
+		return fmt.Errorf("store: lease check against DynamoDB failed, the call is not sent: %w", err)
+	}
+	if st.LeaseOwner != l.Owner || st.LeaseEpoch != l.Epoch {
+		l.markLost()
+		return fmt.Errorf("%w (epoch %d, DynamoDB holds epoch %d)", ErrLeaseLost, l.Epoch, st.LeaseEpoch)
+	}
+	return nil
+}
+
 // GuardWrite is the guard before a DynamoDB write. It does NOT mean "reserva
 // vigente" (a current lease); for calls to AWS use Guard. It only means "I have
 // not lost the lease and have not released it": the 30 s margin stops AWS calls

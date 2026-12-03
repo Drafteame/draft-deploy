@@ -152,3 +152,59 @@ func containsKind(kinds []model.StepKind, k model.StepKind) bool {
 	}
 	return false
 }
+
+// DEV-904: the reason and the actor of the removal are written in the OP, in the transaction that closes it. A
+// deploy without the flag leaves both empty.
+func TestIAMRemoval_TheReasonAndTheActorAreKeptInTheOperation(t *testing.T) {
+	s := newRemovalOnlySvc(t)
+	in := s.roleOnlyInput("x1", true, "s3:PutObject is not used since v12")
+	in.IAMActor = "sha256:0123456789abcdef"
+
+	rep, err := Deploy(t.Context(), s.deps(), in)
+	if err != nil || rep.Result != "SUCCEEDED" {
+		t.Fatalf("deploy: %v (%+v)", err, rep)
+	}
+
+	op, err := s.e.store.GetOp(t.Context(), rPK, rep.OperationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if op.IAMRemovalReason != "s3:PutObject is not used since v12" || op.IAMRemovalActor != "sha256:0123456789abcdef" {
+		t.Fatalf("OP carries reason %q actor %q", op.IAMRemovalReason, op.IAMRemovalActor)
+	}
+	if op.Status != model.OpSucceeded || op.ClosedGeneration == 0 {
+		t.Fatalf("the OP was not closed with the audit: %+v", op)
+	}
+}
+
+func TestIAMRemoval_WithoutAnActorTheRoleOperatorSigns(t *testing.T) {
+	s := newRemovalOnlySvc(t)
+
+	rep, err := Deploy(t.Context(), s.deps(), s.roleOnlyInput("x1", true, "unused"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	op, _ := s.e.store.GetOp(t.Context(), rPK, rep.OperationID)
+	if op.IAMRemovalActor != "role:operator" {
+		t.Fatalf("actor = %q, want role:operator", op.IAMRemovalActor)
+	}
+}
+
+func TestOrdinaryDeployLeavesTheIAMRemovalAuditEmpty(t *testing.T) {
+	e := newEnv(t)
+	e.serverlessFn("a", "code-a")
+	e.seedService()
+	// An unchanged function: the same code is live, so the deploy closes without touching Lambda.
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a"})
+
+	rep, err := Deploy(t.Context(), e.deps(), e.execInput(h, "x1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	op, _ := e.store.GetOp(t.Context(), rPK, rep.OperationID)
+	if op.IAMRemovalReason != "" || op.IAMRemovalActor != "" {
+		t.Fatalf("an ordinary deploy carries an IAM audit: %+v", op)
+	}
+}

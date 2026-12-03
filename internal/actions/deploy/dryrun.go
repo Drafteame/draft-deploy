@@ -1,6 +1,8 @@
 package deploy
 
 import (
+	"strconv"
+
 	"github.com/Drafteame/draft-deploy/internal/config"
 	"github.com/Drafteame/draft-deploy/internal/pkg/eventrule"
 	"github.com/Drafteame/draft-deploy/internal/pkg/log"
@@ -26,9 +28,7 @@ func printDryRun(svcCfg *config.ServiceConfig, funcs []string) error {
 			log.Infof("  log retention: %dd", fn.LogRetentionDays)
 		}
 
-		if fn.Concurrency != nil {
-			log.Infof("  reserved:    %d", *fn.Concurrency)
-		}
+		log.Infof("  reserved:    %s", reservedText(fn.Concurrency))
 
 		if fn.ProvisionedConcurrency != nil {
 			log.Infof("  provisioned: %d", *fn.ProvisionedConcurrency)
@@ -59,4 +59,13 @@ func printDryRun(svcCfg *config.ServiceConfig, funcs []string) error {
 	log.Success("Dry run complete.")
 
 	return nil
+}
+
+// reservedText says what the deploy does with the reserved concurrency: a function without one has any reservation it
+// holds in AWS removed, so the dry run says so instead of staying silent (DEV-953).
+func reservedText(c *int) string {
+	if c == nil {
+		return "none (existing reservation removed)"
+	}
+	return strconv.Itoa(*c)
 }

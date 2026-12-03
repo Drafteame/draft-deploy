@@ -549,3 +549,35 @@ func TestAfterFailedIsSetOnlyOnTheRollbackDelete(t *testing.T) {
 		t.Fatalf("AfterFailed forward/rollback = %v", r.specs)
 	}
 }
+
+// DEV-898: the strong guard (a read of STATE) runs right before DeleteFunction and, when it refuses, nothing is deleted
+// even though the plain guard would pass.
+func TestDeleteWithRefusingStrongGuardNeverCallsDeleteFunction(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.seed(fnName)
+	e.run(model.StepValidateService)
+	e.steps.StrongGuard = func(context.Context) error { return errors.New("lease lost to another owner") }
+	res, err := e.steps.DeleteFunction(t.Context(), forward(fnName))
+	if err == nil || res.Status == model.StepConfirmed {
+		t.Fatalf("res = %+v err = %v", res, err)
+	}
+	if e.lam.deleteCalls() != 0 || !e.exists(fnName) {
+		t.Fatal("the strong guard refused: nothing may be deleted")
+	}
+}
+
+func TestDeleteWithPassingStrongGuardDeletes(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.seed(fnName)
+	e.run(model.StepValidateService)
+	calls := 0
+	e.steps.StrongGuard = func(context.Context) error { calls++; return nil }
+	if _, err := e.steps.DeleteFunction(t.Context(), forward(fnName)); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || e.exists(fnName) {
+		t.Fatalf("strong guard calls = %d, exists = %v", calls, e.exists(fnName))
+	}
+}

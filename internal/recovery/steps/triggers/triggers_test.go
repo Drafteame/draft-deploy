@@ -1,6 +1,7 @@
 package triggers_test
 
 import (
+	"context"
 	"errors"
 	"reflect"
 	"strings"
@@ -307,4 +308,28 @@ func TestStepSpanTelemetry(t *testing.T) {
 			t.Fatalf("class = %s", telemetry.ClassifyError(err))
 		}
 	})
+}
+
+// DEV-898: deleting an event source mapping runs the strong guard (a read of STATE); when it refuses, the mapping stays.
+func TestRemoveStaleWithRefusingStrongGuardKeepsTheMappings(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.aws.seedMapping("arn:aws:sqs:us-east-1:123456789012:old", 10)
+	en := e.engine()
+	s, err := triggers.New(triggers.Config{Engine: en, Lambda: e.aws, EventBridge: e.aws, Permissions: permsFake{e.aws}, Ledger: e.store, PK: pk, OpID: opID,
+		Guard: e.lease.Guard, StrongGuard: func(context.Context) error { return errors.New("lease lost to another owner") }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Sync(t.Context(), syncInput()); err != nil {
+		t.Fatal(err)
+	}
+	e.validate(en, `{"healthcheck":"passed"}`)
+
+	if _, err := s.RemoveStale(t.Context(), syncInput()); err == nil {
+		t.Fatal("RemoveStale succeeded with a refusing strong guard")
+	}
+	if e.aws.count("DeleteEventSourceMapping") != 0 {
+		t.Fatal("a mapping was deleted by a process that lost the lease")
+	}
 }

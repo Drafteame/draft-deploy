@@ -167,7 +167,11 @@ func (s *Steps) deleteCall(ctx context.Context, in DeleteInput) (string, error) 
 	}
 	// Rule 5: the guard goes immediately before the irreversible call, with no
 	// I/O in between.
-	if err := s.Guard(); err != nil {
+	guard := s.Guard
+	if s.StrongGuard != nil {
+		guard = func() error { return s.StrongGuard(ctx) }
+	}
+	if err := guard(); err != nil {
 		return "", fmt.Errorf("lifecycle: lease guard refused the delete: %w", err)
 	}
 	// No Qualifier (it would delete one version) and no RevisionId (DeleteFunction
