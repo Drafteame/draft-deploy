@@ -1,3 +1,9 @@
+## v0.8.0 (2026-12-03)
+
+### Features
+
+- **recovery**: migration step that sets Retain on every resource of the stack [DEV-966] (#89)
+
 ## v0.7.0 (2026-12-02)
 
 ### Features
