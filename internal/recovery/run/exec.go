@@ -528,7 +528,7 @@ func (x *executor) updateAlias(ps PlanStep) error {
 		if err := move(percent); err != nil {
 			return x.rollbackIfMoved(ps.Function, p, b, err)
 		}
-		if err := x.kit.Alias.ValidateStage(x.ctx, p, b, cfg.Interval); err != nil {
+		if err := x.validateAt(p, b, int64(percent), false, cfg.Interval); err != nil {
 			return x.rollbackIfMoved(ps.Function, p, b, err)
 		}
 	}
@@ -548,7 +548,7 @@ func (x *executor) validateStage(ps PlanStep) error {
 		// its own step until READY.
 		return nil
 	}
-	return x.rollbackIfMoved(ps.Function, p, b, x.kit.Alias.ValidateStage(x.ctx, p, b, x.r.in.rolloutPolicy().Bake))
+	return x.rollbackIfMoved(ps.Function, p, b, x.validateAt(p, b, 100, true, x.r.in.rolloutPolicy().Bake))
 }
 
 // rollbackIfMoved is the rollback of alias.Controller.Rollout, the SAME code

@@ -7,6 +7,10 @@
 // outcome of a deploy: when disabled the global provider stays the no-op one,
 // and every failure inside this package is logged as a warning and swallowed.
 //
+// What a deploy exports is chosen with DRAFT_DEPLOY_OTEL_DETAIL: "phases" (the
+// default) is the readable tree, with the AWS calls counted into the span that
+// owns them; "full" also exports every step, ledger write and AWS call.
+//
 // Exporters, chosen with DRAFT_DEPLOY_OTEL_EXPORTER:
 //
 //   - file: append OTLP/JSON ExportTraceServiceRequest documents (one per

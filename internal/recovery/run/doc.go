@@ -14,7 +14,7 @@
 //
 // The order inside Run is fixed by the SPEC and by CONTRACTS ("Obligaciones de G1"):
 //
-//  1. resolve the idempotent request (store.ResolveRequest) and open recovery.run;
+//  1. resolve the idempotent request (store.ResolveRequest) and open deploy;
 //  2. verify the package (pkgstore.Verify), errors mapped to a block reason;
 //  3. onboard the service when STATE is missing (before acquiring);
 //  4. planner.CheckManifestGeneration BEFORE any effect (stale package stops here
@@ -214,7 +214,7 @@
 // # Finishing a session
 //
 // Session.Finish goes AFTER the close or the block: it cancels Session.Ctx and
-// ends recovery.run. Done and Resume sessions need Finish too (they leave the
+// ends deploy. Done and Resume sessions need Finish too (they leave the
 // run span open otherwise). Finish releases nothing: the release is S5's
 // (the close) or recover.Block's. If the process dies, the lease expires and R2
 // takes the turn.
@@ -224,7 +224,7 @@
 //   - The event `blocked` is emitted without attributes (RunResult is not an
 //     Attributer; FinishRun writes deploy.block.*), and the catalog has no
 //     `drift.blocked`: drift is `drift.detected` on recovery.plan plus `blocked`
-//     on recovery.run. Request to O0.
+//     on deploy. Request to O0.
 //   - --adopt-drift has no field in Input: adopting drift is R5's.
 //
 // # Secrets

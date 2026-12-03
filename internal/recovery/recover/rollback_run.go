@@ -62,7 +62,7 @@ import (
 // warning), or refused before the lease (SYNC_TRIGGERS: it may have added an
 // event source the previous code would receive; the operation stays forward).
 //
-// Telemetry: recovery.run with deploy.command=rollback and direction ROLLBACK
+// Telemetry: deploy with deploy.command=rollback and direction ROLLBACK
 // (there is no recovery.rollback span), the step spans of the engine, and the
 // `blocked` event when it blocks. No reason, actor or value is attached.
 func Rollback(ctx context.Context, d RollbackDeps, in RollbackInput) (res RollbackResult, err error) {
@@ -101,7 +101,7 @@ type rollbacker struct {
 	d        RollbackDeps
 	in       RollbackInput
 	pk       string
-	finished bool // recovery.run already has its outcome
+	finished bool // deploy already has its outcome
 
 	state model.State
 	op    model.Op

@@ -21,6 +21,17 @@
 //     error.class), never span.RecordError. Log an error once, at the edge,
 //     with LogFields(ctx) so the log joins the trace.
 //
+// # Detail
+//
+// By default a run exports the phase model (phases.go): deploy, deploy.prepare,
+// deploy.publish, one deploy.function per function, deploy.rollout and
+// deploy.finalize. The helpers below keep the same signatures, but a step, a
+// ledger write, an observation or a validation is then folded into the span of
+// its phase (attributes, counters and events) instead of being a span. With
+// DRAFT_DEPLOY_OTEL_DETAIL=full (debug only, never set in CI) every one of them
+// is a span, and so is every AWS call. The calls are counted into the span that owns them in both
+// (aws.calls, aws.retries, aws.throttles).
+//
 // # Instrumenting a step in five lines
 //
 //	ctx, end := telemetry.StartStep(ctx, telemetry.StepInfo{Seq: s.Seq, Kind: s.Kind, Function: fn})

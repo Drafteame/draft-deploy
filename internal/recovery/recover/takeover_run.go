@@ -8,7 +8,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
-// RunTakeover is Takeover inside the recovery.run span of the command
+// RunTakeover is Takeover inside the deploy span of the command
 // (deploy.command=takeover; CONTRACTS, span tree: every command that acts on an
 // operation opens it). info carries service and stage; the op, its kind and
 // direction and the new lease epoch are added as the run learns them.

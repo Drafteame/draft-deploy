@@ -27,7 +27,7 @@ func TestRollbackTelemetryClosedRollback(t *testing.T) {
 	run.RequireAttr(t, "deploy.outcome", "rolled_back")
 	run.RequireAttr(t, "deploy.generation.closed", int64(2))
 	if run.StatusCode != 0 {
-		t.Fatalf("recovery.run status %v on a rollback that closed", run.StatusCode)
+		t.Fatalf("deploy status %v on a rollback that closed", run.StatusCode)
 	}
 	steps := rec.Named(telemetry.SpanStep)
 	if len(steps) < 2 { // 2 restores
@@ -35,7 +35,7 @@ func TestRollbackTelemetryClosedRollback(t *testing.T) {
 	}
 	for _, s := range steps {
 		if s.ParentID != run.SpanID {
-			t.Fatalf("step span %s is not a child of recovery.run:\n%s", s.Name, rec.Tree())
+			t.Fatalf("step span %s is not a child of deploy:\n%s", s.Name, rec.Tree())
 		}
 	}
 	telemetrytest.AssertNoValue(t, rec, rbSecret, in.Owner.Name)

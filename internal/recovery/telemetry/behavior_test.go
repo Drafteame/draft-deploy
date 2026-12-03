@@ -39,7 +39,7 @@ func TestSpanTreeFollowsTheCatalog(t *testing.T) {
 	endStep(nil)
 	endRun(nil)
 
-	want := `recovery.run
+	want := `deploy
   recovery.plan
   recovery.step
     recovery.step.confirm

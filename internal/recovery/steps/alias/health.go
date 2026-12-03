@@ -54,6 +54,15 @@ const (
 // With passThrottle, throttling and conflicts are returned as they came so the
 // engine retries the call; every other failure is a *HealthcheckError (a definite answer).
 func (c *Controller) healthcheck(ctx context.Context, p Params, qualifier string, info *telemetry.ValidationInfo, passThrottle bool) error {
+	err := c.invokeHealth(ctx, p, qualifier, info, passThrottle)
+	var he *HealthcheckError
+	if err == nil || errors.As(err, &he) { // a definite answer; a throttle or a cancel is not one
+		telemetry.Health(ctx, err == nil)
+	}
+	return err
+}
+
+func (c *Controller) invokeHealth(ctx context.Context, p Params, qualifier string, info *telemetry.ValidationInfo, passThrottle bool) error {
 	payload := p.Health.Payload
 	if len(payload) == 0 {
 		payload = []byte(emptyHealthPayload)

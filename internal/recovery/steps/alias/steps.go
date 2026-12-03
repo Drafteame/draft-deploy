@@ -199,7 +199,7 @@ func (c *Controller) Preflight(ctx context.Context, p Params, b Baseline) (err e
 		Kind: kindPreflight, Function: p.Function, Desired: preflightDesiredOf(p.Function, p.Version),
 		Call: func(ctx context.Context) (string, error) {
 			telemetry.Annotate(ctx, telemetry.LambdaVersion(p.Version))
-			if err := c.healthcheck(ctx, p, p.Version, &info, true); err != nil {
+			if err := c.healthcheck(telemetry.PreflightHealth(ctx), p, p.Version, &info, true); err != nil {
 				return "", err
 			}
 			return canonical(struct {

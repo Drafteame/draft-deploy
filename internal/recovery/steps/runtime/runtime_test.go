@@ -592,7 +592,7 @@ func TestStepSpansCarryTheLambdaAttributes(t *testing.T) {
 	}
 	for _, s := range steps {
 		if s.ParentID != run.SpanID {
-			t.Fatalf("recovery.step must hang from recovery.run: %+v", s)
+			t.Fatalf("recovery.step must hang from deploy: %+v", s)
 		}
 		s.RequireAttr(t, "step.kind", "UPDATE_UNPUBLISHED_FIELD")
 		s.RequireAttr(t, "step.function", fnName)

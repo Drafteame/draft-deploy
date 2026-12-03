@@ -7,6 +7,14 @@ Fuente de verdad de los nombres: `internal/recovery/telemetry` (`names.go`, `att
 la sección "Telemetry" de [CONTRACTS.md](CONTRACTS.md). Esta guía no define nada: si un nombre no está en el código, no existe.
 El catálogo es cerrado (ver sección 6).
 
+> **Detail (read first).** By default (`DRAFT_DEPLOY_OTEL_DETAIL` unset or `phases`) a run exports the phase model:
+> `deploy` > `deploy.prepare`, `deploy.publish` > `deploy.function` (one per function), `deploy.rollout` >
+> `deploy.stage`, `deploy.finalize`. A step, a ledger write, an observation or a validation is not a span there: it is
+> added to the span of its phase as attributes and events, and the AWS calls are the counters `aws.calls`,
+> `aws.retries` and `aws.throttles`. The tree and the queries below, with `recovery.step`, `recovery.observe`,
+> `recovery.plan` and the rest, describe `DRAFT_DEPLOY_OTEL_DETAIL=full`, a debug mode for one deploy run by hand (too many spans for CI Visibility: backend-ci never sets it). The phase model keeps `deploy.strategy`, the class counts, `traffic.percent`, the stage validation and `rollout.decision`. See
+> "Detail: the phase model" in [CONTRACTS.md](CONTRACTS.md).
+
 Convenciones de esta guía:
 
 - `valor` entre comillas de código es literal. Un nombre de span, atributo o evento se escribe tal cual está en el código.
@@ -26,21 +34,21 @@ Las trazas llegan a Datadog por dos caminos y no ven lo mismo. Saber cuál está
 | Eventos (`retry`, `lease.lost`...) | **No se replican** (solo se mira `exception`, que no usamos). Usá los contadores (`step.retry.count`...). | Se ven en la pestaña de eventos del span. |
 | Span link (`deploy.resumed`) | **No se replica.** Unir re-runs con `deploy.op.id`. | Se ve en Span Links. |
 | `error.message` | El replay pisa el tag con la descripción del status, que es la **clase** (`throttle`...), no el texto. El texto completo solo está en APM. | Texto completo (hasta 1 KiB) + `error.type` + `error.stack` (hasta 4 KiB). |
-| Presupuesto | `max-spans` = 200 **por replay (por job)**, gana lo más superficial. Un deploy de 14 funciones y 31 pasos genera unos 450-500 spans: con el tope se conservan `recovery.run` y `recovery.step` pero se pierden las fases (`recovery.step.*`), las llamadas AWS, los polls y los últimos pasos. | Sin recorte propio; depende del sampling del backend. |
+| Presupuesto | `max-spans` = 200 **por replay (por job)**, gana lo más superficial. Un deploy de 14 funciones y 31 pasos genera unos 450-500 spans: con el tope se conservan `deploy` y `recovery.step` pero se pierden las fases (`recovery.step.*`), las llamadas AWS, los polls y los últimos pasos. | Sin recorte propio; depende del sampling del backend. |
 
 Por eso cada query de la sección 4 trae las dos formas cuando existen. Los atributos numéricos siempre van con `@`.
 
 Consecuencias prácticas:
 
 - Para deploys de más de ~10 pasos, la cascada completa (fases, llamadas AWS, polls) solo se ve en APM.
-- Q1-Q7 siguen sirviendo en CI Visibility: los atributos que usan están en `recovery.run` y `recovery.step`, que sobreviven al tope. Los pasos finales de un deploy grande pueden faltar.
+- Q1-Q7 siguen sirviendo en CI Visibility: los atributos que usan están en `deploy` y `recovery.step`, que sobreviven al tope. Los pasos finales de un deploy grande pueden faltar.
 - En CI Visibility, `error.type` y `error.stack` llegan como tags string truncados; `error.message` llega pisado por la clase.
 - `plan.drift.functions` (lista) llega a CI Visibility como un único tag con los valores unidos por coma **[T3: confirmar el formato]**.
 - **Recomendación para O3**: evaluar subir `--max-spans` solo para draft-deploy (por ejemplo 500) o filtrar los spans de polling. Costo: una request HTTPS por span, `concurrency` 4, `deadline` 180 s.
 
 ## 1. Qué es una traza de un deploy recuperable
 
-Cada comando que actúa sobre una operación abre **un `recovery.run`**: `deploy`, `resume`, `rollback`, `takeover`,
+Cada comando que actúa sobre una operación abre **un `deploy`**: `deploy`, `resume`, `rollback`, `takeover`,
 `adopt`, `reauthorize` o `cancel` (atributo `deploy.command`). Una operación que se corta y se retoma tiene **varios
 runs**, cada uno en su propia traza, unidos por `deploy.op.id` y por un span link.
 
@@ -48,7 +56,7 @@ Los nombres de span son fijos. Lo variable (servicio, función, paso) está en a
 
 ```text
 draft-deploy deploy                      raíz de #23 (hijo del TRACEPARENT de CI)
-└── recovery.run                         un run de una operación
+└── deploy                         un run de una operación
     ├── recovery.package.fetch           S3 get + verificación de hash
     ├── recovery.lease.acquire           lease.outcome: acquired | busy | stale_takeover_required
     ├── recovery.lease.renew             uno por renovación (cada 1 min)
@@ -84,7 +92,7 @@ Tipos de paso (`step.kind`, valores de `model.StepKind`): `CREATE_FUNCTION`, `UP
 Un deploy de 2 funciones que cierra a la primera. Los tiempos son ilustrativos.
 
 ```text
-recovery.run                  deploy.command=deploy deploy.service=platform-test deploy.stage=dev
+deploy                  deploy.command=deploy deploy.service=platform-test deploy.stage=dev
 |                             deploy.resumed=false deploy.outcome=closed deploy.steps.count=5   41.2s
 ├─ recovery.package.fetch     package.hash=9f2c... package.bytes=18331204 package.files=2        1.1s
 ├─ recovery.lease.acquire     lease.outcome=acquired deploy.lease.epoch=7                        0.1s
@@ -116,7 +124,7 @@ El runner murió (o AWS no contestó) a mitad de un paso. Son **dos trazas**: la
 Run 1 (cortado): el paso quedó en `INTENT`/`UNKNOWN` y no hay `recovery.step.confirm`.
 
 ```text
-recovery.run                  deploy.resumed=false deploy.outcome=failed  (o falta si el proceso murió)
+deploy                  deploy.resumed=false deploy.outcome=failed  (o falta si el proceso murió)
 └─ recovery.step              step.seq=2 step.kind=UPDATE_CODE step.function=api-handler
    |                          step.status=UNKNOWN error.class=timeout (o lost_response)
    ├─ recovery.step.intent
@@ -127,7 +135,7 @@ recovery.run                  deploy.resumed=false deploy.outcome=failed  (o fal
 Run 2 (re-run, `deploy.command=resume`): tiene un span link a la traza del run 1 y primero pregunta a AWS.
 
 ```text
-recovery.run                  deploy.resumed=true deploy.run.attempt=2 deploy.lease.epoch=8
+deploy                  deploy.resumed=true deploy.run.attempt=2 deploy.lease.epoch=8
 ├─ recovery.lease.acquire     lease.outcome=acquired
 ├─ recovery.step              step.seq=2 step.status=CONFIRMED step.already_applied=true
 |  └─ recovery.step.verify    evento verify.already_applied    <- AWS ya tenía el cambio: no se repitió la llamada
@@ -143,7 +151,7 @@ ahora. Un paso que **sigue** en `UNKNOWN` tras el verify, o un `deploy.outcome=b
 El tipo es el de OpenTelemetry: **n** = entero, **f** = decimal, **s** = string, **b** = bool, **s[]** = lista de strings.
 Regla general: **los ceros se omiten** salvo donde se indica "siempre" (ver sección 7).
 
-### 2.1 Comunes: en `recovery.run` y copiados a cada `recovery.step`
+### 2.1 Comunes: en `deploy` y copiados a cada `recovery.step`
 
 | Atributo | Tipo | Cuándo está | Ejemplo |
 |---|---|---|---|
@@ -163,7 +171,7 @@ Regla general: **los ceros se omiten** salvo donde se indica "siempre" (ver secc
 | `deploy.functions.count` | n | si > 0 | `14` |
 | `deploy.steps.count` | n | si > 0 | `31` |
 
-Solo en `recovery.run` (no se copian a los pasos):
+Solo en `deploy` (no se copian a los pasos):
 
 | Atributo | Tipo | Cuándo está | Ejemplo |
 |---|---|---|---|
@@ -229,7 +237,7 @@ de cada ocurrencia. **Solo se ven en APM** (sección 0).
 | `lease.lost` | `recovery.lease.renew` | `deploy.lease.epoch` | Se perdió la reserva: el run se detiene. |
 | `takeover` | `recovery.takeover` | `lease.holder.run_id`, `deploy.lease.epoch` | Este run tomó el control de otro. |
 | `drift.detected` | `recovery.plan` | `plan.drift.functions` | Lambda difiere de lo que registró el último deploy. |
-| `blocked` | `recovery.run` | `deploy.block.reason`, `deploy.block.step` | La operación se bloqueó acá. |
+| `blocked` | `deploy` | `deploy.block.reason`, `deploy.block.step` | La operación se bloqueó acá. |
 | `own_write_recognized` | el span de la escritura | `db.own_write` | Regla 4: la condición falló pero la escritura era propia; sigue. No es un error. |
 | `verify.already_applied` | `recovery.step.verify` | `step.already_applied` | AWS ya tenía el cambio: no se repitió. |
 | `package.verified` | `recovery.package.fetch` | `package.hash` | El hash del paquete coincide. |
@@ -260,7 +268,7 @@ evento `exception` (no se usa `RecordError`).
 | Trace id de la operación | Salida de `status` | **[cuando lo cablee R6]**. `status` imprime el trace id de la operación (el de `Op.TraceParent`). |
 | Trace id en el archivo de resultado | Campo `traceId` del archivo que lee C3 | **[cuando lo cablee G1]**. |
 | Trace id en el aviso de Slack | Lo agrega C3 desde el archivo de resultado | **[cuando lo cablee C3]**. |
-| Span link entre re-runs | `recovery.run` de un `resume`, `takeover`, `rollback` o re-run apunta al **primer** run de la operación | Ya definido: `Op.TraceParent` guarda el traceparent del primer run y `StartRun` crea el link y marca `deploy.resumed=true`. |
+| Span link entre re-runs | `deploy` de un `resume`, `takeover`, `rollback` o re-run apunta al **primer** run de la operación | Ya definido: `Op.TraceParent` guarda el traceparent del primer run y `StartRun` crea el link y marca `deploy.resumed=true`. |
 | Logs | `trace_id`, `span_id`, `dd.trace_id`, `dd.span_id` en cada log estructurado | El helper `telemetry.LogFields(ctx)` existe. **[cuando lo cablee G1]** que cada log lo agregue. |
 
 Hasta que G1/C3/R6 lo cableen, no hay trace id en `status`, resultado ni Slack: buscá por `deploy.op.id` o
@@ -268,7 +276,7 @@ Hasta que G1/C3/R6 lo cableen, no hay trace id en `status`, resultado ni Slack: 
 
 Notas:
 
-- El link apunta siempre al **primer** run, no al anterior. En APM, abrí Span Links desde el `recovery.run` del re-run.
+- El link apunta siempre al **primer** run, no al anterior. En APM, abrí Span Links desde el `deploy` del re-run.
   Para ver todos los runs de una operación: `deploy.op.id:op-42` (sirve en las dos vistas, y es lo único que sirve en CI
   Visibility).
 - `dd.trace_id` es el decimal de los 64 bits bajos del trace id y `dd.span_id` el decimal del span id. `LogFields` no
@@ -307,21 +315,21 @@ Los "Group by" y "Measure" se configuran en el widget Timeseries/Top list/Table 
 - Group by (dos niveles): `deploy.service` y `error.class` | Visualize como Top list o Table, medida: count
 - Se usa: qué tipo de error domina en cada servicio. `throttle` alto = bajar `--parallel`; `permission` = rol; `unknown`
   alto = clasificación incompleta.
-- Para ver errores de otros spans (lease, package, validate...) sacá `recovery.step` / `resource_name:recovery.step` de la búsqueda, pero entonces **no agrupes por `deploy.service`**: ese atributo solo está en `recovery.run` y `recovery.step`. Agrupá por `deploy.op.id` o por nombre de span, y buscá el servicio en el `recovery.run` de esa operación.
+- Para ver errores de otros spans (lease, package, validate...) sacá `recovery.step` / `resource_name:recovery.step` de la búsqueda, pero entonces **no agrupes por `deploy.service`**: ese atributo solo está en `deploy` y `recovery.step`. Agrupá por `deploy.op.id` o por nombre de span, y buscá el servicio en el `deploy` de esa operación.
 
 ### Q4. Deploys retomados (`deploy.resumed:true`)
 
-- Búsqueda: `recovery.run deploy.resumed:true` (CI) | `resource_name:recovery.run @deploy.resumed:true` (APM)
+- Búsqueda: `deploy deploy.resumed:true` (CI) | `resource_name:deploy @deploy.resumed:true` (APM)
 - Se usa: lista de runs que continúan una operación cortada. Agrupar por `deploy.service` para ver qué servicio se
   corta más. Para la operación completa: `deploy.op.id:<id>` sin filtro de `resumed`. Variante: `@deploy.run.attempt:>1`.
 
 ### Q5. Validaciones que terminaron en rollback
 
 - Búsqueda: `recovery.validate validation.decision:rollback` (CI) | `resource_name:recovery.validate @validation.decision:rollback` (APM)
-- Group by: `deploy.service` (si el atributo no está en `recovery.validate`, usar `deploy.op.id` y abrir el `recovery.run`)
-- Se usa: cada fila es una validación que decidió revertir. Ojo: **los rollbacks por un paso `FAILED` no pasan por `recovery.validate`**; para todos los rollbacks usá `recovery.run deploy.outcome:rolled_back` (o `deploy.op.direction:ROLLBACK`). **[T3: confirmar si el rollback automático es el mismo `recovery.run` o uno nuevo con `deploy.command:rollback`.]** Ver `validation.error_rate` contra `validation.threshold`,
+- Group by: `deploy.service` (si el atributo no está en `recovery.validate`, usar `deploy.op.id` y abrir el `deploy`)
+- Se usa: cada fila es una validación que decidió revertir. Ojo: **los rollbacks por un paso `FAILED` no pasan por `recovery.validate`**; para todos los rollbacks usá `deploy deploy.outcome:rolled_back` (o `deploy.op.direction:ROLLBACK`). **[T3: confirmar si el rollback automático es el mismo `deploy` o uno nuevo con `deploy.command:rollback`.]** Ver `validation.error_rate` contra `validation.threshold`,
   `validation.healthcheck.status` y `validation.cloudwatch_error:true` (si es `true`, la decisión se tomó sin poder leer
-  CloudWatch). Los runs correspondientes: `recovery.run deploy.outcome:rolled_back`.
+  CloudWatch). Los runs correspondientes: `deploy deploy.outcome:rolled_back`.
 
 ### Q6. Reintentos y throttling por servicio
 
@@ -333,24 +341,24 @@ Los "Group by" y "Measure" se configuran en el widget Timeseries/Top list/Table 
 
 ### Q7. Bloqueos por motivo
 
-- Búsqueda: `recovery.run deploy.outcome:blocked` (CI) | `resource_name:recovery.run @deploy.outcome:blocked` (APM)
+- Búsqueda: `deploy deploy.outcome:blocked` (CI) | `resource_name:deploy @deploy.outcome:blocked` (APM)
 - Group by: `deploy.block.reason` | Visualize como Top list
 - Se usa: por qué se bloquean los deploys. Un motivo concreto: `deploy.block.reason:DRIFT`. El paso que bloqueó está en
   `deploy.block.step`.
 
 ### Q8. Pérdidas de reserva
 
-- CI Visibility: `recovery.lease.renew lease.outcome:lost`, o `recovery.run deploy.block.reason:LEASE_LOST`
+- CI Visibility: `recovery.lease.renew lease.outcome:lost`, o `deploy deploy.block.reason:LEASE_LOST`
 - APM: `resource_name:recovery.lease.renew @lease.outcome:lost`. Para ver el evento: abrir el span y buscar `lease.lost`
   en eventos (los eventos no se filtran en la búsqueda **[T3: ¿hay filtro por nombre de evento?]**).
-- `deploy.service` no está en `recovery.lease.renew`: para agrupar por servicio consultá `recovery.run deploy.block.reason:LEASE_LOST` (`@deploy.block.reason` en APM) y agrupá ahí; en el span de lease, agrupá por `deploy.op.id`.
+- `deploy.service` no está en `recovery.lease.renew`: para agrupar por servicio consultá `deploy deploy.block.reason:LEASE_LOST` (`@deploy.block.reason` en APM) y agrupá ahí; en el span de lease, agrupá por `deploy.op.id`.
 - Se usa: contar pérdidas de reserva. Cada una es un runner que se quedó sin renovar: mirar
   `lease.renew_failed` anteriores y su `error.class` (escenario 4).
 
 ### Q9. Takeovers
 
 - Búsqueda: `recovery.takeover` (CI) | `resource_name:recovery.takeover` (APM)
-- Alternativa, y la forma de agrupar por servicio: `recovery.run deploy.command:takeover` (`@deploy.command:takeover` en APM), o los runs con `@deploy.run.attempt:>1`. `deploy.service` no está en `recovery.takeover`: ahí agrupá por `deploy.op.id`.
+- Alternativa, y la forma de agrupar por servicio: `deploy deploy.command:takeover` (`@deploy.command:takeover` en APM), o los runs con `@deploy.run.attempt:>1`. `deploy.service` no está en `recovery.takeover`: ahí agrupá por `deploy.op.id`.
 - Se usa: ver takeovers hechos; cada uno es un servicio que quedó ocupado. `deploy.lease.epoch` sube con cada uno.
 - **Ojo**: esta query sirve para auditar, no para decidir un takeover. Ver el escenario 12 antes de hacer uno.
 
@@ -364,11 +372,11 @@ Los "Group by" y "Measure" se configuran en el widget Timeseries/Top list/Table 
 ### Q11. Tiempo hasta cerrar
 
 - Búsqueda: `recovery.close` (CI) | `resource_name:recovery.close` (APM)
-- Medida: duración p50/p95, Group by `deploy.service` (si no está en `recovery.close`, usar `recovery.run` filtrado por
+- Medida: duración p50/p95, Group by `deploy.service` (si no está en `recovery.close`, usar `deploy` filtrado por
   `deploy.outcome:closed` y medir su duración)
 - Se usa: cuánto tarda la transacción de cierre (debería ser decenas de ms). Un valor alto es DynamoDB lento o
   throttling: ver `db.transaction.items` y `error.class`. El tiempo total del deploy es la duración de
-  `recovery.run deploy.outcome:closed`.
+  `deploy deploy.outcome:closed`.
 
 Todas estas queries son **[T3]** en su sintaxis exacta. Los nombres de span, atributo y valor están verificados contra
 `internal/recovery/telemetry` (ver "Validación" en el PR).
@@ -378,14 +386,14 @@ Todas estas queries son **[T3]** en su sintaxis exacta. Los nombres de span, atr
 Para cada escenario: filtro, y qué leer en la traza.
 
 **1. Deploy lento.**
-Filtro: Q1 para el `step.kind` más lento, Q2 para ver si es espera. Abrir el `recovery.run` lento.
+Filtro: Q1 para el `step.kind` más lento, Q2 para ver si es espera. Abrir el `deploy` lento.
 Lectura: ordená los hijos por duración. Si domina `recovery.step.wait` (`step.wait_ms` alto): Lambda tarda en actualizar,
 no es nuestro. Si dominan reintentos (`step.retry.backoff_ms`, `step.throttled.count`): throttling (escenario 8). Si el
 tiempo está en `recovery.step.intent`/`confirm` o `recovery.close`: DynamoDB lento (mirar `error.class:throttle`). Si
 es `recovery.validate`: depende de `validation.window_s`, es una espera configurada.
 
 **2. Deploy bloqueado.**
-Filtro: `recovery.run deploy.outcome:blocked` y `deploy.service:<servicio>` (Q7).
+Filtro: `deploy deploy.outcome:blocked` y `deploy.service:<servicio>` (Q7).
 Lectura: `deploy.block.reason` dice por qué y `deploy.block.step` en qué paso. Con APM, el evento `blocked` está en el run.
 Siguiente: `DRIFT` -> escenario 6; `AWS_RESULT_UNKNOWN` -> escenario 3; `LEASE_LOST` -> escenario 4;
 `ARTIFACT_UNAVAILABLE` -> escenario 9; `CHECK_FAILED`/`INCOMPATIBLE_EXECUTOR`/`CODE_STORAGE_QUOTA`/`UNSUPPORTED_CHANGE`/`AWS_ERROR`
@@ -409,7 +417,7 @@ otro tomó la reserva (mirar si hay un `recovery.takeover` con `lease.holder.run
 **5. Takeover.**
 Filtro: Q9 y `deploy.command:takeover`.
 Lectura: `recovery.takeover` con evento `takeover` (`lease.holder.run_id` = el run anterior, `deploy.lease.epoch` nuevo).
-El run viejo, si sigue vivo, pierde la reserva (escenario 4). El `recovery.run` del takeover tiene `deploy.resumed=true`
+El run viejo, si sigue vivo, pierde la reserva (escenario 4). El `deploy` del takeover tiene `deploy.resumed=true`
 y link al primer run.
 
 **6. Drift.**
@@ -425,7 +433,7 @@ Lectura: en `recovery.validate`: `validation.decision=rollback`. Mirar `validati
 se compara `validation.error_rate` contra `validation.threshold`; con `low` se decide por el healthcheck
 (`validation.healthcheck.status`, `.latency_ms`). Si `validation.cloudwatch_error=true`, no se pudo leer CloudWatch y la
 decisión es la de respaldo. Después de la validación, los pasos con `deploy.op.direction=ROLLBACK` son el rollback; el
-run termina `deploy.outcome=rolled_back`. **[T3: confirmar si el rollback automático es el mismo `recovery.run` o uno nuevo con `deploy.command=rollback`.]**
+run termina `deploy.outcome=rolled_back`. **[T3: confirmar si el rollback automático es el mismo `deploy` o uno nuevo con `deploy.command=rollback`.]**
 
 **8. Throttling.**
 Filtro: Q6, y `recovery.step @step.throttled.count:>0`.
@@ -451,7 +459,7 @@ Lectura: `recovery.cancel` es una cancelación deliberada. `error.class=canceled
 corte (SIGTERM, timeout del job): el paso queda `INTENT`/`UNKNOWN` y se retoma con un re-run (escenario 3).
 
 **12. Servicio ocupado ("ocupado por el deploy X").**
-Filtro: `recovery.lease.acquire lease.outcome:busy` | `recovery.run deploy.outcome:busy`.
+Filtro: `recovery.lease.acquire lease.outcome:busy` | `deploy deploy.outcome:busy`.
 Lectura: `lease.holder.run_id` es quién la tiene. Si el run dueño sigue renovando (`recovery.lease.renew` cada minuto),
 esperar. Si dejó de renovar: `lease.outcome=stale_takeover_required` en un intento posterior. **Que la reserva venza no prueba que el proceso murió.** Antes de un takeover verificá que el job de GitHub terminó (el "Re-run failed jobs" lo hace solo; a mano, lo confirma un operador). Si la API de GitHub no responde, **NO hagas takeover**: re-run cuando vuelva. Sobre un runner congelado que despierta tarde queda el hueco de X7 (ver SPEC, "Pruebas de caos"). Qué se ve después: escenario 5.
 

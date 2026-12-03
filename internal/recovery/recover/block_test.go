@@ -372,7 +372,7 @@ func TestBlockOwnReplayIsSuccess(t *testing.T) {
 	sp.RequireAttr(t, "db.condition_failed", true) // own_write implies condition_failed
 }
 
-// Telemetry: Block opens no span of its own (G1 owns recovery.run and the event
+// Telemetry: Block opens no span of its own (G1 owns deploy and the event
 // blocked); it annotates the db attributes on the span in the context.
 func TestBlockAnnotatesDBInfoOnTheCallerSpan(t *testing.T) {
 	t.Parallel()

@@ -60,7 +60,7 @@ func TestVerifySpanNestsUnderTheRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	endRun(nil)
-	if got, want := rec.Tree(), "recovery.run\n  recovery.package.fetch\n"; got != want {
+	if got, want := rec.Tree(), "deploy\n  recovery.package.fetch\n"; got != want {
 		t.Fatalf("tree:\n%s\nwant:\n%s", got, want)
 	}
 }

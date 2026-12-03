@@ -10,7 +10,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/testkit/fakes"
 )
 
-// A resume is one recovery.run (deploy.command=resume, linked to the first run, resolution resume) with the
+// A resume is one deploy (deploy.command=resume, linked to the first run, resolution resume) with the
 // recovery.takeover span of R3 and the takeover event inside it, and the steps, validation and close of the executor. No
 // value of the environment of the service reaches a span, and no span is left open (the recorder checks it).
 func TestResumeTelemetry(t *testing.T) {
@@ -48,7 +48,7 @@ func TestResumeTelemetry(t *testing.T) {
 
 	take := rec.One(t, telemetry.SpanTakeover)
 	if take.ParentID != run.SpanID {
-		t.Fatalf("recovery.takeover is not a child of recovery.run")
+		t.Fatalf("recovery.takeover is not a child of deploy")
 	}
 	ev := take.EventsNamed(telemetry.EventTakeover)
 	if len(ev) != 1 {
@@ -66,7 +66,7 @@ func TestResumeTelemetry(t *testing.T) {
 	telemetrytest.AssertNoValue(t, rec, rSecret, in.Owner.Name)
 }
 
-// The error path: GitHub cannot say the previous run ended. recovery.takeover ends with error.class, recovery.run ends busy,
+// The error path: GitHub cannot say the previous run ended. recovery.takeover ends with error.class, deploy ends busy,
 // and nothing else was started.
 func TestResumeTakeoverErrorTelemetry(t *testing.T) {
 	e := newEnv(t)

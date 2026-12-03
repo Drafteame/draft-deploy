@@ -56,7 +56,7 @@ func AttrKeys() []attribute.Key { return append([]attribute.Key(nil), attrRegist
 
 // Span names. The tree is documented in docs/recovery/CONTRACTS.md.
 var (
-	SpanRun             = span("recovery.run")
+	SpanRun             = span("deploy")
 	SpanPackageFetch    = span("recovery.package.fetch")
 	SpanLeaseAcquire    = span("recovery.lease.acquire")
 	SpanLeaseRenew      = span("recovery.lease.renew")
@@ -79,6 +79,18 @@ var (
 	SpanCancel      = span("recovery.cancel")
 	SpanTakeover    = span("recovery.takeover")
 	SpanAdopt       = span("recovery.adopt")
+)
+
+// The phase model (see phases.go): with the default detail a deploy exports
+// these spans in place of the fine grained ones above, which only the full
+// detail (DRAFT_DEPLOY_OTEL_DETAIL=full) exports.
+var (
+	SpanPrepare  = span("deploy.prepare")  // lease, package, observe, plan, baseline
+	SpanPublish  = span("deploy.publish")  // code and configuration of the functions
+	SpanFunction = span("deploy.function") // one per function, under publish
+	SpanRollout  = span("deploy.rollout")  // aliases, health and metrics
+	SpanStage    = span("deploy.stage")    // one per VALIDATE_STAGE (gradual rollouts, bake)
+	SpanFinalize = span("deploy.finalize") // triggers, deletes, prune, close
 )
 
 // Event names. Each one is a point in time inside a span, for things that
@@ -116,7 +128,8 @@ var (
 	AttrDeployResumed        = key("deploy.resumed")
 	AttrDeployFunctionsCount = key("deploy.functions.count")
 	AttrDeployStepsCount     = key("deploy.steps.count")
-	// Result of the run, only on recovery.run.
+	AttrDeployStrategy       = key("deploy.strategy") // direct | gradual
+	// Result of the run, only on deploy.
 	AttrDeployOutcome     = key("deploy.outcome")
 	AttrDeployBlockReason = key("deploy.block.reason")
 	AttrDeployBlockStep   = key("deploy.block.step")
@@ -191,6 +204,30 @@ var (
 	AttrPruneDeleted      = key("prune.deleted")
 	AttrPruneKeptBaseline = key("prune.kept.baseline")
 	AttrPruneKeptOpenOp   = key("prune.kept.open_op")
+
+	// Counters of the phase model: totals of the AWS calls made under a span.
+	AttrAWSCalls      = key("aws.calls")
+	AttrAWSRetries    = key("aws.retries")
+	AttrAWSThrottles  = key("aws.throttles")
+	AttrFunctionClass = key("function.class") // deploy.function: planner class
+	AttrPhaseSteps    = key("phase.steps")    // ledger steps run under the span
+	AttrLeaseRenewals = key("lease.renewals") // renewals during the span
+
+	// Rollout and stage attributes of the phase model.
+	AttrTrafficPercent       = key("traffic.percent")      // deploy.stage: percent of traffic on the new version
+	AttrStageKind            = key("stage.kind")           // deploy.stage: "step" | "bake"
+	AttrRolloutPreflightOK   = key("rollout.preflight.ok") // deploy.rollout: health invokes that passed before the move
+	AttrRolloutPreflightFail = key("rollout.preflight.failed")
+	AttrRolloutPingsOK       = key("rollout.pings.ok") // deploy.rollout: health invokes after the move (direct: the final pings)
+	AttrRolloutPingsFail     = key("rollout.pings.failed")
+	AttrRolloutDecision      = key("rollout.decision") // deploy.rollout: promote | rollback
+	// Functions of the run by planner class, on deploy.
+	AttrFunctionsNoop          = key("deploy.functions.noop")
+	AttrFunctionsCodeOnly      = key("deploy.functions.code_only")
+	AttrFunctionsConfigOnly    = key("deploy.functions.config_only")
+	AttrFunctionsCodeAndConfig = key("deploy.functions.code_and_config")
+	AttrFunctionsCreate        = key("deploy.functions.create")
+	AttrFunctionsDelete        = key("deploy.functions.delete")
 
 	// Additions to the PLAN catalog.
 	AttrFunctionName     = key("function.name") // recovery.observe.function

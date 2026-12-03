@@ -12,6 +12,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/strategy"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
 // The parallel executor (contract-15, design 5.1 and 3.6). The plan keeps its order; this file derives the phases
@@ -223,7 +224,7 @@ func (x *executor) executeParallel() (*Result, error) {
 			return x.failParallel(f)
 		}
 		if rp != nil && rp.Watch > 0 {
-			if f := x.sharedWindow(lanes, rp, rp.Watch, rp.MetricsWindow, nil); len(f) > 0 {
+			if f := x.sharedWindow(lanes, rp, telemetry.StageInfo{Percent: 100, Bake: true}, rp.Watch, rp.MetricsWindow, nil); len(f) > 0 {
 				return x.failParallel(f)
 			}
 		}

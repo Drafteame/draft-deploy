@@ -1,6 +1,7 @@
 package run
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
 	"github.com/Drafteame/draft-deploy/internal/recovery/strategy"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
 // The strategy plan in the parallel executor (design section 5, docs/recovery/STRATEGIES.md). Barrier B2: after B1 every
@@ -150,7 +152,7 @@ func (x *executor) releaseStaged(lanes []*laneSteps, rp *strategy.Plan) []laneFa
 		return f
 	}
 	if rp.Bake > 0 {
-		return x.sharedWindow(lanes, rp, rp.Bake, true, nil)
+		return x.sharedWindow(lanes, rp, telemetry.StageInfo{Percent: 100, Bake: true}, rp.Bake, true, nil)
 	}
 	return nil
 }
@@ -169,7 +171,7 @@ func (x *executor) splitting(keys []string) []string {
 // sharedWindow is ONE hold for the service (the pings every PingInterval go to the new versions by qualifier), then, when
 // window is true, ONE batched read of the metrics of the functions judged by metrics and one VALIDATE_STAGE row per
 // function. part nil means every function with an alias.
-func (x *executor) sharedWindow(lanes []*laneSteps, rp *strategy.Plan, hold time.Duration, window bool, part []string) []laneFailure {
+func (x *executor) sharedWindow(lanes []*laneSteps, rp *strategy.Plan, stage telemetry.StageInfo, hold time.Duration, window bool, part []string) []laneFailure {
 	if part == nil {
 		part = x.stagedKeys(lanes)
 	}
@@ -214,7 +216,7 @@ func (x *executor) sharedWindow(lanes []*laneSteps, rp *strategy.Plan, hold time
 			r := reads[p.Function]
 			w = &r
 		}
-		if err := x.rollbackIfMoved(part[i], p, b, x.kit.Alias.ValidateStageFromWindow(x.stageCtx(part[i]), p, b, w)); err != nil {
+		if err := x.rollbackIfMoved(part[i], p, b, x.inStage(x.stageCtx(part[i]), stage, func(c context.Context) error { return x.kit.Alias.ValidateStageFromWindow(c, p, b, w) })); err != nil {
 			x.noteFailedOf(part[i])
 			return err
 		}
@@ -285,10 +287,11 @@ type polled struct {
 // judged by metrics has shown its first datapoint, at most strategy.FirstDatapointMaxWait after its move (the poll that
 // first sees the data is judged before the stage can end). Then ONE VALIDATE_STAGE row per function.
 func (x *executor) stageHold(lanes []*laneSteps, rp *strategy.Plan, st strategy.Stage, part []string) []laneFailure {
+	stage := telemetry.StageInfo{Percent: int64(st.Percent)}
 	began := x.holdStart(part, st.Percent)
 	spent := max(x.r.clk.Now().Sub(began), 0)
 	if !st.Window || x.kit.Alias == nil {
-		return x.sharedWindow(lanes, rp, max(st.Hold-spent, 0), false, part)
+		return x.sharedWindow(lanes, rp, stage, max(st.Hold-spent, 0), false, part)
 	}
 	var ps []*polled
 	byKey := map[string]*polled{}
@@ -408,7 +411,7 @@ func (x *executor) stageHold(lanes []*laneSteps, rp *strategy.Plan, st strategy.
 			r.Cumulative, r.Min = true, rp.MinInvocations
 			w = &r
 		}
-		if err := x.rollbackIfMoved(part[i], p, b, x.kit.Alias.ValidateStageFromWindow(x.stageCtx(part[i]), p, b, w)); err != nil {
+		if err := x.rollbackIfMoved(part[i], p, b, x.inStage(x.stageCtx(part[i]), stage, func(c context.Context) error { return x.kit.Alias.ValidateStageFromWindow(c, p, b, w) })); err != nil {
 			x.noteFailedOf(part[i])
 			return err
 		}
@@ -436,4 +439,19 @@ func (x *executor) cumulativeSince(rp *strategy.Plan, part []string, began time.
 		x.planSince = t
 	}
 	return x.planSince
+}
+
+// validateAt validates one stage of the rollout of p's function: deploy.stage with its traffic percent.
+func (x *executor) validateAt(p alias.Params, b alias.Baseline, percent int64, bake bool, wait time.Duration) error {
+	return x.inStage(x.ctx, telemetry.StageInfo{Percent: percent, Bake: bake}, func(c context.Context) error {
+		return x.kit.Alias.ValidateStage(c, p, b, wait)
+	})
+}
+
+// inStage runs f inside the deploy.stage span described by si.
+func (x *executor) inStage(ctx context.Context, si telemetry.StageInfo, f func(context.Context) error) error {
+	sctx, end := telemetry.StartStage(ctx, si)
+	err := f(sctx)
+	end(err)
+	return err
 }

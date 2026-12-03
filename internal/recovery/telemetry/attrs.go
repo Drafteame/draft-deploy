@@ -88,10 +88,10 @@ func (b *builder) num(k attribute.Key, v int64) {
 
 func (b *builder) add(a Attr) { *b = append(*b, a) }
 
-// Command is the CLI command a recovery.run executes (deploy.command).
+// Command is the CLI command a deploy executes (deploy.command).
 type Command string
 
-// Commands that open a recovery.run.
+// Commands that open a deploy.
 const (
 	CommandDeploy      Command = "deploy"
 	CommandResume      Command = "resume"
@@ -151,7 +151,7 @@ func IsResolution(r Resolution) bool {
 }
 
 // RunInfo holds the common attributes of an operation. StartRun writes them on
-// recovery.run and every recovery.step copies them, so a step can be filtered
+// deploy and every recovery.step copies them, so a step can be filtered
 // without going up to its run. Zero values mean "not known yet" and are
 // omitted, except Resumed, which is always written by StartRun (false is a
 // useful filter value); UpdateRun fills in what became known later, such as
@@ -170,6 +170,7 @@ type RunInfo struct {
 	LeaseEpoch       int64
 	RunAttempt       int64
 	Resumed          bool
+	Strategy         string // direct | gradual
 	FunctionsCount   int64
 	StepsCount       int64
 }
@@ -197,6 +198,7 @@ func (r RunInfo) Attrs() []Attr {
 	b.num(AttrDeployLeaseEpoch, r.LeaseEpoch)
 	b.num(AttrDeployRunAttempt, r.RunAttempt)
 	b.add(flag(AttrDeployResumed, r.Resumed))
+	b.str(AttrDeployStrategy, r.Strategy)
 	b.num(AttrDeployFunctionsCount, r.FunctionsCount)
 	b.num(AttrDeployStepsCount, r.StepsCount)
 	return b
@@ -225,6 +227,7 @@ func (r *RunInfo) merge(o RunInfo) {
 	setNum(&r.ClosedGeneration, o.ClosedGeneration)
 	setNum(&r.LeaseEpoch, o.LeaseEpoch)
 	setNum(&r.RunAttempt, o.RunAttempt)
+	setStr(&r.Strategy, o.Strategy)
 	setNum(&r.FunctionsCount, o.FunctionsCount)
 	setNum(&r.StepsCount, o.StepsCount)
 	r.Resumed = r.Resumed || o.Resumed

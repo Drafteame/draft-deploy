@@ -164,7 +164,7 @@ func TestBaselineSpansNestUnderTheRun(t *testing.T) {
 	_, err := b.Put(ctx, "svc", "dev", 1, fullSnapshot())
 	noErr(t, err)
 	endRun(nil)
-	want := "recovery.run\n  recovery.baseline.put\n"
+	want := "deploy\n  recovery.baseline.put\n"
 	if got := rec.Tree(); got != want {
 		t.Fatalf("tree:\n%s\nwant:\n%s", got, want)
 	}
