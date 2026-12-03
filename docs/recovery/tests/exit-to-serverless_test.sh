@@ -565,6 +565,36 @@ check "events verify: the INFO line gives the count (2) and says cleanup removes
 vdir v7; refuse "events verify: after the first sls deploy (UPDATE_COMPLETE) two statements fail" vrun v7 "$TMP/v2raw" UPDATE_COMPLETE
 check "events verify: says 2 statements, 1 of them eb-" grep -q "FAIL rule .* permission statements on usertracking-dev-track-event:live: 2 (eb-: 1), want exactly 1" "$TMP/v7.log"
 
+# 13. close-ledger: the last step runs `draft-deploy exit` with an explicit stack name, and only when it is safe
+cat >"$TMP/fakebin/draft-deploy" <<'FAKE'
+#!/bin/bash
+echo "draft-deploy $*" >>"$FAKE_LOG"
+exit "${FAKE_DD_RC:-0}"
+FAKE
+chmod +x "$TMP/fakebin/draft-deploy"
+CLG=(close-ledger --service platform-test --region us-east-2 --state-table draft_deploy_state --package-bucket draft-deploy-packages-dev)
+: >"$FAKE_LOG"
+refuse "close-ledger: refuses without --yes" fakerun "$PT/raw" 111111111111 UPDATE_COMPLETE "${CLG[@]}" --dir "$TMP/cg1"
+eq "close-ledger: nothing was run without --yes" 0 "$(calls 'draft-deploy exit')"
+refuse "close-ledger: refuses while the stack is not stable" fakerun "$PT/raw" 111111111111 UPDATE_IN_PROGRESS "${CLG[@]}" --dir "$TMP/cg2" --yes
+refuse "close-ledger: refuses when there is no stack" fakerun "$PT/raw" 111111111111 NONE "${CLG[@]}" --dir "$TMP/cg3" --yes
+refuse "close-ledger: refuses without a state table" fakerun "$PT/raw" 111111111111 UPDATE_COMPLETE close-ledger --service platform-test --region us-east-2 --package-bucket b --dir "$TMP/cg4" --yes
+refuse "close-ledger: refuses without a package bucket" fakerun "$PT/raw" 111111111111 UPDATE_COMPLETE close-ledger --service platform-test --region us-east-2 --state-table t --dir "$TMP/cg5" --yes
+refuse "close-ledger: refuses a stage other than dev without --allow-stage" fakerun "$PT/raw" 111111111111 UPDATE_COMPLETE "${CLG[@]}" --stage feature --dir "$TMP/cg6" --yes
+refuse "close-ledger: refuses the prod account without the prod switches" fakerun "$PT/raw" 632258128187 UPDATE_COMPLETE "${CLG[@]}" --dir "$TMP/cg7" --yes
+refuse "close-ledger: refuses when the binary is not there" env DRAFT_DEPLOY_BIN=/nonexistent/draft-deploy bash -c "$(declare -f fakerun); TMP='$TMP' SCRIPT='$SCRIPT'; fakerun '$PT/raw' 111111111111 UPDATE_COMPLETE close-ledger --service platform-test --region us-east-2 --state-table t --package-bucket b --dir '$TMP/cg8' --yes"
+eq "close-ledger: none of the refusals ran draft-deploy exit" 0 "$(calls 'draft-deploy exit')"
+fakerun "$PT/raw" 111111111111 UPDATE_COMPLETE "${CLG[@]}" --dir "$TMP/cg9" --yes >"$TMP/cg9.log" 2>&1 || { cat "$TMP/cg9.log"; bad "close-ledger ran"; }
+eq "close-ledger: runs draft-deploy exit exactly once" 1 "$(calls 'draft-deploy exit')"
+check "close-ledger: passes the service, stage and the default stack name" grep -q "draft-deploy exit --service-name platform-test --stage dev --stack-name platform-test-dev " "$FAKE_LOG"
+check "close-ledger: passes the state table, the bucket and the region" grep -q -- "--state-table draft_deploy_state --package-bucket draft-deploy-packages-dev --region us-east-2" "$FAKE_LOG"
+check "close-ledger: says the service is marked exited" grep -q "close-ledger done: platform-test/dev is marked exited" "$TMP/cg9.log"
+check "close-ledger: writes the phase to the timings" grep -q "close-ledger" "$TMP/cg9/timings.tsv"
+: >"$FAKE_LOG"
+fakerun "$PT/raw" 111111111111 IMPORT_COMPLETE "${CLG[@]}" --stack custom-stack --dir "$TMP/cg10" --yes >"$TMP/cg10.log" 2>&1 || { cat "$TMP/cg10.log"; bad "close-ledger with --stack ran"; }
+check "close-ledger: an explicit --stack is passed as --stack-name" grep -q -- "--stack-name custom-stack " "$FAKE_LOG"
+refuse "close-ledger: a refusal of draft-deploy exit fails the step" env FAKE_DD_RC=1 bash -c "$(declare -f fakerun); TMP='$TMP' SCRIPT='$SCRIPT' PT='$PT'; fakerun '$PT/raw' 111111111111 UPDATE_COMPLETE close-ledger --service platform-test --region us-east-2 --state-table t --package-bucket b --dir '$TMP/cg11' --yes"
+
 echo
 echo "passed $PASS, failed $FAILN"
 [ "$FAILN" = 0 ]
