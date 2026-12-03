@@ -1230,3 +1230,48 @@ func TestSetExpiryNeverShrinks(t *testing.T) {
 		t.Fatalf("expiry after release = %d, want 0", got)
 	}
 }
+
+// DEV-898: Guard never calls DynamoDB, so a process that froze and woke up after a takeover still passes it.
+// GuardStrong reads STATE and refuses it.
+func TestGuardStrongRefusesAProcessThatWokeUpAfterATakeover(t *testing.T) {
+	t.Parallel()
+	s, clock := newLeaseStore(t)
+	seedAvailable(t, s, 12, 3)
+	zombie := mustAcquire(t, s, ownerN(t, 1), 12, "op-A")
+	if err := zombie.GuardStrong(t.Context()); err != nil {
+		t.Fatalf("the owner passes: %v", err)
+	}
+
+	// The process freezes; its lease expires and another one takes over. The zombie has not heard of it.
+	next := expireAndTakeOver(t, s, clock, ownerN(t, 2))
+	clock.Advance(-LeaseDuration) // its own clock still says the lease is fine
+	if err := zombie.Guard(); err != nil {
+		t.Fatalf("Guard alone cannot see the takeover, got %v", err)
+	}
+
+	err := zombie.GuardStrong(t.Context())
+	if !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("GuardStrong after a takeover = %v, want ErrLeaseLost", err)
+	}
+	if err := zombie.Guard(); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("the refusal marks the lease lost, Guard = %v", err)
+	}
+	if err := next.GuardStrong(t.Context()); err != nil {
+		t.Fatalf("the new owner passes: %v", err)
+	}
+}
+
+// A STATE that cannot be read refuses the call (fail closed) and does not mark the lease lost.
+func TestGuardStrongFailsClosedWhenStateCannotBeRead(t *testing.T) {
+	t.Parallel()
+	s, clock := newLeaseStore(t)
+	l := newLease(s, "SERVICE#missing", ownerN(t, 1), 3, clock.Now().Add(LeaseDuration).UnixMilli())
+
+	err := l.GuardStrong(t.Context())
+	if err == nil || errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("err = %v, want a refusal that is not ErrLeaseLost", err)
+	}
+	if gerr := l.Guard(); gerr != nil {
+		t.Fatalf("an unreadable row does not prove the lease lost: %v", gerr)
+	}
+}

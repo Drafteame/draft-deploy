@@ -156,9 +156,12 @@ type Steps struct {
 	// Guard is rule 5 for the delete: the caller (G1) passes lease.Guard. It runs
 	// IMMEDIATELY before DeleteFunction, after the reads of AWS and with no I/O in
 	// between. Required by DeleteFunction (nil is ErrInvalidInput).
-	Guard    func() error
-	Aliases  awsapi.LambdaAliasLister // required by delete
-	Triggers TriggerLister            // required by the forward delete
+	Guard func() error
+	// StrongGuard is Lease.GuardStrong (DEV-898): the guard plus a consistent read of STATE. DeleteFunction runs it
+	// instead of Guard when it is set (nil keeps Guard alone).
+	StrongGuard func(context.Context) error
+	Aliases     awsapi.LambdaAliasLister // required by delete
+	Triggers    TriggerLister            // required by the forward delete
 
 	Clock        engine.Clock  // default engine.RealClock
 	PollInterval time.Duration // default 2s: wait for Active

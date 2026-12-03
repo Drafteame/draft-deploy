@@ -200,6 +200,9 @@ type Config struct {
 	OpID        string
 	// Guard is the lease guard (G1 passes lease.Guard). Required.
 	Guard func() error
+	// StrongGuard is Lease.GuardStrong (DEV-898): the guard plus a consistent read of STATE. Deleting an event source
+	// mapping runs it instead of Guard when it is set.
+	StrongGuard func(context.Context) error
 }
 
 // Steps builds the trigger steps of ONE operation.
@@ -212,6 +215,7 @@ type Steps struct {
 	pk     string
 	opID   string
 	guard  func() error
+	strong func(context.Context) error
 }
 
 // New validates cfg.
@@ -219,7 +223,7 @@ func New(cfg Config) (*Steps, error) {
 	if cfg.Engine == nil || cfg.Lambda == nil || cfg.EventBridge == nil || cfg.Permissions == nil || cfg.Ledger == nil || cfg.PK == "" || cfg.OpID == "" || cfg.Guard == nil {
 		return nil, fmt.Errorf("%w: an engine, Lambda and EventBridge clients, the permissions writer, the ledger, the partition, the operation id and the lease guard are required", ErrInvalidInput)
 	}
-	s := &Steps{run: cfg.Engine, lam: cfg.Lambda, eb: cfg.EventBridge, perms: cfg.Permissions, ledger: cfg.Ledger, pk: cfg.PK, opID: cfg.OpID, guard: cfg.Guard}
+	s := &Steps{run: cfg.Engine, lam: cfg.Lambda, eb: cfg.EventBridge, perms: cfg.Permissions, ledger: cfg.Ledger, pk: cfg.PK, opID: cfg.OpID, guard: cfg.Guard, strong: cfg.StrongGuard}
 	return s, nil
 }
 
@@ -771,7 +775,11 @@ func (s *Steps) removeStale(ctx context.Context, in SyncInput, p parsed) (mappin
 		if p.arns[aws.ToString(m.EventSourceArn)] {
 			continue
 		}
-		if err := s.guard(); err != nil {
+		guard := s.guard
+		if s.strong != nil {
+			guard = func() error { return s.strong(ctx) }
+		}
+		if err := guard(); err != nil {
 			return mappings, rules, err
 		}
 		if _, err := s.lam.DeleteEventSourceMapping(ctx, &lambda.DeleteEventSourceMappingInput{UUID: m.UUID}, singleLambda); err != nil && !isNotFound(err) {
