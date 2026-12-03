@@ -1,3 +1,9 @@
+## v0.10.0 (2026-12-03)
+
+### Features
+
+- **recovery**: production gates and opt-in OpenTelemetry tracing [DEV-898, DEV-904, DEV-953, DEV-783] (#98)
+
 ## v0.9.1 (2026-12-03)
 
 ### Bug Fixes
