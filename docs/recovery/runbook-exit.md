@@ -271,6 +271,7 @@ $X verify    --service $SERVICE --url "$SERVICE_URL"  # stack, resources, aliase
 $X freeze-end --service $SERVICE                      # first healthy request after import AND first sls deploy: prints the freeze window
 $X cleanup   --service $SERVICE                       # READ + prints the plan; refuses without the two confirmations below
 $X cleanup   --service $SERVICE --yes --confirm cleanup-$SERVICE-$STAGE   # deletes the unused draft-deploy leftovers
+$X close-ledger --service $SERVICE --state-table $STATE_TABLE --package-bucket $PACKAGE_BUCKET --yes   # marks the service as exited in the ledger (draft-deploy exit)
 $X scrub     --service $SERVICE --yes                 # deletes every file of the work dir that can hold resolved values
 ```
 
@@ -285,6 +286,7 @@ What each command does:
 | `drift` | starts a drift detection (no resource change) | Prints every resource that is not `IN_SYNC`. Event source mappings have no drift detection: compare them by hand. |
 | `verify` | read only | Stack status, every imported logical id present, `live` aliases exist (prints the version then and now), each imported EventBridge rule (state `ENABLED`, exactly one target, the function alias it had, exactly one permission statement for that rule on the alias; it prints the counts), optional `--url` answers 2xx. Exit 1 on any failure. |
 | `cleanup` | DELETES (after the first sls deploy) | Needs the stack in `UPDATE_COMPLETE`. Reads the API, routes, integrations and function policies again from AWS (not from the old inventory) and prints exactly what it will delete and what it keeps, with the reason. Deletes only: an integration that no route references and whose function has another integration that a route does reference (`aws apigatewayv2 delete-integration`); a statement whose sid starts with `draft-deploy-` when a Serverless statement covers the same function, alias, principal and API (`aws lambda remove-permission --qualifier`); a statement `eb-<rule>` of the `events.amazonaws.com` principal when a Serverless statement covers the same function, alias and rule ARN. It never deletes a rule or a target. A service without an HTTP API (usertracking) works: the integration part is empty. Reads the routes once more right before deleting and stops if a planned integration is referenced now; it also reads the policy of each function alias again and stops if an `eb-` statement or its Serverless twin is not there for the same rule. Needs `--yes` AND `--confirm cleanup-<service>-<stage>` (a typo or a copied command deletes nothing). Dev only: other stages need `--allow-stage`, prod also `EXIT_ALLOW_PROD=1`, and the prod account is refused like in the other commands. Every deletion is a phase in the timings. |
+| `close-ledger` | writes the draft-deploy ledger | Runs `draft-deploy exit` for the service (binary from `DRAFT_DEPLOY_BIN` or `PATH`; table and bucket from `--state-table`/`--package-bucket` or `DRAFT_DEPLOY_STATE_TABLE`/`DRAFT_DEPLOY_PACKAGE_BUCKET`). Needs `--yes`, a dev stage, the stack in `UPDATE_COMPLETE` or `IMPORT_COMPLETE`, and the account guard. Run it last, after `cleanup` and before `scrub`. From then on draft-deploy refuses the service until `deploy --reonboard` (4.10). |
 | `scrub` | no (local files) | Needs `--yes`. Deletes from the work dir `import-template*.json`, `*.from-script.json`, `cloudformation-template*.json` (any depth), `serverless-state.json` and `template-result.json`, and rewrites `raw/functions.json` with every environment value replaced by `<redacted>`. If the import template was uploaded with `--template-bucket`, it prints the S3 object to delete by hand. |
 | `freeze-start`, `freeze-end`, `timings` | no | Markers and the table of phase durations. The freeze window is `freeze-start` to `freeze-end` (`cut-start` and `cut-end` are the old names, still accepted). Every command also prints the table at its end. |
 
@@ -508,10 +510,22 @@ Steps (MUTATES, one resource type at a time, each with its own confirmation, bec
 Lost: downtime, the API id and URL, queued messages if the queue is recreated, function versions and logs, the ledger and
 baseline.
 
+### 4.10 Coming back to draft-deploy: `deploy --reonboard`
+
+After `close-ledger` the ledger says the service exited and every draft-deploy command that reads `STATE` refuses it; `status` shows `Availability: EXITED`.
+To bring the service back, prepare a package and run `deploy --reonboard`:
+
+- It is a re-onboarding: the same stack checks as the first onboarding (the Serverless stack must be gone first, see 4.9 or the onboarding runbook).
+- The photo of what AWS holds now becomes the new baseline, at generation `exitedGeneration + 1`.
+- One `ONBOARD` operation is written, linked to the `EXIT` one; `exited` is cleared. The history stays, and what Serverless changed is not drift.
+- `deploy` without `--reonboard` stays refused while the service is exited.
+- If the process dies in the middle the service stays `BUSY` and exited; after the reservation (5 minutes) the same command takes it again and finishes.
+
 ## 5. Checklist
 
 - [ ] Level chosen from the table in section 1, and why.
 - [ ] Service frozen in CI; nobody deploys it meanwhile.
 - [ ] `status` AVAILABLE (levels 2 and 3), generation and live versions written down.
 - [ ] Verification of the level done and recorded.
+- [ ] For level 3: after the first healthy Serverless deploy, `close-ledger` ran and `status` shows EXITED. To come back, `deploy --reonboard` (4.10).
 - [ ] For level 3: it was rehearsed in dev before this service was migrated (production gate).

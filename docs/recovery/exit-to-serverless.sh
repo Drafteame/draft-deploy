@@ -62,6 +62,14 @@
 #   verify       READ. Stack status, every imported resource present, alias versions, each imported EventBridge rule (state
 #                ENABLED, exactly one target to its alias, exactly one permission statement for it on the alias; the counts
 #                are printed), optional --url health check.
+#   close-ledger MUTATES THE LEDGER (not AWS resources). The LAST step, after the first sls deploy, verify and cleanup: runs
+#                `draft-deploy exit --service-name S --stage ST --stack-name <stack>` so the draft-deploy ledger says the
+#                service left (EXIT operation, STATE marked exited). From then on every draft-deploy command refuses the
+#                service, except `deploy --reonboard` (runbook-exit.md, 4.10). Needs the stack in UPDATE_COMPLETE or
+#                IMPORT_COMPLETE (checked here, and again by `exit`), --yes, and the state table and package bucket
+#                (--state-table / --package-bucket or DRAFT_DEPLOY_STATE_TABLE / DRAFT_DEPLOY_PACKAGE_BUCKET). The binary is
+#                `draft-deploy` on PATH, or DRAFT_DEPLOY_BIN. It always passes --stack-name, because the default of `exit`
+#                (<service>-<stage>) is wrong when serverless.yml sets provider.stackName.
 #   freeze-start Marker: the service is frozen: from now on no deploy of it is possible, by draft-deploy or by Serverless.
 #                (`cut-start` is the old name, still accepted.)
 #   freeze-end   Marker: first healthy request after the import AND the first Serverless deploy. Prints the length of the freeze
@@ -79,8 +87,10 @@
 #   --template-bucket B  (changeset) S3 bucket for templates over 51200 bytes (env EXIT_TEMPLATE_BUCKET).
 #   --strict             (template) see above.
 #   --confirm TEXT       (cleanup) must be exactly cleanup-<service>-<stage>.
+#   --state-table T      (close-ledger) DynamoDB state table of draft-deploy (env DRAFT_DEPLOY_STATE_TABLE).
+#   --package-bucket B   (close-ledger) S3 bucket of the packages of draft-deploy (env DRAFT_DEPLOY_PACKAGE_BUCKET).
 # Environment: AWS_PROFILE, AWS_REGION / AWS_DEFAULT_REGION / REGION, EXIT_SERVICE, EXIT_STAGE, EXIT_DIR,
-#   EXIT_ALLOW_PROD, EXIT_TEMPLATE_BUCKET.
+#   EXIT_ALLOW_PROD, EXIT_TEMPLATE_BUCKET, DRAFT_DEPLOY_BIN, DRAFT_DEPLOY_STATE_TABLE, DRAFT_DEPLOY_PACKAGE_BUCKET.
 #
 # Written for bash 3.2 (macOS) and the jq of the CI image: no mapfile, no associative arrays, no sed -i, no _nwise.
 # The tests (docs/recovery/tests) use a fake `aws`; the rehearsal (DEV-905) is what proves it against AWS.
@@ -959,6 +969,31 @@ cmd_cleanup() {
   echo "cleanup done: $n_int integration(s) and $n_perm permission statement(s) deleted."
 }
 
+# The last step: tell the draft-deploy ledger that the service left. `draft-deploy exit` refuses unless the service is AVAILABLE
+# with no open operation and the stack is stable; this checks the stack first so the refusal comes before anything is written.
+cmd_close_ledger() {
+  guard_account
+  local st bin="${DRAFT_DEPLOY_BIN:-draft-deploy}" table="${STATE_TABLE:-${DRAFT_DEPLOY_STATE_TABLE:-}}" bucket="${PACKAGE_BUCKET:-${DRAFT_DEPLOY_PACKAGE_BUCKET:-}}"
+  local -a args
+  st="$(stack_status)"
+  case "$st" in
+    UPDATE_COMPLETE | IMPORT_COMPLETE) ;;
+    *) die "stack $STACK is $st: close-ledger runs after the import and the first sls deploy (UPDATE_COMPLETE or IMPORT_COMPLETE)." ;;
+  esac
+  [ -n "$table" ] || die "close-ledger needs --state-table (or DRAFT_DEPLOY_STATE_TABLE)"
+  [ -n "$bucket" ] || die "close-ledger needs --package-bucket (or DRAFT_DEPLOY_PACKAGE_BUCKET)"
+  command -v "$bin" >/dev/null 2>&1 || die "$bin not found: put draft-deploy on PATH or set DRAFT_DEPLOY_BIN"
+  args=(exit --service-name "$SERVICE" --stage "$STAGE" --stack-name "$STACK" --state-table "$table" --package-bucket "$bucket")
+  [ -z "$REGION" ] || args+=(--region "$REGION")
+  [ -z "$PROFILE" ] || args+=(--profile "$PROFILE")
+  require_yes "write one EXIT operation and mark $SERVICE/$STAGE as exited in the draft-deploy ledger ($bin exit, stack $STACK)" \
+    "from then on draft-deploy refuses every command for the service except 'deploy --reonboard'; no AWS resource is touched"
+  phase_begin close-ledger
+  "$bin" "${args[@]}" </dev/null
+  phase_end
+  echo "close-ledger done: $SERVICE/$STAGE is marked exited. Check it with: $bin status --service-name $SERVICE --stage $STAGE (Availability: EXITED)."
+}
+
 # A file holds a resolved value when, read as text (JSON is flattened first, so values embedded in strings show up), a name that
 # looks like a credential (KEY, SECRET, TOKEN, PASSWORD, DSN in capitals, or token, secret, password, apikey, dsn as a word) is followed by a value of 8 or more characters that is neither a
 # placeholder ("<redacted>") nor an ssm: reference. It is a search by CONTENT, not by file name: a new file with resolved values is
@@ -1014,7 +1049,7 @@ main() {
   SERVICE="${EXIT_SERVICE:-}"; STAGE="${EXIT_STAGE:-dev}"; PROFILE="${AWS_PROFILE:-}"
   REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-${REGION:-}}}"
   DIR="${EXIT_DIR:-}"; YES=0; ALLOW_STAGE=""; SLS_TEMPLATE=""; INVENTORY=""; STACK=""; URL=""
-  TEMPLATE_BUCKET="${EXIT_TEMPLATE_BUCKET:-}"; STRICT=0; CONFIRM=""
+  TEMPLATE_BUCKET="${EXIT_TEMPLATE_BUCKET:-}"; STRICT=0; CONFIRM=""; STATE_TABLE=""; PACKAGE_BUCKET=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --service) SERVICE="${2:?}"; shift 2 ;;
@@ -1031,13 +1066,15 @@ main() {
       --template-bucket) TEMPLATE_BUCKET="${2:?}"; shift 2 ;;
       --strict) STRICT=1; shift ;;
       --confirm) CONFIRM="${2:?}"; shift 2 ;;
+      --state-table) STATE_TABLE="${2:?}"; shift 2 ;;
+      --package-bucket) PACKAGE_BUCKET="${2:?}"; shift 2 ;;
       *) die "unknown option: $1" ;;
     esac
   done
   case "$cmd" in help | -h | --help) usage; return 0 ;; esac
   [ -n "$SERVICE" ] || die "--service (or EXIT_SERVICE) is required"
   case "$cmd" in
-    inventory | changeset | execute | drift | verify | cleanup) guard_stage ;;
+    inventory | changeset | execute | drift | verify | cleanup | close-ledger) guard_stage ;;
   esac
   [ -n "$STACK" ] || STACK="$SERVICE-$STAGE"
   [ -n "$DIR" ] || DIR="./exit-$SERVICE-$STAGE"
@@ -1051,7 +1088,7 @@ main() {
   [ -z "$REGION" ] || AWS+=(--region "$REGION")
   [ -z "$PROFILE" ] || AWS+=(--profile "$PROFILE")
   case "$cmd" in
-    inventory | changeset | execute | drift | verify | cleanup) [ -n "$REGION" ] || die "--region (or AWS_REGION) is required" ;;
+    inventory | changeset | execute | drift | verify | cleanup | close-ledger) [ -n "$REGION" ] || die "--region (or AWS_REGION) is required" ;;
   esac
   trap on_exit EXIT
   case "$cmd" in
@@ -1062,6 +1099,7 @@ main() {
     drift) SHOW_TIMINGS=1; cmd_drift ;;
     verify) SHOW_TIMINGS=1; cmd_verify ;;
     cleanup) SHOW_TIMINGS=1; cmd_cleanup ;;
+    close-ledger) SHOW_TIMINGS=1; cmd_close_ledger ;;
     scrub) cmd_scrub ;;
     freeze-start | cut-start) marker freeze-start; say "freeze-start recorded: no deploy of the service is possible from now on (this is not a traffic downtime marker)" ;;
     freeze-end | cut-end) marker freeze-end; SHOW_TIMINGS=1; say "freeze-end recorded" ;;
