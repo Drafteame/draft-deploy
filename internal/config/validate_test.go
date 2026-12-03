@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestValidateResourceOwnershipAndStableNames(t *testing.T) {
 	s := &ServiceConfig{Name: "orders", Stage: "dev", Resources: &ResourcesConfig{
@@ -158,4 +161,50 @@ func resolvedRetention(t *testing.T, s *ServiceConfig, key string) int {
 		t.Fatal(err)
 	}
 	return fn.LogRetentionDays
+}
+
+func TestValidateRejectsAReservedConcurrencyBelowOne(t *testing.T) {
+	zero, neg, one, many := 0, -3, 1, 12
+	for name, c := range map[string]*int{"zero": &zero, "negative": &neg} {
+		t.Run(name, func(t *testing.T) {
+			s := &ServiceConfig{Name: "orders", Stage: "prod", Functions: map[string]FunctionConfig{"worker": {Concurrency: c}}}
+			err := s.Validate()
+			if err == nil {
+				t.Fatal("a reserved concurrency below 1 was accepted")
+			}
+			for _, want := range []string{`"worker"`, `stage "prod"`, "leave concurrency out"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("err = %q, want it to contain %q", err, want)
+				}
+			}
+		})
+	}
+	for name, c := range map[string]*int{"none": nil, "one": &one, "many": &many} {
+		t.Run("accepts "+name, func(t *testing.T) {
+			s := &ServiceConfig{Name: "orders", Stage: "dev", Functions: map[string]FunctionConfig{"worker": {Concurrency: c}}}
+			if err := s.Validate(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// The first function in alphabetical order is named, so the message does not change from one run to the next.
+func TestValidateNamesTheFirstFunctionWithABadConcurrency(t *testing.T) {
+	zero := 0
+	s := &ServiceConfig{Name: "orders", Stage: "dev", Functions: map[string]FunctionConfig{"b": {Concurrency: &zero}, "a": {Concurrency: &zero}}}
+	if err := s.Validate(); err == nil || !strings.Contains(err.Error(), `"a"`) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// A function the stage disables is never deployed, so its reservation is never sent.
+func TestValidateIgnoresTheConcurrencyOfAFunctionDisabledForTheStage(t *testing.T) {
+	zero := 0
+	s := &ServiceConfig{Name: "orders", Stage: "dev", Functions: map[string]FunctionConfig{
+		"worker": {Concurrency: &zero, Enabled: map[string]bool{"dev": false}},
+	}}
+	if err := s.Validate(); err != nil {
+		t.Fatal(err)
+	}
 }
