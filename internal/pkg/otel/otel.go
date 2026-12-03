@@ -33,6 +33,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -46,7 +47,6 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/Drafteame/draft-deploy/internal/pkg/log"
-	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
 const (
@@ -64,6 +64,8 @@ const (
 	serviceName     = "draft-deploy"
 	tracerName      = "github.com/Drafteame/draft-deploy"
 	shutdownTimeout = 10 * time.Second
+
+	maxErrorMessageBytes = 1024
 )
 
 // Shutdown flushes and stops the provider. Safe to call when tracing is off.
@@ -208,16 +210,22 @@ func Inject(ctx context.Context) map[string]string {
 	return out
 }
 
-// End closes span, marking it as an error when err is not nil. The error goes
-// through telemetry.SetError, so its text lives only in error.message (bounded),
-// never in an exception event or the status description. Use with defer and a
+// End closes span, marking it as an error when err is not nil. The error text
+// lives only in error.message (bounded), never in an exception event or the
+// status description. Use with defer and a
 // named error return:
 //
 //	ctx, span := otel.Tracer().Start(ctx, "build")
 //	defer func() { otel.End(span, err) }()
 func End(span trace.Span, err error) {
 	if err != nil {
-		telemetry.SetError(span, err)
+		// Same attributes as telemetry.SetError (Datadog's Errors tab); this package cannot import it because the
+		// classic deploy path must not depend on internal/recovery.
+		span.SetAttributes(
+			attribute.String("error.message", truncate(err.Error(), maxErrorMessageBytes)),
+			attribute.String("error.type", fmt.Sprintf("%T", err)),
+		)
+		span.SetStatus(codes.Error, "")
 	} else {
 		span.SetStatus(codes.Ok, "")
 	}
@@ -244,4 +252,16 @@ func (s statusWithoutText) Status() sdktrace.Status {
 	st := s.ReadOnlySpan.Status()
 	st.Description = ""
 	return st
+}
+
+// truncate cuts s to at most limit bytes without splitting a rune.
+func truncate(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "…[truncated]"
 }
