@@ -123,7 +123,7 @@ func newKit(ctx context.Context, k kitInput) (*Kit, error) {
 	}
 	kit.Lifecycle = &lifecycle.Steps{
 		Engine: runner, Ledger: k.store, PK: k.pk, OpID: k.opID, Lambda: k.clients.Lambda, Guard: guard,
-		Aliases: k.clients.Aliases, Triggers: k.clients.Lifecycle, Clock: k.clock,
+		Aliases: k.clients.Aliases, Triggers: k.clients.Lifecycle, Clock: k.clock, StrongGuard: k.strongGuard(),
 	}
 	kit.Runtime = &runtime.Steps{Lambda: k.clients.Lambda, Clock: k.clock, Guard: eng.GuardCall}
 	if k.clients.Invoker != nil && k.clients.Metrics != nil {
@@ -144,7 +144,7 @@ func newKit(ctx context.Context, k kitInput) (*Kit, error) {
 	}
 	if k.clients.Triggers != nil && k.clients.EventBridge != nil && k.clients.Permissions != nil {
 		perms := triggers.NewRevisionPermissions(kit.Revisions, k.clients.Permissions, guard)
-		if kit.Triggers, err = triggers.New(triggers.Config{Engine: runner, Lambda: k.clients.Triggers, EventBridge: k.clients.EventBridge, Permissions: perms, Ledger: k.store, PK: k.pk, OpID: k.opID, Guard: guard}); err != nil {
+		if kit.Triggers, err = triggers.New(triggers.Config{Engine: runner, Lambda: k.clients.Triggers, EventBridge: k.clients.EventBridge, Permissions: perms, Ledger: k.store, PK: k.pk, OpID: k.opID, Guard: guard, StrongGuard: k.strongGuard()}); err != nil {
 			return nil, err
 		}
 	}
@@ -189,4 +189,13 @@ func (d Deps) withReadCache() Deps {
 		d.Clients.Reader = d.ReadCache.ReadLambda(d.Clients.Reader)
 	}
 	return d
+}
+
+// strongGuard is Lease.GuardStrong, the guard of the calls that destroy something and that Lambda cannot fence
+// (DEV-898). A test that overrides the guard keeps its own and gets none.
+func (k kitInput) strongGuard() func(context.Context) error {
+	if k.guard != nil || k.lease == nil {
+		return nil
+	}
+	return k.lease.GuardStrong
 }

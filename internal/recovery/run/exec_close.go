@@ -339,7 +339,7 @@ func (x *executor) prune() {
 	// The pass runs in the pool of the run (Input.Concurrency; 1 is the serial pass of before): the version lists, the
 	// alias lists and the deletes go through the limiter clients, so the pool never goes faster than the quota allows.
 	// X9 writes no ledger step (it is not a lane): there is no order between its deletes to keep.
-	results := prune.PruneN(x.ctx, x.r.d.Clients.reader(), guardedDeleter{del: x.r.d.Clients.Lambda, guard: x.s.Lease.Guard}, fns, x.r.in.concurrency())
+	results := prune.PruneN(x.ctx, x.r.d.Clients.reader(), guardedDeleter{del: x.r.d.Clients.Lambda, guard: func() error { return x.s.Lease.GuardStrong(x.ctx) }}, fns, x.r.in.concurrency())
 	for _, r := range results {
 		if r.HasFailures() {
 			x.warn("prune: " + r.Summary())
