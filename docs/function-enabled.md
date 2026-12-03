@@ -73,6 +73,18 @@ are (CONTRACTS.md, "`--function` scope"):
   alias and its resource policy stay in AWS. Triggers (event source mappings,
   EventBridge rules) of the function are not touched and keep invoking it.
 
+## State of an existing trigger
+
+The deploy does not manage the state of a trigger once it exists, in the
+recoverable and in the classic mode:
+
+- A new EventBridge rule is created `ENABLED`, and a new event source mapping
+  (SQS, Kinesis) with `Enabled = true`.
+- An update keeps the state: `PutRule` sends the state the rule has, and
+  `UpdateEventSourceMapping` does not send `Enabled`.
+- A trigger that is `DISABLED` in AWS stays disabled, and the deploy logs a
+  warning with its name. The recoverable verification accepts it as it is.
+
 ## Version skew
 
 A manifest with `skipped` has a different hash than the same one without it. An

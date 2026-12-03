@@ -34,12 +34,14 @@ func ruleARN(bus, rule string) string {
 
 type fakeEB struct {
 	rules   map[string]bool
+	states  map[string]ebtypes.RuleState // state of a rule; a rule with no entry is ENABLED
+	puts    []*eventbridge.PutRuleInput
 	targets map[string][]ebtypes.Target
 	calls   []string
 }
 
 func newFakeEB() *fakeEB {
-	return &fakeEB{rules: map[string]bool{}, targets: map[string][]ebtypes.Target{}}
+	return &fakeEB{rules: map[string]bool{}, states: map[string]ebtypes.RuleState{}, targets: map[string][]ebtypes.Target{}}
 }
 
 func key(bus *string, rule string) string {
@@ -51,7 +53,22 @@ func key(bus *string, rule string) string {
 func (f *fakeEB) PutRule(_ context.Context, in *eventbridge.PutRuleInput, _ ...func(*eventbridge.Options)) (*eventbridge.PutRuleOutput, error) {
 	f.calls = append(f.calls, "PutRule "+aws.ToString(in.Name))
 	f.rules[key(in.EventBusName, aws.ToString(in.Name))] = true
+	f.states[key(in.EventBusName, aws.ToString(in.Name))] = in.State
+	f.puts = append(f.puts, in)
 	return &eventbridge.PutRuleOutput{RuleArn: aws.String(ruleARN(aws.ToString(in.EventBusName), aws.ToString(in.Name)))}, nil
+}
+
+func (f *fakeEB) DescribeRule(_ context.Context, in *eventbridge.DescribeRuleInput, _ ...func(*eventbridge.Options)) (*eventbridge.DescribeRuleOutput, error) {
+	f.calls = append(f.calls, "DescribeRule "+aws.ToString(in.Name))
+	k := key(in.EventBusName, aws.ToString(in.Name))
+	if !f.rules[k] {
+		return nil, &ebtypes.ResourceNotFoundException{Message: aws.String("no rule")}
+	}
+	st, ok := f.states[k]
+	if !ok {
+		st = ebtypes.RuleStateEnabled
+	}
+	return &eventbridge.DescribeRuleOutput{Name: in.Name, State: st}, nil
 }
 
 func (f *fakeEB) PutTargets(_ context.Context, in *eventbridge.PutTargetsInput, _ ...func(*eventbridge.Options)) (*eventbridge.PutTargetsOutput, error) {
@@ -110,10 +127,29 @@ type fakeLambda struct {
 	statements []map[string]any
 	added      []string
 	removed    []string
+	mappings   []types.EventSourceMappingConfiguration // the mappings that exist
+	created    []*lambda.CreateEventSourceMappingInput
+	updated    []*lambda.UpdateEventSourceMappingInput
 }
 
-func (f *fakeLambda) ListEventSourceMappings(context.Context, *lambda.ListEventSourceMappingsInput, ...func(*lambda.Options)) (*lambda.ListEventSourceMappingsOutput, error) {
-	return &lambda.ListEventSourceMappingsOutput{}, nil
+func (f *fakeLambda) ListEventSourceMappings(_ context.Context, in *lambda.ListEventSourceMappingsInput, _ ...func(*lambda.Options)) (*lambda.ListEventSourceMappingsOutput, error) {
+	out := &lambda.ListEventSourceMappingsOutput{}
+	for _, m := range f.mappings {
+		if in.EventSourceArn == nil || aws.ToString(in.EventSourceArn) == aws.ToString(m.EventSourceArn) {
+			out.EventSourceMappings = append(out.EventSourceMappings, m)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeLambda) CreateEventSourceMapping(_ context.Context, in *lambda.CreateEventSourceMappingInput, _ ...func(*lambda.Options)) (*lambda.CreateEventSourceMappingOutput, error) {
+	f.created = append(f.created, in)
+	return &lambda.CreateEventSourceMappingOutput{}, nil
+}
+
+func (f *fakeLambda) UpdateEventSourceMapping(_ context.Context, in *lambda.UpdateEventSourceMappingInput, _ ...func(*lambda.Options)) (*lambda.UpdateEventSourceMappingOutput, error) {
+	f.updated = append(f.updated, in)
+	return &lambda.UpdateEventSourceMappingOutput{}, nil
 }
 
 func (f *fakeLambda) GetPolicy(context.Context, *lambda.GetPolicyInput, ...func(*lambda.Options)) (*lambda.GetPolicyOutput, error) {
