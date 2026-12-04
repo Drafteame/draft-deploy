@@ -505,6 +505,9 @@ type Decision string
 const (
 	DecisionPromote  Decision = "promote"
 	DecisionRollback Decision = "rollback"
+	// DecisionInsufficientData: a function with traffic whose new version showed no datapoint yet in a non-final read; the
+	// healthcheck decided (the release is promoted, never rolled back for lack of data).
+	DecisionInsufficientData Decision = "insufficient_data"
 )
 
 // ValidationInfo is what recovery.validate measured and decided. ErrorRate and

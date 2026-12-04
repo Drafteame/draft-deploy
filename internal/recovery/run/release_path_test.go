@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
+	cwtypes "github.com/aws/aws-sdk-go-v2/service/cloudwatch/types"
 
 	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
@@ -202,5 +203,50 @@ func TestReleasePathKeepsMetadataOfUnchangedFunctions(t *testing.T) {
 	}
 	if !warned {
 		t.Fatalf("warnings = %v, want the metadata fallback", rep.Warnings)
+	}
+}
+
+// noGreenData is CloudWatch as the dev run 47416647267 saw it: the old version has traffic, the new one is being invoked
+// but Lambda has not published a datapoint of it yet (GetMetricData answers with no values).
+type noGreenData struct{ cwBatch }
+
+func (m *noGreenData) GetMetricData(_ context.Context, in *cloudwatch.GetMetricDataInput, _ ...func(*cloudwatch.Options)) (*cloudwatch.GetMetricDataOutput, error) {
+	out := &cloudwatch.GetMetricDataOutput{}
+	for _, q := range in.MetricDataQueries {
+		out.MetricDataResults = append(out.MetricDataResults, cwtypes.MetricDataResult{Id: q.Id})
+	}
+	return out, nil
+}
+
+// DEV-1014: a green with traffic but no datapoint at the end of the watch is insufficient data, not a failure: the
+// healthcheck decides, the span says insufficient_data and a warning says why. Without the fix this rolled back.
+func TestDirectWatchWithoutGreenDatapointsIsInsufficientDataNotRollback(t *testing.T) {
+	e, in, _, d := parService(t, 2, 2)
+	d.Clients.Metrics = &noGreenData{cwBatch{traffic: func(string) bool { return true }, green: func(string) float64 { return 0 }}}
+	rec, ctx := telemetrytest.NewRecorder(t)
+	rep, err := Deploy(ctx, d, devInput(t, in))
+	if err != nil || rep.Result != string(model.OpSucceeded) {
+		t.Fatalf("Deploy: %v %+v", err, rep)
+	}
+	if countSleeps(e, 20*time.Second) == 0 {
+		t.Fatal("no watch pings: the functions have traffic, the test proves nothing")
+	}
+	decisions := map[string]int{}
+	for _, s := range rec.Named(telemetry.SpanValidate) {
+		if v := s.String("validation.decision"); v != "" {
+			decisions[v]++
+		}
+	}
+	if decisions["insufficient_data"] != 2 || decisions["rollback"] != 0 {
+		t.Fatalf("validation.decision of the rollout = %v, want insufficient_data for both functions", decisions)
+	}
+	warned := 0
+	for _, w := range rep.Warnings {
+		if strings.Contains(w, "no invocation datapoint") {
+			warned++
+		}
+	}
+	if warned != 2 {
+		t.Fatalf("warnings = %v, want one per function", rep.Warnings)
 	}
 }

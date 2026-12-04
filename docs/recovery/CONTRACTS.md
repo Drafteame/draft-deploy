@@ -259,6 +259,11 @@ Neither fallback is silent: each one sets span attributes and adds a warning to 
   (the code did not change and the live environment says nothing, so the deployed metadata cannot be kept and every commit
   would publish the function again): it also adds the warning "the deployed release metadata cannot be kept".
 - A function that has no step has no `deploy.function` span, which is why the plan carries the event.
+- **No datapoint of the new version (DEV-1014).** The watch of a direct release reads the new version cumulatively since the
+  watch began (partial buckets included, no metrics delay), like the hold of a gradual stage. A function with traffic whose new
+  version shows no datapoint in a relaxed stage (dev, feature) is not rolled back: the healthcheck of the step decides,
+  `validation.decision=insufficient_data` and the warning "no invocation datapoint of the new version" are set. Errors in the
+  datapoints that did arrive still fail. A strict stage keeps failing closed (`no invocation datapoints for green`).
 - Dotted keys: `validation.traffic_class` and `validation.traffic_class_reason`, `function.release_metadata` and
   `function.release_metadata_reason` are siblings, not prefixes of each other (`TestNoAttributeKeyIsTheParentOfAnother`).
 

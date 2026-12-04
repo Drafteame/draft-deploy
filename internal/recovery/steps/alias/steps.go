@@ -34,9 +34,11 @@ func startValidation(ctx context.Context, info *telemetry.ValidationInfo, errp *
 	vctx, end := telemetry.Start(ctx, telemetry.SpanValidate)
 	return end, func() {
 		if decide {
-			info.Decision = telemetry.DecisionPromote
-			if *errp != nil {
+			switch {
+			case *errp != nil:
 				info.Decision = telemetry.DecisionRollback
+			case info.Decision == "": // a judge may have said insufficient_data
+				info.Decision = telemetry.DecisionPromote
 			}
 		}
 		telemetry.Annotate(vctx, *info)
@@ -635,6 +637,14 @@ func (c *Controller) decideCumulative(p Params, b Baseline, w WindowRead, info *
 	case low && w.Errors > 0:
 		return fail(fmt.Sprintf("green had %.0f errors with low traffic", w.Errors))
 	case low:
+	case !w.Final && w.Datapoints == 0:
+		// Not one datapoint of the new version yet and this is not the cap: CloudWatch may not have ingested it (Lambda metrics
+		// arrive 1-2 minutes late). The healthcheck of the step already passed and decides; the trace says so.
+		info.Decision = telemetry.DecisionInsufficientData
+		return canonical(struct {
+			Decision string `json:"decision"`
+			Judge    string `json:"judge"`
+		}{"promote", "healthcheck"}), nil
 	case w.Final && w.Datapoints == 0:
 		// The cap of the bake with traffic and not one datapoint of the new version since the first stage's move.
 		return fail(fmt.Sprintf("no invocation datapoints for green over the rollout (blue had %.0f invocations over the same range)", w.BlueInvocations))
