@@ -221,6 +221,15 @@ Re-onboarding (`deploy --reonboard`, `run.Input.Reonboard`): same checks as the 
 `exitedGeneration + 1`, and `store.FinishReonboardWrites` in one transaction: `OP#op-reonboard-<gen>` (`ONBOARD`, `ADOPTED`, `linkedOp` = the EXIT op), generation,
 baseline, AVAILABLE and `exited` removed. `exitedAt`, `exitedGeneration` and `exitOpId` stay as audit.
 
+## Direct release: traffic class and watch (DEV-1014)
+
+A direct release measures the traffic of the blue version of each existing alias in `Baseline` (`steps/alias` `directTraffic`): the Invocations Sum
+over the last 300 s (the lookback of a gradual one), ending 60 s ago, classified like a gradual one and persisted as `trafficClass`. It is best
+effort: a failed read leaves the class empty ("not measured"), never fails the release, and a low class never asks for a healthcheck (a direct release
+did not before). The plan (`strategy.Build`) keeps the watch after 100% only when some function has traffic or was not measured; when every function
+is measured and low, `Plan.Watch` is 0 and the final pings (`pingSpacingSeconds`, 1 s in dev and feature) are the whole judgment. With traffic, the
+watch ends in the shared metrics window judged like any other.
+
 ## OP FAILED (rd/k0-contract-12, DEV-895)
 
 Decision of Nico: a deploy that fails WITHOUT having changed traffic is not blocked. The step ends FAILED, the op ends FAILED,

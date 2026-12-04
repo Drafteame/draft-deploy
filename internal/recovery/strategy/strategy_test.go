@@ -30,8 +30,8 @@ func TestResolveDefaults(t *testing.T) {
 		watch    time.Duration
 	}{
 		// dev and feature: direct to 100% then a 60 s watch. prod and every other stage: the progressive plan.
-		{"dev", config.StrategyDirect, nil, 0, 0, false, sec(30), sec(30), 10, sec(3), sec(60)},
-		{"feature", config.StrategyDirect, nil, 0, 0, false, sec(30), sec(30), 10, sec(3), sec(60)},
+		{"dev", config.StrategyDirect, nil, 0, 0, false, sec(30), sec(30), 10, sec(1), sec(60)},
+		{"feature", config.StrategyDirect, nil, 0, 0, false, sec(30), sec(30), 10, sec(1), sec(60)},
 		{"prod", config.StrategyGradual, []int{5, 20, 50, 75}, sec(45), 0, true, sec(60), sec(60), 10, sec(3), 0},
 		{"staging", config.StrategyGradual, []int{5, 20, 50, 75}, sec(45), 0, true, sec(60), sec(60), 10, sec(3), 0},
 	}
@@ -214,9 +214,15 @@ func TestBuildPlan(t *testing.T) {
 		{"gradual all low", gradual, map[string]model.TrafficClass{"a": lo}, config.StrategyDirect, true, 0, false, []string{"a"}, 0},
 		{"direct watch traffic", watch, map[string]model.TrafficClass{"a": hi}, config.StrategyDirect, false, 0, true, nil, 0},
 		{"direct watch low", watch, map[string]model.TrafficClass{"a": lo}, config.StrategyDirect, false, 0, false, []string{"a"}, 0},
+		{"direct watch mixed", watch, map[string]model.TrafficClass{"a": hi, "b": lo}, config.StrategyDirect, false, 0, true, []string{"b"}, 0},
+		{"direct watch not measured", watch, map[string]model.TrafficClass{"a": lo, "b": ""}, config.StrategyDirect, false, 0, false, []string{"a", "b"}, 0},
 	}
+	wantWatch := map[string]time.Duration{"direct watch traffic": sec(60), "direct watch mixed": sec(60), "direct watch not measured": sec(60)}
 	for _, c := range cases {
 		p, err := Default{}.Resolve(Input{Config: c.cfg, Traffic: c.traffic})
+		if strings.HasPrefix(c.name, "direct watch") && p.Watch != wantWatch[c.name] {
+			t.Errorf("%s: watch %s, want %s (only a function with traffic or not measured keeps it)", c.name, p.Watch, wantWatch[c.name])
+		}
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}

@@ -305,6 +305,7 @@ func TestParallelDirectFinalPingsComeFromThePlan(t *testing.T) {
 	cw := &cwBatch{traffic: func(string) bool { return true }, green: func(string) float64 { return 0 }}
 	e, in, _, d := stratService(t, 3, 3, "direct", cw)
 	in.Resolved.PingSpacing = 5 * time.Second
+	in.Resolved.Watch = 0
 	rep, err := Deploy(t.Context(), d, in)
 	if err != nil || rep.Result != string(model.OpSucceeded) {
 		t.Fatalf("Deploy: %v %+v", err, rep)

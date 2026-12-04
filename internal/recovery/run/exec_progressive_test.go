@@ -371,8 +371,37 @@ func TestDirectWatchPingsEvery20Seconds(t *testing.T) {
 	if n := countSleeps(e, 20*time.Second); n != 3 {
 		t.Fatalf("%d sleeps of 20 s, want 3 (the 60 s watch in slices of the healthcheck interval)", n)
 	}
-	if pings-base != 2 {
-		t.Fatalf("%d pings of the new version with the watch, %d without: want 2 more (at 20 s and 40 s)", pings, base)
+	if pings-base != 3 {
+		t.Fatalf("%d pings of the new version with the watch, %d without: want 3 more (at 20 s and 40 s, and the one of the window's validation)", pings, base)
+	}
+}
+
+// DEV-1014 and DEV-917: a direct release in dev whose functions have no traffic has no watch: the final pings, 1 s apart,
+// are the only waits, so the rollout waits 2 s and the release stays far under the minute of the acceptance target.
+func TestDirectWithoutTrafficHasNoWatchAndWaitsUnderAMinute(t *testing.T) {
+	e, in, _, d := parService(t, 3, 3)
+	d.Clients.Metrics = &cwBatch{traffic: func(string) bool { return false }, green: func(string) float64 { return 0 }}
+	r, err := strategy.Resolve("dev", nil, strategy.Flags{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.Resolved, in.Strategy, in.Rollout = &r, deployer.RolloutStrategyDirect, r.Policy()
+	rep, err := Deploy(t.Context(), d, in)
+	if err != nil || rep.Result != string(model.OpSucceeded) {
+		t.Fatalf("Deploy: %v %+v", err, rep)
+	}
+	var total time.Duration
+	for _, s := range e.clk.slept() {
+		total += s
+	}
+	if n := countSleeps(e, 20*time.Second); n != 0 {
+		t.Fatalf("%d sleeps of 20 s: a direct release without traffic has no watch", n)
+	}
+	if n := countSleeps(e, time.Second); n != strategy.FinalPings-1 {
+		t.Fatalf("%d gaps of 1 s between the final pings, want %d", n, strategy.FinalPings-1)
+	}
+	if total >= time.Minute {
+		t.Fatalf("the release slept %s in all, want under a minute", total)
 	}
 }
 

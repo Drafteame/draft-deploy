@@ -476,7 +476,7 @@ func TestDirectStrategyWithAnExistingAliasEndsWithServiceValidation(t *testing.T
 	p := e.params(true)
 	p.Strategy = deployer.RolloutStrategyDirect
 	b, err := e.ctl.Baseline(t.Context(), p)
-	if err != nil || b.BlueVersion != e.blue || b.Traffic != "" {
+	if err != nil || b.BlueVersion != e.blue || b.Traffic != telemetry.TrafficLow {
 		t.Fatalf("baseline %+v %v", b, err)
 	}
 	out, err := e.ctl.Rollout(t.Context(), p, b)

@@ -74,7 +74,7 @@ func (c *Controller) Baseline(ctx context.Context, p Params) (b Baseline, err er
 	}
 	b.BlueVersion = cur.version
 	if p.Strategy == deployer.RolloutStrategyDirect {
-		return b, nil
+		return c.directTraffic(ctx, b, p, cur.version), nil
 	}
 	m, window, err := c.baselineMetrics(ctx, p.Function, p.Alias, cur.version)
 	if err != nil {
