@@ -126,7 +126,12 @@ func checkBaselineable(snap model.Snapshot) error {
 		var missing string
 		switch {
 		case f.AliasName == "":
-			missing = "no alias"
+			// Adopting it without an alias would give the next deploy a baseline it cannot compare against. The two
+			// ways out are exact: delete the function (a deploy that failed after creating it left it), or deploy
+			// a package that has it (the deploy publishes a version and creates the alias).
+			return fmt.Errorf("%w: function %q (%s) exists in AWS with no alias, usually left by a deploy that created it and failed: "+
+				"delete it with `aws lambda delete-function --function-name %s` or run a deploy whose package has it, then adopt again",
+				ErrAdoptIncomplete, k, f.Name, f.Name)
 		case len(f.AliasRouting) == 0:
 			missing = "the alias serves no version"
 		case len(f.AliasRouting) != 1 || !servesWhole(f.AliasRouting):

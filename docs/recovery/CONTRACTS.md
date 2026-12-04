@@ -244,6 +244,31 @@ This depends on a reproducible package: prepare builds with `-trimpath -buildvcs
 the zip entries, so the same source gives the same zip from any checkout and any commit that does not touch it
 (`TestSameSourceGivesTheSamePackageZipInAnyCheckout`). The bytes also depend on the Go toolchain.
 
+## A function created by a failed deploy (DEV-1017)
+
+A deploy that creates a function and fails before any alias moves (for example its first version fails the
+healthcheck) used to leave the function in AWS with no `live` alias while the baseline said it did not exist. The next
+observation read it as drift (`exists`: false to true) and blocked the service, and `adopt` could not clear it.
+
+- **The ledger already records the creation.** A CONFIRMED `CREATE_FUNCTION` step of the operation names the function. It
+  is the only evidence used, here and in `rollback`.
+- **A FAILED close deletes what the operation created.** Before closing FAILED, the run deletes each function of the plan
+  that its own ledger shows as created, through the same gated step as `rollback` (`lifecycle.DeleteCreated`): a function
+  that existed before can never be deleted. A refused or failed delete is a warning, not a block; a delete left pending
+  (INTENT or UNKNOWN) blocks. A close that rests on a missing step (`RequireAbsentStep`) deletes nothing. The automatic
+  ROLLED_BACK close does not delete: it writes the new baseline from what AWS holds.
+- **A leftover is not drift.** When the observation finds a function that exists, the baseline has as absent, and a FAILED or
+  ROLLED_BACK operation of this service has a CONFIRMED `CREATE_FUNCTION` for that name, it goes to
+  `DriftReport.Leftovers` and never to `Drifts`, so it does not block. Without that evidence it is drift, as before. A
+  read that fails leaves it as drift. The check reads the operations only when such a drift exists.
+- **The next deploy takes it over.** A leftover whose function is in the package is updated like any existing function
+  with no alias: it publishes a version and creates the alias. A function that is not in the package and not in the
+  baseline is not observed, so it blocks nothing.
+- **`adopt` refuses a function with no alias, and says how to clear it.** The error (`ErrAdoptIncomplete`) names the
+  function and gives the two ways out: `aws lambda delete-function --function-name <name>`, or a deploy whose package has
+  it; then adopt again. Adopting it without an alias would give the next deploy a baseline it cannot compare against.
+- **Not covered.** The resume path does not split leftovers (it already skips functions classified CREATE).
+
 ## OP FAILED (rd/k0-contract-12, DEV-895)
 
 Decision of Nico: a deploy that fails WITHOUT having changed traffic is not blocked. The step ends FAILED, the op ends FAILED,

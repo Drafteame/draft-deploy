@@ -651,7 +651,7 @@ func (r *runner) plan(s *Session, state model.State) error {
 		if observed, err = r.observe(targets); err != nil {
 			return r.block(model.BlockAWSError, err)
 		}
-		drift = planner.DetectDrift(&doc.Snapshot, observed)
+		drift = r.splitLeftovers(planner.DetectDrift(&doc.Snapshot, observed), observed)
 		retry := drift.Status == planner.DriftStatusUnstable && len(drift.Terminal) == 0 && !drift.Drifted()
 		if !retry && !drift.Drifted() && drift.Status != planner.DriftStatusNotObserved {
 			manifest = keepDeployedReleaseMetadata(resolved, observed)

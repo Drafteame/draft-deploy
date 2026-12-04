@@ -824,6 +824,12 @@ func (x *executor) closeFailedAbsent(cause error, absentStep int64) (*Result, er
 	if x.latestIsReferenced() {
 		return x.fail(errors.Join(cause, errors.New("run: not closed FAILED: an event source mapping delivers to $LATEST (or the mappings cannot be read) and the applied code or configuration is not reverted")))
 	}
+	// Not when the close rests on a step number that must stay absent (absentStep): a delete would take it.
+	if absentStep == 0 {
+		if err := x.deleteCreatedOnFailed(); err != nil {
+			return x.fail(errors.Join(cause, fmt.Errorf("run: deleting the functions this operation created: %w", err)))
+		}
+	}
 	op, err := x.r.d.Store.GetOp(x.ctx, x.s.PK, x.opID)
 	if err != nil {
 		return x.fail(errors.Join(cause, fmt.Errorf("run: read OP before the failed close: %w", err)))
