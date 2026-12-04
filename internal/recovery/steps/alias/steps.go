@@ -28,6 +28,9 @@ var versionNumber = regexp.MustCompile(`^[0-9]+$`)
 // under the validate span). The returned finish function, deferred AFTER
 // telemetry.EndWith, writes the final ValidationInfo before the span ends.
 func startValidation(ctx context.Context, info *telemetry.ValidationInfo, errp *error, decide bool) (end func(error), finish func()) {
+	if decide { // a validation that decides is part of the rollout; the baseline is part of prepare
+		ctx = telemetry.InRollout(ctx)
+	}
 	vctx, end := telemetry.Start(ctx, telemetry.SpanValidate)
 	return end, func() {
 		if decide {
@@ -199,7 +202,10 @@ func (c *Controller) Preflight(ctx context.Context, p Params, b Baseline) (err e
 		Kind: kindPreflight, Function: p.Function, Desired: preflightDesiredOf(p.Function, p.Version),
 		Call: func(ctx context.Context) (string, error) {
 			telemetry.Annotate(ctx, telemetry.LambdaVersion(p.Version))
-			if err := c.healthcheck(telemetry.PreflightHealth(ctx), p, p.Version, &info, true); err != nil {
+			err := c.healthcheck(telemetry.PreflightHealth(ctx), p, p.Version, &info, true)
+			// What the health invoke answered goes to the span of the function (ok or not).
+			telemetry.Annotate(ctx, telemetry.ValidationInfo{HealthcheckStatus: info.HealthcheckStatus, HealthcheckLatencyMS: info.HealthcheckLatencyMS})
+			if err != nil {
 				return "", err
 			}
 			return canonical(struct {
@@ -547,6 +553,7 @@ func (c *Controller) waitAndCheck(ctx context.Context, p Params, wait time.Durat
 		if err = engine.SleepOrStop(wctx, c.cfg.Clock, c.cfg.Stopper, slice); err != nil {
 			return err
 		}
+		telemetry.PingWait(wctx, slice)
 		polls++
 		elapsed += slice
 		if p.Health.Enabled && elapsed < wait {
@@ -605,7 +612,7 @@ func (c *Controller) decide(p Params, b Baseline, m metrics, info *telemetry.Val
 //     every stage so far (partial buckets included) fails when it exceeds the threshold AND is more than double the old
 //     version's rate over the same range (the threshold alone when the old version has no data there);
 //   - a function with traffic that has not reached it yet (the rate cannot be judged): it is judged as low traffic, by
-//     the healthcheck and any error. Having no data is not a failure, whatever the stage.
+//     the healthcheck and any error. Having no data is not a failure at a stage; at the cap of the bake (Final) it is.
 func (c *Controller) decideCumulative(p Params, b Baseline, w WindowRead, info *telemetry.ValidationInfo) (string, error) {
 	cfg := c.cfg.Rollout
 	info.Invocations = int64(w.Invocations)
@@ -619,6 +626,9 @@ func (c *Controller) decideCumulative(p Params, b Baseline, w WindowRead, info *
 	case low && w.Errors > 0:
 		return fail(fmt.Sprintf("green had %.0f errors with low traffic", w.Errors))
 	case low:
+	case w.Final && w.Datapoints == 0:
+		// The cap of the bake with traffic and not one datapoint of the new version since the first stage's move.
+		return fail(fmt.Sprintf("no invocation datapoints for green over the rollout (blue had %.0f invocations over the same range)", w.BlueInvocations))
 	case judgeable:
 		// Judgeable: the rate is the cumulative one of the whole read (partial buckets too, so a burst in the last minute is
 		// seen; the completeness only decides WHEN a rate can be judged). It fails only when it exceeds the threshold AND is

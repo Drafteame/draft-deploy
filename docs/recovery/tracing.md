@@ -93,7 +93,7 @@ Un deploy de 2 funciones que cierra a la primera. Los tiempos son ilustrativos.
 
 ```text
 deploy                  deploy.command=deploy deploy.service=platform-test deploy.stage=dev
-|                             deploy.resumed=false deploy.outcome=closed deploy.steps.count=5   41.2s
+|                             deploy.resumed=false deploy.outcome=succeeded deploy.steps.count=5   41.2s
 ├─ recovery.package.fetch     package.hash=9f2c... package.bytes=18331204 package.files=2        1.1s
 ├─ recovery.lease.acquire     lease.outcome=acquired deploy.lease.epoch=7                        0.1s
 ├─ recovery.observe           observe.functions.count=2                                          1.0s
@@ -175,7 +175,7 @@ Solo en `deploy` (no se copian a los pasos):
 
 | Atributo | Tipo | Cuándo está | Ejemplo |
 |---|---|---|---|
-| `deploy.outcome` | s | al terminar el run | `closed`, `blocked`, `rolled_back`, `failed`, `busy` |
+| `deploy.outcome` | s | al terminar el run | `succeeded`, `blocked`, `rolled_back`, `failed`, `busy` |
 | `deploy.block.reason` | s | solo si `blocked` | `DRIFT`, `UNSUPPORTED_CHANGE`, `AWS_RESULT_UNKNOWN`, `AWS_ERROR`, `CHECK_FAILED`, `LEASE_LOST`, `ARTIFACT_UNAVAILABLE`, `INCOMPATIBLE_EXECUTOR`, `CODE_STORAGE_QUOTA`, `MANUAL_INTERVENTION` |
 | `deploy.block.step` | s | solo si `blocked` por un paso | `op-42#STEP#000000000007` |
 
@@ -373,10 +373,10 @@ Los "Group by" y "Measure" se configuran en el widget Timeseries/Top list/Table 
 
 - Búsqueda: `recovery.close` (CI) | `resource_name:recovery.close` (APM)
 - Medida: duración p50/p95, Group by `deploy.service` (si no está en `recovery.close`, usar `deploy` filtrado por
-  `deploy.outcome:closed` y medir su duración)
+  `deploy.outcome:succeeded` y medir su duración)
 - Se usa: cuánto tarda la transacción de cierre (debería ser decenas de ms). Un valor alto es DynamoDB lento o
   throttling: ver `db.transaction.items` y `error.class`. El tiempo total del deploy es la duración de
-  `deploy deploy.outcome:closed`.
+  `deploy deploy.outcome:succeeded`.
 
 Todas estas queries son **[T3]** en su sintaxis exacta. Los nombres de span, atributo y valor están verificados contra
 `internal/recovery/telemetry` (ver "Validación" en el PR).

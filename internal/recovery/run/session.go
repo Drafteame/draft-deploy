@@ -53,8 +53,13 @@ type Input struct {
 	// Owner is the identity of this process in the lease (store.NewOwner).
 	Owner store.Owner
 	// ReleaseID and RunAttempt are only telemetry.
-	ReleaseID  string
-	RunAttempt int64
+	ReleaseID string
+	// ReleaseVersion (DEPLOY_VERSION), Actor (GITHUB_ACTOR) are telemetry too.
+	ReleaseVersion, Actor string
+	// PreparedBase, when not nil, is the STATE.generation that a `prepare` run by this very invocation read. It replaces the
+	// base of the manifest in S3, which keeps the one of the first prepare of the same content.
+	PreparedBase *int64
+	RunAttempt   int64
 	// ReleaseSHA is the GITHUB_SHA of this process (40 or 64 lowercase hex). Run
 	// writes it once into Op.ReleaseSHA when it creates the OP, in the same
 	// transaction as the reservation (contract-14); it is never modified. Required.
@@ -299,6 +304,7 @@ func Run(ctx context.Context, d Deps, in Input) (sess *Session, err error) {
 	}
 	rctx, endRun := telemetry.StartRun(ctx, telemetry.RunInfo{
 		Command: telemetry.CommandDeploy, Service: in.Service, Stage: in.Stage, ReleaseID: in.ReleaseID, RunAttempt: in.RunAttempt, Strategy: strategyLabel(in.Strategy),
+		ReleaseVersion: in.ReleaseVersion, Actor: in.Actor, AccountID: in.Account,
 		RequestHash: hash, Resolution: resolutionOf(res.Class), OpID: res.OperationID, OpKind: model.OpKindDeploy, Direction: model.DirectionForward,
 	}, res.Op.TraceParent)
 	wctx, cancel := context.WithCancelCause(rctx)
@@ -381,6 +387,11 @@ func (r *runner) proceed(s *Session) error {
 	pkg, err := d.Packages.Verify(r.ctx, in.Service, in.Stage, in.Account, in.Region, in.PackageHash)
 	if err != nil {
 		return &PackageError{Reason: packageReason(err), Cause: err}
+	}
+	if in.PreparedBase != nil && pkg.Manifest.BaseGeneration != nil {
+		// A package of the same content that an earlier run prepared at an older generation: this invocation prepared it
+		// just now, so it is as fresh as that read. A deploy that closes between that read and the reservation is still stale.
+		pkg.Manifest.BaseGeneration = in.PreparedBase
 	}
 	s.Package, s.Manifest = pkg, pkg.Manifest
 
@@ -512,7 +523,7 @@ func (r *runner) closeNoop(s *Session) error {
 	}
 	op.Status, op.Phase = model.OpNoop, model.PhaseDone
 	s.Op, s.Disposition = op, DispositionNoop
-	telemetry.FinishRun(r.rctx, telemetry.RunResult{Outcome: telemetry.OutcomeClosed})
+	telemetry.FinishRun(r.rctx, telemetry.RunResult{Outcome: telemetry.OutcomeSucceeded})
 	return nil
 }
 
@@ -651,6 +662,7 @@ func (r *runner) plan(s *Session, state model.State) error {
 		if err := r.clk.Sleep(r.ctx, stableWait); err != nil {
 			return err
 		}
+		telemetry.ObserveRetry(r.ctx, stableWait)
 	}
 	s.Observed = observed
 
@@ -688,6 +700,7 @@ func (r *runner) evaluate(ctx context.Context, s *Session, manifest model.Manife
 		classes[f.Name] = string(f.Class)
 	}
 	telemetry.SetFunctionClasses(ctx, classes) // the function spans of the trace carry the class
+	telemetry.SetFunctionMeta(ctx, planner.FunctionMetas(manifest, observed, class))
 
 	plan := &Plan{Functions: class.Functions, Drift: drift}
 	if in.IAM != nil {
@@ -867,7 +880,7 @@ func doneOutcome(op model.Op) telemetry.RunResult {
 		// honest existing outcome until O0 adds one (request to O0).
 		return telemetry.RunResult{Outcome: telemetry.OutcomeCanceled}
 	}
-	return telemetry.RunResult{Outcome: telemetry.OutcomeClosed}
+	return telemetry.RunResult{Outcome: telemetry.OutcomeSucceeded}
 }
 
 // outcomeOf is deploy.outcome of a run that ended in error.

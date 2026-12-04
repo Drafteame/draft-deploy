@@ -108,6 +108,7 @@ func (r *runner) resumePlan(s *Session) error {
 		if err := r.clk.Sleep(r.ctx, stableWait); err != nil {
 			return err
 		}
+		telemetry.ObserveRetry(r.ctx, stableWait)
 	}
 	if cerr != nil {
 		return r.blockAt(model.BlockCheckFailed, 0, cerr)

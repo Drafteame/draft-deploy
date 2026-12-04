@@ -75,7 +75,7 @@ func resumeOnboarding(ctx context.Context, d Deps, in ResumeInput, state model.S
 
 	res, err = r.finishOnboarding(targets, state)
 	if err == nil {
-		telemetry.FinishRun(rctx, telemetry.RunResult{Outcome: telemetry.OutcomeClosed})
+		telemetry.FinishRun(rctx, telemetry.RunResult{Outcome: telemetry.OutcomeSucceeded})
 	}
 	return s, res, err
 }

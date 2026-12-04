@@ -120,7 +120,7 @@ func TestTelemetryIsNoopWithoutProvider(t *testing.T) {
 		telemetry.Annotate(pctx, telemetry.StepResult{Status: model.StepConfirmed})
 		telemetry.Event(pctx, telemetry.EventRetry, telemetry.Attempt(2))
 		telemetry.UpdateRun(rctx, telemetry.RunInfo{LeaseEpoch: 9})
-		telemetry.FinishRun(rctx, telemetry.RunResult{Outcome: telemetry.OutcomeClosed})
+		telemetry.FinishRun(rctx, telemetry.RunResult{Outcome: telemetry.OutcomeSucceeded})
 		endPhase(errors.New("boom"))
 		endStep(errors.New("boom"))
 		endRun(nil)

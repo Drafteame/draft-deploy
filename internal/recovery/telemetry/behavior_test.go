@@ -528,9 +528,9 @@ func TestUpdateRunIsSafeAgainstConcurrentSteps(t *testing.T) {
 func TestUpdateAndFinishRunTolerateANilContext(t *testing.T) {
 	t.Parallel()
 	//nolint:staticcheck // a nil context is the point of the test
-	telemetry.UpdateRun(nil, telemetry.RunInfo{LeaseEpoch: 1})                      //nolint:revive
-	telemetry.FinishRun(nil, telemetry.RunResult{Outcome: telemetry.OutcomeClosed}) //nolint:revive
-	telemetry.EndWith(nil, nil)()                                                   // nil end and nil error pointer
+	telemetry.UpdateRun(nil, telemetry.RunInfo{LeaseEpoch: 1})                         //nolint:revive
+	telemetry.FinishRun(nil, telemetry.RunResult{Outcome: telemetry.OutcomeSucceeded}) //nolint:revive
+	telemetry.EndWith(nil, nil)()                                                      // nil end and nil error pointer
 }
 
 func TestAttributeStringLimitsAreExact(t *testing.T) {

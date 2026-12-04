@@ -42,7 +42,7 @@ func TestDeploySpansReportAndNoValues(t *testing.T) {
 		t.Fatalf("Deploy: %v", err)
 	}
 	run := rec.One(t, telemetry.SpanRun)
-	run.RequireAttr(t, string(telemetry.AttrDeployOutcome), "closed")
+	run.RequireAttr(t, string(telemetry.AttrDeployOutcome), "succeeded")
 	run.RequireAttr(t, string(telemetry.AttrDeployGenerationDone), int64(2))
 	if rep.Result != "SUCCEEDED" || rep.ExitCode != ExitOK || rep.ClosedGeneration != 2 || rep.TraceID != run.TraceID {
 		t.Fatalf("report = %+v (run trace %s)", rep, run.TraceID)

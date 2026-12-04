@@ -108,7 +108,7 @@ type Outcome string
 
 // Run outcomes.
 const (
-	OutcomeClosed     Outcome = "closed"
+	OutcomeSucceeded  Outcome = "succeeded"
 	OutcomeBlocked    Outcome = "blocked"
 	OutcomeRolledBack Outcome = "rolled_back"
 	OutcomeFailed     Outcome = "failed"
@@ -171,6 +171,10 @@ type RunInfo struct {
 	RunAttempt       int64
 	Resumed          bool
 	Strategy         string // direct | gradual
+	ToolVersion      string // filled by StartRun from SetToolVersion
+	ReleaseVersion   string // the version of the release (DEPLOY_VERSION / APP_VERSION)
+	Actor            string // GITHUB_ACTOR
+	AccountID        string // AWS account of the deploy
 	FunctionsCount   int64
 	StepsCount       int64
 }
@@ -199,6 +203,10 @@ func (r RunInfo) Attrs() []Attr {
 	b.num(AttrDeployRunAttempt, r.RunAttempt)
 	b.add(flag(AttrDeployResumed, r.Resumed))
 	b.str(AttrDeployStrategy, r.Strategy)
+	b.str(AttrDeployToolVersion, r.ToolVersion)
+	b.str(AttrDeployReleaseVersion, r.ReleaseVersion)
+	b.str(AttrDeployActor, r.Actor)
+	b.str(AttrAWSAccountID, r.AccountID)
 	b.num(AttrDeployFunctionsCount, r.FunctionsCount)
 	b.num(AttrDeployStepsCount, r.StepsCount)
 	return b
@@ -228,6 +236,10 @@ func (r *RunInfo) merge(o RunInfo) {
 	setNum(&r.LeaseEpoch, o.LeaseEpoch)
 	setNum(&r.RunAttempt, o.RunAttempt)
 	setStr(&r.Strategy, o.Strategy)
+	setStr(&r.ToolVersion, o.ToolVersion)
+	setStr(&r.ReleaseVersion, o.ReleaseVersion)
+	setStr(&r.Actor, o.Actor)
+	setStr(&r.AccountID, o.AccountID)
 	setNum(&r.FunctionsCount, o.FunctionsCount)
 	setNum(&r.StepsCount, o.StepsCount)
 	r.Resumed = r.Resumed || o.Resumed

@@ -3,6 +3,7 @@ package telemetry
 import (
 	"context"
 	"sync"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -86,7 +87,7 @@ func Start(ctx context.Context, name SpanName, parts ...Attributer) (rctx contex
 			return st.ph.startFolded(ctx, name, parts)
 		}
 		if trace.SpanFromContext(ctx) == st.span { // nothing hangs directly from the run span
-			ctx = st.ph.into(ctx, st.ph.phase(phasePrepare))
+			ctx = st.ph.into(ctx, st.ph.route(phasePrepare), "")
 		}
 	}
 	c, sp := startSpan(ctx, name)
@@ -134,6 +135,9 @@ func StartRun(ctx context.Context, info RunInfo, previousTraceParent string) (rc
 	if link, ok := LinkFromTraceParent(previousTraceParent); ok {
 		opts = append(opts, trace.WithLinks(link))
 		info.Resumed = true
+	}
+	if info.ToolVersion == "" {
+		info.ToolVersion = ToolVersion()
 	}
 	c, sp := startSpan(ctx, SpanRun, opts...)
 	rctx = c
@@ -250,6 +254,8 @@ func Annotate(ctx context.Context, parts ...Attributer) {
 			rest = append(rest, p)
 		}
 		parts = rest
+		f.set(collect(parts))
+		return
 	}
 	sp.SetAttributes(collect(parts)...)
 }
@@ -299,4 +305,20 @@ func EndWith(end func(error), errp *error) func() {
 		}
 		end(err)
 	}
+}
+
+// ObserveRetry records that the plan observed the functions again after waiting `wait` because they were still updating: it
+// counts into observe.retries and observe.wait_ms of the phase it happens in.
+func ObserveRetry(ctx context.Context, wait time.Duration) {
+	defer func() { _ = recover() }()
+	st := runStateFrom(ctx)
+	if st == nil || st.ph == nil {
+		return
+	}
+	n := st.ph.route(phasePrepare)
+	st.ph.mu.Lock()
+	n.observeRetries++
+	n.observeWaitMS += wait.Milliseconds()
+	n.last = time.Now()
+	st.ph.mu.Unlock()
 }

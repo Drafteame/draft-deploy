@@ -45,7 +45,9 @@ type WindowRead struct {
 	// Cumulative marks a read of a progressive plan: Errors, Invocations and Datapoints are the new version's totals since
 	// the first stage's move (partial buckets included), and the Complete fields the totals of the buckets that are
 	// complete (all of them when the read was not told which are).
-	Cumulative          bool
+	Cumulative bool
+	// Final marks the last read of the bake: the cap of the hold, so a function with traffic that still shows no datapoint fails.
+	Final               bool
 	CompleteErrors      float64
 	CompleteInvocations float64
 	CompleteDatapoints  int

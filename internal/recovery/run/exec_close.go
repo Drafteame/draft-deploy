@@ -86,7 +86,7 @@ func (x *executor) closeWith(dir model.Direction, cause error) (*Result, error) 
 		res.Status = model.OpRolledBack
 		return res, &RolledBackError{OpID: x.opID, Cause: cause}
 	}
-	telemetry.FinishRun(x.s.Ctx, telemetry.RunResult{Outcome: telemetry.OutcomeClosed})
+	telemetry.FinishRun(x.s.Ctx, telemetry.RunResult{Outcome: telemetry.OutcomeSucceeded})
 	res.Status = model.OpSucceeded
 	return res, nil
 }
@@ -165,6 +165,7 @@ func (x *executor) observeFinal(forward bool) (model.Snapshot, error) {
 			if err := x.r.clk.Sleep(x.ctx, stableWait); err != nil {
 				return snap, err
 			}
+			telemetry.ObserveRetry(x.ctx, stableWait)
 		case provisionedSettling(snap) && settled < provisionedFinalTries:
 			// Not a failure and not the baseline yet: the RevisionIds change when it is READY.
 			settled++
@@ -172,6 +173,7 @@ func (x *executor) observeFinal(forward bool) (model.Snapshot, error) {
 			if err := x.r.clk.Sleep(x.ctx, stableWait); err != nil {
 				return snap, err
 			}
+			telemetry.ObserveRetry(x.ctx, stableWait)
 		case errors.Is(cerr, planner.ErrClassifyUnstable):
 			return snap, &FinalStateError{Reason: "a function is not Active with a successful last update"}
 		case reobserve:

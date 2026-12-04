@@ -223,13 +223,13 @@ func abandonAdoptOp(ctx context.Context, st AdoptStore, pk, opID string, lease *
 	return err
 }
 
-// adoptFinishRun writes deploy.outcome on deploy: closed when the
+// adoptFinishRun writes deploy.outcome on deploy: succeeded when the
 // adoption was written; busy when somebody else holds the service (or takeover
 // cannot be confirmed yet); failed for anything else.
 func adoptFinishRun(ctx context.Context, err error) {
 	switch {
 	case err == nil:
-		telemetry.FinishRun(ctx, telemetry.RunResult{Outcome: telemetry.OutcomeClosed})
+		telemetry.FinishRun(ctx, telemetry.RunResult{Outcome: telemetry.OutcomeSucceeded})
 	case errors.Is(err, ErrAdoptBusy), errors.Is(err, ErrRunStillActive), errors.Is(err, ErrLeaseNotExpired),
 		errors.Is(err, ErrCannotConfirm), errors.Is(err, ErrTakeoverOwnRun):
 		telemetry.FinishRun(ctx, telemetry.RunResult{Outcome: telemetry.OutcomeBusy})

@@ -351,7 +351,7 @@ func TestDBInfoOwnWriteImpliesConditionFailed(t *testing.T) {
 
 func TestDoneOutcomeOfEveryFinalStatus(t *testing.T) {
 	for status, want := range map[model.OpStatus]telemetry.Outcome{
-		model.OpSucceeded: telemetry.OutcomeClosed, model.OpAdopted: telemetry.OutcomeCanceled,
+		model.OpSucceeded: telemetry.OutcomeSucceeded, model.OpAdopted: telemetry.OutcomeCanceled,
 		model.OpRolledBack: telemetry.OutcomeRolledBack, model.OpCancelled: telemetry.OutcomeCanceled,
 	} {
 		t.Run(string(status), func(t *testing.T) {

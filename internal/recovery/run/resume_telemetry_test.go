@@ -40,7 +40,7 @@ func TestResumeTelemetry(t *testing.T) {
 	run.RequireAttr(t, "deploy.request.resolution", "resume")
 	run.RequireAttr(t, "deploy.lease.epoch", st.LeaseEpoch)
 	run.RequireAttr(t, "deploy.generation.closed", 2)
-	run.RequireAttr(t, "deploy.outcome", "closed")
+	run.RequireAttr(t, "deploy.outcome", "succeeded")
 	if len(run.Links) != 0 {
 		// The first run of the test has no tracer of its own, so there is nothing to link to; the link itself is G1's (TestSecondRunLinks...).
 		t.Logf("links = %d", len(run.Links))

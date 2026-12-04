@@ -113,9 +113,10 @@ func WithBuildFlags(fn func() error) error {
 // Result is what prepare produced. Manifest is the manifest built by this run.
 // ReleaseID is not part of the hash, so if the package already existed the
 // manifest stored in S3 keeps the ReleaseID and BaseGeneration of the first
-// prepare: a repeated prepare never refreshes baseGeneration. A later deploy of
-// that package then sees an older base generation and is rejected as stale
-// until --reauthorize or a code change (new hash). This is deliberate.
+// prepare: a repeated prepare never refreshes the manifest's baseGeneration. Result.Manifest
+// does carry the generation this run read, and the deploy command uses that one (see
+// deployaction.PreparedPackage); a separate later deploy of the stored package sees the older
+// base and is rejected as stale until --reauthorize or a code change (new hash).
 type Result struct {
 	Manifest    model.Manifest
 	ManifestKey string

@@ -1076,12 +1076,13 @@ execute steps (`deploy`, `resume`, `rollback`, `revert`) get the phase model; `t
 `cancel` are one short call and keep their own span in both.
 
 ```text
-deploy                                 service, stage, deploy.strategy (direct|gradual), release.id (the commit), generation, outcome,
+deploy                                 service, stage, deploy.strategy (direct|gradual), deploy.tool.version (the draft-deploy build),
+                                       release.id (the commit), generation, outcome,
                                        deploy.functions.<class> (count per planner class); aws.calls/retries/throttles of the whole run
 ├── deploy.prepare                     lease, package, observe, plan, baseline: plan.functions.* (count per class), lease.outcome, ...
 ├── deploy.publish                     IAM and steps without a function
-│   └── deploy.function                one per function: function.name, function.class, lambda.version, lambda.version.previous (what the
-│                                      alias served before the deploy: "51 → 52"), lambda.code_sha256,
+│   └── deploy.function                one per function: function.name, function.class, lambda.version, lambda.previous_version (what the
+│                                      alias served before the deploy: "51 → 52"; never a child key of lambda.version), lambda.code_sha256,
 │                                      phase.steps, step.retry.count, step.throttled.count, aws.*; error on a failed step
 ├── deploy.rollout                     aliases, preflight, VALIDATE_SERVICE: rollout.decision (promote|rollback),
 │                                      rollout.preflight.ok/failed, rollout.pings.ok/failed (health invokes; in a direct
@@ -1093,6 +1094,29 @@ deploy                                 service, stage, deploy.strategy (direct|g
 ```
 
 Rules of the phase model:
+
+-1. Metadata. `deploy` says which release (`deploy.release.version`, the DEPLOY_VERSION that the services get as APP_VERSION),
+   who (`deploy.actor`, GITHUB_ACTOR), where (`aws.account_id`) and with which build (`deploy.tool.version`, `v0.12.0+89bc89e`).
+   `deploy.function` says what changes (`function.changed_fields`, `function.changed_env_keys`: NAMES only, never values), what it
+   will be (`lambda.memory_mb`, `lambda.timeout_s`, `lambda.runtime`, `lambda.architecture`, `function.trigger`) and how its health
+   answered (`validation.healthcheck.status|latency_ms` of the preflight, `rollout.pings.ok|failed`). `deploy.outcome` is
+   `succeeded`, `failed`, `rolled_back`, `blocked`, `busy` or `canceled`. A deleted function is a `deploy.function` with
+   `function.class=DELETE` under `deploy.finalize`. What happens after the rollout (observe, close, prune, delete) is
+   `deploy.finalize`, never `deploy.prepare`. `deploy.rollout` splits its time: `rollout.pings.wait_ms` (slept between pings) and
+   `rollout.http_api.ms` / `finalize.http_api.ms` (the API Gateway reconcile, in the phase where it ran). A reconcile (or trigger
+   sync) that runs before the rollout is a contribution of `deploy.publish` (`publish.http_api.ms`): phases are in the order
+   things happen, so `deploy.finalize` never starts before `deploy.publish`.
+   `deploy.prepare` says where its time went: `prepare.lease.ms`, `prepare.package.ms`, `prepare.observe.ms`, `prepare.plan.ms`,
+   `prepare.baseline.ms`, `prepare.validate.ms` and `prepare.untracked.ms` (no span of the catalog running), and what the
+   observation waited for while the functions were still updating (`observe.retries`, `observe.wait_ms`). A lease renewal does not
+   stretch a phase. `deploy.function` keeps `lambda.version` = the version the deploy PUBLISHED, also after a rollback.
+   `deploy.stage` covers its hold: from the traffic move to the decision (the bake included).
+0. A phase carries attributes of the phase only (counters, lease, plan, prune, `rollout.*`), never those of a step
+   (`step.seq`, `step.kind`, `db.*`) or of one function (`function.*`, `lambda.*`); a stage carries its percent and its
+   validation. A step that fails puts its error on the phase where it happened (`deploy.rollout` for a preflight) AND on
+   the `deploy.function` of its function (no `step.*` there: a function is not a step); a phase that worked has no error. The facts of the
+   alias steps about a function (`lambda.version`, the new one) go to its `deploy.function`. A phase covers its
+   children in time (it ends when its last child ends) and `deploy.prepare` ends before the first function starts.
 
 1. A phase span exists only if something happened in it (no empty span: no `deploy.stage` in a direct rollout), and
    nothing hangs directly from `deploy` but the four phases.
@@ -1319,7 +1343,7 @@ and S1 emits the `own_write_recognized` event itself. S1 also registers its sent
 Closes the L4 hole (DEV-821): a package prepared before another deploy must be rejected unless reauthorized.
 
 - `model.Manifest.BaseGeneration *int64` (`baseGeneration`, omitempty). `prepare` (P1), only when `--state-table` is set, reads `STATE.generation` with a read-only `GetItem` and stores it. When the STATE row is missing, `prepare` stores `model.OnboardGeneration` (= 1, the generation the onboarding will leave), NOT 0, so the first deploy after the onboarding is not stale. G1 runs Onboard BEFORE acquiring. Mandatory test in G1/G2: `prepare` without STATE -> Onboard -> `deploy` WITHOUT `--reauthorize`.
-- A repeated `prepare` of a package that already exists in S3 does NOT refresh `baseGeneration`: the manifest is never overwritten. If the service moved on, the deploy comes out stale until `--reauthorize` or a code change (new hash). This is safe and deliberate.
+- A repeated `prepare` of a package that already exists in S3 does NOT refresh `baseGeneration` in the manifest: the manifest is never overwritten. The `deploy` command, which runs `prepare` itself seconds before the run, takes the generation THAT prepare read (`Input.PreparedBase`, from `PackageRequest.Prepared`) instead of the one stored by the first prepare of the same content (DEV-1010): redeploying an older commit after another deploy closed is not stale. A deploy that closes between that read and the reservation still is (the reservation is conditional on the generation). A package prepared by an earlier, separate `prepare` run (or the OP of a resumed run) keeps the manifest's base and the rules below.
 - It is **not** part of `Manifest.Hash`: same code and config keep the same hash.
 - The new OP takes `baseGeneration` from the manifest (G1/L4). If the generation moved (another deploy committed in between), L4 returns `StalePackageError`; it passes with `--reauthorize`. A second reauthorization of the same OP returns `ErrAuthorizationRecorded`.
 - **Exception: re-run of the package that closed the current generation** (`planner.IsRerunOfLastRelease`, applied in `run` where L4 returns `StalePackageError`). A package with base generation N is accepted when the OP that closed the current generation G > N (OP row with `closedGeneration == G`, read with `Store.ListOpsClosedAt`; exactly one row) has a `packageRef` equal to the `packageRef` of the package being run (the manifest URI, which carries the package hash) AND either it is `SUCCEEDED` (DEV-963: the package is the last release; at any distance; an all-NOOP plan then ends `NOOP`, see "OP NOOP") or it is `ROLLED_BACK` with `G == N+1`. Before DEV-963 only the `ROLLED_BACK` case existed, with this text: the OP that closed generation N+1 has status `ROLLED_BACK` AND its `packageRef` equals the `packageRef` of the package being run (the manifest URI, which carries the package hash; `baseGeneration` is not part of the hash, so a repeated `prepare` of the same code yields the same identity). Any other jump keeps returning `StalePackageError`: another package (A, B, A), a last OP that is `ADOPTED`, a `ROLLED_BACK` close two or more generations ahead, no or several OP rows for the generation. (`FAILED` and `CANCELLED` OPs never close a generation, so they have no `closedGeneration` and can never match; they do not move `STATE.generation` and are not part of this rule.) Safety: the rollback close writes the baseline of N+1 from what was OBSERVED in AWS after the rollback (traffic back on the previous versions), which is normally the content of generation N; with `rollback --accept-irreversible` and deleted functions the live state may differ from N. Either way the package does not carry a plan: it is computed against the CURRENT baseline (`STATE.baselineRef`/`baselineSha256`) and the observed state, the drift gate applies, and the new OP is created with `baseGeneration = N+1` and the reservation condition `generation = N+1`, so it closes N+2. No new field in STATE, OP or REQUEST is needed. A re-run with the same request id is answered by the request (stored `ROLLED_BACK`, exit 3) before this check is reached; a new request id reaches it.
@@ -1553,7 +1577,7 @@ rollback healthcheck and the close of S5; nothing in it is a second implementati
   `operationId`, `closedGeneration` (only when it closed) and `warnings` as deploy. Added additively (`omitempty`, no schema bump):
   `fromGeneration` (where the service was), `toGeneration` (the generation whose versions the aliases went back to) and `revertedFunctions`
   (the functions put on them, by AWS name, sorted). A healthcheck failure is SUCCEEDED in the file with exit code 6.
-- **Telemetry**: `deploy.command = revert` (`telemetry.CommandRevert`) on `deploy`; outcome `closed`, `blocked`, `busy` or `failed`.
+- **Telemetry**: `deploy.command = revert` (`telemetry.CommandRevert`) on `deploy`; outcome `succeeded`, `blocked`, `busy` or `failed`.
 - **Exit codes**: those of rollback (0, 1, 2, 4, 5, 6); a warning never changes the code.
 
 ## Baseline recorded in the OP row (contract-16, DEV-943)

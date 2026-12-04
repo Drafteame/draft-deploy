@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -58,6 +59,7 @@ type Span struct {
 	StatusCode        codes.Code
 	StatusDescription string
 	Links             []trace.Link
+	Start, End        time.Time
 	rootParent        bool
 }
 
@@ -126,7 +128,7 @@ func convert(s sdktrace.ReadOnlySpan, rootID string) Span {
 	out := Span{
 		Name: s.Name(), SpanID: s.SpanContext().SpanID().String(), TraceID: s.SpanContext().TraceID().String(),
 		ParentID: s.Parent().SpanID().String(), StatusCode: s.Status().Code, StatusDescription: s.Status().Description,
-		Attrs: map[string]attribute.Value{},
+		Attrs: map[string]attribute.Value{}, Start: s.StartTime(), End: s.EndTime(),
 	}
 	for _, l := range s.Links() {
 		out.Links = append(out.Links, trace.Link{SpanContext: l.SpanContext, Attributes: l.Attributes})
