@@ -300,3 +300,39 @@ func TestRerunAfterRollback_QueryErrorStaysStale(t *testing.T) {
 	}
 	rarRequireStale(t, e, rep, err, mutations, rows, 2)
 }
+
+// A package of the same content that an earlier run prepared (its manifest keeps the base of that first prepare) is as
+// fresh as the invocation that prepared it again: the redeploy of an older commit after another deploy closed proceeds, based
+// on the generation prepare read, and does not need a reauthorization.
+func TestRedeployOfAnOlderPackageTakesTheBaseOfItsPrepare(t *testing.T) {
+	e, h1 := cbvService(t)
+	h2 := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a3"})
+	rep, err := rarDeploy(t, e, h2, "req-2", 0)
+	if err != nil || rep.ExitCode != ExitOK {
+		t.Fatalf("the other package: %v, %+v", err, rep)
+	}
+	in := withRequest(e.execInput(h1, "x-req-3"), "req-3")
+	in.PreparedBase = i64(2) // prepare read generation 2 just now; the manifest in S3 says 1
+	rep, err = Deploy(t.Context(), e.cbvDeps(cbvTraffic(0)), in)
+	if err != nil || rep.ExitCode != ExitOK || rep.Result != string(model.OpSucceeded) {
+		t.Fatalf("redeploy of the older package: %v, %+v", err, rep)
+	}
+	if op := e.op(t, rep.OperationID); op.BaseGeneration != 2 || op.ClosedGeneration != 3 || op.ReauthorizedBy != "" {
+		t.Fatalf("redeploy op = %+v, want base 2, closed 3, not reauthorized", op)
+	}
+}
+
+// A deploy that closes between the read of prepare and the reservation still makes the package stale.
+func TestPreparedBaseBehindTheServiceStaysStale(t *testing.T) {
+	e, h1 := cbvService(t)
+	h2 := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a3"})
+	rep, err := rarDeploy(t, e, h2, "req-2", 0)
+	if err != nil || rep.ExitCode != ExitOK {
+		t.Fatalf("the other package: %v, %+v", err, rep)
+	}
+	mutations, rows := e.mutations(), e.ddb.Len()
+	in := withRequest(e.execInput(h1, "x-req-3"), "req-3")
+	in.PreparedBase = i64(1) // read before the other deploy closed
+	rep, err = Deploy(t.Context(), e.cbvDeps(cbvTraffic(0)), in)
+	rarRequireStale(t, e, rep, err, mutations, rows, 2)
+}

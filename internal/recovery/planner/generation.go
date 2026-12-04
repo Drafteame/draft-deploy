@@ -19,8 +19,9 @@ var (
 // StalePackageError says the plan was built against generation Base and STATE
 // is now at Current > Base. errors.Is(err, ErrStalePackage) is true.
 //
-// Running prepare again for the same package does NOT refresh the base: the
-// manifest in S3 is never overwritten (same code and config, same hash). The
+// Running prepare again for the same package does NOT refresh the base stored in the
+// manifest in S3 (never overwritten: same code and config, same hash); the deploy command
+// takes the generation its own prepare read instead (run.Input.PreparedBase). The
 // ways out are `reauthorize`, or changing the code or config so prepare produces
 // a new package (new hash, new manifest, current generation).
 type StalePackageError struct {

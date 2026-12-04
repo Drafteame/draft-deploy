@@ -56,7 +56,10 @@ type Input struct {
 	ReleaseID string
 	// ReleaseVersion (DEPLOY_VERSION), Actor (GITHUB_ACTOR) are telemetry too.
 	ReleaseVersion, Actor string
-	RunAttempt            int64
+	// PreparedBase, when not nil, is the STATE.generation that a `prepare` run by this very invocation read. It replaces the
+	// base of the manifest in S3, which keeps the one of the first prepare of the same content.
+	PreparedBase *int64
+	RunAttempt   int64
 	// ReleaseSHA is the GITHUB_SHA of this process (40 or 64 lowercase hex). Run
 	// writes it once into Op.ReleaseSHA when it creates the OP, in the same
 	// transaction as the reservation (contract-14); it is never modified. Required.
@@ -384,6 +387,11 @@ func (r *runner) proceed(s *Session) error {
 	pkg, err := d.Packages.Verify(r.ctx, in.Service, in.Stage, in.Account, in.Region, in.PackageHash)
 	if err != nil {
 		return &PackageError{Reason: packageReason(err), Cause: err}
+	}
+	if in.PreparedBase != nil && pkg.Manifest.BaseGeneration != nil {
+		// A package of the same content that an earlier run prepared at an older generation: this invocation prepared it
+		// just now, so it is as fresh as that read. A deploy that closes between that read and the reservation is still stale.
+		pkg.Manifest.BaseGeneration = in.PreparedBase
 	}
 	s.Package, s.Manifest = pkg, pkg.Manifest
 

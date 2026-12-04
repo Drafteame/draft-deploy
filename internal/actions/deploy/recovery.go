@@ -81,6 +81,16 @@ type PackageRequest struct {
 	// S3 clients of the mode.
 	StateTable, Bucket string
 	Clients            *recovery.Clients
+	// Prepared, when not nil, is filled by the hook when it ran `prepare` for this very invocation (it did not reuse the
+	// package of an earlier run of the request).
+	Prepared *PreparedPackage
+}
+
+// PreparedPackage is what a `prepare` that ran for this invocation learned: BaseGeneration is the STATE.generation it read
+// seconds ago. The manifest in S3 keeps the base of the FIRST prepare of that content (same code and config, same hash), so
+// the deploy takes this one: the package is as fresh as the invocation that built it.
+type PreparedPackage struct {
+	BaseGeneration *int64
 }
 
 // ExitError carries the exit code of a recoverable deploy (run.Exit*): CI and the
@@ -184,12 +194,14 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 			return r.adoptFailure(err)
 		}
 	}
+	var prepared PreparedPackage
 	if in.PackageHash, err = r.Package(ctx, rr.opts, PackageRequest{
 		Service: in.Service, Stage: in.Stage, Account: in.Account, Region: in.Region, RequestID: requestID,
-		StateTable: rcfg.StateTable, Bucket: rcfg.PackageBucket, Clients: clients,
+		StateTable: rcfg.StateTable, Bucket: rcfg.PackageBucket, Clients: clients, Prepared: &prepared,
 	}); err != nil {
 		return fmt.Errorf("preparing the package: %w", err)
 	}
+	in.PreparedBase = prepared.BaseGeneration
 	st, err := store.New(clients.DynamoDB, rcfg.StateTable)
 	if err != nil {
 		return err

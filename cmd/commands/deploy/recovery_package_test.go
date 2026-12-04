@@ -131,3 +131,29 @@ func TestAnOrphanRequestIsNotAnExistingPackage(t *testing.T) {
 		t.Fatalf("%q %v compiled %d", got, err, compiled)
 	}
 }
+
+// A `prepare` that ran for this invocation hands its read of STATE.generation to the deploy: the manifest in S3 may keep the
+// older one of the first prepare of the same content. A re-run that reuses its package prepared nothing.
+func TestAPreparedPackageReportsTheGenerationItRead(t *testing.T) {
+	req, hash, st := packageFixture(t)
+	gen := int64(57)
+	old := build
+	t.Cleanup(func() { build = old })
+	build = func(context.Context, prepareaction.Options) (*prepareaction.Result, error) {
+		return &prepareaction.Result{Manifest: model.Manifest{Hash: hash, BaseGeneration: &gen}}, nil
+	}
+	var prepared deployaction.PreparedPackage
+	req.Prepared = &prepared
+	if _, err := preparePackage(t.Context(), deployaction.Options{}, req); err != nil {
+		t.Fatal(err)
+	}
+	if prepared.BaseGeneration == nil || *prepared.BaseGeneration != 57 {
+		t.Fatalf("prepared base = %v, want 57", prepared.BaseGeneration)
+	}
+
+	start(t, st, req, hash)
+	prepared = deployaction.PreparedPackage{}
+	if _, err := preparePackage(t.Context(), deployaction.Options{}, req); err != nil || prepared.BaseGeneration != nil {
+		t.Fatalf("a re-run that reuses its package reported a base %v (err %v)", prepared.BaseGeneration, err)
+	}
+}
