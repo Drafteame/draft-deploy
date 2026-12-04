@@ -88,6 +88,7 @@ func newExecutor(s *Session) *executor {
 	for _, f := range s.Plan.Functions {
 		x.keyOfName[f.Name] = f.Key
 	}
+	x.warnings = append(x.warnings, s.planWarnings...)
 	return x
 }
 
@@ -196,6 +197,10 @@ func (x *executor) start() error {
 		}
 		x.baselines[ps.Function] = b
 		telemetry.SetFunctionPrevious(x.ctx, p.Function, b.BlueVersion)
+		if b.TrafficReason == alias.TrafficReasonReadFailed {
+			// The span says it too (validation.traffic_class=unmeasured): the release goes on and keeps its watch.
+			x.warn(fmt.Sprintf("function %s: the traffic of the live version could not be measured (%s): the direct release keeps its watch", ps.Function, b.TrafficReason))
+		}
 	}
 	// Persist every Baseline BEFORE the first alias of any function moves, so a crash
 	// after a move leaves what R3 and R4 need (CONTRACTS, contract-11).

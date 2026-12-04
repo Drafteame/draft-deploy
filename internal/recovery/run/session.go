@@ -237,6 +237,11 @@ type Session struct {
 	Baseline model.Snapshot
 	Observed model.Snapshot
 
+	// metadata is what the plan decided about the release metadata of each function (by key); planWarnings are the
+	// fallbacks it took, which the executor reports with its own warnings.
+	metadata     map[string]MetadataDecision
+	planWarnings []string
+
 	cancel  context.CancelCauseFunc
 	endRun  func(error)
 	renewer *renewer
@@ -668,6 +673,7 @@ func (r *runner) plan(s *Session, state model.State) error {
 	}
 	s.Observed = observed
 	s.Manifest = keepDeployedReleaseMetadata(s.Manifest, observed)
+	_, s.metadata = releaseMetadata(resolved, observed)
 
 	pctx, end := telemetry.Start(r.ctx, telemetry.SpanPlan)
 	info := planner.DriftTraceInfo(drift)
@@ -703,7 +709,7 @@ func (r *runner) evaluate(ctx context.Context, s *Session, manifest model.Manife
 		classes[f.Name] = string(f.Class)
 	}
 	telemetry.SetFunctionClasses(ctx, classes) // the function spans of the trace carry the class
-	telemetry.SetFunctionMeta(ctx, planner.FunctionMetas(manifest, observed, class))
+	telemetry.SetFunctionMeta(ctx, s.withReleaseMetadata(ctx, planner.FunctionMetas(manifest, observed, class), class))
 
 	plan := &Plan{Functions: class.Functions, Drift: drift}
 	if in.IAM != nil {

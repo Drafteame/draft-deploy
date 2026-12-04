@@ -49,6 +49,7 @@ func (c *Controller) directTraffic(ctx context.Context, b Baseline, p Params, ve
 	end := c.now().UTC().Add(-trafficEndDelay)
 	out, err := c.cfg.Metrics.GetMetricStatistics(ctx, metricQuery("Invocations", metricDimensions(p.Function, p.Alias, version), end.Add(-directTrafficLookback), end, 60))
 	if err != nil {
+		b.TrafficReason = TrafficReasonReadFailed
 		return b
 	}
 	var m metrics

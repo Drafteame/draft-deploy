@@ -233,7 +233,16 @@ type Baseline struct {
 	Traffic     telemetry.TrafficClass
 	Invocations int64
 	WindowS     int64
+	// TrafficReason says why Traffic is empty when it should have been measured (TrafficReasonNewAlias,
+	// TrafficReasonReadFailed). Not persisted: it is the trace of a fallback.
+	TrafficReason string
 }
+
+// Why a Baseline has no traffic class (validation.traffic_class_reason).
+const (
+	TrafficReasonNewAlias   = "new_alias"
+	TrafficReasonReadFailed = "metrics_read_failed"
+)
 
 // Outcome is how a Rollout ended.
 type Outcome struct {

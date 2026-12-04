@@ -103,6 +103,7 @@ var (
 	EventLeaseLost          = event("lease.lost")
 	EventTakeover           = event("takeover")
 	EventDriftDetected      = event("drift.detected")
+	EventReleaseMetadata    = event("release_metadata") // one per function of the plan: kept or reset, and why
 	EventBlocked            = event("blocked")
 	EventOwnWriteRecognized = event("own_write_recognized")
 	EventVerifyAlreadyDone  = event("verify.already_applied")
@@ -193,6 +194,7 @@ var (
 	AttrPlanIAMRemovals            = key("plan.iam.removals")
 
 	AttrValidationTrafficClass       = key("validation.traffic_class")
+	AttrValidationTrafficClassReason = key("validation.traffic_class_reason") // why the class is unmeasured (a fallback, never silent)
 	AttrValidationInvocations        = key("validation.invocations")
 	AttrValidationWindowS            = key("validation.window_s")
 	AttrValidationErrorRate          = key("validation.error_rate")
@@ -211,17 +213,19 @@ var (
 	AttrPruneKeptOpenOp   = key("prune.kept.open_op")
 
 	// Counters of the phase model: totals of the AWS calls made under a span.
-	AttrAWSCalls               = key("aws.calls")
-	AttrAWSRetries             = key("aws.retries")
-	AttrAWSThrottles           = key("aws.throttles")
-	AttrFunctionClass          = key("function.class")            // deploy.function: planner class
-	AttrFunctionChangedFields  = key("function.changed_fields")   // deploy.function: config fields the deploy changes (names)
-	AttrFunctionChangedEnvKeys = key("function.changed_env_keys") // deploy.function: NAMES of the environment variables it changes, never values
-	AttrFunctionTrigger        = key("function.trigger")          // deploy.function: http, sqs, schedule, ...
-	AttrLambdaRuntime          = key("lambda.runtime")
-	AttrLambdaArchitecture     = key("lambda.architecture")
-	AttrPhaseSteps             = key("phase.steps")    // ledger steps run under the span
-	AttrLeaseRenewals          = key("lease.renewals") // renewals during the span
+	AttrAWSCalls                      = key("aws.calls")
+	AttrAWSRetries                    = key("aws.retries")
+	AttrAWSThrottles                  = key("aws.throttles")
+	AttrFunctionClass                 = key("function.class")                   // deploy.function: planner class
+	AttrFunctionChangedFields         = key("function.changed_fields")          // deploy.function: config fields the deploy changes (names)
+	AttrFunctionChangedEnvKeys        = key("function.changed_env_keys")        // deploy.function: NAMES of the environment variables it changes, never values
+	AttrFunctionTrigger               = key("function.trigger")                 // deploy.function: http, sqs, schedule, ...
+	AttrFunctionReleaseMetadata       = key("function.release_metadata")        // deploy.function: kept (the deployed APP_VERSION, DD_VERSION, DD_GIT_COMMIT_SHA stay) or reset (the package values apply)
+	AttrFunctionReleaseMetadataReason = key("function.release_metadata_reason") // why it is reset
+	AttrLambdaRuntime                 = key("lambda.runtime")
+	AttrLambdaArchitecture            = key("lambda.architecture")
+	AttrPhaseSteps                    = key("phase.steps")    // ledger steps run under the span
+	AttrLeaseRenewals                 = key("lease.renewals") // renewals during the span
 
 	// Rollout and stage attributes of the phase model.
 	AttrTrafficPercent       = key("traffic.percent")      // deploy.stage: percent of traffic on the new version

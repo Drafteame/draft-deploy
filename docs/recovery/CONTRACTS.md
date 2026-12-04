@@ -244,6 +244,24 @@ This depends on a reproducible package: prepare builds with `-trimpath -buildvcs
 the zip entries, so the same source gives the same zip from any checkout and any commit that does not touch it
 (`TestSameSourceGivesTheSamePackageZipInAnyCheckout`). The bytes also depend on the Go toolchain.
 
+## A fallback leaves a trace (DEV-1014, DEV-1015)
+
+Neither fallback is silent: each one sets span attributes and adds a warning to the report (`Report.Warnings`), which the CLI prints.
+
+- **Traffic class of a direct release.** The Baseline span (`recovery.validate`, no `validation.decision`) carries
+  `validation.traffic_class`: the measured class (`low`, `with_traffic`) or `unmeasured`. With `unmeasured` it also carries
+  `validation.traffic_class_reason`: `metrics_read_failed` (the CloudWatch read failed; the release goes on and keeps its
+  watch) or `new_alias` (nothing to measure). `metrics_read_failed` adds the warning "the traffic of the live version could
+  not be measured". `unmeasured` is a value of the span only: the persisted class stays empty.
+- **Release metadata.** The event `release_metadata` of `recovery.plan` (one per function) and, when the function has steps, its
+  `deploy.function` span carry `function.release_metadata` (`kept` or `reset`) and `function.release_metadata_reason` when it is
+  reset: `code_changed`, `new_function`, `no_environment_declared`, or `live_environment_empty`. The last one is the fallback
+  (the code did not change and the live environment says nothing, so the deployed metadata cannot be kept and every commit
+  would publish the function again): it also adds the warning "the deployed release metadata cannot be kept".
+- A function that has no step has no `deploy.function` span, which is why the plan carries the event.
+- Dotted keys: `validation.traffic_class` and `validation.traffic_class_reason`, `function.release_metadata` and
+  `function.release_metadata_reason` are siblings, not prefixes of each other (`TestNoAttributeKeyIsTheParentOfAnother`).
+
 ## A function created by a failed deploy (DEV-1017)
 
 A deploy that creates a function and fails before any alias moves (for example its first version fails the

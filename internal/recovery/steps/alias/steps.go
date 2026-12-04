@@ -67,6 +67,8 @@ func (c *Controller) Baseline(ctx context.Context, p Params) (b Baseline, err er
 		return b, fmt.Errorf("reading alias: %w", err)
 	}
 	if !exists {
+		b.TrafficReason = TrafficReasonNewAlias
+		info = telemetry.ValidationInfo{TrafficClass: telemetry.TrafficUnmeasured, TrafficClassReason: b.TrafficReason}
 		return b, nil
 	}
 	if len(cur.weights) > 0 {
@@ -74,7 +76,14 @@ func (c *Controller) Baseline(ctx context.Context, p Params) (b Baseline, err er
 	}
 	b.BlueVersion = cur.version
 	if p.Strategy == deployer.RolloutStrategyDirect {
-		return c.directTraffic(ctx, b, p, cur.version), nil
+		b = c.directTraffic(ctx, b, p, cur.version)
+		if b.Traffic == "" {
+			info = telemetry.ValidationInfo{TrafficClass: telemetry.TrafficUnmeasured, TrafficClassReason: b.TrafficReason}
+		} else {
+			info = c.trafficInfo(b)
+			info.WindowS = b.WindowS
+		}
+		return b, nil
 	}
 	m, window, err := c.baselineMetrics(ctx, p.Function, p.Alias, cur.version)
 	if err != nil {

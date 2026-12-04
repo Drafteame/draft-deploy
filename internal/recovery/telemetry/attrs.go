@@ -493,6 +493,9 @@ type TrafficClass string
 const (
 	TrafficLow         TrafficClass = "low"
 	TrafficWithTraffic TrafficClass = "with_traffic"
+	// TrafficUnmeasured is what validation.traffic_class says when the traffic could not be classified (the reason is in
+	// validation.traffic_class_reason). It is only a span value: nothing persists it, an empty class stays empty.
+	TrafficUnmeasured TrafficClass = "unmeasured"
 )
 
 // Decision is validation.decision.
@@ -509,6 +512,7 @@ const (
 // only when a healthcheck ran (HealthcheckStatus != 0).
 type ValidationInfo struct {
 	TrafficClass         TrafficClass
+	TrafficClassReason   string // why the class is TrafficUnmeasured
 	Invocations          int64
 	WindowS              int64
 	ErrorRate            float64
@@ -523,6 +527,7 @@ type ValidationInfo struct {
 func (v ValidationInfo) Attrs() []Attr {
 	var b builder
 	b.str(AttrValidationTrafficClass, string(v.TrafficClass))
+	b.str(AttrValidationTrafficClassReason, v.TrafficClassReason)
 	b.add(num(AttrValidationInvocations, v.Invocations))
 	b.add(num(AttrValidationWindowS, v.WindowS))
 	if v.TrafficClass == TrafficWithTraffic {
@@ -719,5 +724,20 @@ func (o OnboardInfo) Attrs() []Attr {
 	default:
 		b.add(str(AttrOnboardStackState, string(StackUnknown)))
 	}
+	return b
+}
+
+// ReleaseMetadataInfo is the event release_metadata of recovery.plan: what the plan decided about the release metadata
+// of one function (kept or reset) and why. It exists for the functions that have no step, which have no function span.
+type ReleaseMetadataInfo struct {
+	Function, State, Reason string
+}
+
+// Attrs implements Attributer.
+func (r ReleaseMetadataInfo) Attrs() []Attr {
+	var b builder
+	b.str(AttrFunctionName, truncate(r.Function, MaxAttrStringBytes))
+	b.str(AttrFunctionReleaseMetadata, r.State)
+	b.str(AttrFunctionReleaseMetadataReason, r.Reason)
 	return b
 }
