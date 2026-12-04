@@ -82,10 +82,11 @@ func (r *runner) resumePlan(s *Session) error {
 	}
 	doc.Snapshot = scopedBaseline(s.Manifest, doc.Snapshot)
 	s.Baseline = doc.Snapshot
-	manifest, err := r.resolved(s.Manifest)
+	resolved, err := r.resolved(s.Manifest)
 	if err != nil {
 		return r.blockAt(model.BlockCheckFailed, 0, err)
 	}
+	manifest := resolved
 	targets := targetsFor(s.Manifest, &doc.Snapshot)
 
 	var (
@@ -101,6 +102,7 @@ func (r *runner) resumePlan(s *Session) error {
 		if pre, oerr = r.preState(obs, byKey, doc.Snapshot, s.Manifest); oerr != nil {
 			return r.blockAt(model.BlockAWSError, 0, oerr)
 		}
+		manifest = keepDeployedReleaseMetadata(resolved, pre)
 		class, cerr = planner.Classify(planner.ClassifyInput{Manifest: manifest, Snapshot: pre})
 		if !errors.Is(cerr, planner.ErrClassifyPending) || try >= stableTries {
 			break
@@ -114,6 +116,7 @@ func (r *runner) resumePlan(s *Session) error {
 		return r.blockAt(model.BlockCheckFailed, 0, cerr)
 	}
 	s.Observed = pre
+	s.Manifest = keepDeployedReleaseMetadata(s.Manifest, pre)
 	if err := resumeDrift(doc.Snapshot, pre, byKey, steps, s.Manifest); err != nil {
 		return r.blockAt(model.BlockDrift, 0, err)
 	}

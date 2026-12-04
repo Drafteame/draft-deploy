@@ -179,3 +179,52 @@ func TestBaselineClassificationRuleByStage(t *testing.T) {
 		})
 	}
 }
+
+// A direct release measures the traffic of the blue version best effort, only to decide whether the watch after 100% is
+// kept: traffic is classified with the gradual lookback, and a read that fails leaves the class empty without failing the
+// release or asking for a healthcheck.
+func TestDirectBaselineClassifiesTrafficBestEffort(t *testing.T) {
+	t.Parallel()
+	direct := func() deployer.RolloutConfig {
+		c := lookbackPolicy(30 * time.Second)
+		c.TrafficLookback = 0 // direct has none: the classification uses its own
+		return c
+	}
+	baseline := func(e *env, cw alias.Metrics, withHealth bool) (alias.Baseline, error) {
+		c, err := alias.New(alias.Config{
+			Engine: e.eng, Steps: e.store, PK: pk, OpID: opID, Lambda: e.lam, Invoker: e.lam, Metrics: cw, Clock: e.clock, Rollout: direct(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := e.params(withHealth)
+		p.Strategy = deployer.RolloutStrategyDirect
+		return c.Baseline(t.Context(), p)
+	}
+	buckets := func(e *env, v float64) *bucketCW {
+		cw := &bucketCW{buckets: map[time.Time]float64{}}
+		for i := 1; i <= 6; i++ {
+			cw.buckets[e.clock.Now().Truncate(time.Minute).Add(-time.Duration(i)*time.Minute)] = v
+		}
+		return cw
+	}
+
+	e := newEnv(t, false)
+	if b, err := baseline(e, buckets(e, 1200), true); err != nil || b.Traffic != telemetry.TrafficWithTraffic || b.WindowS != 300 {
+		t.Fatalf("with traffic: %+v %v", b, err)
+	}
+	e = newEnv(t, false)
+	if b, err := baseline(e, buckets(e, 0), false); err != nil || b.Traffic != telemetry.TrafficLow {
+		t.Fatalf("no traffic and no healthcheck must not fail a direct release: %+v %v", b, err)
+	}
+	e = newEnv(t, false)
+	if b, err := baseline(e, &errCW{}, true); err != nil || b.Traffic != "" || b.BlueVersion != e.blue {
+		t.Fatalf("unreadable metrics: %+v %v", b, err)
+	}
+}
+
+type errCW struct{ fakeCW }
+
+func (*errCW) GetMetricStatistics(context.Context, *cloudwatch.GetMetricStatisticsInput, ...func(*cloudwatch.Options)) (*cloudwatch.GetMetricStatisticsOutput, error) {
+	return nil, fmt.Errorf("throttled")
+}

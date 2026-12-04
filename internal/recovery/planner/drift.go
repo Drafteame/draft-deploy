@@ -161,6 +161,11 @@ type DriftReport struct {
 	NotObserved []string
 	// BlockReason is model.BlockDrift when there is drift, empty otherwise.
 	BlockReason model.BlockReason
+	// Leftovers lists functions that exist now, the baseline has as absent, and a
+	// FAILED or ROLLED_BACK operation of this service created: what that operation
+	// left behind, not a change made outside the flow. They never block. Filled by
+	// SplitLeftovers; DetectDrift alone reports them as Drifts ("exists" false to true).
+	Leftovers []Drift
 	// Info lists differences that are NOT drift (concurrency changed by
 	// autoscaling or by hand). They never block and never change Status. Sorted
 	// by function key, then field. Numbers only: nothing sensitive.
@@ -220,20 +225,44 @@ func DetectDrift(baseline *model.Snapshot, observed model.Snapshot) DriftReport 
 			rep.Info = append(rep.Info, driftConcurrencyInfo(k, b, o)...)
 		}
 	}
-	if len(rep.Drifts) > 0 {
-		rep.BlockReason = model.BlockDrift
+	rep.settle()
+	return rep
+}
+
+// settle derives BlockReason and Status from the lists.
+func (r *DriftReport) settle() {
+	r.BlockReason = ""
+	if len(r.Drifts) > 0 {
+		r.BlockReason = model.BlockDrift
 	}
 	switch {
-	case len(rep.NotObserved) > 0:
-		rep.Status = DriftStatusNotObserved
-	case len(rep.Retryable) > 0 || len(rep.Terminal) > 0:
-		rep.Status = DriftStatusUnstable
-	case len(rep.Drifts) > 0:
-		rep.Status = DriftStatusDrift
+	case len(r.NotObserved) > 0:
+		r.Status = DriftStatusNotObserved
+	case len(r.Retryable) > 0 || len(r.Terminal) > 0:
+		r.Status = DriftStatusUnstable
+	case len(r.Drifts) > 0:
+		r.Status = DriftStatusDrift
 	default:
-		rep.Status = DriftStatusClean
+		r.Status = DriftStatusClean
 	}
-	return rep
+}
+
+// SplitLeftovers moves the "exists" false to true drifts of the functions for which
+// leftover returns true (a function a FAILED or ROLLED_BACK operation of this service
+// created) from Drifts to Leftovers, and settles BlockReason and Status again. Any
+// other drift of those functions, and every other function, stays as it was.
+func (r DriftReport) SplitLeftovers(leftover func(function string) bool) DriftReport {
+	var keep []Drift
+	for _, d := range r.Drifts {
+		if d.Field == "exists" && d.Baseline == "false" && d.Observed == "true" && leftover(d.Function) {
+			r.Leftovers = append(r.Leftovers, d)
+			continue
+		}
+		keep = append(keep, d)
+	}
+	r.Drifts = keep
+	r.settle()
+	return r
 }
 
 type driftStable int

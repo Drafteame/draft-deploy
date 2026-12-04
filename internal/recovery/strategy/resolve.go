@@ -104,6 +104,8 @@ var (
 	DefaultProdStageHold = 45 * time.Second
 	// DefaultRelaxedWatch is the observation after 100% of a direct release in dev and feature.
 	DefaultRelaxedWatch = 60 * time.Second
+	// DefaultRelaxedPingSpacing spaces the final pings of a direct release in dev and feature.
+	DefaultRelaxedPingSpacing = 1 * time.Second
 	// DefaultRelaxedPingInterval spaces the healthchecks of the watch (and of the holds) in dev and feature.
 	DefaultRelaxedPingInterval = 20 * time.Second
 )
@@ -123,6 +125,7 @@ func defaults(st config.Strategy, strict bool) Rollout {
 	if !strict {
 		r.MetricsDelay, r.EvaluationWindow = secs(30), secs(30)
 		r.PingInterval = DefaultRelaxedPingInterval
+		r.PingSpacing = DefaultRelaxedPingSpacing
 		if st == config.StrategyDirect {
 			r.Watch = DefaultRelaxedWatch
 		}

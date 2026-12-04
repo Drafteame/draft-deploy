@@ -177,6 +177,7 @@ func (x *executor) sharedWindow(lanes []*laneSteps, rp *strategy.Plan, stage tel
 	if part == nil {
 		part = x.stagedKeys(lanes)
 	}
+	began := x.r.clk.Now()
 	if f := x.holdPings(part, hold, rp.PingInterval); len(f) > 0 {
 		return f
 	}
@@ -200,7 +201,10 @@ func (x *executor) sharedWindow(lanes []*laneSteps, rp *strategy.Plan, stage tel
 			x.kit.Stopper.Set(err)
 			return []laneFailure{{key: "", err: err}}
 		}
-		got, err := x.kit.Alias.ReadWindow(x.ctx, x.r.in.Alias, qs)
+		// The watch reads what the new versions did since it began (the buckets of the minute it began in included), partial
+		// buckets too and with no metrics delay: a window that ends `delay` ago with a period longer than the window
+		// would miss the datapoints Lambda has not published yet.
+		got, err := x.kit.Alias.ReadCumulative(x.ctx, x.r.in.Alias, qs, began, x.r.clk.Now(), time.Time{})
 		if err != nil {
 			err = &alias.ValidationError{Function: "service", Reason: "CloudWatch cannot be read; real traffic is not approved blind", Cause: err}
 			x.kit.Stopper.Set(err)
@@ -216,6 +220,11 @@ func (x *executor) sharedWindow(lanes []*laneSteps, rp *strategy.Plan, stage tel
 		var w *alias.WindowRead
 		if rp.Judge[part[i]] == strategy.JudgeMetrics {
 			r := reads[p.Function]
+			// Strict stages keep failing closed without data (the watch is the cap); relaxed ones decide by the healthcheck.
+			r.Min, r.Final = rp.MinInvocations, rp.Strict
+			if !rp.Strict && b.Traffic != telemetry.TrafficLow && r.Datapoints == 0 {
+				x.warn(fmt.Sprintf("function %s: no invocation datapoint of the new version after the %s watch (CloudWatch may not have ingested it yet): decided by the healthcheck", p.Function, hold))
+			}
 			w = &r
 		}
 		if err := x.rollbackIfMoved(part[i], p, b, x.inStage(x.stageCtx(part[i]), withFunction(stage, p.Function), func(c context.Context) error { return x.kit.Alias.ValidateStageFromWindow(c, p, b, w) })); err != nil {

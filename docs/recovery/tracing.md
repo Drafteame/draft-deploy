@@ -215,7 +215,7 @@ Solo en `deploy` (no se copian a los pasos):
 | `recovery.step.intent`, `recovery.step.confirm`, `recovery.close` | `db.condition_failed` (b), `db.own_write` (b), `db.transaction.items` (n; solo si > 0). Los dos bools se escriben siempre. |
 | `recovery.lease.acquire` / `.renew` | `lease.outcome` (s: `acquired`, `busy`, `stale_takeover_required` en acquire; `renewed`, `lost` en renew), `lease.remaining_ms` (n; en renew), `lease.holder.run_id` (s; si está ocupada), `deploy.lease.epoch` (n) |
 | `recovery.plan` | `plan.functions.new`, `.changed_code`, `.changed_config`, `.runtime_only`, `.unchanged`, `.delete` (n; siempre, ceros incluidos), `plan.drift.detected` (b), `plan.drift.functions` (s[]; ordenada, máx. 20, después `…+N`), `plan.iam.removals` (n) |
-| `recovery.validate` | `validation.traffic_class` (s: `low`, `with_traffic`), `validation.invocations` (n), `validation.window_s` (n), `validation.error_rate` y `validation.threshold` (f; **solo** `with_traffic`), `validation.healthcheck.status` (n) y `validation.healthcheck.latency_ms` (n; solo si corrió healthcheck), `validation.cloudwatch_error` (b), `validation.decision` (s: `promote`, `rollback`) |
+| `recovery.validate` | `validation.traffic_class` (s: `low`, `with_traffic`, `unmeasured`), `validation.traffic_class_reason` (s; solo con `unmeasured`: `metrics_read_failed`, `new_alias`), `validation.invocations` (n), `validation.window_s` (n), `validation.error_rate` y `validation.threshold` (f; **solo** `with_traffic`), `validation.healthcheck.status` (n) y `validation.healthcheck.latency_ms` (n; solo si corrió healthcheck), `validation.cloudwatch_error` (b), `validation.decision` (s: `promote`, `rollback`, `insufficient_data`: sin datapoint de la versión nueva en una etapa relajada, decidió el healthcheck) |
 | `recovery.package.fetch` | `package.hash` (s), `package.bytes` (n), `package.files` (n) |
 | `recovery.prune` | `prune.deleted`, `prune.kept.baseline`, `prune.kept.open_op` (n) |
 | `recovery.observe` | `observe.functions.count` (n) |
@@ -237,6 +237,7 @@ de cada ocurrencia. **Solo se ven en APM** (sección 0).
 | `lease.lost` | `recovery.lease.renew` | `deploy.lease.epoch` | Se perdió la reserva: el run se detiene. |
 | `takeover` | `recovery.takeover` | `lease.holder.run_id`, `deploy.lease.epoch` | Este run tomó el control de otro. |
 | `drift.detected` | `recovery.plan` | `plan.drift.functions` | Lambda difiere de lo que registró el último deploy. |
+| `release_metadata` | `recovery.plan` | `function.name`, `function.release_metadata`, `function.release_metadata_reason` | Una por función del plan: `kept` (se mantiene el `APP_VERSION`, `DD_VERSION` y `DD_GIT_COMMIT_SHA` desplegado) o `reset` (rige el del paquete) y por qué. Los mismos atributos van en el span `deploy.function` cuando la función tiene pasos. |
 | `blocked` | `deploy` | `deploy.block.reason`, `deploy.block.step` | La operación se bloqueó acá. |
 | `own_write_recognized` | el span de la escritura | `db.own_write` | Regla 4: la condición falló pero la escritura era propia; sigue. No es un error. |
 | `verify.already_applied` | `recovery.step.verify` | `step.already_applied` | AWS ya tenía el cambio: no se repitió. |

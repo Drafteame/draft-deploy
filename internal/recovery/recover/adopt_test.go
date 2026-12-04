@@ -358,6 +358,27 @@ func TestAdoptObservesUntilAWSIsStable(t *testing.T) {
 	})
 }
 
+// A function with no alias (what a deploy that failed after creating it leaves) is refused with the exact way out.
+func TestAdoptRefusesAFunctionWithoutAliasAndSaysHowToRemoveIt(t *testing.T) {
+	t.Parallel()
+	f := newAdoptFixture(t, true)
+	f.aws.before = func(_ int, s *model.Snapshot) {
+		fn := s.Functions["api"]
+		fn.AliasName, fn.AliasRouting = "", nil
+		s.Functions["api"] = fn
+	}
+	l := f.takeLease("exec-2")
+	f.db.writes.Store(0)
+	_, err := Adopt(t.Context(), f.deps, f.input(l))
+	if !errors.Is(err, ErrAdoptIncomplete) {
+		t.Fatalf("err=%v", err)
+	}
+	if msg := err.Error(); !strings.Contains(msg, "aws lambda delete-function --function-name "+f.aws.snap.Functions["api"].Name) || !strings.Contains(msg, "no alias") {
+		t.Fatalf("the error does not give the way out: %v", err)
+	}
+	f.untouchedBy(t, model.AvailabilityBlocked)
+}
+
 // Rule: the observation must be comparable by the next deploy (alias and the
 // RevisionId of the published configuration); otherwise L3 would read "no drift"
 // for ever.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
@@ -44,5 +45,22 @@ func (s *Store) ListOpsByReleaseSHA(ctx context.Context, pk, sha string) ([]mode
 	}
 	return queryPrefixFilter[model.Op](ctx, s, pk, model.OpSK(""), func(b *builder) string {
 		return fmt.Sprintf("%s = %s", b.name("releaseSha"), b.value(&types.AttributeValueMemberS{Value: sha}))
+	})
+}
+
+// ListOpsByStatus returns the OP rows of the service whose status is one of statuses
+// (one Query over the partition with a server-side filter; the cost is the history of
+// the service). The leftover check reads FAILED and ROLLED_BACK operations with it,
+// and only when the drift gate found a function that exists and the baseline lacks.
+func (s *Store) ListOpsByStatus(ctx context.Context, pk string, statuses ...model.OpStatus) ([]model.Op, error) {
+	if len(statuses) == 0 {
+		return nil, fmt.Errorf("%w: at least one status is required", ErrInvalidInput)
+	}
+	return queryPrefixFilter[model.Op](ctx, s, pk, model.OpSK(""), func(b *builder) string {
+		parts := make([]string, len(statuses))
+		for i, st := range statuses {
+			parts[i] = fmt.Sprintf("%s = %s", b.name("status"), b.value(&types.AttributeValueMemberS{Value: string(st)}))
+		}
+		return "(" + strings.Join(parts, " OR ") + ")"
 	})
 }

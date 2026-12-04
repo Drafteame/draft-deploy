@@ -794,6 +794,8 @@ type FunctionMeta struct {
 	Runtime        string
 	Architecture   string
 	Trigger        string // http, sqs, schedule, ...
+	// ReleaseMetadata is "kept" or "reset" (function.release_metadata) and the reason it is reset.
+	ReleaseMetadata, ReleaseMetadataReason string
 }
 
 // maxMetaList bounds a list attribute: names, not an inventory.
@@ -827,6 +829,12 @@ func (m FunctionMeta) attrs() []attribute.KeyValue {
 	}
 	if m.Trigger != "" {
 		kv = append(kv, AttrFunctionTrigger.String(boundedString(m.Trigger)))
+	}
+	if m.ReleaseMetadata != "" {
+		kv = append(kv, AttrFunctionReleaseMetadata.String(boundedString(m.ReleaseMetadata)))
+	}
+	if m.ReleaseMetadataReason != "" {
+		kv = append(kv, AttrFunctionReleaseMetadataReason.String(boundedString(m.ReleaseMetadataReason)))
 	}
 	return kv
 }

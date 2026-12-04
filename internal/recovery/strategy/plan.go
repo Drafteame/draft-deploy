@@ -83,7 +83,8 @@ type Default struct{}
 func (Default) Resolve(in Input) (Plan, error) { return Build(in.Config, in.Traffic) }
 
 // Build computes the Plan. Rules:
-//   - direct: no stages; spaced final pings; optional Watch (a metrics window only if some function has traffic).
+//   - direct: no stages; spaced final pings; optional Watch, only when some function has traffic or was not measured
+//     (a metrics window only if some function has traffic).
 //   - gradual: if EVERY function is low traffic (or there are none) the plan is direct, with
 //     no window (Degraded). Otherwise the stages hold once per step for the whole service, with a
 //     window, and low functions ride along judged by the healthcheck.
@@ -99,12 +100,15 @@ func Build(cfg Rollout, traffic map[string]model.TrafficClass) (Plan, error) {
 		PollInterval: cfg.PollInterval, MinInvocations: cfg.MinInvocations, Strict: cfg.Strict,
 		Judge: make(map[string]Judge, len(traffic)),
 	}
-	withTraffic := 0
+	withTraffic, unmeasured := 0, 0
 	for fn, class := range traffic {
 		if class == model.TrafficWithTraffic {
 			p.Judge[fn] = JudgeMetrics
 			withTraffic++
 			continue
+		}
+		if class == "" {
+			unmeasured++
 		}
 		p.Judge[fn] = JudgeHealthcheck
 		p.LowTraffic = append(p.LowTraffic, fn)
@@ -122,8 +126,12 @@ func Build(cfg Rollout, traffic map[string]model.TrafficClass) (Plan, error) {
 	}
 	switch cfg.Strategy {
 	case config.StrategyDirect:
-		p.Watch = cfg.Watch
-		p.MetricsWindow = cfg.Watch > 0 && withTraffic > 0
+		// The watch observes traffic: it is skipped when every function was measured and has none (the final pings
+		// already judged the new version). A function that was not measured (new alias, unreadable metrics) keeps it.
+		if withTraffic > 0 || unmeasured > 0 {
+			p.Watch = cfg.Watch
+		}
+		p.MetricsWindow = p.Watch > 0 && withTraffic > 0
 	default:
 		for _, pct := range cfg.Steps {
 			p.Stages = append(p.Stages, Stage{Percent: pct, Hold: cfg.Step, Window: true})

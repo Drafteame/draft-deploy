@@ -88,6 +88,7 @@ func newExecutor(s *Session) *executor {
 	for _, f := range s.Plan.Functions {
 		x.keyOfName[f.Name] = f.Key
 	}
+	x.warnings = append(x.warnings, s.planWarnings...)
 	return x
 }
 
@@ -196,6 +197,10 @@ func (x *executor) start() error {
 		}
 		x.baselines[ps.Function] = b
 		telemetry.SetFunctionPrevious(x.ctx, p.Function, b.BlueVersion)
+		if b.TrafficReason == alias.TrafficReasonReadFailed {
+			// The span says it too (validation.traffic_class=unmeasured): the release goes on and keeps its watch.
+			x.warn(fmt.Sprintf("function %s: the traffic of the live version could not be measured (%s): the direct release keeps its watch", ps.Function, b.TrafficReason))
+		}
 	}
 	// Persist every Baseline BEFORE the first alias of any function moves, so a crash
 	// after a move leaves what R3 and R4 need (CONTRACTS, contract-11).
@@ -823,6 +828,12 @@ func (x *executor) closeFailedAbsent(cause error, absentStep int64) (*Result, er
 	// mappings cannot be read.
 	if x.latestIsReferenced() {
 		return x.fail(errors.Join(cause, errors.New("run: not closed FAILED: an event source mapping delivers to $LATEST (or the mappings cannot be read) and the applied code or configuration is not reverted")))
+	}
+	// Not when the close rests on a step number that must stay absent (absentStep): a delete would take it.
+	if absentStep == 0 {
+		if err := x.deleteCreatedOnFailed(); err != nil {
+			return x.fail(errors.Join(cause, fmt.Errorf("run: deleting the functions this operation created: %w", err)))
+		}
 	}
 	op, err := x.r.d.Store.GetOp(x.ctx, x.s.PK, x.opID)
 	if err != nil {

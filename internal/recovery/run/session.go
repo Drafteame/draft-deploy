@@ -237,6 +237,11 @@ type Session struct {
 	Baseline model.Snapshot
 	Observed model.Snapshot
 
+	// metadata is what the plan decided about the release metadata of each function (by key); planWarnings are the
+	// fallbacks it took, which the executor reports with its own warnings.
+	metadata     map[string]MetadataDecision
+	planWarnings []string
+
 	cancel  context.CancelCauseFunc
 	endRun  func(error)
 	renewer *renewer
@@ -635,10 +640,11 @@ func (r *runner) plan(s *Session, state model.State) error {
 	s.Baseline = doc.Snapshot
 	targets := targetsFor(s.Manifest, &doc.Snapshot)
 
-	manifest, err := r.resolved(s.Manifest)
+	resolved, err := r.resolved(s.Manifest)
 	if err != nil {
 		return r.block(model.BlockCheckFailed, err)
 	}
+	manifest := resolved
 
 	var (
 		observed model.Snapshot
@@ -650,9 +656,10 @@ func (r *runner) plan(s *Session, state model.State) error {
 		if observed, err = r.observe(targets); err != nil {
 			return r.block(model.BlockAWSError, err)
 		}
-		drift = planner.DetectDrift(&doc.Snapshot, observed)
+		drift = r.splitLeftovers(planner.DetectDrift(&doc.Snapshot, observed), observed)
 		retry := drift.Status == planner.DriftStatusUnstable && len(drift.Terminal) == 0 && !drift.Drifted()
 		if !retry && !drift.Drifted() && drift.Status != planner.DriftStatusNotObserved {
+			manifest = keepDeployedReleaseMetadata(resolved, observed)
 			class, cerr = planner.Classify(planner.ClassifyInput{Manifest: manifest, Snapshot: observed})
 			retry = errors.Is(cerr, planner.ErrClassifyPending)
 		}
@@ -665,6 +672,8 @@ func (r *runner) plan(s *Session, state model.State) error {
 		telemetry.ObserveRetry(r.ctx, stableWait)
 	}
 	s.Observed = observed
+	s.Manifest = keepDeployedReleaseMetadata(s.Manifest, observed)
+	_, s.metadata = releaseMetadata(resolved, observed)
 
 	pctx, end := telemetry.Start(r.ctx, telemetry.SpanPlan)
 	info := planner.DriftTraceInfo(drift)
@@ -700,7 +709,7 @@ func (r *runner) evaluate(ctx context.Context, s *Session, manifest model.Manife
 		classes[f.Name] = string(f.Class)
 	}
 	telemetry.SetFunctionClasses(ctx, classes) // the function spans of the trace carry the class
-	telemetry.SetFunctionMeta(ctx, planner.FunctionMetas(manifest, observed, class))
+	telemetry.SetFunctionMeta(ctx, s.withReleaseMetadata(ctx, planner.FunctionMetas(manifest, observed, class), class))
 
 	plan := &Plan{Functions: class.Functions, Drift: drift}
 	if in.IAM != nil {

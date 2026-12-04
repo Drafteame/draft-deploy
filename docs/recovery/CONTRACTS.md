@@ -221,6 +221,77 @@ Re-onboarding (`deploy --reonboard`, `run.Input.Reonboard`): same checks as the 
 `exitedGeneration + 1`, and `store.FinishReonboardWrites` in one transaction: `OP#op-reonboard-<gen>` (`ONBOARD`, `ADOPTED`, `linkedOp` = the EXIT op), generation,
 baseline, AVAILABLE and `exited` removed. `exitedAt`, `exitedGeneration` and `exitOpId` stay as audit.
 
+## Direct release: traffic class and watch (DEV-1014)
+
+A direct release measures the traffic of the blue version of each existing alias in `Baseline` (`steps/alias` `directTraffic`): the Invocations Sum
+over the last 300 s (the lookback of a gradual one), ending 60 s ago, classified like a gradual one and persisted as `trafficClass`. It is best
+effort: a failed read leaves the class empty ("not measured"), never fails the release, and a low class never asks for a healthcheck (a direct release
+did not before). The plan (`strategy.Build`) keeps the watch after 100% only when some function has traffic or was not measured; when every function
+is measured and low, `Plan.Watch` is 0 and the final pings (`pingSpacingSeconds`, 1 s in dev and feature) are the whole judgment. With traffic, the
+watch ends in the shared metrics window judged like any other.
+
+## Release metadata of a function whose code did not change (DEV-1015)
+
+`APP_VERSION`, `DD_VERSION` and `DD_GIT_COMMIT_SHA` hold the commit of the release, so they changed the configuration of every function on every
+commit. The run now plans with a copy of the manifest (`run.keepDeployedReleaseMetadata`; the manifest of the package is never edited, and the
+copy also replaces `Session.Manifest`, so the close and the resume see the same one): for a function whose package `zipSha256` equals the
+`publishedCodeSha256` of the version the alias serves, a variable of that list that the package declares and the live version has takes the
+LIVE value. With no other difference the function has no step: no new version, no alias move. Any other change (another variable, memory, a
+layer) still publishes, and the three variables then keep the deployed values too. A function whose code changed, that is new, whose live
+environment could not be read, or whose package does not declare a variable is planned as before. The list is fixed (`run.ReleaseMetadataVars`).
+
+This depends on a reproducible package: prepare builds with `-trimpath -buildvcs=false` (`prepare.BuildFlags`) and `pkgstore.Normalize` fixes
+the zip entries, so the same source gives the same zip from any checkout and any commit that does not touch it
+(`TestSameSourceGivesTheSamePackageZipInAnyCheckout`). The bytes also depend on the Go toolchain.
+
+## A fallback leaves a trace (DEV-1014, DEV-1015)
+
+Neither fallback is silent: each one sets span attributes and adds a warning to the report (`Report.Warnings`), which the CLI prints.
+
+- **Traffic class of a direct release.** The Baseline span (`recovery.validate`, no `validation.decision`) carries
+  `validation.traffic_class`: the measured class (`low`, `with_traffic`) or `unmeasured`. With `unmeasured` it also carries
+  `validation.traffic_class_reason`: `metrics_read_failed` (the CloudWatch read failed; the release goes on and keeps its
+  watch) or `new_alias` (nothing to measure). `metrics_read_failed` adds the warning "the traffic of the live version could
+  not be measured". `unmeasured` is a value of the span only: the persisted class stays empty.
+- **Release metadata.** The event `release_metadata` of `recovery.plan` (one per function) and, when the function has steps, its
+  `deploy.function` span carry `function.release_metadata` (`kept` or `reset`) and `function.release_metadata_reason` when it is
+  reset: `code_changed`, `new_function`, `no_environment_declared`, or `live_environment_empty`. The last one is the fallback
+  (the code did not change and the live environment says nothing, so the deployed metadata cannot be kept and every commit
+  would publish the function again): it also adds the warning "the deployed release metadata cannot be kept".
+- A function that has no step has no `deploy.function` span, which is why the plan carries the event.
+- **No datapoint of the new version (DEV-1014).** The watch of a direct release reads the new version cumulatively since the
+  watch began (partial buckets included, no metrics delay), like the hold of a gradual stage. A function with traffic whose new
+  version shows no datapoint in a relaxed stage (dev, feature) is not rolled back: the healthcheck of the step decides,
+  `validation.decision=insufficient_data` and the warning "no invocation datapoint of the new version" are set. Errors in the
+  datapoints that did arrive still fail. A strict stage keeps failing closed (`no invocation datapoints for green`).
+- Dotted keys: `validation.traffic_class` and `validation.traffic_class_reason`, `function.release_metadata` and
+  `function.release_metadata_reason` are siblings, not prefixes of each other (`TestNoAttributeKeyIsTheParentOfAnother`).
+
+## A function created by a failed deploy (DEV-1017)
+
+A deploy that creates a function and fails before any alias moves (for example its first version fails the
+healthcheck) used to leave the function in AWS with no `live` alias while the baseline said it did not exist. The next
+observation read it as drift (`exists`: false to true) and blocked the service, and `adopt` could not clear it.
+
+- **The ledger already records the creation.** A CONFIRMED `CREATE_FUNCTION` step of the operation names the function. It
+  is the only evidence used, here and in `rollback`.
+- **A FAILED close deletes what the operation created.** Before closing FAILED, the run deletes each function of the plan
+  that its own ledger shows as created, through the same gated step as `rollback` (`lifecycle.DeleteCreated`): a function
+  that existed before can never be deleted. A refused or failed delete is a warning, not a block; a delete left pending
+  (INTENT or UNKNOWN) blocks. A close that rests on a missing step (`RequireAbsentStep`) deletes nothing. The automatic
+  ROLLED_BACK close does not delete: it writes the new baseline from what AWS holds.
+- **A leftover is not drift.** When the observation finds a function that exists, the baseline has as absent, and a FAILED or
+  ROLLED_BACK operation of this service has a CONFIRMED `CREATE_FUNCTION` for that name, it goes to
+  `DriftReport.Leftovers` and never to `Drifts`, so it does not block. Without that evidence it is drift, as before. A
+  read that fails leaves it as drift. The check reads the operations only when such a drift exists.
+- **The next deploy takes it over.** A leftover whose function is in the package is updated like any existing function
+  with no alias: it publishes a version and creates the alias. A function that is not in the package and not in the
+  baseline is not observed, so it blocks nothing.
+- **`adopt` refuses a function with no alias, and says how to clear it.** The error (`ErrAdoptIncomplete`) names the
+  function and gives the two ways out: `aws lambda delete-function --function-name <name>`, or a deploy whose package has
+  it; then adopt again. Adopting it without an alias would give the next deploy a baseline it cannot compare against.
+- **Not covered.** The resume path does not split leftovers (it already skips functions classified CREATE).
+
 ## OP FAILED (rd/k0-contract-12, DEV-895)
 
 Decision of Nico: a deploy that fails WITHOUT having changed traffic is not blocked. The step ends FAILED, the op ends FAILED,
