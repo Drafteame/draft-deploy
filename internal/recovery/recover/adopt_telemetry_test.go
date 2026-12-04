@@ -32,7 +32,7 @@ func TestAdoptTelemetrySuccess(t *testing.T) {
 	run.RequireAttr(t, "deploy.service", adoptSvc)
 	run.RequireAttr(t, "deploy.stage", adoptStage)
 	run.RequireAttr(t, "deploy.op.id", testOpID)
-	run.RequireAttr(t, "deploy.outcome", "closed")
+	run.RequireAttr(t, "deploy.outcome", "succeeded")
 	run.RequireAttr(t, "deploy.generation.closed", int64(adoptBaseGen+1))
 	run.RequireAttr(t, "deploy.lease.epoch", int64(2))
 	adopt.RequireAttr(t, "deploy.op.kind", "DEPLOY")

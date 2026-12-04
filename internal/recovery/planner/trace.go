@@ -4,6 +4,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
@@ -113,4 +114,143 @@ func MergeTraceInfo(parts ...telemetry.PlanInfo) telemetry.PlanInfo {
 		out.DriftFunctions = slices.Sorted(maps.Keys(drift))
 	}
 	return out
+}
+
+// FunctionMetas is what the plan says about each function (by name) for its
+// deploy.function span: the fields that change, the NAMES of the environment
+// variables that change (never their values), and the configuration the new
+// version will have. observed is the snapshot the plan was made against.
+func FunctionMetas(m model.Manifest, observed model.Snapshot, res ClassifyResult) map[string]telemetry.FunctionMeta {
+	out := make(map[string]telemetry.FunctionMeta, len(res.Functions))
+	for _, cf := range res.Functions {
+		d, wanted := m.Functions[cf.Key]
+		o := observed.Functions[cf.Key].Published
+		meta := telemetry.FunctionMeta{
+			ChangedFields: slices.Sorted(slices.Values(slices.Concat(cf.ConfigFields, cf.OutOfVersionFields))),
+			MemoryMB:      int64(o.MemoryMB), TimeoutS: int64(o.TimeoutSec), Runtime: o.Runtime,
+		}
+		if len(o.Architectures) > 0 {
+			meta.Architecture = o.Architectures[0]
+		}
+		if wanted { // what the deploy asks for wins over what is there now
+			if v, ok := desiredNumber(d, ClassifyKeyMemory); ok {
+				meta.MemoryMB = v
+			}
+			if v, ok := desiredNumber(d, ClassifyKeyTimeout); ok {
+				meta.TimeoutS = v
+			}
+			if v, ok := desiredString(d, ClassifyKeyRuntime); ok {
+				meta.Runtime = v
+			}
+			if a := desiredArchitecture(d); a != "" {
+				meta.Architecture = a
+			}
+			if slices.Contains(cf.ConfigFields, ClassifyKeyEnv) {
+				meta.ChangedEnvKeys = changedEnvKeys(d, o)
+			}
+			meta.Trigger = triggerOf(d)
+		}
+		meta.ChangedFields = slices.Compact(meta.ChangedFields)
+		out[cf.Name] = meta
+	}
+	return out
+}
+
+func desiredNumber(d model.ManifestFunction, key string) (int64, bool) {
+	v, ok, err := classifyValue(d.Config, key)
+	if err != nil || !ok {
+		return 0, false
+	}
+	switch x := v.(type) {
+	case float64:
+		return int64(x), true
+	case int64:
+		return x, true
+	case int:
+		return int64(x), true
+	}
+	return 0, false
+}
+
+func desiredString(d model.ManifestFunction, key string) (string, bool) {
+	v, ok, err := classifyValue(d.Config, key)
+	if err != nil || !ok {
+		return "", false
+	}
+	s, isStr := v.(string)
+	return s, isStr && s != ""
+}
+
+// desiredArchitecture is the architecture the deploy asks for, normalized like
+// the deployer does (x86_64 stays, anything else is arm64); empty when the
+// manifest says nothing about it.
+func desiredArchitecture(d model.ManifestFunction) string {
+	if v, ok, err := classifyValue(d.Config, ClassifyKeyArchitectures); err == nil && ok {
+		if list, isList := v.([]any); isList && len(list) > 0 {
+			if s, isStr := list[0].(string); isStr {
+				return normalizeArch(s)
+			}
+		}
+	}
+	if s, ok := desiredString(d, ClassifyKeyArchitecture); ok {
+		return normalizeArch(s)
+	}
+	return ""
+}
+
+func normalizeArch(a string) string {
+	if a == "x86_64" {
+		return a
+	}
+	return "arm64"
+}
+
+// changedEnvKeys lists the NAMES of the variables that are added, removed or
+// have another value. Values are compared and dropped here: they never leave.
+func changedEnvKeys(d model.ManifestFunction, o model.PublishedConfig) []string {
+	v, ok, err := classifyValue(d.Config, ClassifyKeyEnv)
+	if err != nil || !ok {
+		return nil
+	}
+	want, err := classifyStringMap(v)
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for k, val := range want {
+		if cur, has := o.Env[k]; !has || cur != val {
+			names = append(names, k)
+		}
+	}
+	for k := range o.Env {
+		if _, has := want[k]; !has {
+			names = append(names, k)
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// triggerOf names the events of the function: http (an HTTP API route), or the
+// event type (sqs, schedule, eventBridge, ...); several are joined with ",".
+func triggerOf(d model.ManifestFunction) string {
+	v, ok, err := classifyValue(d.Config, "events")
+	if err != nil || !ok {
+		return ""
+	}
+	list, _ := v.([]any)
+	seen := map[string]bool{}
+	for _, e := range list {
+		ev, isMap := e.(map[string]any)
+		if !isMap {
+			continue
+		}
+		for k := range ev {
+			if k == "httpApi" || k == "http" {
+				k = "http"
+			}
+			seen[k] = true
+		}
+	}
+	return strings.Join(slices.Sorted(maps.Keys(seen)), ",")
 }

@@ -23,6 +23,10 @@ import (
 // Version is injected at build time via -ldflags.
 var Version = "development"
 
+// Commit is the short commit of the build, injected at build time via -ldflags
+// (empty when it is not known).
+var Commit = ""
+
 var rootCmd = &cobra.Command{
 	Use:     "draft-deploy <command>",
 	Short:   "Draftea deploy CLI for Lambda functions",

@@ -53,8 +53,10 @@ type Input struct {
 	// Owner is the identity of this process in the lease (store.NewOwner).
 	Owner store.Owner
 	// ReleaseID and RunAttempt are only telemetry.
-	ReleaseID  string
-	RunAttempt int64
+	ReleaseID string
+	// ReleaseVersion (DEPLOY_VERSION), Actor (GITHUB_ACTOR) are telemetry too.
+	ReleaseVersion, Actor string
+	RunAttempt            int64
 	// ReleaseSHA is the GITHUB_SHA of this process (40 or 64 lowercase hex). Run
 	// writes it once into Op.ReleaseSHA when it creates the OP, in the same
 	// transaction as the reservation (contract-14); it is never modified. Required.
@@ -299,6 +301,7 @@ func Run(ctx context.Context, d Deps, in Input) (sess *Session, err error) {
 	}
 	rctx, endRun := telemetry.StartRun(ctx, telemetry.RunInfo{
 		Command: telemetry.CommandDeploy, Service: in.Service, Stage: in.Stage, ReleaseID: in.ReleaseID, RunAttempt: in.RunAttempt, Strategy: strategyLabel(in.Strategy),
+		ReleaseVersion: in.ReleaseVersion, Actor: in.Actor, AccountID: in.Account,
 		RequestHash: hash, Resolution: resolutionOf(res.Class), OpID: res.OperationID, OpKind: model.OpKindDeploy, Direction: model.DirectionForward,
 	}, res.Op.TraceParent)
 	wctx, cancel := context.WithCancelCause(rctx)
@@ -512,7 +515,7 @@ func (r *runner) closeNoop(s *Session) error {
 	}
 	op.Status, op.Phase = model.OpNoop, model.PhaseDone
 	s.Op, s.Disposition = op, DispositionNoop
-	telemetry.FinishRun(r.rctx, telemetry.RunResult{Outcome: telemetry.OutcomeClosed})
+	telemetry.FinishRun(r.rctx, telemetry.RunResult{Outcome: telemetry.OutcomeSucceeded})
 	return nil
 }
 
@@ -651,6 +654,7 @@ func (r *runner) plan(s *Session, state model.State) error {
 		if err := r.clk.Sleep(r.ctx, stableWait); err != nil {
 			return err
 		}
+		telemetry.ObserveRetry(r.ctx, stableWait)
 	}
 	s.Observed = observed
 
@@ -688,6 +692,7 @@ func (r *runner) evaluate(ctx context.Context, s *Session, manifest model.Manife
 		classes[f.Name] = string(f.Class)
 	}
 	telemetry.SetFunctionClasses(ctx, classes) // the function spans of the trace carry the class
+	telemetry.SetFunctionMeta(ctx, planner.FunctionMetas(manifest, observed, class))
 
 	plan := &Plan{Functions: class.Functions, Drift: drift}
 	if in.IAM != nil {
@@ -867,7 +872,7 @@ func doneOutcome(op model.Op) telemetry.RunResult {
 		// honest existing outcome until O0 adds one (request to O0).
 		return telemetry.RunResult{Outcome: telemetry.OutcomeCanceled}
 	}
-	return telemetry.RunResult{Outcome: telemetry.OutcomeClosed}
+	return telemetry.RunResult{Outcome: telemetry.OutcomeSucceeded}
 }
 
 // outcomeOf is deploy.outcome of a run that ended in error.

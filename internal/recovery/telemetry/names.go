@@ -121,6 +121,9 @@ var (
 	AttrDeployOpDirection    = key("deploy.op.direction")
 	AttrDeployRequestHash    = key("deploy.request.hash")
 	AttrDeployReleaseID      = key("deploy.release.id")
+	AttrDeployReleaseVersion = key("deploy.release.version") // the version of the release (APP_VERSION): joins with the version tag of APM and logs
+	AttrDeployActor          = key("deploy.actor")           // GITHUB_ACTOR of the CI run
+	AttrAWSAccountID         = key("aws.account_id")
 	AttrDeployGenerationBase = key("deploy.generation.base")
 	AttrDeployGenerationDone = key("deploy.generation.closed")
 	AttrDeployLeaseEpoch     = key("deploy.lease.epoch")
@@ -128,7 +131,8 @@ var (
 	AttrDeployResumed        = key("deploy.resumed")
 	AttrDeployFunctionsCount = key("deploy.functions.count")
 	AttrDeployStepsCount     = key("deploy.steps.count")
-	AttrDeployStrategy       = key("deploy.strategy") // direct | gradual
+	AttrDeployStrategy       = key("deploy.strategy")     // direct | gradual
+	AttrDeployToolVersion    = key("deploy.tool.version") // draft-deploy build that ran (the replay to CI Visibility drops service.version)
 	// Result of the run, only on deploy.
 	AttrDeployOutcome     = key("deploy.outcome")
 	AttrDeployBlockReason = key("deploy.block.reason")
@@ -157,7 +161,7 @@ var (
 	AttrLambdaRevisionBefore  = key("lambda.revision_id.before")
 	AttrLambdaRevisionAfter   = key("lambda.revision_id.after")
 	AttrLambdaVersion         = key("lambda.version")
-	AttrLambdaVersionPrevious = key("lambda.version.previous") // deploy.function: the version the alias served before the deploy
+	AttrLambdaVersionPrevious = key("lambda.previous_version") // deploy.function: the version the alias served before the deploy
 	AttrLambdaCodeSHA256      = key("lambda.code_sha256")
 	AttrLambdaCodeSizeBytes   = key("lambda.code_size_bytes")
 	AttrLambdaMemoryMB        = key("lambda.memory_mb")
@@ -207,12 +211,17 @@ var (
 	AttrPruneKeptOpenOp   = key("prune.kept.open_op")
 
 	// Counters of the phase model: totals of the AWS calls made under a span.
-	AttrAWSCalls      = key("aws.calls")
-	AttrAWSRetries    = key("aws.retries")
-	AttrAWSThrottles  = key("aws.throttles")
-	AttrFunctionClass = key("function.class") // deploy.function: planner class
-	AttrPhaseSteps    = key("phase.steps")    // ledger steps run under the span
-	AttrLeaseRenewals = key("lease.renewals") // renewals during the span
+	AttrAWSCalls               = key("aws.calls")
+	AttrAWSRetries             = key("aws.retries")
+	AttrAWSThrottles           = key("aws.throttles")
+	AttrFunctionClass          = key("function.class")            // deploy.function: planner class
+	AttrFunctionChangedFields  = key("function.changed_fields")   // deploy.function: config fields the deploy changes (names)
+	AttrFunctionChangedEnvKeys = key("function.changed_env_keys") // deploy.function: NAMES of the environment variables it changes, never values
+	AttrFunctionTrigger        = key("function.trigger")          // deploy.function: http, sqs, schedule, ...
+	AttrLambdaRuntime          = key("lambda.runtime")
+	AttrLambdaArchitecture     = key("lambda.architecture")
+	AttrPhaseSteps             = key("phase.steps")    // ledger steps run under the span
+	AttrLeaseRenewals          = key("lease.renewals") // renewals during the span
 
 	// Rollout and stage attributes of the phase model.
 	AttrTrafficPercent       = key("traffic.percent")      // deploy.stage: percent of traffic on the new version
@@ -221,7 +230,21 @@ var (
 	AttrRolloutPreflightFail = key("rollout.preflight.failed")
 	AttrRolloutPingsOK       = key("rollout.pings.ok") // deploy.rollout: health invokes after the move (direct: the final pings)
 	AttrRolloutPingsFail     = key("rollout.pings.failed")
-	AttrRolloutDecision      = key("rollout.decision") // deploy.rollout: promote | rollback
+	AttrRolloutPingsWaitMS   = key("rollout.pings.wait_ms") // deploy.rollout: time slept between the pings (not the invokes)
+	AttrRolloutHTTPAPIMS     = key("rollout.http_api.ms")   // deploy.rollout: time of an HTTP API reconcile that ran inside it
+	AttrFinalizeHTTPAPIMS    = key("finalize.http_api.ms")  // deploy.finalize: time of the HTTP API reconcile
+	AttrPublishHTTPAPIMS     = key("publish.http_api.ms")   // deploy.publish: time of an HTTP API reconcile that ran before the rollout
+	// Where deploy.prepare spent its time (sub-steps folded into the phase) and what it waited for.
+	AttrPrepareLeaseMS     = key("prepare.lease.ms")
+	AttrPreparePackageMS   = key("prepare.package.ms")
+	AttrPrepareObserveMS   = key("prepare.observe.ms")
+	AttrPreparePlanMS      = key("prepare.plan.ms")
+	AttrPrepareBaselineMS  = key("prepare.baseline.ms")
+	AttrPrepareValidateMS  = key("prepare.validate.ms")
+	AttrPrepareUntrackedMS = key("prepare.untracked.ms") // the rest: time with no span of the catalog running
+	AttrObserveRetries     = key("observe.retries")      // observations repeated because the functions were still updating
+	AttrObserveWaitMS      = key("observe.wait_ms")      // time slept between those observations
+	AttrRolloutDecision    = key("rollout.decision")     // deploy.rollout: promote | rollback
 	// Functions of the run by planner class, on deploy.
 	AttrFunctionsNoop          = key("deploy.functions.noop")
 	AttrFunctionsCodeOnly      = key("deploy.functions.code_only")

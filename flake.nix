@@ -35,6 +35,7 @@
             "-s"
             "-w"
             "-X 'github.com/Drafteame/draft-deploy/cmd/commands.Version=nix-v${draftDeployVersion}'"
+            "-X 'github.com/Drafteame/draft-deploy/cmd/commands.Commit=${self.shortRev or self.dirtyShortRev or ""}'"
           ];
 
           env.CGO_ENABLED = false;

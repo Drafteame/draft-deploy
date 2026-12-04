@@ -701,7 +701,7 @@ func (v *reverter) closeOp() error {
 		return v.block(0, fmt.Errorf("recover: close the operation: %w", err))
 	}
 	telemetry.UpdateRun(v.work, telemetry.RunInfo{ClosedGeneration: next})
-	v.rb.finish(telemetry.RunResult{Outcome: telemetry.OutcomeClosed})
+	v.rb.finish(telemetry.RunResult{Outcome: telemetry.OutcomeSucceeded})
 	v.res.Status, v.res.ClosedGeneration = model.OpSucceeded, next
 	return nil
 }

@@ -256,3 +256,18 @@ func TestCapacityClassIsInTheClosedEnum(t *testing.T) {
 	end(nil)
 	rec.One(t, telemetry.SpanStepWait).RequireAttr(t, "error.class", "capacity")
 }
+
+// Datadog flattens dotted attribute keys into an object: a key that is also the
+// prefix of another (lambda.version and lambda.version.previous) makes the first
+// a string and the second a child of it, and one of the two is lost.
+func TestNoAttributeKeyIsTheParentOfAnother(t *testing.T) {
+	t.Parallel()
+	keys := telemetry.AttrKeys()
+	for _, a := range keys {
+		for _, b := range keys {
+			if strings.HasPrefix(string(b), string(a)+".") {
+				t.Errorf("attribute %q is the parent of %q: rename one so Datadog keeps both", a, b)
+			}
+		}
+	}
+}

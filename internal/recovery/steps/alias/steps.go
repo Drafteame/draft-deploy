@@ -28,6 +28,9 @@ var versionNumber = regexp.MustCompile(`^[0-9]+$`)
 // under the validate span). The returned finish function, deferred AFTER
 // telemetry.EndWith, writes the final ValidationInfo before the span ends.
 func startValidation(ctx context.Context, info *telemetry.ValidationInfo, errp *error, decide bool) (end func(error), finish func()) {
+	if decide { // a validation that decides is part of the rollout; the baseline is part of prepare
+		ctx = telemetry.InRollout(ctx)
+	}
 	vctx, end := telemetry.Start(ctx, telemetry.SpanValidate)
 	return end, func() {
 		if decide {
@@ -199,7 +202,10 @@ func (c *Controller) Preflight(ctx context.Context, p Params, b Baseline) (err e
 		Kind: kindPreflight, Function: p.Function, Desired: preflightDesiredOf(p.Function, p.Version),
 		Call: func(ctx context.Context) (string, error) {
 			telemetry.Annotate(ctx, telemetry.LambdaVersion(p.Version))
-			if err := c.healthcheck(telemetry.PreflightHealth(ctx), p, p.Version, &info, true); err != nil {
+			err := c.healthcheck(telemetry.PreflightHealth(ctx), p, p.Version, &info, true)
+			// What the health invoke answered goes to the span of the function (ok or not).
+			telemetry.Annotate(ctx, telemetry.ValidationInfo{HealthcheckStatus: info.HealthcheckStatus, HealthcheckLatencyMS: info.HealthcheckLatencyMS})
+			if err != nil {
 				return "", err
 			}
 			return canonical(struct {
@@ -547,6 +553,7 @@ func (c *Controller) waitAndCheck(ctx context.Context, p Params, wait time.Durat
 		if err = engine.SleepOrStop(wctx, c.cfg.Clock, c.cfg.Stopper, slice); err != nil {
 			return err
 		}
+		telemetry.PingWait(wctx, slice)
 		polls++
 		elapsed += slice
 		if p.Health.Enabled && elapsed < wait {

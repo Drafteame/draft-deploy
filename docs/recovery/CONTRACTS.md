@@ -1076,12 +1076,13 @@ execute steps (`deploy`, `resume`, `rollback`, `revert`) get the phase model; `t
 `cancel` are one short call and keep their own span in both.
 
 ```text
-deploy                                 service, stage, deploy.strategy (direct|gradual), release.id (the commit), generation, outcome,
+deploy                                 service, stage, deploy.strategy (direct|gradual), deploy.tool.version (the draft-deploy build),
+                                       release.id (the commit), generation, outcome,
                                        deploy.functions.<class> (count per planner class); aws.calls/retries/throttles of the whole run
 ├── deploy.prepare                     lease, package, observe, plan, baseline: plan.functions.* (count per class), lease.outcome, ...
 ├── deploy.publish                     IAM and steps without a function
-│   └── deploy.function                one per function: function.name, function.class, lambda.version, lambda.version.previous (what the
-│                                      alias served before the deploy: "51 → 52"), lambda.code_sha256,
+│   └── deploy.function                one per function: function.name, function.class, lambda.version, lambda.previous_version (what the
+│                                      alias served before the deploy: "51 → 52"; never a child key of lambda.version), lambda.code_sha256,
 │                                      phase.steps, step.retry.count, step.throttled.count, aws.*; error on a failed step
 ├── deploy.rollout                     aliases, preflight, VALIDATE_SERVICE: rollout.decision (promote|rollback),
 │                                      rollout.preflight.ok/failed, rollout.pings.ok/failed (health invokes; in a direct
@@ -1093,6 +1094,29 @@ deploy                                 service, stage, deploy.strategy (direct|g
 ```
 
 Rules of the phase model:
+
+-1. Metadata. `deploy` says which release (`deploy.release.version`, the DEPLOY_VERSION that the services get as APP_VERSION),
+   who (`deploy.actor`, GITHUB_ACTOR), where (`aws.account_id`) and with which build (`deploy.tool.version`, `v0.12.0+89bc89e`).
+   `deploy.function` says what changes (`function.changed_fields`, `function.changed_env_keys`: NAMES only, never values), what it
+   will be (`lambda.memory_mb`, `lambda.timeout_s`, `lambda.runtime`, `lambda.architecture`, `function.trigger`) and how its health
+   answered (`validation.healthcheck.status|latency_ms` of the preflight, `rollout.pings.ok|failed`). `deploy.outcome` is
+   `succeeded`, `failed`, `rolled_back`, `blocked`, `busy` or `canceled`. A deleted function is a `deploy.function` with
+   `function.class=DELETE` under `deploy.finalize`. What happens after the rollout (observe, close, prune, delete) is
+   `deploy.finalize`, never `deploy.prepare`. `deploy.rollout` splits its time: `rollout.pings.wait_ms` (slept between pings) and
+   `rollout.http_api.ms` / `finalize.http_api.ms` (the API Gateway reconcile, in the phase where it ran). A reconcile (or trigger
+   sync) that runs before the rollout is a contribution of `deploy.publish` (`publish.http_api.ms`): phases are in the order
+   things happen, so `deploy.finalize` never starts before `deploy.publish`.
+   `deploy.prepare` says where its time went: `prepare.lease.ms`, `prepare.package.ms`, `prepare.observe.ms`, `prepare.plan.ms`,
+   `prepare.baseline.ms`, `prepare.validate.ms` and `prepare.untracked.ms` (no span of the catalog running), and what the
+   observation waited for while the functions were still updating (`observe.retries`, `observe.wait_ms`). A lease renewal does not
+   stretch a phase. `deploy.function` keeps `lambda.version` = the version the deploy PUBLISHED, also after a rollback.
+   `deploy.stage` covers its hold: from the traffic move to the decision (the bake included).
+0. A phase carries attributes of the phase only (counters, lease, plan, prune, `rollout.*`), never those of a step
+   (`step.seq`, `step.kind`, `db.*`) or of one function (`function.*`, `lambda.*`); a stage carries its percent and its
+   validation. A step that fails puts its error on the phase where it happened (`deploy.rollout` for a preflight) AND on
+   the `deploy.function` of its function (no `step.*` there: a function is not a step); a phase that worked has no error. The facts of the
+   alias steps about a function (`lambda.version`, the new one) go to its `deploy.function`. A phase covers its
+   children in time (it ends when its last child ends) and `deploy.prepare` ends before the first function starts.
 
 1. A phase span exists only if something happened in it (no empty span: no `deploy.stage` in a direct rollout), and
    nothing hangs directly from `deploy` but the four phases.
@@ -1553,7 +1577,7 @@ rollback healthcheck and the close of S5; nothing in it is a second implementati
   `operationId`, `closedGeneration` (only when it closed) and `warnings` as deploy. Added additively (`omitempty`, no schema bump):
   `fromGeneration` (where the service was), `toGeneration` (the generation whose versions the aliases went back to) and `revertedFunctions`
   (the functions put on them, by AWS name, sorted). A healthcheck failure is SUCCEEDED in the file with exit code 6.
-- **Telemetry**: `deploy.command = revert` (`telemetry.CommandRevert`) on `deploy`; outcome `closed`, `blocked`, `busy` or `failed`.
+- **Telemetry**: `deploy.command = revert` (`telemetry.CommandRevert`) on `deploy`; outcome `succeeded`, `blocked`, `busy` or `failed`.
 - **Exit codes**: those of rollback (0, 1, 2, 4, 5, 6); a warning never changes the code.
 
 ## Baseline recorded in the OP row (contract-16, DEV-943)

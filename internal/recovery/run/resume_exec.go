@@ -535,7 +535,7 @@ func (x *executor) closeResume() (*Result, error) {
 	telemetry.UpdateRun(x.s.Ctx, telemetry.RunInfo{ClosedGeneration: next})
 	res := x.result()
 	res.ClosedGeneration = next
-	telemetry.FinishRun(x.s.Ctx, telemetry.RunResult{Outcome: telemetry.OutcomeClosed})
+	telemetry.FinishRun(x.s.Ctx, telemetry.RunResult{Outcome: telemetry.OutcomeSucceeded})
 	res.Status = model.OpSucceeded
 	return res, nil
 }

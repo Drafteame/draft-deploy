@@ -289,7 +289,7 @@ func (r *Recovery) input(ctx context.Context, rr recoveryRun, owner store.Owner,
 	in := run.Input{
 		Concurrency: rr.rollout.Concurrency, Resolved: &rr.rollout,
 		Service: svc.Name, Stage: svc.Stage, Account: rr.accountID, Region: rr.cfg.Region,
-		StackName: r.env(EnvStackName), RequestID: requestID, Owner: owner, ReleaseID: r.env("GITHUB_SHA"), ReleaseSHA: strings.TrimSpace(r.env("GITHUB_SHA")), RunAttempt: attempt, Reonboard: rr.opts.Reonboard,
+		StackName: r.env(EnvStackName), RequestID: requestID, Owner: owner, ReleaseID: r.env("GITHUB_SHA"), ReleaseVersion: firstEnv(r.env, "DEPLOY_VERSION", "APP_VERSION"), Actor: r.env("GITHUB_ACTOR"), ReleaseSHA: strings.TrimSpace(r.env("GITHUB_SHA")), RunAttempt: attempt, Reonboard: rr.opts.Reonboard,
 		Strategy: rr.strategy(), Rollout: *rr.policy, KeepVersions: rr.opts.KeepVersions,
 		FunctionHealth: map[string]alias.Health{},
 	}
@@ -418,4 +418,14 @@ func productionClients(cfg awssdk.Config, account string, limiter *ratelimit.Lim
 		Permissions: lam, EventBridge: awsclient.EventBridge(cfg), IAM: resources.NewAWSIAMSingleAttempt(cfg), API: api, APIPerms: api,
 		Logs: awsclient.Logs(cfg),
 	}
+}
+
+// firstEnv is the first of names that is set and not blank.
+func firstEnv(env func(string) string, names ...string) string {
+	for _, n := range names {
+		if v := strings.TrimSpace(env(n)); v != "" {
+			return v
+		}
+	}
+	return ""
 }
