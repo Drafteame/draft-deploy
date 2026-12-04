@@ -18,6 +18,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
+	"github.com/Drafteame/draft-deploy/internal/recovery/outcome"
 	"github.com/Drafteame/draft-deploy/internal/recovery/ratelimit"
 	"github.com/Drafteame/draft-deploy/internal/recovery/recover"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
@@ -50,6 +51,8 @@ type Result struct {
 	// Measurements are the `stage-metrics function=<f> firstDatapointAfterSec=<n|none> minInvocationsAfterSec=<n|none>
 	// invocations=<n> errors=<n> stage=<pct>` lines of the stage holds, one per function with traffic and stage.
 	Measurements []string
+	// Functions are the functions that rolled out (class of the live version, versions from and to), for outcome.json.
+	Functions []outcome.Function
 }
 
 // Workaround is the way out the operator is told when a plan needs a validation
@@ -801,7 +804,12 @@ func (x *executor) wasAttempted(key string) bool {
 func (x *executor) result() *Result {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	return &Result{OpID: x.opID, Status: x.status, Warnings: slices.Clone(x.warnings), Measurements: slices.Clone(x.measurements)}
+	var fns []outcome.Function
+	for key, b := range x.baselines {
+		fns = append(fns, outcome.Function{Name: key, Class: string(b.Traffic), From: b.BlueVersion, To: x.versions[key]})
+	}
+	slices.SortFunc(fns, func(a, b outcome.Function) int { return strings.Compare(a.Name, b.Name) })
+	return &Result{OpID: x.opID, Status: x.status, Warnings: slices.Clone(x.warnings), Measurements: slices.Clone(x.measurements), Functions: fns}
 }
 
 // verifiedNotAppliedMove: the step that failed is an UPDATE_ALIAS the engine closed FAILED

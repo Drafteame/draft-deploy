@@ -248,6 +248,7 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 	if werr := run.WriteResultFile(r.env(run.EnvResultFile), rep); werr != nil {
 		log.Warnf("recoverable deploy: %v", werr) // the exit code still says how it ended
 	}
+	r.writeOutcome(err, rep, in)
 	if err == nil && rep.ExitCode == run.ExitOK {
 		return nil
 	}

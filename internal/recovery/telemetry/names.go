@@ -138,6 +138,9 @@ var (
 	AttrDeployOutcome     = key("deploy.outcome")
 	AttrDeployBlockReason = key("deploy.block.reason")
 	AttrDeployBlockStep   = key("deploy.block.step")
+	AttrDeployErrorID     = key("deploy.error.id")     // outcome catalog id (rolled_back.no_data, stale_package, ...)
+	AttrDeployErrorTitle  = key("deploy.error.title")  // the one-line title a developer reads
+	AttrDeployErrorAction = key("deploy.error.action") // the one thing to do
 	// Contract additions (S3, R6, L4): request resolution and the actor/reason
 	// of a cancel or a reauthorization. Actor is a hash or a role, reason is
 	// bounded and PII-free (see Actor and MaxReasonBytes).

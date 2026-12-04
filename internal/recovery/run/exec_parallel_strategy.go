@@ -206,7 +206,7 @@ func (x *executor) sharedWindow(lanes []*laneSteps, rp *strategy.Plan, stage tel
 		// would miss the datapoints Lambda has not published yet.
 		got, err := x.kit.Alias.ReadCumulative(x.ctx, x.r.in.Alias, qs, began, x.r.clk.Now(), time.Time{})
 		if err != nil {
-			err = &alias.ValidationError{Function: "service", Reason: "CloudWatch cannot be read; real traffic is not approved blind", Cause: err}
+			err = &alias.ValidationError{Function: "service", Reason: "CloudWatch cannot be read; real traffic is not approved blind", Kind: alias.ValidationCloudWatch, Cause: err}
 			x.kit.Stopper.Set(err)
 			return []laneFailure{{key: "", err: err}}
 		}
@@ -406,7 +406,7 @@ func (x *executor) stageHold(lanes []*laneSteps, rp *strategy.Plan, st strategy.
 		return nil
 	}
 	if reads == 0 && len(ps) > 0 && (rp.Strict || bake) {
-		err := &alias.ValidationError{Function: "service", Reason: "CloudWatch cannot be read; real traffic is not approved blind"}
+		err := &alias.ValidationError{Function: "service", Reason: "CloudWatch cannot be read; real traffic is not approved blind", Kind: alias.ValidationCloudWatch}
 		x.kit.Stopper.Set(err)
 		return []laneFailure{{key: "", err: err}}
 	}

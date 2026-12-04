@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/outcome"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
@@ -93,6 +94,8 @@ type Report struct {
 	RevertedFunctions []string `json:"revertedFunctions,omitempty"`
 	// Measurements are the stage-metrics lines (CloudWatch ingestion latency study), see Result.Measurements.
 	Measurements []string `json:"measurements,omitempty"`
+	// Functions are the functions that rolled out, for outcome.json. Not part of the result file.
+	Functions []outcome.Function `json:"-"`
 	// ExitCode is what the process should exit with. Not part of the file.
 	ExitCode int `json:"-"`
 }
@@ -186,7 +189,10 @@ func Deploy(ctx context.Context, d Deps, in Input) (rep Report, err error) {
 	if err != nil {
 		return reportOfError(err, nil, traceID), err
 	}
-	defer func() { s.Finish(err) }()
+	defer func() {
+		annotateOutcome(s.Ctx, err, rep, in)
+		s.Finish(err)
+	}()
 	if id := telemetry.TraceID(s.Ctx); id != "" {
 		traceID = id
 	}
@@ -233,7 +239,7 @@ func reportOfStatus(status model.OpStatus, reason model.BlockReason, sk, traceID
 func reportOfError(err error, res *Result, traceID string) Report {
 	rep := Report{SchemaVersion: 1, TraceID: traceID}
 	if res != nil {
-		rep.OperationID, rep.Warnings, rep.ClosedGeneration, rep.Measurements = res.OpID, res.Warnings, res.ClosedGeneration, res.Measurements
+		rep.OperationID, rep.Warnings, rep.ClosedGeneration, rep.Measurements, rep.Functions = res.OpID, res.Warnings, res.ClosedGeneration, res.Measurements, res.Functions
 	}
 	var blocked *BlockedError
 	var rolled *RolledBackError

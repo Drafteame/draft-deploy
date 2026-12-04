@@ -581,7 +581,7 @@ func (c *Controller) judge(ctx context.Context, p Params, b Baseline, info *tele
 	m, err := c.metrics(ctx, p.Function, p.Alias, p.Version)
 	if err != nil {
 		info.CloudWatchError = true
-		return "", &ValidationError{Function: p.Function, Version: p.Version, Reason: "CloudWatch cannot be read; real traffic is not approved blind", Cause: err}
+		return "", &ValidationError{Function: p.Function, Version: p.Version, Reason: "CloudWatch cannot be read; real traffic is not approved blind", Kind: ValidationCloudWatch, Cause: err}
 	}
 	return c.decide(p, b, m, info)
 }
@@ -597,16 +597,17 @@ func (c *Controller) decide(p Params, b Baseline, m metrics, info *telemetry.Val
 	info.ErrorRate = rate
 	low := b.Traffic == telemetry.TrafficLow
 	var reason string
+	kind := ValidationErrors
 	switch {
 	case low && m.Errors > 0:
 		reason = fmt.Sprintf("green had %.0f errors with low traffic", m.Errors)
 	case !low && m.Datapoints == 0:
-		reason = "no invocation datapoints for green"
+		reason, kind = "no invocation datapoints for green", ValidationNoData
 	case !low && rate > cfg.ErrorRateThreshold:
 		reason = fmt.Sprintf("green error rate %.4f exceeded policy (errors=%.0f invocations=%.0f)", rate, m.Errors, m.Invocations)
 	}
 	if reason != "" {
-		return "", &ValidationError{Function: p.Function, Version: p.Version, Reason: reason}
+		return "", &ValidationError{Function: p.Function, Version: p.Version, Reason: reason, Kind: kind}
 	}
 	return canonical(struct {
 		Decision    string `json:"decision"`
@@ -631,7 +632,11 @@ func (c *Controller) decideCumulative(p Params, b Baseline, w WindowRead, info *
 		info.ErrorRate = w.Errors / w.Invocations
 	}
 	fail := func(reason string) (string, error) {
-		return "", &ValidationError{Function: p.Function, Version: p.Version, Reason: reason}
+		kind := ValidationErrors
+		if w.Final && w.Datapoints == 0 {
+			kind = ValidationNoData
+		}
+		return "", &ValidationError{Function: p.Function, Version: p.Version, Reason: reason, Kind: kind}
 	}
 	switch low, judgeable := b.Traffic == telemetry.TrafficLow, w.Judgeable(); {
 	case low && w.Errors > 0:

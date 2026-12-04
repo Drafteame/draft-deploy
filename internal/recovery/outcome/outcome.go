@@ -1,0 +1,399 @@
+// Package outcome is the catalog of how a deploy can end, written for the developer whose deploy it was: a title, why it
+// ended that way (with the number that decided), the one thing to do, and links. The CLI emits it as outcome.json; backend-ci
+// only renders it (GitHub annotation, job summary, Slack), so the text is the same everywhere. All text is English.
+//
+// The package is pure: it knows nothing about AWS or the run. internal/recovery/run classifies an error into an ID and Facts.
+package outcome
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// SchemaVersion of outcome.json.
+const SchemaVersion = 1
+
+// ID names an outcome of the catalog.
+type ID string
+
+// Outcomes of the catalog.
+const (
+	RolledBackHealthcheck ID = "rolled_back.healthcheck"
+	RolledBackErrors      ID = "rolled_back.errors"
+	RolledBackNoData      ID = "rolled_back.no_data"
+	RolledBackOther       ID = "rolled_back.other"
+	BlockedDrift          ID = "blocked.drift"
+	BlockedRollbackFailed ID = "blocked.rollback_failed"
+	BlockedOther          ID = "blocked.other"
+	StalePackage          ID = "stale_package"
+	Superseded            ID = "superseded"
+	Busy                  ID = "busy"
+	BusyWaiting           ID = "busy_waiting"
+	Interrupted           ID = "interrupted"
+	Resumed               ID = "resumed"
+	AWSError              ID = "aws_error"
+	AWSThrottled          ID = "aws_throttled"
+	PreflightFailed       ID = "preflight_failed"
+	ConfigError           ID = "config_error"
+	NoOp                  ID = "noop"
+	Failed                ID = "failed"
+	Succeeded             ID = "succeeded"
+)
+
+// Severity is the GitHub annotation level of an outcome.
+type Severity string
+
+// Severities.
+const (
+	SeverityError   Severity = "error"
+	SeverityWarning Severity = "warning"
+	SeverityNotice  Severity = "notice"
+)
+
+// Facts are what the run knows about the outcome; the catalog turns them into text. Every field is optional.
+type Facts struct {
+	Service, Stage, Function, Operation string
+	// Version is the new version of Function.
+	Version string
+	// Detail is the number or the line that decided (for example "error rate 3.2% > threshold 0.75%").
+	Detail string
+	// Base and Current are the generations of a stale package.
+	Base, Current int64
+	// HolderOp and HolderRun name who holds the service (busy); LeaseExpiresAt is when its lease ends (zero: unknown).
+	HolderOp, HolderRun string
+	LeaseExpiresAt      time.Time
+	// Waited and WaitCap are how long a busy wait has lasted and its cap.
+	Waited, WaitCap time.Duration
+	// LiveSHA is the commit that is live (superseded).
+	LiveSHA string
+}
+
+func (f Facts) subject() string {
+	if f.Function != "" {
+		return f.Function
+	}
+	if f.Service != "" {
+		return f.Service
+	}
+	return "The service"
+}
+
+func (f Facts) status() string {
+	return fmt.Sprintf("`draft-deploy status --service-name %s --stage %s`", orDots(f.Service), orDots(f.Stage))
+}
+
+func orDots(s string) string {
+	if s == "" {
+		return "<service>"
+	}
+	return s
+}
+
+// strict is the stage that must not be re-deployed blindly: prod, and any stage that is not dev or feature.
+func (f Facts) strict() bool { return f.Stage != "" && f.Stage != "dev" && f.Stage != "feature" }
+
+type entry struct {
+	severity Severity
+	title    func(Facts) string
+	why      func(Facts) string
+	action   func(Facts) string
+	runbook  string
+}
+
+func text(s string) func(Facts) string { return func(Facts) string { return s } }
+
+func detailOr(def string) func(Facts) string {
+	return func(f Facts) string {
+		if f.Detail != "" {
+			return f.Detail
+		}
+		return def
+	}
+}
+
+const (
+	fixAndPush = "Check the logs of the new version, fix the function and push again. The previous version is live."
+	callPlat   = "Run the deploy again. If it fails again, call platform with the link to the trace."
+)
+
+var catalog = map[ID]entry{
+	RolledBackHealthcheck: {SeverityError,
+		func(f Facts) string { return f.subject() + " was rolled back: the new version failed its healthcheck" },
+		detailOr("The healthcheck of the new version did not pass."), text(fixAndPush), "STRATEGIES.md"},
+	RolledBackErrors: {SeverityError,
+		func(f Facts) string { return f.subject() + " was rolled back: the new version had too many errors" },
+		detailOr("The new version had errors above the policy."), text(fixAndPush), "STRATEGIES.md"},
+	RolledBackNoData: {SeverityError,
+		func(f Facts) string { return f.subject() + " was rolled back: the new version could not be validated" },
+		func(f Facts) string {
+			if f.Detail != "" {
+				return "CloudWatch had no invocation data for the new version: " + f.Detail
+			}
+			return "CloudWatch had no invocation data for the new version, and its traffic cannot be approved blind."
+		},
+		func(f Facts) string {
+			if f.strict() {
+				return "Check the logs and metrics of the green version, then re-deploy or call platform."
+			}
+			return "Run the deploy again. If it repeats, check the logs and metrics of the new version."
+		}, "STRATEGIES.md"},
+	RolledBackOther: {SeverityError,
+		func(f Facts) string { return f.subject() + " was rolled back" },
+		detailOr("A step failed after traffic moved and the previous version was restored."),
+		text("Open the trace to see which step failed, fix the cause and push again. The previous version is live."), "STRATEGIES.md"},
+	BlockedDrift: {SeverityError,
+		func(f Facts) string { return f.subject() + " is blocked: AWS changed outside draft-deploy" },
+		detailOr("A resource changed in AWS since the last good deploy."),
+		func(f Facts) string {
+			return "Run " + f.status() + " to see the change, then adopt it (`adopt`) or undo it in AWS. Ask platform if you are unsure."
+		}, "runbook-emergency.md"},
+	BlockedRollbackFailed: {SeverityError,
+		func(f Facts) string {
+			return f.subject() + " is blocked: the deploy stopped midway and could not be restored"
+		},
+		detailOr("A step failed and the previous state could not be confirmed."),
+		func(f Facts) string {
+			return "Call platform now, with the link to the trace. Run " + f.status() + " to see the command that continues."
+		}, "runbook-emergency.md"},
+	BlockedOther: {SeverityError,
+		func(f Facts) string { return f.subject() + " is blocked" },
+		detailOr("An operation left the service blocked and it needs a person."),
+		func(f Facts) string { return "Run " + f.status() + " to see why and the command that continues." }, "runbook-emergency.md"},
+	StalePackage: {SeverityError,
+		func(f Facts) string { return f.subject() + " was not deployed: another deploy closed first" },
+		func(f Facts) string {
+			return fmt.Sprintf("This package was prepared against generation %d and the service is at generation %d. Nothing changed in AWS.", f.Base, f.Current)
+		},
+		text("Deploy the latest commit: push again or start a new deploy run. Re-running this run does not refresh the package."), "CONTRACTS.md"},
+	Superseded: {SeverityNotice,
+		func(f Facts) string { return f.subject() + ": a newer commit is already live" },
+		func(f Facts) string {
+			return fmt.Sprintf("A newer commit (%s) is already live; this deploy would have replaced it with an older one. Nothing changed in AWS.", short(f.LiveSHA))
+		},
+		text("Nothing to do."), "CONTRACTS.md"},
+	Busy: {SeverityError,
+		func(f Facts) string { return f.subject() + " was not deployed: another deploy is running" },
+		func(f Facts) string { return busyWhy(f) + waitedNote(f) },
+		func(f Facts) string {
+			return "Wait for that run to finish and deploy again. If it is dead, its lease ends but the operation stays open: run " + f.status() + " and follow the command it prints (`resume` or `takeover`)."
+		}, "runbook-emergency.md"},
+	BusyWaiting: {SeverityNotice,
+		func(f Facts) string { return f.subject() + " is waiting for another deploy" },
+		func(f Facts) string { return busyWhy(f) },
+		func(f Facts) string {
+			if f.WaitCap > 0 {
+				return fmt.Sprintf("Nothing to do: this deploy continues when the service is free (it waits up to %s).", f.WaitCap)
+			}
+			return "Nothing to do: this deploy continues when the service is free."
+		}, "runbook-emergency.md"},
+	Interrupted: {SeverityWarning,
+		func(f Facts) string { return f.subject() + ": the deploy was interrupted" },
+		detailOr("The run was canceled or lost its lease while an operation was open."),
+		func(f Facts) string {
+			return "Deploy again. If it says the operation is open, run " + f.status() + " and follow the command it prints (`resume` or `takeover`)."
+		}, "runbook-emergency.md"},
+	Resumed: {SeverityNotice,
+		func(f Facts) string { return f.subject() + ": the interrupted deploy was resumed" },
+		detailOr("An operation left open by an earlier run was finished by this one."),
+		text("Nothing to do."), "runbook-emergency.md"},
+	AWSError: {SeverityError,
+		func(f Facts) string { return f.subject() + " was not deployed: AWS returned an error" },
+		detailOr("An AWS call failed."), text(callPlat), "runbook-emergency.md"},
+	AWSThrottled: {SeverityError,
+		func(f Facts) string { return f.subject() + " was not deployed: AWS throttled the deploy" },
+		detailOr("AWS rejected calls because of rate limits."),
+		text("Run the deploy again in a few minutes. There is nothing to fix in the code."), "RATE-LIMIT.md"},
+	PreflightFailed: {SeverityError,
+		func(f Facts) string {
+			return f.subject() + " was not deployed: the new version failed the preflight check"
+		},
+		detailOr("The new version failed its healthcheck before receiving any traffic."),
+		text("Check the logs of the new version, fix the function and push again. No traffic moved."), "STRATEGIES.md"},
+	ConfigError: {SeverityError,
+		func(f Facts) string { return f.subject() + " was not deployed: the configuration is invalid" },
+		detailOr("The service configuration or the rollout settings are not valid."),
+		text("Fix the configuration named above (service.pkl or the rollout settings) and push again."), "STRATEGIES.md"},
+	Succeeded: {SeverityNotice,
+		func(f Facts) string { return f.subject() + " was deployed" },
+		text("Every function is on the new version."), text("Nothing to do."), "CONTRACTS.md"},
+	NoOp: {SeverityNotice,
+		func(f Facts) string { return f.subject() + ": nothing to deploy" },
+		text("This package is already what runs in AWS."), text("Nothing to do."), "CONTRACTS.md"},
+	Failed: {SeverityError,
+		func(f Facts) string { return f.subject() + " was not deployed" },
+		detailOr("The deploy stopped before it changed any traffic."),
+		text("Open the trace to see why. If the cause is not in your change, call platform."), "runbook-emergency.md"},
+}
+
+func busyWhy(f Facts) string {
+	s := "Another deploy holds the service"
+	switch {
+	case f.HolderOp != "" && f.HolderRun != "":
+		s += fmt.Sprintf(" (operation %s in run %s)", f.HolderOp, f.HolderRun)
+	case f.HolderOp != "":
+		s += fmt.Sprintf(" (operation %s)", f.HolderOp)
+	}
+	if !f.LeaseExpiresAt.IsZero() {
+		s += ", with the lease ending at " + f.LeaseExpiresAt.UTC().Format("15:04:05Z")
+	}
+	return s + "."
+}
+
+func waitedNote(f Facts) string {
+	if f.Waited <= 0 {
+		return ""
+	}
+	return fmt.Sprintf(" This deploy waited %s for it.", f.Waited.Round(time.Second))
+}
+
+func short(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
+}
+
+// IDs lists every outcome of the catalog.
+func IDs() []ID {
+	out := make([]ID, 0, len(catalog))
+	for id := range catalog {
+		out = append(out, id)
+	}
+	return out
+}
+
+// Function is one row of the per-function table.
+type Function struct {
+	Name   string `json:"name"`
+	Class  string `json:"class,omitempty"`
+	From   string `json:"from,omitempty"`
+	To     string `json:"to,omitempty"`
+	Result string `json:"result,omitempty"`
+}
+
+// Links of an outcome. Empty ones are omitted.
+type Links struct {
+	Run     string `json:"run,omitempty"`
+	Trace   string `json:"trace,omitempty"`
+	Logs    string `json:"logs,omitempty"`
+	Runbook string `json:"runbook,omitempty"`
+}
+
+// Outcome is outcome.json.
+type Outcome struct {
+	SchemaVersion int        `json:"schemaVersion"`
+	ID            ID         `json:"id"`
+	Severity      Severity   `json:"severity"`
+	Title         string     `json:"title"`
+	Why           string     `json:"why"`
+	Action        string     `json:"action"`
+	Service       string     `json:"service,omitempty"`
+	Stage         string     `json:"stage,omitempty"`
+	Function      string     `json:"function,omitempty"`
+	Operation     string     `json:"operation,omitempty"`
+	ExitCode      int        `json:"exitCode"`
+	Functions     []Function `json:"functions,omitempty"`
+	// Warnings are the things that did not stop the deploy; always present, possibly empty.
+	Warnings []string `json:"warnings"`
+	Links    Links    `json:"links"`
+}
+
+// Env is where the links point to.
+type Env struct {
+	// RunURL is the CI run (GITHUB_SERVER_URL/GITHUB_REPOSITORY/actions/runs/GITHUB_RUN_ID).
+	RunURL string
+	// TraceID opens the operation in Datadog; empty when tracing is off.
+	TraceID string
+	// DDSite is the Datadog site (default datadoghq.com).
+	DDSite string
+	// Version is the release version of the deploy (the Datadog `version` tag), for the logs link.
+	Version string
+	// RunbookBase is the URL the runbook files hang from (default: the docs of draft-deploy on main).
+	RunbookBase string
+}
+
+const defaultRunbookBase = "https://github.com/Drafteame/draft-deploy/blob/main/docs/recovery/"
+
+// Build renders the outcome id with facts into the document backend-ci reads.
+func Build(id ID, f Facts, exit int, warnings []string, fns []Function, env Env) Outcome {
+	e, ok := catalog[id]
+	if !ok {
+		id, e = Failed, catalog[Failed]
+	}
+	if warnings == nil {
+		warnings = []string{}
+	}
+	o := Outcome{
+		SchemaVersion: SchemaVersion, ID: id, Severity: e.severity,
+		Title: e.title(f), Why: e.why(f), Action: e.action(f),
+		Service: f.Service, Stage: f.Stage, Function: f.Function, Operation: f.Operation,
+		ExitCode: exit, Functions: fns, Warnings: warnings,
+	}
+	site := env.DDSite
+	if site == "" {
+		site = "datadoghq.com"
+	}
+	o.Links.Run = env.RunURL
+	if env.TraceID != "" {
+		o.Links.Trace = "https://app." + site + "/apm/trace/" + url.PathEscape(env.TraceID)
+	}
+	if f.Service != "" && f.Stage != "" {
+		q := fmt.Sprintf("service:%s env:%s", f.Service, f.Stage)
+		if env.Version != "" {
+			q += " version:" + env.Version
+		}
+		o.Links.Logs = "https://app." + site + "/logs?query=" + url.QueryEscape(q)
+	}
+	base := env.RunbookBase
+	if base == "" {
+		base = defaultRunbookBase
+	}
+	o.Links.Runbook = strings.TrimRight(base, "/") + "/" + e.runbook
+	return o
+}
+
+// Of returns the catalog text of an outcome without a document (the span attributes use it).
+func Of(id ID, f Facts) (title, why, action string) {
+	e, ok := catalog[id]
+	if !ok {
+		e = catalog[Failed]
+	}
+	return e.title(f), e.why(f), e.action(f)
+}
+
+// Write writes the outcome to path atomically with mode 0600. An empty path writes nothing.
+func Write(path string, o Outcome) error {
+	if path == "" {
+		return nil
+	}
+	b, err := json.MarshalIndent(o, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".deploy-outcome-*")
+	if err != nil {
+		return fmt.Errorf("outcome file: %w", err)
+	}
+	name := tmp.Name()
+	if _, err = tmp.Write(append(b, '\n')); err == nil {
+		err = tmp.Close()
+	} else {
+		_ = tmp.Close()
+	}
+	if err == nil {
+		err = os.Chmod(name, 0o600)
+	}
+	if err == nil {
+		err = os.Rename(name, path)
+	}
+	if err != nil {
+		_ = os.Remove(name)
+		return fmt.Errorf("outcome file: %w", err)
+	}
+	return nil
+}

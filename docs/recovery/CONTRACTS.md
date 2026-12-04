@@ -1664,3 +1664,23 @@ and the SHA-256 of that baseline: `OP.baselineRef` and `OP.baselineSha256`, both
   hash checked. Without them (an older op) a reader falls back to listing the prefix; several candidates is an error listing the keys.
 - **Why**: finding the baseline of a past generation without `s3:ListBucket` and without ambiguity when a failed close left an orphan under the same
   generation: the orphan is not the one the OP names.
+
+## Outcome catalog and outcome.json (DEV-1020)
+
+A developer whose deploy did not succeed must understand what happened and what to do without reading the code or the trace. The catalog
+(`internal/recovery/outcome`) has one entry per outcome: a **title** (one line), **why** (with the number that decided), **action** (one thing to do,
+or "Nothing to do."), and **links** (run, trace, logs of the new version, runbook). Everything is English. draft-deploy owns the text; backend-ci only
+renders it (GitHub annotation, job summary, Slack), so it is the same everywhere.
+
+- **IDs**: `rolled_back.healthcheck`, `rolled_back.errors`, `rolled_back.no_data`, `rolled_back.other`, `blocked.drift`, `blocked.rollback_failed`,
+  `blocked.other`, `stale_package`, `superseded`, `busy`, `busy_waiting`, `interrupted`, `resumed`, `aws_error`, `aws_throttled`, `preflight_failed`,
+  `config_error`, `noop`, `succeeded`, `failed` (the fallback). `severity` is the GitHub annotation level: `error`, `warning` or `notice`.
+- **`rolled_back.no_data`** is a rollback because the new version could not be validated (no invocation datapoints, or CloudWatch unreadable). In a
+  strict stage its action is never "push again": "Check the logs and metrics of the green version, then re-deploy or call platform."
+- **`outcome.json`** (schemaVersion 1) is written by `deploy` next to the result file (`draft-deploy-outcome.json` in its directory), or to
+  `DRAFT_DEPLOY_OUTCOME_FILE`. It is written for every end, success included, and never changes the exit code:
+  `id`, `severity`, `title`, `why`, `action`, `service`, `stage`, `function`, `operation`, `exitCode`, `functions[]` (`name`, `class`, `from`, `to`,
+  `result`: the functions that rolled out), `warnings[]` (always present, apart from the text), `links` (`run` from `GITHUB_SERVER_URL`,
+  `GITHUB_REPOSITORY` and `GITHUB_RUN_ID`; `trace` and `logs` on the Datadog site `DD_SITE`, default `datadoghq.com`; `runbook`).
+- **Root span**: `deploy.error.id`, `deploy.error.title` and `deploy.error.action` on `deploy` when the deploy did not succeed.
+- `alias.ValidationError.Kind` (`errors`, `no_data`, `cloudwatch`, `inconclusive`) is how a rollback is told apart without parsing its text.

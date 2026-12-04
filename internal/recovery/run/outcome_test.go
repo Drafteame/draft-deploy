@@ -1,0 +1,77 @@
+package run
+
+import (
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/outcome"
+	"github.com/Drafteame/draft-deploy/internal/recovery/planner"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry/telemetrytest"
+)
+
+func TestClassifyOutcomeRealCases(t *testing.T) {
+	val := func(kind alias.ValidationKind, reason string) error {
+		return &RolledBackError{OpID: "op-7d1a62adf55a90c6", Cause: fmt.Errorf("alias: %w", &alias.ValidationError{
+			Function: "platform-test-dev-tracehttp", Version: "390", Reason: reason, Kind: kind})}
+	}
+	for _, tc := range []struct {
+		name      string
+		err       error
+		rep       Report
+		stage     string
+		want      outcome.ID
+		wantTitle string
+	}{
+		{"rollback of op-7d1a62adf55a90c6", val(alias.ValidationNoData, "no invocation datapoints for green"), Report{ExitCode: ExitNotDeployed}, "dev",
+			outcome.RolledBackNoData, "tracehttp was rolled back: the new version could not be validated"},
+		{"error rate", val(alias.ValidationErrors, "green error rate 0.0320 exceeded policy"), Report{}, "dev", outcome.RolledBackErrors, "tracehttp was rolled back: the new version had too many errors"},
+		{"healthcheck", &RolledBackError{OpID: "op-1", Cause: &alias.HealthcheckError{Function: "platform-test-dev-tracehttp", Reason: "HTTP status 500", Status: 500}}, Report{}, "dev",
+			outcome.RolledBackHealthcheck, "tracehttp was rolled back: the new version failed its healthcheck"},
+		{"stale package", &planner.StalePackageError{Base: 61, Current: 62}, Report{}, "dev", outcome.StalePackage, "platform-test was not deployed: another deploy closed first"},
+		{"busy", &BusyError{OpID: "op-9", RunID: "123", LeaseExpiresAt: time.Now().Add(time.Minute).UnixMilli()}, Report{}, "dev", outcome.Busy, "platform-test was not deployed: another deploy is running"},
+		{"drift", &BlockedError{OpID: "op-2", Reason: model.BlockDrift, Cause: &planner.DriftError{}}, Report{}, "dev", outcome.BlockedDrift, "platform-test is blocked: AWS changed outside draft-deploy"},
+		{"resume required", fmt.Errorf("%w (operation op-3 is RUNNING)", ErrResumeRequired), Report{}, "dev", outcome.Interrupted, "platform-test: the deploy was interrupted"},
+		{"invalid config", fmt.Errorf("%w: bad", ErrInvalidInput), Report{}, "dev", outcome.ConfigError, "platform-test was not deployed: the configuration is invalid"},
+		{"preflight", &OperationFailedError{OpID: "op-4", Reason: model.FailPreflightRefused}, Report{}, "dev", outcome.PreflightFailed, "platform-test was not deployed: the new version failed the preflight check"},
+		{"noop", nil, Report{Result: "SUCCEEDED", NoChange: true}, "dev", outcome.NoOp, "platform-test: nothing to deploy"},
+		{"succeeded", nil, Report{Result: "SUCCEEDED"}, "dev", outcome.Succeeded, "platform-test was deployed"},
+		{"unknown", errors.New("boom"), Report{}, "dev", outcome.Failed, "platform-test was not deployed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := BuildOutcome(tc.err, tc.rep, "platform-test", tc.stage, outcome.Env{})
+			if o.ID != tc.want || o.Title != tc.wantTitle {
+				t.Fatalf("outcome = %s %q, want %s %q (why %q)", o.ID, o.Title, tc.want, tc.wantTitle, o.Why)
+			}
+		})
+	}
+}
+
+// A rollback leaves deploy.error.* on the root span, in the words of the catalog (CloudWatch down with traffic: the new
+// version is not approved blind).
+func TestRolledBackDeployTagsTheRootSpanWithTheCatalogMessage(t *testing.T) {
+	e, h := cbvService(t)
+	cw := &cbvMetrics{answer: func(metric, version string) (float64, int, error) {
+		if version == "2" {
+			return 0, 0, errors.New("cloudwatch: i/o timeout")
+		}
+		return cbvTraffic(0).answer(metric, version)
+	}}
+	in := e.execInput(h, "x1")
+	in.RequestID = "req-1"
+	rec, ctx := telemetrytest.NewRecorder(t)
+	rep, err := Deploy(ctx, e.cbvDeps(cw), in)
+	var rb *RolledBackError
+	if !errors.As(err, &rb) {
+		t.Fatalf("err = %v %+v, want a rollback", err, rep)
+	}
+	run := rec.One(t, telemetry.SpanRun)
+	run.RequireAttr(t, "deploy.error.id", "rolled_back.no_data")
+	if got := run.String("deploy.error.action"); got == "" || run.String("deploy.error.title") == "" {
+		t.Fatalf("deploy.error.title/action missing on the root span")
+	}
+}

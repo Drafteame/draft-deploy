@@ -1,0 +1,69 @@
+package outcome_test
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Drafteame/draft-deploy/internal/recovery/outcome"
+)
+
+func TestEveryOutcomeHasAWholeMessage(t *testing.T) {
+	f := outcome.Facts{Service: "svc", Stage: "dev", Function: "fn"}
+	for _, id := range outcome.IDs() {
+		o := outcome.Build(id, f, 1, nil, nil, outcome.Env{})
+		if o.ID != id || o.Title == "" || o.Why == "" || o.Action == "" || o.Severity == "" || o.Links.Runbook == "" {
+			t.Errorf("%s: incomplete outcome %+v", id, o)
+		}
+		for _, s := range []string{o.Title, o.Why, o.Action} {
+			for _, r := range s {
+				if r > 127 && r != '…' {
+					t.Errorf("%s: %q is not plain English", id, s)
+					break
+				}
+			}
+		}
+	}
+}
+
+// The action of a no-data rollback in a strict stage is never "push again": the code did not necessarily break.
+func TestNoDataActionInProdIsNotPushAgain(t *testing.T) {
+	o := outcome.Build(outcome.RolledBackNoData, outcome.Facts{Service: "svc", Stage: "prod", Function: "fn"}, 3, nil, nil, outcome.Env{})
+	if strings.Contains(strings.ToLower(o.Action), "push") {
+		t.Fatalf("action %q must not tell prod to push again", o.Action)
+	}
+	if want := "Check the logs and metrics of the green version, then re-deploy or call platform."; o.Action != want {
+		t.Fatalf("action = %q, want %q", o.Action, want)
+	}
+}
+
+func TestOutcomeJSONShape(t *testing.T) {
+	env := outcome.Env{RunURL: "https://github.com/o/r/actions/runs/1", TraceID: "abc", Version: "sha1"}
+	o := outcome.Build(outcome.Busy, outcome.Facts{Service: "svc", Stage: "dev", HolderOp: "op-1", HolderRun: "7"}, 5, nil, nil, env)
+	path := filepath.Join(t.TempDir(), "outcome.json")
+	if err := outcome.Write(path, o); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"schemaVersion", "id", "severity", "title", "why", "action", "exitCode", "warnings", "links"} {
+		if _, ok := got[k]; !ok {
+			t.Errorf("outcome.json lacks %q: %s", k, b)
+		}
+	}
+	if w, _ := got["warnings"].([]any); w == nil {
+		t.Errorf("warnings must be an empty array, not absent or null: %s", b)
+	}
+	links := got["links"].(map[string]any)
+	if links["run"] != env.RunURL || !strings.Contains(links["trace"].(string), "/apm/trace/abc") || !strings.Contains(links["logs"].(string), "service%3Asvc") {
+		t.Errorf("links = %v", links)
+	}
+}

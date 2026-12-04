@@ -71,11 +71,27 @@ func (e *HealthcheckError) Unwrap() []error {
 	return []error{ErrHealthcheck, e.Cause}
 }
 
+// ValidationKind says why a validation decided to roll back: what the outcome catalog reports.
+type ValidationKind string
+
+// Kinds of a ValidationError.
+const (
+	// ValidationErrors: the new version had errors (any, with low traffic; above the threshold, with traffic).
+	ValidationErrors ValidationKind = "errors"
+	// ValidationNoData: a function with traffic whose new version showed no invocation datapoint.
+	ValidationNoData ValidationKind = "no_data"
+	// ValidationCloudWatch: CloudWatch could not be read, and real traffic is not approved blind.
+	ValidationCloudWatch ValidationKind = "cloudwatch"
+	// ValidationInconclusive: datapoints arrived but fewer invocations than the minimum.
+	ValidationInconclusive ValidationKind = "inconclusive"
+)
+
 // ValidationError is a "roll back" decision.
 type ValidationError struct {
 	Function string
 	Version  string
 	Reason   string
+	Kind     ValidationKind
 	Cause    error // CloudWatch error, when that is the reason
 }
 

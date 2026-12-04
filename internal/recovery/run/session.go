@@ -318,6 +318,7 @@ func Run(ctx context.Context, d Deps, in Input) (sess *Session, err error) {
 	defer func() {
 		if err != nil {
 			telemetry.FinishRun(rctx, outcomeOf(err))
+			annotateOutcome(rctx, err, reportOfError(err, nil, ""), in)
 			if r.renewer != nil {
 				r.renewer.Stop()
 			}

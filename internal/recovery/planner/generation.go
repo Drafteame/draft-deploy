@@ -31,7 +31,7 @@ type StalePackageError struct {
 
 // Error implements error.
 func (e *StalePackageError) Error() string {
-	return fmt.Sprintf("planner: stale package: prepared against generation %d but the service is at generation %d (another deploy closed since); nothing was changed in AWS; run `reauthorize` if you really want this package, or change the code to prepare a new one (preparing the same package again does not refresh its base generation) (the plan is then recomputed against the current state, not reused as is)", e.Base, e.Current)
+	return fmt.Sprintf("planner: stale package: prepared against generation %d but the service is at generation %d (another deploy closed since); nothing was changed in AWS; `reauthorize` forces this package (the plan is then recomputed); preparing it again does not refresh its base", e.Base, e.Current)
 }
 
 // Is implements errors.Is.

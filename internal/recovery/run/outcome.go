@@ -1,0 +1,182 @@
+package run
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/outcome"
+	"github.com/Drafteame/draft-deploy/internal/recovery/planner"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
+	"github.com/Drafteame/draft-deploy/internal/recovery/strategy"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
+)
+
+// ClassifyOutcome says how a deploy ended in the words of the outcome catalog: err is what Deploy returned (nil when it
+// closed SUCCEEDED) and rep the Report built with it.
+func ClassifyOutcome(err error, rep Report, service, stage string) (outcome.ID, outcome.Facts) {
+	f := outcome.Facts{Service: service, Stage: stage, Operation: rep.OperationID}
+	if err == nil {
+		if rep.NoChange {
+			return outcome.NoOp, f
+		}
+		if rep.Result == string(model.OpSucceeded) {
+			return outcome.Succeeded, f
+		}
+	}
+	var (
+		rolled  *RolledBackError
+		blocked *BlockedError
+		busy    *BusyError
+		stale   *planner.StalePackageError
+		failed  *OperationFailedError
+		pkg     *PackageError
+		val     *alias.ValidationError
+		hc      *alias.HealthcheckError
+		sb      *ServiceBlockedError
+		drift   *planner.DriftError
+		nd      *NotDeployedError
+	)
+	switch {
+	case errors.As(err, &rolled):
+		f.Operation = rolled.OpID
+		switch {
+		case errors.As(err, &val):
+			f.Function, f.Version = shortFunction(val.Function, service, stage), val.Version
+			switch val.Kind {
+			case alias.ValidationNoData, alias.ValidationCloudWatch:
+				f.Detail = noDataDetail(val, f.Function)
+				return outcome.RolledBackNoData, f
+			default:
+				f.Detail = val.Reason
+				return outcome.RolledBackErrors, f
+			}
+		case errors.As(err, &hc):
+			f.Function = shortFunction(hc.Function, service, stage)
+			f.Detail = fmt.Sprintf("the healthcheck of %s failed: %s", f.Function, hc.Reason)
+			return outcome.RolledBackHealthcheck, f
+		}
+		f.Detail = firstLine(rolled.Cause)
+		return outcome.RolledBackOther, f
+	case errors.As(err, &blocked):
+		f.Operation = blocked.OpID
+		if errors.As(err, &drift) {
+			f.Detail = firstLine(drift)
+			return outcome.BlockedDrift, f
+		}
+		f.Detail = fmt.Sprintf("block reason %s", blocked.Reason)
+		switch blocked.Reason {
+		case model.BlockDrift:
+			return outcome.BlockedDrift, f
+		case model.BlockAWSError, model.BlockAWSResultUnknown, model.BlockCheckFailed:
+			return outcome.BlockedRollbackFailed, f
+		}
+		return outcome.BlockedOther, f
+	case errors.As(err, &sb):
+		f.Operation = sb.OpID
+		f.Detail = fmt.Sprintf("operation %s left the service blocked", sb.OpID)
+		return outcome.BlockedOther, f
+	case errors.As(err, &busy):
+		f.HolderOp, f.HolderRun = busy.OpID, busy.RunID
+		if busy.LeaseExpiresAt > 0 {
+			f.LeaseExpiresAt = time.UnixMilli(busy.LeaseExpiresAt)
+		}
+		return outcome.Busy, f
+	case errors.Is(err, ErrOnboardBusy):
+		return outcome.Busy, f
+	case errors.As(err, &stale):
+		f.Base, f.Current = stale.Base, stale.Current
+		return outcome.StalePackage, f
+	case errors.As(err, &failed):
+		f.Operation = failed.OpID
+		f.Detail = firstLine(failed.Cause)
+		if failed.Reason == model.FailPreflightRefused {
+			return outcome.PreflightFailed, f
+		}
+		return outcome.Failed, f
+	case errors.As(err, &nd):
+		f.Operation = nd.OpID
+		f.Detail = fmt.Sprintf("this request already ended %s", nd.Status)
+		if nd.Status == model.OpRolledBack {
+			return outcome.RolledBackOther, f
+		}
+		return outcome.Failed, f
+	case errors.Is(err, ErrResumeRequired), errors.Is(err, ErrRenewalFailed), errors.Is(err, context.Canceled):
+		f.Detail = firstLine(err)
+		return outcome.Interrupted, f
+	case errors.Is(err, strategy.ErrInvalid), errors.Is(err, ErrInvalidInput):
+		f.Detail = firstLine(err)
+		return outcome.ConfigError, f
+	case errors.As(err, &pkg):
+		f.Detail = firstLine(pkg.Cause)
+		return outcome.AWSError, f
+	}
+	f.Detail = firstLine(err)
+	switch telemetry.ClassifyError(err) {
+	case telemetry.ClassThrottle:
+		return outcome.AWSThrottled, f
+	case telemetry.ClassTimeout, telemetry.ClassServer5xx, telemetry.ClassPermission, telemetry.ClassNotFound, telemetry.ClassLostResponse, telemetry.ClassCapacity:
+		return outcome.AWSError, f
+	}
+	if err == nil {
+		f.Detail = ""
+	}
+	return outcome.Failed, f
+}
+
+// BuildOutcome is the outcome.json of a deploy.
+func BuildOutcome(err error, rep Report, service, stage string, env outcome.Env) outcome.Outcome {
+	id, f := ClassifyOutcome(err, rep, service, stage)
+	fns := append([]outcome.Function(nil), rep.Functions...)
+	for i := range fns {
+		switch {
+		case id == outcome.Succeeded:
+			fns[i].Result = "SUCCEEDED"
+		case strings.HasPrefix(string(id), "rolled_back"):
+			fns[i].Result = "ROLLED_BACK"
+		case strings.HasPrefix(string(id), "blocked"):
+			fns[i].Result = "BLOCKED"
+		default:
+			fns[i].Result = "NOT_DEPLOYED"
+		}
+	}
+	env.TraceID = rep.TraceID
+	return outcome.Build(id, f, rep.ExitCode, rep.Warnings, fns, env)
+}
+
+// annotateOutcome puts the catalog title and action of a deploy that did not succeed on the run span.
+func annotateOutcome(ctx context.Context, err error, rep Report, in Input) {
+	if err == nil && rep.ExitCode == ExitOK {
+		return
+	}
+	id, f := ClassifyOutcome(err, rep, in.Service, in.Stage)
+	title, _, action := outcome.Of(id, f)
+	telemetry.SetRunError(ctx, telemetry.ErrorInfo{ID: string(id), Title: title, Action: action})
+}
+
+func noDataDetail(v *alias.ValidationError, fn string) string {
+	if v.Kind == alias.ValidationCloudWatch {
+		return "CloudWatch could not be read, so the traffic of " + fn + " is not approved blind"
+	}
+	return fmt.Sprintf("no invocation datapoints for version %s of %s", v.Version, fn)
+}
+
+// shortFunction drops the "<service>-<stage>-" prefix of an AWS function name.
+func shortFunction(name, service, stage string) string {
+	return strings.TrimPrefix(name, service+"-"+stage+"-")
+}
+
+// firstLine is the first line of an error, bounded.
+func firstLine(err error) string {
+	if err == nil {
+		return ""
+	}
+	s, _, _ := strings.Cut(err.Error(), "\n")
+	if len(s) > 300 {
+		s = s[:300] + "…"
+	}
+	return s
+}
