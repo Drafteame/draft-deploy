@@ -2,7 +2,9 @@ package run
 
 import (
 	"context"
+	"fmt"
 	"regexp"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -35,6 +37,7 @@ type cwTimed struct {
 	mu2      sync.Mutex
 	polled   int
 	holdOpen bool
+	moves    int
 	// perPoll is the number of queries of each GetMetricData call.
 	perPoll []int
 	// starts are the StartTime of every GetMetricData call.
@@ -42,7 +45,9 @@ type cwTimed struct {
 }
 
 // moved says an alias moved: the next 15 s sleep is the start of a hold, and its start is "the alias move" of the series.
-func (m *cwTimed) moved() { m.mu2.Lock(); m.holdOpen = false; m.mu2.Unlock() }
+func (m *cwTimed) moved() { m.mu2.Lock(); m.holdOpen = false; m.moves++; m.mu2.Unlock() }
+
+func (m *cwTimed) movesSeen() int { m.mu2.Lock(); defer m.mu2.Unlock(); return m.moves }
 
 func (m *cwTimed) sleeping(d time.Duration) {
 	if d != 15*time.Second {
@@ -305,5 +310,59 @@ func TestPoll50FunctionsOneCallPerPoll(t *testing.T) {
 	e.requireAliasesOn(t, 25, "2")
 	if cw.polls() != 3 || cw.perPoll[0] != 100 || len(rep.Measurements) != 25 {
 		t.Fatalf("polls %v, measurements %d", cw.perPoll, len(rep.Measurements))
+	}
+}
+
+// bakeService is pollService with a 60 s bake. The new version shows no data during stage 10 (the first stage gives up
+// waiting for it in dev) and, from the move to 100 on, `bakeArrive` after the move (negative: never).
+func bakeService(t *testing.T, bakeArrive time.Duration) (*env, Input, *cwTimed, Deps) {
+	t.Helper()
+	var cw *cwTimed
+	e, in, c, d := pollService(t, 3, "dev", func(*env, string) fnSeries {
+		if cw.movesSeen() > 3 {
+			return fnSeries{arrive: bakeArrive, inv: 40}
+		}
+		return fnSeries{arrive: -1}
+	})
+	cw = c
+	bake := 60
+	r, err := strategy.Resolve("dev", nil, strategy.Flags{Strategy: "gradual", Steps: []int{10}, BakeSeconds: &bake})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.Resolved, in.Rollout = &r, r.Policy()
+	return e, in, c, d
+}
+
+// CloudWatch publishes the datapoint of the new version 30 s into the bake, long after a single read of 20 s would have
+// looked: the bake polls and waits for it, it is not a failure while hold remains.
+func TestBakeWaitsForALateDatapoint(t *testing.T) {
+	e, in, cw, d := bakeService(t, 30*time.Second)
+	rep, err := Deploy(t.Context(), d, in)
+	if err != nil || rep.Result != string(model.OpSucceeded) {
+		t.Fatalf("Deploy: %v %+v", err, rep)
+	}
+	e.requireAliasesOn(t, 3, "2")
+	var bakeLine string
+	for _, m := range rep.Measurements {
+		if strings.Contains(m, "bake=true") {
+			bakeLine = m
+		}
+	}
+	if !strings.Contains(bakeLine, "invocations=40") || !strings.Contains(bakeLine, "stage=100") {
+		t.Fatalf("bake measurement = %q (all: %v, polls %d)", bakeLine, rep.Measurements, cw.polls())
+	}
+}
+
+// At the cap of the bake a function with traffic and not one datapoint fails, and says what blue did in the same range.
+func TestBakeWithoutAnyDatapointFailsAtTheCap(t *testing.T) {
+	_, in, _, d := bakeService(t, -1)
+	rep, err := Deploy(t.Context(), d, in)
+	if err == nil && rep.Result == string(model.OpSucceeded) {
+		t.Fatalf("a bake with no datapoint at all succeeded: %+v", rep)
+	}
+	msg := fmt.Sprint(err, rep.FailReason)
+	if !strings.Contains(msg, "no invocation datapoints for green over the rollout") || !strings.Contains(msg, "blue had") {
+		t.Fatalf("error = %q", msg)
 	}
 }

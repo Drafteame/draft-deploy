@@ -612,7 +612,7 @@ func (c *Controller) decide(p Params, b Baseline, m metrics, info *telemetry.Val
 //     every stage so far (partial buckets included) fails when it exceeds the threshold AND is more than double the old
 //     version's rate over the same range (the threshold alone when the old version has no data there);
 //   - a function with traffic that has not reached it yet (the rate cannot be judged): it is judged as low traffic, by
-//     the healthcheck and any error. Having no data is not a failure, whatever the stage.
+//     the healthcheck and any error. Having no data is not a failure at a stage; at the cap of the bake (Final) it is.
 func (c *Controller) decideCumulative(p Params, b Baseline, w WindowRead, info *telemetry.ValidationInfo) (string, error) {
 	cfg := c.cfg.Rollout
 	info.Invocations = int64(w.Invocations)
@@ -626,6 +626,9 @@ func (c *Controller) decideCumulative(p Params, b Baseline, w WindowRead, info *
 	case low && w.Errors > 0:
 		return fail(fmt.Sprintf("green had %.0f errors with low traffic", w.Errors))
 	case low:
+	case w.Final && w.Datapoints == 0:
+		// The cap of the bake with traffic and not one datapoint of the new version since the first stage's move.
+		return fail(fmt.Sprintf("no invocation datapoints for green over the rollout (blue had %.0f invocations over the same range)", w.BlueInvocations))
 	case judgeable:
 		// Judgeable: the rate is the cumulative one of the whole read (partial buckets too, so a burst in the last minute is
 		// seen; the completeness only decides WHEN a rate can be judged). It fails only when it exceeds the threshold AND is

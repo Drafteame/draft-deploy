@@ -128,7 +128,7 @@ func (x *executor) releaseStaged(lanes []*laneSteps, rp *strategy.Plan) []laneFa
 			return f
 		}
 		part := x.splitting(keys)
-		if f := x.stageHold(lanes, rp, st, part); len(f) > 0 {
+		if f := x.stageHold(lanes, rp, st, part, false); len(f) > 0 {
 			return f
 		}
 	}
@@ -152,7 +152,9 @@ func (x *executor) releaseStaged(lanes []*laneSteps, rp *strategy.Plan) []laneFa
 		return f
 	}
 	if rp.Bake > 0 {
-		return x.sharedWindow(lanes, rp, telemetry.StageInfo{Percent: 100, Bake: true}, rp.Bake, true, nil)
+		// The bake polls like a hold, cumulatively since the first stage's move: a datapoint that CloudWatch has not published yet
+		// is not a verdict while hold remains.
+		return x.stageHold(lanes, rp, strategy.Stage{Percent: 100, Hold: rp.Bake, Window: true}, x.stagedKeys(lanes), true)
 	}
 	return nil
 }
@@ -286,9 +288,13 @@ type polled struct {
 // the new versions keep running by qualifier during the hold. The FIRST stage also outlasts its hold until every function
 // judged by metrics has shown its first datapoint, at most strategy.FirstDatapointMaxWait after its move (the poll that
 // first sees the data is judged before the stage can end). Then ONE VALIDATE_STAGE row per function.
-func (x *executor) stageHold(lanes []*laneSteps, rp *strategy.Plan, st strategy.Stage, part []string) []laneFailure {
+//
+// The bake (bake true) is the same hold at 100 percent: it polls cumulatively since the first stage's move, so a datapoint that
+// CloudWatch publishes late is waited for while hold remains. At the cap, a function with traffic that has still shown no
+// datapoint fails (strict rule), and the measurement line carries the old version's invocations over the same range.
+func (x *executor) stageHold(lanes []*laneSteps, rp *strategy.Plan, st strategy.Stage, part []string, bake bool) []laneFailure {
 	began := x.holdStart(part, st.Percent)
-	stage := telemetry.StageInfo{Percent: int64(st.Percent), Start: began} // the span covers the hold, from the move to the decision
+	stage := telemetry.StageInfo{Percent: int64(st.Percent), Bake: bake, Start: began} // the span covers the hold, from the move to the decision
 	spent := max(x.r.clk.Now().Sub(began), 0)
 	if !st.Window || x.kit.Alias == nil {
 		return x.sharedWindow(lanes, rp, stage, max(st.Hold-spent, 0), false, part)
@@ -390,7 +396,7 @@ func (x *executor) stageHold(lanes []*laneSteps, rp *strategy.Plan, st strategy.
 	if x.kit.Stopper.Stopped() {
 		return nil
 	}
-	if reads == 0 && len(ps) > 0 && rp.Strict {
+	if reads == 0 && len(ps) > 0 && (rp.Strict || bake) {
 		err := &alias.ValidationError{Function: "service", Reason: "CloudWatch cannot be read; real traffic is not approved blind"}
 		x.kit.Stopper.Set(err)
 		return []laneFailure{{key: "", err: err}}
@@ -398,6 +404,9 @@ func (x *executor) stageHold(lanes []*laneSteps, rp *strategy.Plan, st strategy.
 	for _, pl := range ps {
 		line := fmt.Sprintf("stage-metrics function=%s firstDatapointAfterSec=%s minInvocationsAfterSec=%s invocations=%.0f errors=%.0f stage=%d",
 			pl.function, secOrNone(pl.first), secOrNone(pl.min), pl.read.Invocations, pl.read.Errors, st.Percent)
+		if bake { // what the old version did in the same range, to read a verdict at the cap
+			line += fmt.Sprintf(" bake=true blueInvocations=%.0f", pl.read.BlueInvocations)
+		}
 		x.measure(line)
 	}
 	return failures(part, x.forEach(len(part), true, func(i int) error {
@@ -408,7 +417,7 @@ func (x *executor) stageHold(lanes []*laneSteps, rp *strategy.Plan, st strategy.
 		var w *alias.WindowRead
 		if pl := byKey[part[i]]; pl != nil {
 			r := pl.read
-			r.Cumulative, r.Min = true, rp.MinInvocations
+			r.Cumulative, r.Min, r.Final = true, rp.MinInvocations, bake
 			w = &r
 		}
 		if err := x.rollbackIfMoved(part[i], p, b, x.inStage(x.stageCtx(part[i]), withFunction(stage, p.Function), func(c context.Context) error { return x.kit.Alias.ValidateStageFromWindow(c, p, b, w) })); err != nil {
