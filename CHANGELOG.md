@@ -1,3 +1,9 @@
+## v0.12.1 (2026-12-04)
+
+### Bug Fixes
+
+- **otel,rollout**: trace shape, deploy metadata, a patient bake and redeploys [DEV-1005] [DEV-1009] [DEV-1010] (#101)
+
 ## v0.12.0 (2026-12-03)
 
 ### Features
