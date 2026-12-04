@@ -730,6 +730,24 @@ func (o OnboardInfo) Attrs() []Attr {
 	return b
 }
 
+// FinalCheckInfo is the event final_check of the rollout of a strict gradual plan: one per function judged by metrics, what the
+// check after the 100% found. Decision is data_present (the new version had shown data in an earlier stage: nothing to wait for),
+// waited_<n>s (its first datapoint arrived during the data grace, n seconds after the 100%) or no_data (the grace ran out).
+type FinalCheckInfo struct {
+	Function      string
+	Decision      string
+	GraceWaitedMS int64
+}
+
+// Attrs implements Attributer.
+func (f FinalCheckInfo) Attrs() []Attr {
+	var b builder
+	b.str(AttrFunctionName, truncate(f.Function, MaxAttrStringBytes))
+	b.str(AttrValidationDecision, f.Decision)
+	b.add(num(AttrValidationGraceWaitedMS, f.GraceWaitedMS))
+	return b
+}
+
 // ReleaseMetadataInfo is the event release_metadata of recovery.plan: what the plan decided about the release metadata
 // of one function (kept or reset) and why. It exists for the functions that have no step, which have no function span.
 type ReleaseMetadataInfo struct {

@@ -115,17 +115,18 @@ func TestProgressiveErrorInTheFirstStageRollsBack(t *testing.T) {
 	requireQuiet(t, e.steps(t, rep.OperationID))
 }
 
-// Having no data is not a failure, not even in prod.
-func TestProgressiveNoDataIsNotAFailure(t *testing.T) {
-	e, in, cw, d := progService(t, 2, healthy(-1))
+// DEV-1019: in prod a function that had traffic before the deploy and shows no datapoint of the new version, even after the
+// StrictDataGrace, fails closed: rolled_back.no_data.
+func TestProgressiveNoDataWithTrafficBaselineRollsBack(t *testing.T) {
+	e, in, _, d := progService(t, 2, healthy(-1))
 	rep, err := Deploy(t.Context(), d, in)
-	if err != nil || rep.Result != string(model.OpSucceeded) {
+	if err == nil || rep.Result != string(model.OpRolledBack) {
 		t.Fatalf("Deploy: %v %+v", err, rep)
 	}
-	e.requireAliasesOn(t, 2, "2")
-	if cw.polls() != 15 {
-		t.Fatalf("%d polls, want 15 (the first stage waits 90 s for a first datapoint that never comes, the others 45 s)", cw.polls())
+	if !strings.Contains(err.Error(), "no invocation datapoints") {
+		t.Fatalf("err = %v", err)
 	}
+	e.requireAliasesOn(t, 2, "1")
 }
 
 // cwStamped answers GetMetricData with 1-minute buckets and their timestamps, counted from the minute of the first read: the

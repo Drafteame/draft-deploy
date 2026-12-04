@@ -85,7 +85,7 @@ func (s *Session) Execute() (*Result, error) {
 func newExecutor(s *Session) *executor {
 	x := &executor{
 		s: s, r: s.r, kit: s.Kit, plan: s.Plan, ctx: s.Ctx, opID: s.r.opID,
-		baselines: map[string]alias.Baseline{}, versions: map[string]string{}, attempted: map[string]bool{}, restored: map[string]bool{}, lastMove: map[string]alias.Move{}, unvalidated: map[string]bool{},
+		baselines: map[string]alias.Baseline{}, versions: map[string]string{}, attempted: map[string]bool{}, restored: map[string]bool{}, lastMove: map[string]alias.Move{}, unvalidated: map[string]bool{}, dataSeen: map[string]bool{},
 		keyOfName: map[string]string{}, failedRows: map[string]model.Step{}, opRev: s.Op.Revision, status: s.Op.Status, phase: s.Op.Phase,
 	}
 	for _, f := range s.Plan.Functions {
@@ -141,6 +141,7 @@ type executor struct {
 	lastMove     map[string]alias.Move // the move being attempted, by function key
 	moveOrder    []string              // function keys in the order their alias was first asked to move
 	unvalidated  map[string]bool       // restored, but the validation after the restore failed
+	dataSeen     map[string]bool       // functions whose new version has shown a datapoint in a CloudWatch read of this run
 	failedRow    *model.Step           // the ledger step that was failing when the first error arrived
 	justRestored string                // the function restored by the step that is failing
 	keyOfName    map[string]string

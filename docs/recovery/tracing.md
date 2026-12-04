@@ -242,6 +242,7 @@ de cada ocurrencia. **Solo se ven en APM** (sección 0).
 | `takeover` | `recovery.takeover` | `lease.holder.run_id`, `deploy.lease.epoch` | Este run tomó el control de otro. |
 | `drift.detected` | `recovery.plan` | `plan.drift.functions` | Lambda difiere de lo que registró el último deploy. |
 | `release_metadata` | `recovery.plan` | `function.name`, `function.release_metadata`, `function.release_metadata_reason` | Una por función del plan: `kept` (se mantiene el `APP_VERSION`, `DD_VERSION` y `DD_GIT_COMMIT_SHA` desplegado) o `reset` (rige el del paquete) y por qué. Los mismos atributos van en el span `deploy.function` cuando la función tiene pasos. |
+| `final_check` | rollout (gradual estricto) | `function.name`, `validation.decision` (`data_present`, `waited_<n>s`, `no_data`), `validation.grace_waited_ms` | Una por función juzgada por métricas, siempre en un plan estricto: qué encontró la verificación después del 100%. `data_present`: ya había datos en una etapa anterior y la gracia no esperó. `waited_<n>s`: el primer datapoint llegó n segundos después. `no_data`: se agotó `StrictDataGrace` (rollback `rolled_back.no_data`). |
 | `blocked` | `deploy` | `deploy.block.reason`, `deploy.block.step` | La operación se bloqueó acá. |
 | `own_write_recognized` | el span de la escritura | `db.own_write` | Regla 4: la condición falló pero la escritura era propia; sigue. No es un error. |
 | `verify.already_applied` | `recovery.step.verify` | `step.already_applied` | AWS ya tenía el cambio: no se repitió. |

@@ -105,6 +105,7 @@ var (
 	EventTakeover           = event("takeover")
 	EventDriftDetected      = event("drift.detected")
 	EventReleaseMetadata    = event("release_metadata") // one per function of the plan: kept or reset, and why
+	EventFinalCheck         = event("final_check")      // strict gradual: one per function judged by metrics, what the check after the 100% found
 	EventBlocked            = event("blocked")
 	EventOwnWriteRecognized = event("own_write_recognized")
 	EventVerifyAlreadyDone  = event("verify.already_applied")
@@ -208,6 +209,7 @@ var (
 	AttrValidationHealthcheckLatency = key("validation.healthcheck.latency_ms")
 	AttrValidationCloudWatchError    = key("validation.cloudwatch_error")
 	AttrValidationDecision           = key("validation.decision")
+	AttrValidationGraceWaitedMS      = key("validation.grace_waited_ms") // final_check: how long the strict data grace waited for the first datapoint
 
 	AttrPackageHash  = key("package.hash")
 	AttrPackageBytes = key("package.bytes")

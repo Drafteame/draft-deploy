@@ -29,6 +29,9 @@ type Stage struct {
 	// Window is true when a CloudWatch window is read at the end of the hold (one GetMetricData
 	// for the service); false when only pings judge it.
 	Window bool
+	// UntilData ends the hold as soon as every function judged by metrics has shown a datapoint of the new version (the data
+	// grace of a strict plan); without it the hold dwells its whole length.
+	UntilData bool
 }
 
 // Plan is what the executor does for a service: a pure function of the Rollout and the traffic

@@ -151,12 +151,78 @@ func (x *executor) releaseStaged(lanes []*laneSteps, rp *strategy.Plan) []laneFa
 	}); len(f) > 0 {
 		return f
 	}
+	if rp.Bake == 0 && rp.Strict {
+		// A strict plan does not promote a function that had traffic before the deploy on the healthcheck alone: its new version must
+		// show data. Wait for it, at most StrictDataGrace, since the first stage's move; at the cap it fails closed like a bake. The
+		// check leaves a trace whether it waited or not (final_check).
+		before := x.dataSeenNow()
+		var waited time.Duration
+		var f []laneFailure
+		if x.needsDataGrace(lanes, rp) {
+			t0 := x.r.clk.Now()
+			f = x.stageHold(lanes, rp, strategy.Stage{Percent: 100, Hold: strategy.StrictDataGrace, Window: true, UntilData: true}, x.stagedKeys(lanes), true)
+			waited = max(x.r.clk.Now().Sub(t0), 0)
+		}
+		x.finalCheck(lanes, rp, before, waited)
+		return f
+	}
 	if rp.Bake > 0 {
 		// The bake polls like a hold, cumulatively since the first stage's move: a datapoint that CloudWatch has not published yet
 		// is not a verdict while hold remains.
 		return x.stageHold(lanes, rp, strategy.Stage{Percent: 100, Hold: rp.Bake, Window: true}, x.stagedKeys(lanes), true)
 	}
 	return nil
+}
+
+// dataSeenNow is a copy of which functions have shown a datapoint of their new version so far.
+func (x *executor) dataSeenNow() map[string]bool {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	out := make(map[string]bool, len(x.dataSeen))
+	for k, v := range x.dataSeen {
+		out[k] = v
+	}
+	return out
+}
+
+// finalCheck records, for each function judged by metrics, what the check after the 100% of a strict plan found: data_present
+// (it had data before the grace, which therefore did not wait for it), waited_<n>s (the data arrived during the grace) or
+// no_data (the grace ran out: the VALIDATE_STAGE row fails it). It is an event of the rollout and a line of the report, always.
+func (x *executor) finalCheck(lanes []*laneSteps, rp *strategy.Plan, before map[string]bool, waited time.Duration) {
+	now := x.dataSeenNow()
+	for _, k := range x.stagedKeys(lanes) {
+		if rp.Judge[k] != strategy.JudgeMetrics {
+			continue
+		}
+		p, _, _, err := x.splits(k)
+		if err != nil {
+			continue
+		}
+		info := telemetry.FinalCheckInfo{Function: p.Function, Decision: "data_present"}
+		switch {
+		case before[k]:
+		case now[k]:
+			info.Decision, info.GraceWaitedMS = fmt.Sprintf("waited_%ds", int(waited.Round(time.Second)/time.Second)), waited.Milliseconds()
+		default:
+			info.Decision, info.GraceWaitedMS = "no_data", waited.Milliseconds()
+		}
+		telemetry.Event(x.ctx, telemetry.EventFinalCheck, info)
+		x.measure(fmt.Sprintf("final-check function=%s decision=%s graceWaitedMs=%d", p.Function, info.Decision, info.GraceWaitedMS))
+	}
+}
+
+// needsDataGrace is true when a function judged by metrics (it had traffic before the deploy) has not shown a datapoint of its new
+// version in any read so far.
+func (x *executor) needsDataGrace(lanes []*laneSteps, rp *strategy.Plan) bool {
+	keys := x.stagedKeys(lanes)
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	for _, k := range keys {
+		if rp.Judge[k] == strategy.JudgeMetrics && !x.dataSeen[k] {
+			return true
+		}
+	}
+	return false
 }
 
 // splitting are the keys that take the intermediate percentages.
@@ -344,7 +410,8 @@ func (x *executor) stageHold(lanes []*laneSteps, rp *strategy.Plan, st strategy.
 	reads := 0 // polls of this stage that read CloudWatch
 	// A resumed hold has already run for `spent`; when the cap passed while nobody was holding, one last poll still reads what the
 	// new versions accumulated before judging.
-	for elapsed, lastPing, last := spent, spent, spent == 0; (elapsed < end() || !last) && !bad; last = true {
+	done := false // UntilData: every function judged by metrics has shown its data
+	for elapsed, lastPing, last := spent, spent, spent == 0; (elapsed < end() || !last) && !bad && !done; last = true {
 		slice := max(min(poll, end()-elapsed), 0)
 		if slice > 0 {
 			if err := engine.SleepOrStop(x.ctx, x.r.clk, x.kit.Stopper, slice); err != nil {
@@ -393,12 +460,25 @@ func (x *executor) stageHold(lanes []*laneSteps, rp *strategy.Plan, st strategy.
 			if pl.first < 0 && (pl.read.Datapoints > 0 || pl.read.Invocations > 0) {
 				pl.first = sec
 			}
+			if pl.read.Datapoints > 0 || pl.read.Invocations > 0 {
+				x.mu.Lock()
+				x.dataSeen[pl.key] = true
+				x.mu.Unlock()
+			}
 			pl.read.Min = rp.MinInvocations
 			if pl.read.Judgeable() && pl.min < 0 {
 				pl.min = sec
 			}
 			if pl.read.Failing(rp.Judge[pl.key] != strategy.JudgeMetrics, rp.ErrorThreshold) {
 				bad = true
+			}
+		}
+		if st.UntilData {
+			done = true
+			for _, pl := range ps {
+				if rp.Judge[pl.key] == strategy.JudgeMetrics && pl.read.Datapoints == 0 && pl.read.Invocations == 0 {
+					done = false
+				}
 			}
 		}
 	}
