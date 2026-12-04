@@ -635,10 +635,11 @@ func (r *runner) plan(s *Session, state model.State) error {
 	s.Baseline = doc.Snapshot
 	targets := targetsFor(s.Manifest, &doc.Snapshot)
 
-	manifest, err := r.resolved(s.Manifest)
+	resolved, err := r.resolved(s.Manifest)
 	if err != nil {
 		return r.block(model.BlockCheckFailed, err)
 	}
+	manifest := resolved
 
 	var (
 		observed model.Snapshot
@@ -653,6 +654,7 @@ func (r *runner) plan(s *Session, state model.State) error {
 		drift = planner.DetectDrift(&doc.Snapshot, observed)
 		retry := drift.Status == planner.DriftStatusUnstable && len(drift.Terminal) == 0 && !drift.Drifted()
 		if !retry && !drift.Drifted() && drift.Status != planner.DriftStatusNotObserved {
+			manifest = keepDeployedReleaseMetadata(resolved, observed)
 			class, cerr = planner.Classify(planner.ClassifyInput{Manifest: manifest, Snapshot: observed})
 			retry = errors.Is(cerr, planner.ErrClassifyPending)
 		}
@@ -665,6 +667,7 @@ func (r *runner) plan(s *Session, state model.State) error {
 		telemetry.ObserveRetry(r.ctx, stableWait)
 	}
 	s.Observed = observed
+	s.Manifest = keepDeployedReleaseMetadata(s.Manifest, observed)
 
 	pctx, end := telemetry.Start(r.ctx, telemetry.SpanPlan)
 	info := planner.DriftTraceInfo(drift)

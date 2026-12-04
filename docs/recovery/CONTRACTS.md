@@ -230,6 +230,20 @@ did not before). The plan (`strategy.Build`) keeps the watch after 100% only whe
 is measured and low, `Plan.Watch` is 0 and the final pings (`pingSpacingSeconds`, 1 s in dev and feature) are the whole judgment. With traffic, the
 watch ends in the shared metrics window judged like any other.
 
+## Release metadata of a function whose code did not change (DEV-1015)
+
+`APP_VERSION`, `DD_VERSION` and `DD_GIT_COMMIT_SHA` hold the commit of the release, so they changed the configuration of every function on every
+commit. The run now plans with a copy of the manifest (`run.keepDeployedReleaseMetadata`; the manifest of the package is never edited, and the
+copy also replaces `Session.Manifest`, so the close and the resume see the same one): for a function whose package `zipSha256` equals the
+`publishedCodeSha256` of the version the alias serves, a variable of that list that the package declares and the live version has takes the
+LIVE value. With no other difference the function has no step: no new version, no alias move. Any other change (another variable, memory, a
+layer) still publishes, and the three variables then keep the deployed values too. A function whose code changed, that is new, whose live
+environment could not be read, or whose package does not declare a variable is planned as before. The list is fixed (`run.ReleaseMetadataVars`).
+
+This depends on a reproducible package: prepare builds with `-trimpath -buildvcs=false` (`prepare.BuildFlags`) and `pkgstore.Normalize` fixes
+the zip entries, so the same source gives the same zip from any checkout and any commit that does not touch it
+(`TestSameSourceGivesTheSamePackageZipInAnyCheckout`). The bytes also depend on the Go toolchain.
+
 ## OP FAILED (rd/k0-contract-12, DEV-895)
 
 Decision of Nico: a deploy that fails WITHOUT having changed traffic is not blocked. The step ends FAILED, the op ends FAILED,
