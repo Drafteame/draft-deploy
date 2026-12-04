@@ -178,6 +178,7 @@ Solo en `deploy` (no se copian a los pasos):
 | `deploy.outcome` | s | al terminar el run | `succeeded`, `blocked`, `rolled_back`, `failed`, `busy` |
 | `deploy.block.reason` | s | solo si `blocked` | `DRIFT`, `UNSUPPORTED_CHANGE`, `AWS_RESULT_UNKNOWN`, `AWS_ERROR`, `CHECK_FAILED`, `LEASE_LOST`, `ARTIFACT_UNAVAILABLE`, `INCOMPATIBLE_EXECUTOR`, `CODE_STORAGE_QUOTA`, `MANUAL_INTERVENTION` |
 | `deploy.block.step` | s | solo si `blocked` por un paso | `op-42#STEP#000000000007` |
+| `busy.waited_s` | n | span `deploy.wait` (`--wait-busy`) | `210` |
 | `deploy.error.id` | s | solo si el deploy no terminó bien (catálogo de outcomes) | `rolled_back.no_data`, `stale_package`, `busy`, `blocked.drift` |
 | `deploy.error.title` | s | junto con `deploy.error.id` | `tracehttp was rolled back: the new version could not be validated` |
 | `deploy.error.action` | s | junto con `deploy.error.id` | `Check the logs and metrics of the green version, then re-deploy or call platform.` |

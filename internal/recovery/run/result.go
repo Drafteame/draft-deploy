@@ -94,6 +94,9 @@ type Report struct {
 	RevertedFunctions []string `json:"revertedFunctions,omitempty"`
 	// Measurements are the stage-metrics lines (CloudWatch ingestion latency study), see Result.Measurements.
 	Measurements []string `json:"measurements,omitempty"`
+	// SupersededBy is the commit that is live when this deploy did nothing because it is the same commit or an older one
+	// (Result SUCCEEDED, NoChange true, exit 0): see Supersede. Additive, omitempty.
+	SupersededBy string `json:"supersededBy,omitempty"`
 	// Functions are the functions that rolled out, for outcome.json. Not part of the result file.
 	Functions []outcome.Function `json:"-"`
 	// ExitCode is what the process should exit with. Not part of the file.
@@ -278,4 +281,15 @@ func reportOfError(err error, res *Result, traceID string) Report {
 		rep.Result, rep.ExitCode = "FAILED", ExitFailed
 	}
 	return rep
+}
+
+// ReportOfError is the Report of a run that ended with err before or without a Result (see Deploy).
+func ReportOfError(err error, res *Result, traceID string) Report {
+	return reportOfError(err, res, traceID)
+}
+
+// SupersededReport is the Report of a deploy that did nothing because a newer commit (or the same one) is live: SUCCEEDED, no
+// change, exit 0.
+func SupersededReport(liveSHA string) Report {
+	return Report{SchemaVersion: 1, Result: string(model.OpSucceeded), NoChange: true, SupersededBy: liveSHA, ExitCode: ExitOK}
 }

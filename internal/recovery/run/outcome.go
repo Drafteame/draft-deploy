@@ -20,6 +20,10 @@ import (
 func ClassifyOutcome(err error, rep Report, service, stage string) (outcome.ID, outcome.Facts) {
 	f := outcome.Facts{Service: service, Stage: stage, Operation: rep.OperationID}
 	if err == nil {
+		if rep.SupersededBy != "" {
+			f.LiveSHA = rep.SupersededBy
+			return outcome.Superseded, f
+		}
 		if rep.NoChange {
 			return outcome.NoOp, f
 		}
@@ -84,6 +88,7 @@ func ClassifyOutcome(err error, rep Report, service, stage string) (outcome.ID, 
 		if busy.LeaseExpiresAt > 0 {
 			f.LeaseExpiresAt = time.UnixMilli(busy.LeaseExpiresAt)
 		}
+		f.Waited, f.LeaseExpired = busy.Waited, busy.LeaseExpired
 		return outcome.Busy, f
 	case errors.Is(err, ErrOnboardBusy):
 		return outcome.Busy, f

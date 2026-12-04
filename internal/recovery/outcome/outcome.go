@@ -67,6 +67,10 @@ type Facts struct {
 	// HolderOp and HolderRun name who holds the service (busy); LeaseExpiresAt is when its lease ends (zero: unknown).
 	HolderOp, HolderRun string
 	LeaseExpiresAt      time.Time
+	// HolderRunURL links the run that holds the service, when known.
+	HolderRunURL string
+	// LeaseExpired: the lease of the holder ran out but its operation is still open (the run is probably dead).
+	LeaseExpired bool
 	// Waited and WaitCap are how long a busy wait has lasted and its cap.
 	Waited, WaitCap time.Duration
 	// LiveSHA is the commit that is live (superseded).
@@ -175,7 +179,7 @@ var catalog = map[ID]entry{
 		func(f Facts) string {
 			return fmt.Sprintf("A newer commit (%s) is already live; this deploy would have replaced it with an older one. Nothing changed in AWS.", short(f.LiveSHA))
 		},
-		text("Nothing to do."), "CONTRACTS.md"},
+		text("Nothing to do. To deploy this older commit on purpose, start a manual redeploy with an explicit version (it passes --allow-older)."), "CONTRACTS.md"},
 	Busy: {SeverityError,
 		func(f Facts) string { return f.subject() + " was not deployed: another deploy is running" },
 		func(f Facts) string { return busyWhy(f) + waitedNote(f) },
@@ -184,7 +188,7 @@ var catalog = map[ID]entry{
 		}, "runbook-emergency.md"},
 	BusyWaiting: {SeverityNotice,
 		func(f Facts) string { return f.subject() + " is waiting for another deploy" },
-		func(f Facts) string { return busyWhy(f) },
+		waitingWhy,
 		func(f Facts) string {
 			if f.WaitCap > 0 {
 				return fmt.Sprintf("Nothing to do: this deploy continues when the service is free (it waits up to %s).", f.WaitCap)
@@ -234,14 +238,40 @@ func busyWhy(f Facts) string {
 	s := "Another deploy holds the service"
 	switch {
 	case f.HolderOp != "" && f.HolderRun != "":
-		s += fmt.Sprintf(" (operation %s in run %s)", f.HolderOp, f.HolderRun)
+		s += fmt.Sprintf(" (operation %s in run %s)", f.HolderOp, runRef(f))
 	case f.HolderOp != "":
 		s += fmt.Sprintf(" (operation %s)", f.HolderOp)
 	}
-	if !f.LeaseExpiresAt.IsZero() {
+	switch {
+	case f.LeaseExpired && !f.LeaseExpiresAt.IsZero():
+		s += fmt.Sprintf(": its lease ended at %s but the operation is still open, so nobody seems to be running it", f.LeaseExpiresAt.UTC().Format("15:04:05Z"))
+	case !f.LeaseExpiresAt.IsZero():
 		s += ", with the lease ending at " + f.LeaseExpiresAt.UTC().Format("15:04:05Z")
 	}
 	return s + "."
+}
+
+func runRef(f Facts) string {
+	if f.HolderRunURL != "" {
+		return f.HolderRunURL
+	}
+	return f.HolderRun
+}
+
+// waitingWhy is the text of the annotation while --wait-busy waits.
+func waitingWhy(f Facts) string {
+	s := "Waiting for operation " + orDots2(f.HolderOp) + " in run " + orDots2(runRef(f))
+	if !f.LeaseExpiresAt.IsZero() {
+		s += ", lease expires at " + f.LeaseExpiresAt.UTC().Format("15:04:05Z")
+	}
+	return s + "."
+}
+
+func orDots2(s string) string {
+	if s == "" {
+		return "?"
+	}
+	return s
 }
 
 func waitedNote(f Facts) string {
@@ -396,4 +426,14 @@ func Write(path string, o Outcome) error {
 		return fmt.Errorf("outcome file: %w", err)
 	}
 	return nil
+}
+
+// EscapeData escapes the message of a GitHub workflow command (`::notice ...::message`).
+func EscapeData(s string) string {
+	return strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A").Replace(s)
+}
+
+// EscapeProperty escapes a property (the title) of a GitHub workflow command.
+func EscapeProperty(s string) string {
+	return strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A", ":", "%3A", ",", "%2C").Replace(s)
 }

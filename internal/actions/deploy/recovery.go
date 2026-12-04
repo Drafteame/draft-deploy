@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
+	"time"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 
@@ -16,6 +18,8 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/pkg/log"
 	"github.com/Drafteame/draft-deploy/internal/recovery"
 	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
+	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/outcome"
 	"github.com/Drafteame/draft-deploy/internal/recovery/pkgstore"
 	"github.com/Drafteame/draft-deploy/internal/recovery/ratelimit"
 	"github.com/Drafteame/draft-deploy/internal/recovery/recover"
@@ -64,6 +68,12 @@ type Recovery struct {
 	// AdoptDrift adopts what AWS holds when it differs from the baseline
 	// (recover.AdoptDrift); tests replace it. It only runs with --adopt-drift.
 	AdoptDrift func(ctx context.Context, d recover.AdoptDeps, req recover.AdoptDriftRequest) (recover.AdoptDriftResult, error)
+	// Git answers the ordering of commits (--wait-busy); nil runs `git merge-base --is-ancestor` in the checkout. WaitSleep and
+	// WaitNow replace the clock of the wait, and Out the place the notice annotations go (stdout); tests inject them.
+	Git       run.Git
+	WaitSleep func(ctx context.Context, d time.Duration) error
+	WaitNow   func() time.Time
+	Out       io.Writer
 }
 
 // EnvStackName optionally names the CloudFormation stack of the service that Serverless
@@ -194,6 +204,20 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 			return r.adoptFailure(err)
 		}
 	}
+	st, err := store.New(clients.DynamoDB, rcfg.StateTable)
+	if err != nil {
+		return err
+	}
+	pk := model.PartitionKey(in.Account, in.Region, in.Service, in.Stage)
+	wait := rr.opts.WaitBusy
+	var notes []string // what the ordering rule could not check: they reach the report as warnings
+	if wait > 0 {
+		rep, early, n := r.beforePackage(ctx, st, pk, in, wait, rr.opts.AllowOlder)
+		if early != nil {
+			return r.conclude(early.err, rep, in, rr, n)
+		}
+		notes = n
+	}
 	var prepared PreparedPackage
 	if in.PackageHash, err = r.Package(ctx, rr.opts, PackageRequest{
 		Service: in.Service, Stage: in.Stage, Account: in.Account, Region: in.Region, RequestID: requestID,
@@ -202,10 +226,6 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 		return fmt.Errorf("preparing the package: %w", err)
 	}
 	in.PreparedBase = prepared.BaseGeneration
-	st, err := store.New(clients.DynamoDB, rcfg.StateTable)
-	if err != nil {
-		return err
-	}
 	parallel, err := r.parallelDeploys(rr)
 	if err != nil {
 		return err
@@ -232,6 +252,19 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 		deploy = run.Deploy
 	}
 	rep, err := deploy(ctx, deps, in)
+	if wait > 0 {
+		var n []string
+		rep, n, err = r.orderedDeploy(ctx, st, pk, in, wait, rr.opts.AllowOlder, rep, err, func(ctx context.Context, in run.Input) (run.Report, error) {
+			return deploy(ctx, deps, in)
+		})
+		notes = append(notes, n...)
+	}
+	return r.conclude(err, rep, in, rr, notes)
+}
+
+// conclude is the end of every recoverable deploy: the log, the result file, outcome.json and the exit code.
+func (r *Recovery) conclude(err error, rep run.Report, in run.Input, rr recoveryRun, notes []string) error {
+	rep.Warnings = append(rep.Warnings, notes...)
 	if rr.svcCfg != nil && rr.opts.Function == "" {
 		rep.SkippedFunctions = rr.svcCfg.Skipped
 		if len(rep.SkippedFunctions) > 0 {
@@ -249,6 +282,10 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 		log.Warnf("recoverable deploy: %v", werr) // the exit code still says how it ended
 	}
 	r.writeOutcome(err, rep, in)
+	if rep.SupersededBy != "" {
+		title, why, action := outcome.Of(outcome.Superseded, outcome.Facts{Service: in.Service, Stage: in.Stage, LiveSHA: rep.SupersededBy})
+		r.notice(title, why+" "+action)
+	}
 	if err == nil && rep.ExitCode == run.ExitOK {
 		return nil
 	}

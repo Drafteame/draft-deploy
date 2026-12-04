@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
@@ -39,6 +40,10 @@ type BusyError struct {
 	RunID string
 	// LeaseExpiresAt is epoch ms, 0 when unknown.
 	LeaseExpiresAt int64
+	// Waited is how long --wait-busy waited before giving up (0: it did not wait). LeaseExpired is true when the wait ended
+	// because the holder's lease ran out while the operation stayed open: nobody is running it, waiting longer is useless.
+	Waited       time.Duration
+	LeaseExpired bool
 }
 
 func (e *BusyError) Error() string {

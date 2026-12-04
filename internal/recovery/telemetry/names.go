@@ -57,6 +57,7 @@ func AttrKeys() []attribute.Key { return append([]attribute.Key(nil), attrRegist
 // Span names. The tree is documented in docs/recovery/CONTRACTS.md.
 var (
 	SpanRun             = span("deploy")
+	SpanBusyWait        = span("deploy.wait")
 	SpanPackageFetch    = span("recovery.package.fetch")
 	SpanLeaseAcquire    = span("recovery.lease.acquire")
 	SpanLeaseRenew      = span("recovery.lease.renew")
@@ -138,6 +139,7 @@ var (
 	AttrDeployOutcome     = key("deploy.outcome")
 	AttrDeployBlockReason = key("deploy.block.reason")
 	AttrDeployBlockStep   = key("deploy.block.step")
+	AttrBusyWaitedS       = key("busy.waited_s")
 	AttrDeployErrorID     = key("deploy.error.id")     // outcome catalog id (rolled_back.no_data, stale_package, ...)
 	AttrDeployErrorTitle  = key("deploy.error.title")  // the one-line title a developer reads
 	AttrDeployErrorAction = key("deploy.error.action") // the one thing to do

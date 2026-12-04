@@ -67,3 +67,11 @@ func TestOutcomeJSONShape(t *testing.T) {
 		t.Errorf("links = %v", links)
 	}
 }
+
+// A superseded deploy tells how to deploy the older commit on purpose: a manual redeploy with an explicit version passes --allow-older.
+func TestSupersededActionMentionsTheManualRedeploy(t *testing.T) {
+	o := outcome.Build(outcome.Superseded, outcome.Facts{Service: "svc", Stage: "dev", LiveSHA: "0123456789abcdef"}, 0, nil, nil, outcome.Env{})
+	if !strings.Contains(o.Action, "--allow-older") || !strings.HasPrefix(o.Action, "Nothing to do.") {
+		t.Fatalf("action = %q, want nothing to do plus the --allow-older manual redeploy", o.Action)
+	}
+}

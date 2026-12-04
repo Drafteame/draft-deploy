@@ -1684,3 +1684,29 @@ renders it (GitHub annotation, job summary, Slack), so it is the same everywhere
   `GITHUB_REPOSITORY` and `GITHUB_RUN_ID`; `trace` and `logs` on the Datadog site `DD_SITE`, default `datadoghq.com`; `runbook`).
 - **Root span**: `deploy.error.id`, `deploy.error.title` and `deploy.error.action` on `deploy` when the deploy did not succeed.
 - `alias.ValidationError.Kind` (`errors`, `no_data`, `cloudwatch`, `inconclusive`) is how a rollback is told apart without parsing its text.
+
+## `--wait-busy` and the ordering of commits (DEV-1019)
+
+Without it a second deploy of a service whose lease is taken fails at once: `BUSY`, exit 5, nothing changed in AWS. With two merges in a row the
+newer commit would never deploy. `--wait-busy[=<duration>]` (default cap 15 min; or `DRAFT_DEPLOY_WAIT_BUSY` = a duration or `true`) is for CI,
+on `deploy` and on `prepare` (recoverable mode only). Everything below is off without it.
+
+- **Wait.** While the service is BUSY it polls its STATE every 15 s (the injected clock) until it is free. `deploy.wait` is the span
+  (`busy.waited_s`). It prints a `::notice` annotation when it starts and every minute: "Waiting for operation op-… in run <link>, lease expires at …".
+  BLOCKED is not waited for (it needs a person). At the cap it ends `BUSY` (exit 5, outcome `busy`, with how long it waited).
+- **Where.** BEFORE `prepare` reads `STATE.generation` (a package prepared while a deploy is open starts one generation behind and would be stale), and
+  again when `deploy` answers BUSY (the race between the wait and the lease).
+- **A dead holder is not waited for.** If the lease of the holder ran out and the state is still BUSY, its operation stays open and nobody runs it: waiting cannot
+  free it. The wait ends at once with `busy` and the message says the operation is open and that `status` names the command (`resume` or `takeover`).
+  A wait never takes over.
+- **The newest commit ends live.** The live release is the `releaseSha` of the newest generation closed by a SUCCEEDED deploy (a ROLLED_BACK close is skipped).
+  Before the lease, a deploy whose commit has a descendant live ends `superseded` (SUCCEEDED, `noChange`, `supersededBy`, exit 0, notice "a newer commit (<sha>)
+  is already live; nothing to do"). The same commit live does not skip the deploy (a redeploy refreshes what is not in git). On a stale package: the same commit or a
+  descendant live is `superseded`; a commit NEWER than the live one deploys again once, against the generation read now (the package does not depend on it).
+  So with A holding and B (older) and C (newer) waiting, C ends live whichever takes the lease first.
+- **Git.** The order comes from `git merge-base --is-ancestor` in the checkout. Without git, with a commit missing (a shallow clone) or with histories that do not
+  line up, the rule cannot decide: the deploy behaves as before and the report carries a warning. The CI checkout needs the whole history (`fetch-depth: 0`, or a
+  blobless unshallow fetch): the live commit can be any number of commits behind.
+- **`--allow-older`** (or `DRAFT_DEPLOY_ALLOW_OLDER=true`) turns the rule off: a deliberate deploy of an older commit (a manual rollback by redeploy).
+  Automatic deploys never pass it. The manual deploy workflow (`deploy_manual_all`) passes it when its `version` input is explicit, because a manual
+  redeploy of an older commit is intentional; without it that redeploy would end `superseded` and change nothing. The `superseded` action says so.

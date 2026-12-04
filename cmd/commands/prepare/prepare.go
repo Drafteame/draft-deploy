@@ -12,6 +12,7 @@ import (
 	prepareaction "github.com/Drafteame/draft-deploy/internal/actions/prepare"
 	"github.com/Drafteame/draft-deploy/internal/pkg/log"
 	"github.com/Drafteame/draft-deploy/internal/recovery"
+	"github.com/Drafteame/draft-deploy/internal/recovery/run"
 )
 
 var opts prepareaction.Options
@@ -35,6 +36,13 @@ manifest; the generation is not part of the package hash.
 		common.ChDir(cmd)
 		opts.Bucket = recovery.ResolveBucket(recovery.Flags, os.Getenv)
 		opts.StateTable = stateTable(recovery.Flags.StateTable, os.Getenv)
+		if opts.WaitBusy == 0 {
+			w, err := run.WaitBusyFromEnv(os.Getenv)
+			if err != nil {
+				return err
+			}
+			opts.WaitBusy = w
+		}
 		if opts.Bucket == "" {
 			return fmt.Errorf("prepare: package bucket is required (--package-bucket or %s)", recovery.EnvPackageBucket)
 		}
@@ -64,6 +72,8 @@ func init() {
 	f.StringVar(&opts.ServiceName, "service-name", "", "Service name as declared in service.pkl, searched from the git root")
 	f.StringVar(&opts.Stage, "stage", "dev", "Deployment stage (feature, dev, prod)")
 	f.StringVar(&opts.Profile, "profile", "", "AWS profile (defaults to AWS_PROFILE / default credentials chain)")
+	f.DurationVar(&opts.WaitBusy, "wait-busy", 0, "Wait while another deploy holds the service, up to this long (15m without a value, or DRAFT_DEPLOY_WAIT_BUSY), before reading its generation")
+	f.Lookup("wait-busy").NoOptDefVal = run.DefaultWaitBusy.String()
 	f.StringVar(&opts.ReleaseID, "release-id", "", "CI release that originated the package (recorded in the manifest)")
 	prepareCmd.MarkFlagsOneRequired("service-dir", "service-name")
 	prepareCmd.MarkFlagsMutuallyExclusive("service-dir", "service-name")

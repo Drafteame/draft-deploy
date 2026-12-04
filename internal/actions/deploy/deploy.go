@@ -92,6 +92,11 @@ type Options struct {
 	// deploys share the Lambda API quota of the account, so each process starts at its fair share
 	// of it (recoverable mode only; 0: not given, see Recovery.parallelDeploys).
 	ParallelDeploys int
+	// WaitBusy (--wait-busy, or DRAFT_DEPLOY_WAIT_BUSY) makes a BUSY service wait, up to that long, until the lease is free (recoverable
+	// mode only; 0: off). It also turns on the ordering rule: the newest commit always ends live. AllowOlder (--allow-older) turns that
+	// rule off, for a deliberate deploy of an older commit.
+	WaitBusy   time.Duration
+	AllowOlder bool
 }
 
 // Deps is everything Exec reaches for that lives outside the process: the AWS
@@ -183,6 +188,10 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 	// Same for --parallel-deploys: the classic deploy has no limiter to size.
 	if opts.ParallelDeploys != 0 && !rec.Enabled() {
 		return fmt.Errorf("--parallel-deploys needs --state-table and --package-bucket (the recoverable mode)")
+	}
+	// Same for --wait-busy and --allow-older: there is no lease to wait for in the classic deploy.
+	if (opts.WaitBusy != 0 || opts.AllowOlder) && !rec.Enabled() {
+		return fmt.Errorf("--wait-busy and --allow-older need --state-table and --package-bucket (the recoverable mode)")
 	}
 	// Same for --adopt-drift and its reason: refused before any AWS call.
 	if (opts.AdoptDrift || opts.AdoptReason != "") && !rec.Enabled() {
