@@ -93,9 +93,10 @@ jq_without_policies() { cat <<'JQ'
 JQ
 }
 
-# logical id -> physical id, plus the status of every resource, from list-stack-resources.
+# logical id -> physical id of every resource, from list-stack-resources. The status is NOT part of it: a policy-only
+# update moves a resource from CREATE_COMPLETE to UPDATE_COMPLETE, which says nothing about the resource having been replaced.
 jq_physical_ids() { cat <<'JQ'
-[.StackResourceSummaries[] | {k: .LogicalResourceId, v: .PhysicalResourceId, s: .ResourceStatus}] | sort_by(.k)
+[.StackResourceSummaries[] | {k: .LogicalResourceId, v: .PhysicalResourceId}] | sort_by(.k)
 JQ
 }
 
@@ -218,9 +219,9 @@ verify_after() {
   local before="$1" fails=0
   physical_ids "$DIR/physical-ids-after.json"
   if cmp -s "$DIR/physical-ids-before.json" "$DIR/physical-ids-after.json"; then
-    echo "PASS same resources, same physical ids and statuses"
+    echo "PASS same resources and same physical ids"
   else
-    echo "FAIL the resources or their physical ids/statuses changed: compare $DIR/physical-ids-before.json and physical-ids-after.json"
+    echo "FAIL a resource was added or removed, or a physical id changed: compare $DIR/physical-ids-before.json and physical-ids-after.json"
     fails=$((fails + 1))
   fi
   check_retain "$DIR/cloudformation-template-after-retain.json" || fails=$((fails + 1))

@@ -34,6 +34,12 @@ case "$args" in
       esac
     done
     if [ -e "$FAKE/mutate-on-update" ]; then jq '.Resources.Fn.Properties.MemorySize = 999' "$FAKE/template.json" >"$FAKE/t" && mv "$FAKE/t" "$FAKE/template.json"; fi
+    # What a policy-only update does to the resources, per flag: a status moves CREATE_COMPLETE -> UPDATE_COMPLETE, an id changes
+    # (the resource was replaced), a resource appears or disappears.
+    if [ -e "$FAKE/status-flip" ]; then jq '.StackResourceSummaries |= map(.ResourceStatus = "UPDATE_COMPLETE")' "$FAKE/resources.json" >"$FAKE/r" && mv "$FAKE/r" "$FAKE/resources.json"; fi
+    if [ -e "$FAKE/replace-id" ]; then jq '.StackResourceSummaries |= map(if .LogicalResourceId == "Role" then .PhysicalResourceId = "role-2" else . end)' "$FAKE/resources.json" >"$FAKE/r" && mv "$FAKE/r" "$FAKE/resources.json"; fi
+    if [ -e "$FAKE/add-resource" ]; then jq '.StackResourceSummaries += [{"LogicalResourceId":"Extra","PhysicalResourceId":"extra-1","ResourceStatus":"CREATE_COMPLETE"}]' "$FAKE/resources.json" >"$FAKE/r" && mv "$FAKE/r" "$FAKE/resources.json"; fi
+    if [ -e "$FAKE/drop-resource" ]; then jq '.StackResourceSummaries |= map(select(.LogicalResourceId != "Rule"))' "$FAKE/resources.json" >"$FAKE/r" && mv "$FAKE/r" "$FAKE/resources.json"; fi
     jq '.StackStatus = "UPDATE_COMPLETE"' "$FAKE/stack.json" >"$FAKE/s" && mv "$FAKE/s" "$FAKE/stack.json" ;;
   *" cloudformation wait stack-update-complete "*) [ ! -e "$FAKE/wait-fails" ] ;;
   *) echo "unexpected aws call: $*" >&2; exit 99 ;;
@@ -134,6 +140,24 @@ reset; touch "$FAKE/mutate-on-update"
 code=0; run retain --yes >"$TMP/m.out" 2>&1 || code=$?
 if [ "$code" != 0 ]; then ok "retain: fails when the template changed in something other than the policies"; else bad "retain: fails when the template changed in something other than the policies"; fi
 check "retain: says do NOT delete the stack" grep -q 'do NOT delete the stack' "$TMP/m.out"
+
+# 9b. the comparison before and after is by physical id and existence, never by status (DEV-1016): a policy-only update moves a
+# resource from CREATE_COMPLETE to UPDATE_COMPLETE (ServerlessDeploymentBucketPolicy did) and that is fine.
+reset; touch "$FAKE/status-flip"
+run retain --yes >"$TMP/s.out" 2>&1 || { cat "$TMP/s.out"; bad "retain: statuses that change are not a failure"; }
+check "retain: passes when the ids are equal and the statuses differ" grep -q 'OK: retain set and verified' "$TMP/s.out"
+check "retain: says the resources and ids are the same" grep -q 'PASS same resources and same physical ids' "$TMP/s.out"
+reset; touch "$FAKE/replace-id"
+code=0; run retain --yes >"$TMP/i.out" 2>&1 || code=$?
+check "retain: fails when a physical id changes" bash -c "[ '$code' != 0 ] && grep -q 'do NOT delete the stack' '$TMP/i.out'"
+reset; touch "$FAKE/add-resource"
+code=0; run retain --yes >"$TMP/a.out" 2>&1 || code=$?
+check "retain: fails when a resource is added" bash -c "[ '$code' != 0 ] && grep -q 'do NOT delete the stack' '$TMP/a.out'"
+reset; touch "$FAKE/drop-resource"
+code=0; run retain --yes >"$TMP/x.out" 2>&1 || code=$?
+check "retain: fails when a resource is removed" bash -c "[ '$code' != 0 ] && grep -q 'do NOT delete the stack' '$TMP/x.out'"
+reset; touch "$FAKE/status-flip"; jq '.StackStatus="UPDATE_IN_PROGRESS"' "$FAKE/stack.json" >"$FAKE/s" && mv "$FAKE/s" "$FAKE/stack.json"
+refuse "retain: the stack-level status check stays (UPDATE_IN_PROGRESS refused)" run retain --yes
 
 # 10. guards
 reset
