@@ -1,3 +1,9 @@
+## v0.13.0 (2026-12-08)
+
+### Features
+
+- error catalog, outcome.json, --wait-busy and strict data grace (#104)
+
 ## v0.12.2 (2026-12-08)
 
 ### Bug Fixes
