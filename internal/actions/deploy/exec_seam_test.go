@@ -33,6 +33,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery"
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 	runpkg "github.com/Drafteame/draft-deploy/internal/recovery/run"
+	"github.com/Drafteame/draft-deploy/internal/recovery/strategy"
 	"github.com/Drafteame/draft-deploy/internal/recovery/testkit/fakes"
 	fakeddb "github.com/Drafteame/draft-deploy/internal/recovery/testkit/fault"
 )
@@ -490,5 +491,43 @@ func TestEnabledRecoveryRunsTheHookInsteadOfTheDefaultDeploy(t *testing.T) {
 		if op == "CreateFunction" || op == "PublishVersion" || op == "CreateAlias" {
 			t.Errorf("the default deploy changed Lambda (%s) after the hook took over", op)
 		}
+	}
+}
+
+// A refused rollout configuration stops the deploy before anything is reserved, and outcome.json (config_error) lists every
+// problem, not only the first.
+func TestRefusedRolloutWritesEveryProblemToTheOutcome(t *testing.T) {
+	var c seamCounting
+	outcomeFile := filepath.Join(t.TempDir(), "outcome.json")
+	env := map[string]string{"GITHUB_RUN_ID": "4821", "GITHUB_RUN_ATTEMPT": "2", "GITHUB_SHA": testGitSHA, EnvOutcomeFile: outcomeFile}
+	sec := func(v int) *int { return &v }
+	run := runSeam(t, func(d *Deps) {
+		d.Recovery = &Recovery{
+			Flags:      recovery.Config{StateTable: "state", PackageBucket: "bucket", RequestID: "req-7"},
+			Getenv:     func(k string) string { return env[k] },
+			NewFactory: c.newFactory,
+		}
+		load := d.LoadServiceConfig
+		d.LoadServiceConfig = func(ctx context.Context, dir, stage, account, region string) (*config.ServiceConfig, error) {
+			svc, err := load(ctx, dir, stage, account, region)
+			if svc != nil {
+				svc.Rollout = &config.RolloutSettings{StepSeconds: sec(30), BakeSeconds: sec(30), WatchSeconds: sec(90)}
+			}
+			return svc, err
+		}
+	})
+	if !errors.Is(run.err, strategy.ErrInvalid) || len(strategy.Problems(run.err)) != 3 {
+		t.Fatalf("Exec returned %v, want the 3 rollout problems", run.err)
+	}
+	if c.factories != 0 {
+		t.Fatalf("a refused rollout built %d recovery client factories", c.factories)
+	}
+	raw, err := os.ReadFile(outcomeFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var o struct{ ID, Why string }
+	if err := json.Unmarshal(raw, &o); err != nil || o.ID != "config_error" || strings.Count(o.Why, "\n  - stage dev: ") != 3 || !strings.Contains(o.Why, "rollout.watchSeconds to at most 60") {
+		t.Fatalf("outcome %s: %v", raw, err)
 	}
 }

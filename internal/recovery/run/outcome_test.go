@@ -8,10 +8,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Drafteame/draft-deploy/internal/config"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/outcome"
 	"github.com/Drafteame/draft-deploy/internal/recovery/planner"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
+	"github.com/Drafteame/draft-deploy/internal/recovery/strategy"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry/telemetrytest"
 	"github.com/Drafteame/draft-deploy/internal/recovery/testkit/fakes"
@@ -53,6 +55,16 @@ func TestClassifyOutcomeRealCases(t *testing.T) {
 				t.Fatalf("outcome = %s %q, want %s %q (why %q)", o.ID, o.Title, tc.want, tc.wantTitle, o.Why)
 			}
 		})
+	}
+}
+
+// A refused rollout configuration lists every problem in the why of the outcome, one per line, not only the first.
+func TestConfigErrorOutcomeListsEveryRolloutProblem(t *testing.T) {
+	sec := func(v int) *int { return &v }
+	_, err := strategy.Resolve("dev", &config.RolloutSettings{Strategy: "gradual", Steps: []int{10}, StepSeconds: sec(120), BakeSeconds: sec(30), PingSpacingSeconds: sec(2)}, strategy.Flags{})
+	o := BuildOutcome(err, Report{ExitCode: ExitFailed}, "platform-test", "dev", outcome.Env{})
+	if o.ID != outcome.ConfigError || strings.Count(o.Why, "\n  - stage dev: ") != 3 {
+		t.Fatalf("outcome %s, why:\n%s", o.ID, o.Why)
 	}
 }
 

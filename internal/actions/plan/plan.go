@@ -29,6 +29,8 @@ type Options struct {
 	Profile       string
 	JSON          bool
 	OtelConfigDir string
+	// CheckRollout only validates the rollout block of service.pkl for every stage of RolloutStages, without AWS.
+	CheckRollout bool
 }
 
 type ExitError struct {
@@ -40,6 +42,9 @@ func (e ExitError) Error() string { return e.Err.Error() }
 func (e ExitError) Unwrap() error { return e.Err }
 
 func Exec(ctx context.Context, opts Options, out io.Writer) error {
+	if opts.CheckRollout {
+		return CheckRollout(ctx, opts, out)
+	}
 	serviceDir, err := deployaction.ResolveService(opts.ServiceDir, opts.ServiceName)
 	if err != nil {
 		return ExitError{1, err}

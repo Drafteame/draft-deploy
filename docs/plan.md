@@ -10,6 +10,18 @@ draft-deploy plan --service-name platform-test --stage dev --profile draftea-dev
 draft-deploy plan --service-dir ./services/platform-test --stage dev --json
 ```
 
+`--check-rollout` only validates the `rollout` block of `service.pkl`: it
+evaluates the pkl for `dev` and for `prod` (no AWS call, no credentials;
+`AWS_ACCOUNT` and `AWS_REGION` are used when set, placeholders otherwise),
+resolves it as a deploy to that stage would, and prints one line per problem,
+`<file>:<stage>: <message>`, with the fix in the message. It exits `1` when there
+is any problem (or the pkl does not evaluate), `0` otherwise, and ignores
+`--stage`, `--profile` and `--json`.
+
+```bash
+draft-deploy plan --check-rollout --service-dir services/orders
+```
+
 Exit codes:
 
 - `0`: no detected differences and no read errors.

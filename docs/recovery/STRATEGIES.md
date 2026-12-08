@@ -48,7 +48,10 @@ A setting that does not apply to the strategy (steps with `direct`, bake with `d
 
 ## Minimums per stage
 
-Refused before anything is deployed (the deploy stops with a clear error):
+Refused before anything is deployed. The deploy reports every problem at once, one per line, each naming the setting
+(`service.pkl rollout.<field>` or the flag) and how to fix it; only an unknown strategy and `direct` on a strict stage stop the
+check early. `draft-deploy plan --check-rollout --service-dir <dir>` runs the same checks for `dev` and `prod` without AWS
+credentials and prints `<file>:<stage>: <message>` per problem (exit 1 on any), so a pre-commit hook catches prod mistakes too:
 
 - prod (and any stage that is not `dev` or `feature`), strict: `direct` is refused, from the flag AND from the pkl `strategy` (the check runs on the resolved strategy); evaluation window >= 60 s, metrics delay >= 60 s; a `gradual` plan needs at least one step below 100 and a hold of at least 30 s (and one poll interval); bake zero or >= delay + window. The direct watch has no such rule: any value >= 0 is accepted (0 disables it) in every stage; where `direct` exists (dev and feature) the relaxed limits below still apply, so a watch above 60 s is rejected there by the "no wait above 60 s" rule.
 - There is no `hold >= delay + window` rule (it only applied to the retired `canary`). A `gradual` stage is judged from polled, cumulative reads, not from a window of its own, so its hold only has to cover a poll (and the 30 s floor in strict stages); the delay and the window belong to the bake. This is what lets the 45 s hold exist.

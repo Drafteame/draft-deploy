@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/Drafteame/draft-deploy/internal/config"
@@ -148,9 +149,17 @@ func defaults(st config.Strategy, strict bool) Rollout {
 // the flags, and validates the result. A setting that does not apply to the strategy (steps with
 // direct, a bake with direct) is an error when it comes from a flag or from a pkl whose strategy is
 // the effective one; a pkl value meant for another strategy is ignored when a flag overrides it.
+//
+// Every independent mistake is reported at once: the error lists one Problem per mistake (see Problems), each naming the
+// setting and how to fix it, and each matching ErrInvalid. Only an unparsable block, an unknown strategy and direct on a strict
+// stage stop early, since the checks after them would be meaningless.
 func Resolve(stage string, svc *config.RolloutSettings, f Flags) (Rollout, error) {
+	var errs []error
+	fail := func(format string, a ...any) {
+		errs = append(errs, &Problem{Stage: stage, Message: fmt.Sprintf(format, a...)})
+	}
 	if err := svc.Validate(); err != nil {
-		return Rollout{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+		return Rollout{}, &Problem{Stage: stage, Message: "service.pkl " + err.Error()}
 	}
 	pklStrategy := ""
 	if svc != nil {
@@ -161,7 +170,7 @@ func Resolve(stage string, svc *config.RolloutSettings, f Flags) (Rollout, error
 	case f.Strategy != "":
 		parsed, err := config.ParseStrategy(f.Strategy)
 		if err != nil {
-			return Rollout{}, fmt.Errorf("%w: --rollout: %w", ErrInvalid, err)
+			return Rollout{}, &Problem{Stage: stage, Message: "--rollout: " + err.Error()}
 		}
 		st = parsed
 	case pklStrategy != "":
@@ -173,7 +182,7 @@ func Resolve(stage string, svc *config.RolloutSettings, f Flags) (Rollout, error
 		if f.Strategy != "" {
 			origin = "--rollout"
 		}
-		return Rollout{}, invalid("%s direct is not allowed on stage %q: it rolls out progressively (gradual)", origin, stage)
+		return Rollout{}, &Problem{Stage: stage, Message: fmt.Sprintf("%s direct is not allowed on stage %q: it rolls out progressively; set it to gradual or remove it", origin, stage)}
 	}
 	r := defaults(st, IsStrict(stage))
 	r.Stage = stage
@@ -181,10 +190,11 @@ func Resolve(stage string, svc *config.RolloutSettings, f Flags) (Rollout, error
 	ignorePkl := svc != nil && pklStrategy != "" && config.Strategy(pklStrategy) != st
 	// One setting from the pkl and from the flag: the flag wins; the name tells the source in errors.
 	type setting struct {
-		name     string
-		pkl, flg *int
-		dst      *time.Duration
-		applies  bool
+		name      string
+		pkl, flg  *int
+		dst       *time.Duration
+		applies   bool
+		appliesTo string
 	}
 	// p holds the pkl values that are specific to a strategy; the general ones (concurrency,
 	// thresholds, ping interval) are read from svc whatever the strategy is.
@@ -197,29 +207,40 @@ func Resolve(stage string, svc *config.RolloutSettings, f Flags) (Rollout, error
 	}
 	windowed := st != config.StrategyDirect || (p.WatchSeconds != nil || f.WatchSeconds != nil)
 	settings := []setting{
-		{"stepSeconds", p.StepSeconds, f.StepSeconds, &r.Step, st != config.StrategyDirect},
-		{"bakeSeconds", p.BakeSeconds, f.BakeSeconds, &r.Bake, st == config.StrategyGradual},
-		{"watchSeconds", p.WatchSeconds, f.WatchSeconds, &r.Watch, st == config.StrategyDirect},
-		{"evaluationSeconds", p.EvaluationSeconds, f.EvaluationSeconds, &r.EvaluationWindow, windowed},
-		{"metricsDelaySeconds", p.MetricsDelaySeconds, f.MetricsDelaySeconds, &r.MetricsDelay, windowed},
-		{"pingIntervalSeconds", general.PingIntervalSeconds, nil, &r.PingInterval, true},
-		{"pingSpacingSeconds", p.PingSpacingSeconds, nil, &r.PingSpacing, st == config.StrategyDirect},
-		{"pollSeconds", p.PollSeconds, nil, &r.PollInterval, st != config.StrategyDirect},
-		{"trafficLookbackSeconds", p.TrafficLookbackSeconds, f.TrafficLookbackSeconds, &r.TrafficLookback, st != config.StrategyDirect},
+		{"stepSeconds", p.StepSeconds, f.StepSeconds, &r.Step, st != config.StrategyDirect, "gradual"},
+		{"bakeSeconds", p.BakeSeconds, f.BakeSeconds, &r.Bake, st == config.StrategyGradual, "gradual"},
+		{"watchSeconds", p.WatchSeconds, f.WatchSeconds, &r.Watch, st == config.StrategyDirect, "direct"},
+		{"evaluationSeconds", p.EvaluationSeconds, f.EvaluationSeconds, &r.EvaluationWindow, windowed, "gradual, or direct with a watch"},
+		{"metricsDelaySeconds", p.MetricsDelaySeconds, f.MetricsDelaySeconds, &r.MetricsDelay, windowed, "gradual, or direct with a watch"},
+		{"pingIntervalSeconds", general.PingIntervalSeconds, nil, &r.PingInterval, true, ""},
+		{"pingSpacingSeconds", p.PingSpacingSeconds, nil, &r.PingSpacing, st == config.StrategyDirect, "direct"},
+		{"pollSeconds", p.PollSeconds, nil, &r.PollInterval, st != config.StrategyDirect, "gradual"},
+		{"trafficLookbackSeconds", p.TrafficLookbackSeconds, f.TrafficLookbackSeconds, &r.TrafficLookback, st != config.StrategyDirect, "gradual"},
+	}
+	// src names where the effective value of a setting comes from, for the errors of validate.
+	sources := map[string]string{}
+	src := func(name string) string {
+		if s, ok := sources[name]; ok {
+			return s
+		}
+		return "service.pkl rollout." + name
 	}
 	for _, s := range settings {
-		v, src := s.pkl, "service.pkl rollout."+s.name
+		v, from := s.pkl, "service.pkl rollout."+s.name
 		if s.flg != nil {
-			v, src = s.flg, "--rollout-"+flagName(s.name)
+			v, from = s.flg, "--rollout-"+flagName(s.name)
 		}
 		if v == nil {
 			continue
 		}
+		sources[s.name] = from
 		if *v < 0 {
-			return Rollout{}, invalid("%s cannot be negative, got %d", src, *v)
+			fail("%s cannot be negative, got %d: set it to 0 or more", from, *v)
+			continue
 		}
 		if !s.applies {
-			return Rollout{}, invalid("%s does not apply to the %s strategy", src, st)
+			fail("%s does not apply to the %s strategy: remove it (it only applies to %s)", from, st, s.appliesTo)
+			continue
 		}
 		*s.dst = secs(*v)
 	}
@@ -230,35 +251,39 @@ func Resolve(stage string, svc *config.RolloutSettings, f Flags) (Rollout, error
 		r.Bake = max(StrictDefaultBake, r.MetricsDelay+r.EvaluationWindow)
 	}
 
-	steps, src := p.Steps, "service.pkl rollout.steps"
+	steps, from := p.Steps, "service.pkl rollout.steps"
 	if f.Steps != nil {
-		steps, src = f.Steps, "--rollout-steps"
+		steps, from = f.Steps, "--rollout-steps"
 	}
 	if steps != nil {
-		if st == config.StrategyDirect {
-			return Rollout{}, invalid("%s does not apply to the direct strategy", src)
-		}
 		if n := len(steps); n > 0 && steps[n-1] == 100 { // a trailing 100% is implicit
 			steps = steps[:n-1]
 		}
-		prev := 0
+		prev, ordered := 0, true
 		for _, s := range steps {
 			if s < 1 || s > 99 || s <= prev {
-				return Rollout{}, invalid("%s must be strictly increasing percentages below 100, got %v", src, steps)
+				ordered = false
 			}
 			prev = s
 		}
-		if len(steps) == 0 {
-			return Rollout{}, invalid("%s needs at least one step below 100", src)
+		switch {
+		case st == config.StrategyDirect:
+			fail("%s does not apply to the direct strategy: remove it, or set the strategy to gradual", from)
+		case !ordered:
+			fail("%s must be strictly increasing percentages below 100, got %v: for example [10, 50] (the final 100 is implicit)", from, steps)
+		case len(steps) == 0:
+			fail("%s needs at least one step below 100: for example [10, 50] (the final 100 is implicit)", from)
+		default:
+			r.Steps = append([]int(nil), steps...)
 		}
-		r.Steps = append([]int(nil), steps...)
 	}
 
-	if v, src := firstInt(general.Concurrency, f.Concurrency, "service.pkl rollout.concurrency", "--concurrency"); v != nil {
+	if v, from := firstInt(general.Concurrency, f.Concurrency, "service.pkl rollout.concurrency", "--concurrency"); v != nil {
 		if *v < 1 || *v > config.MaxConcurrency {
-			return Rollout{}, invalid("%s must be between 1 and %d, got %d", src, config.MaxConcurrency, *v)
+			fail("%s must be between 1 and %d, got %d", from, config.MaxConcurrency, *v)
+		} else {
+			r.Concurrency = *v
 		}
-		r.Concurrency = *v
 	}
 	if v := firstFloat(general.ErrorThreshold, f.ErrorThreshold); v != nil {
 		r.ErrorThreshold = *v
@@ -267,38 +292,51 @@ func Resolve(stage string, svc *config.RolloutSettings, f Flags) (Rollout, error
 		r.MinInvocations = *v
 	}
 	if math.IsNaN(r.ErrorThreshold) || r.ErrorThreshold < 0 || r.ErrorThreshold > 1 {
-		return Rollout{}, invalid("the error threshold must be between 0 and 1")
+		fail("%s is %v: the error threshold must be between 0 and 1 (for example 0.0075)", flagOr(f.ErrorThreshold, "errorThreshold"), r.ErrorThreshold)
 	}
 	if math.IsNaN(r.MinInvocations) || math.IsInf(r.MinInvocations, 0) || r.MinInvocations < 0 {
-		return Rollout{}, invalid("the minimum invocations must be finite and non-negative")
+		fail("%s is %v: the minimum invocations must be finite and non-negative (for example 50)", flagOr(f.MinInvocations, "minInvocations"), r.MinInvocations)
 	}
-	if err := r.validate(); err != nil {
+	for _, msg := range r.validate(src) {
+		fail("%s", msg)
+	}
+	if err := joinInvalid(errs); err != nil {
 		return Rollout{}, err
 	}
 	return r, nil
 }
 
-func (r Rollout) validate() error {
-	if r.PingInterval < time.Second || r.PingSpacing < time.Second {
-		return invalid("ping interval and ping spacing must be at least 1 s")
+// validate returns the refusals of the effective values, each naming the setting (src gives its origin) and how to fix it.
+func (r Rollout) validate(src func(name string) string) []string {
+	var out []string
+	fail := func(format string, a ...any) { out = append(out, fmt.Sprintf(format, a...)) }
+	if r.PingInterval < time.Second {
+		fail("%s is %s: the ping interval must be at least 1 s, set it to 1 or more", src("pingIntervalSeconds"), r.PingInterval)
+	}
+	if r.PingSpacing < time.Second {
+		fail("%s is %s: the ping spacing must be at least 1 s, set it to 1 or more", src("pingSpacingSeconds"), r.PingSpacing)
 	}
 	if r.Strategy != config.StrategyDirect && r.TrafficLookback < MinTrafficLookback {
-		return invalid("the traffic lookback must be at least %s, got %s", MinTrafficLookback, r.TrafficLookback)
+		fail("the traffic lookback must be at least %s, got %s: set %s to at least %d", MinTrafficLookback, r.TrafficLookback, src("trafficLookbackSeconds"), int(MinTrafficLookback/time.Second))
 	}
 	if r.PollInterval < time.Second {
-		return invalid("the poll interval must be at least 1 s")
+		fail("the poll interval must be at least 1 s, got %s: set %s to 1 or more", r.PollInterval, src("pollSeconds"))
 	}
 	windowed := r.Strategy != config.StrategyDirect || r.Watch > 0
 	if windowed {
-		floor, what := time.Second, "1 s"
+		floor := time.Second
 		if r.Strict {
-			floor, what = StrictMinWindow, "60 s"
+			floor = StrictMinWindow
 		}
 		if r.EvaluationWindow < floor {
-			return invalid("the evaluation window must be at least %s on stage %q, got %s", what, r.Stage, r.EvaluationWindow)
+			fail("the evaluation window must be at least %d s on this stage, got %s: set %s to at least %d", int(floor/time.Second), r.EvaluationWindow, src("evaluationSeconds"), int(floor/time.Second))
 		}
 		if r.MetricsDelay < 0 || (r.Strict && r.MetricsDelay < floor) {
-			return invalid("the metrics delay must be at least %s on stage %q, got %s", map[bool]string{true: "60 s", false: "0 s"}[r.Strict], r.Stage, r.MetricsDelay)
+			least := 0
+			if r.Strict {
+				least = int(floor / time.Second)
+			}
+			fail("the metrics delay must be at least %d s on this stage, got %s: set %s to at least %d", least, r.MetricsDelay, src("metricsDelaySeconds"), least)
 		}
 	}
 	need := r.MetricsDelay + r.EvaluationWindow
@@ -306,29 +344,94 @@ func (r Rollout) validate() error {
 		// The stages are judged cumulatively from polled reads, not from a window of their own: a hold only has to be long
 		// enough for one poll (the delay and the window belong to the bake).
 		if r.Step < r.PollInterval {
-			return invalid("the hold of a step (%s) must be at least one poll interval (%s)", r.Step, r.PollInterval)
+			fail("the hold of a step (%s) must be at least one poll interval (%s): raise %s to at least %d or lower %s",
+				r.Step, r.PollInterval, src("stepSeconds"), int(r.PollInterval/time.Second), src("pollSeconds"))
 		}
 		if r.Strict && r.Step < MinStrictStageHold {
-			return invalid("the hold of a stage on stage %q must be at least %s, got %s", r.Stage, MinStrictStageHold, r.Step)
+			fail("the hold of a stage must be at least %s on this stage, got %s: set %s to at least %d", MinStrictStageHold, r.Step, src("stepSeconds"), int(MinStrictStageHold/time.Second))
 		}
 	}
 	if r.Bake != 0 && r.Bake < need {
-		return invalid("the bake (%s) must be zero or cover the metrics delay plus the evaluation window (%s)", r.Bake, need)
+		fail("the bake (%s) must be zero or cover the metrics delay plus the evaluation window (%s): set %s to 0 or at least %d (metricsDelaySeconds + evaluationSeconds)",
+			r.Bake, need, src("bakeSeconds"), int(need/time.Second))
 	}
 	if !r.Strict {
-		for name, d := range map[string]time.Duration{
-			"step": r.Step, "bake": r.Bake, "watch": r.Watch, "evaluation window": r.EvaluationWindow,
-			"metrics delay": r.MetricsDelay, "ping interval": r.PingInterval, "ping spacing": r.PingSpacing, "poll interval": r.PollInterval,
+		for _, w := range []struct {
+			what, name string
+			d          time.Duration
+		}{
+			{"step", "stepSeconds", r.Step}, {"bake", "bakeSeconds", r.Bake}, {"watch", "watchSeconds", r.Watch},
+			{"evaluation window", "evaluationSeconds", r.EvaluationWindow}, {"metrics delay", "metricsDelaySeconds", r.MetricsDelay},
+			{"ping interval", "pingIntervalSeconds", r.PingInterval}, {"ping spacing", "pingSpacingSeconds", r.PingSpacing},
+			{"poll interval", "pollSeconds", r.PollInterval},
 		} {
-			if d > RelaxedMaxWait {
-				return invalid("on stage %q no wait may exceed %s: the %s is %s", r.Stage, RelaxedMaxWait, name, d)
+			if w.d > RelaxedMaxWait {
+				fail("no wait may exceed %s on this stage: the %s is %s, set %s to at most %d", RelaxedMaxWait, w.what, w.d, src(w.name), int(RelaxedMaxWait/time.Second))
 			}
 		}
 		if total := time.Duration(len(r.Steps))*r.Step + r.Bake + r.Watch; total > RelaxedMaxTotal {
-			return invalid("on stage %q the checks may take %s in total at most, this rollout takes %s", r.Stage, RelaxedMaxTotal, total)
+			fail("the checks may take %s in total at most on this stage, this rollout takes %s (steps x stepSeconds + bakeSeconds + watchSeconds): use fewer steps or shorter waits",
+				RelaxedMaxTotal, total)
 		}
 	}
-	return nil
+	return out
+}
+
+// Problem is one refusal of a rollout configuration: the stage it was resolved for and a message that names the setting
+// (service.pkl rollout.<field> or the flag) and how to fix it. It matches ErrInvalid.
+type Problem struct{ Stage, Message string }
+
+func (p *Problem) Error() string {
+	return fmt.Sprintf("%s: stage %s: %s", ErrInvalid, p.Stage, p.Message)
+}
+
+// Is makes errors.Is(p, ErrInvalid) hold.
+func (p *Problem) Is(target error) bool { return target == ErrInvalid }
+
+// invalidErrors are several problems of one configuration. Like errors.Join it unwraps to each of them (errors.Is ErrInvalid
+// holds), but it prints one header and one problem per line, so the deploy log and the outcome stay readable.
+type invalidErrors []error
+
+func (l invalidErrors) Error() string {
+	var b strings.Builder
+	_, _ = fmt.Fprintf(&b, "%s (%d problems):", ErrInvalid, len(l))
+	for _, p := range Problems(l) {
+		_, _ = fmt.Fprintf(&b, "\n  - stage %s: %s", p.Stage, p.Message)
+	}
+	return b.String()
+}
+
+// Unwrap returns every problem.
+func (l invalidErrors) Unwrap() []error { return l }
+
+func joinInvalid(errs []error) error {
+	switch len(errs) {
+	case 0:
+		return nil
+	case 1:
+		return errs[0]
+	}
+	return invalidErrors(errs)
+}
+
+// Problems lists the problems of an error of Resolve, in order. An error that is not a Problem becomes one with its text.
+func Problems(err error) []Problem {
+	if err == nil {
+		return nil
+	}
+	var list invalidErrors
+	if errors.As(err, &list) {
+		var out []Problem
+		for _, e := range list {
+			out = append(out, Problems(e)...)
+		}
+		return out
+	}
+	var p *Problem
+	if errors.As(err, &p) {
+		return []Problem{*p}
+	}
+	return []Problem{{Message: strings.TrimPrefix(err.Error(), ErrInvalid.Error()+": ")}}
 }
 
 // Policy is the blue/green policy the alias controller and the executor read. The final 100% is
@@ -354,15 +457,19 @@ func (r Rollout) Policy() deployer.RolloutConfig {
 	}
 }
 
-func invalid(format string, a ...any) error {
-	return fmt.Errorf("%w: %s", ErrInvalid, fmt.Sprintf(format, a...))
-}
-
 func firstInt(pkl, flag *int, pklName, flagName string) (*int, string) {
 	if flag != nil {
 		return flag, flagName
 	}
 	return pkl, pklName
+}
+
+// flagOr names the origin of a float setting: its flag when given, else its service.pkl field.
+func flagOr(flag *float64, name string) string {
+	if flag != nil {
+		return "--rollout-" + flagName(name)
+	}
+	return "service.pkl rollout." + name
 }
 
 func firstFloat(pkl, flag *float64) *float64 {

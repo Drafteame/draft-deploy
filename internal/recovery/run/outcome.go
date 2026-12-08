@@ -135,7 +135,11 @@ func classifyOutcome(err error, rep Report, service, stage string) (outcome.ID, 
 	case errors.Is(err, ErrResumeRequired), errors.Is(err, ErrRenewalFailed), errors.Is(err, context.Canceled):
 		f.Detail = firstLine(err)
 		return outcome.Interrupted, f
-	case errors.Is(err, strategy.ErrInvalid), errors.Is(err, ErrInvalidInput):
+	case errors.Is(err, strategy.ErrInvalid):
+		// Every problem of the rollout configuration, one per line: the developer fixes them all in one push.
+		f.Detail = err.Error()
+		return outcome.ConfigError, f
+	case errors.Is(err, ErrInvalidInput):
 		f.Detail = firstLine(err)
 		return outcome.ConfigError, f
 	case errors.As(err, &pkg):

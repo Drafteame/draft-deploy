@@ -573,3 +573,78 @@ func TestResolveBakeLimits(t *testing.T) {
 		t.Fatalf("prod bake below delay + window: %v", err)
 	}
 }
+
+// A rollout block with several independent mistakes reports all of them at once, each naming the setting and the fix, and the
+// error (and every problem in it) still matches ErrInvalid.
+func TestResolveReportsEveryProblem(t *testing.T) {
+	cases := []struct {
+		name  string
+		stage string
+		pkl   *config.RolloutSettings
+		flags Flags
+		want  []string
+	}{
+		{"the three mistakes of a dev gradual block", "dev",
+			&config.RolloutSettings{Strategy: "gradual", Steps: []int{10}, StepSeconds: ip(120), BakeSeconds: ip(30), EvaluationSeconds: ip(20), MetricsDelaySeconds: ip(20), PingSpacingSeconds: ip(2)}, Flags{},
+			[]string{
+				"service.pkl rollout.pingSpacingSeconds does not apply to the gradual strategy: remove it (it only applies to direct)",
+				"the bake (30s) must be zero or cover the metrics delay plus the evaluation window (40s): set service.pkl rollout.bakeSeconds to 0 or at least 40",
+				`no wait may exceed 1m0s on this stage: the step is 2m0s, set service.pkl rollout.stepSeconds to at most 60`,
+			}},
+		{"prod block with flags and pkl mistakes", "prod",
+			&config.RolloutSettings{Concurrency: ip(5), WatchSeconds: ip(30)}, Flags{StepSeconds: ip(10), Steps: []int{50, 10}},
+			[]string{
+				"service.pkl rollout.watchSeconds does not apply to the gradual strategy: remove it (it only applies to direct)",
+				"--rollout-steps must be strictly increasing percentages below 100",
+				"the hold of a step (10s) must be at least one poll interval (15s): raise --rollout-step-seconds to at least 15",
+				"set --rollout-step-seconds to at least 30",
+			}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := Resolve(c.stage, c.pkl, c.flags)
+			if !errors.Is(err, ErrInvalid) {
+				t.Fatalf("err = %v, want ErrInvalid", err)
+			}
+			problems := Problems(err)
+			if len(problems) != len(c.want) {
+				t.Fatalf("%d problems, want %d:\n%v", len(problems), len(c.want), err)
+			}
+			for i, w := range c.want {
+				if problems[i].Stage != c.stage || !strings.Contains(problems[i].Message, w) {
+					t.Errorf("problem %d = %+v, want stage %s containing %q", i, problems[i], c.stage, w)
+				}
+			}
+			var joined interface{ Unwrap() []error }
+			if !errors.As(err, &joined) {
+				t.Fatalf("err %T does not unwrap to its problems", err)
+			}
+			for _, e := range joined.Unwrap() {
+				if !errors.Is(e, ErrInvalid) {
+					t.Errorf("problem %v does not match ErrInvalid", e)
+				}
+			}
+			if lines := strings.Split(err.Error(), "\n"); len(lines) != len(c.want)+1 || !strings.Contains(lines[0], "problems") {
+				t.Errorf("message is not one header and one line per problem:\n%s", err)
+			}
+		})
+	}
+}
+
+// Only the checks that make the rest meaningless stop early: one problem, the same message as before.
+func TestResolveStopsEarlyOnlyWhenTheRestIsMeaningless(t *testing.T) {
+	for _, c := range []struct {
+		stage string
+		pkl   *config.RolloutSettings
+		flags Flags
+	}{
+		{"dev", &config.RolloutSettings{Strategy: "gradul", BakeSeconds: ip(-1)}, Flags{}},
+		{"dev", nil, Flags{Strategy: "canry", StepSeconds: ip(999)}},
+		{"prod", &config.RolloutSettings{Strategy: "direct", PingSpacingSeconds: ip(999)}, Flags{}},
+	} {
+		_, err := Resolve(c.stage, c.pkl, c.flags)
+		if !errors.Is(err, ErrInvalid) || len(Problems(err)) != 1 || strings.Contains(err.Error(), "\n") {
+			t.Errorf("%+v: err = %v, want exactly one problem", c, err)
+		}
+	}
+}
