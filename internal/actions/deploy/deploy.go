@@ -34,6 +34,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/pkg/awsclient"
 	"github.com/Drafteame/draft-deploy/internal/recovery"
 	"github.com/Drafteame/draft-deploy/internal/recovery/lambdaclient"
+	"github.com/Drafteame/draft-deploy/internal/recovery/run"
 )
 
 // Options holds the deploy command inputs. Exactly one of ServiceDir or
@@ -284,6 +285,8 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 		// Recoverable mode: flag > service.pkl > default of the stage, with the minimums of the stage.
 		rollout, err = resolveRollout(opts, svcCfg)
 		if err != nil {
+			// Refused before anything is deployed: outcome.json still lists every problem (config_error).
+			deps.Recovery.writeOutcome(err, run.Report{ExitCode: run.ExitFailed}, run.Input{Service: svcCfg.Name, Stage: svcCfg.Stage})
 			return err
 		}
 		p := rollout.Policy()

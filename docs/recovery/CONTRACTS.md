@@ -1678,6 +1678,8 @@ renders it (GitHub annotation, job summary, Slack), so it is the same everywhere
 - **IDs**: `rolled_back.healthcheck`, `rolled_back.errors`, `rolled_back.no_data`, `rolled_back.other`, `blocked.drift`, `blocked.rollback_failed`,
   `blocked.other`, `stale_package`, `superseded`, `busy`, `busy_waiting`, `interrupted`, `resumed`, `aws_error`, `aws_throttled`, `preflight_failed`,
   `config_error`, `noop`, `succeeded`, `failed` (the fallback). `severity` is the GitHub annotation level: `error`, `warning` or `notice`.
+- **`config_error`** of a refused rollout configuration lists every problem in `why`, one per line (`  - stage <stage>: <message>`),
+  each naming the setting and how to fix it; it is written even though the refusal comes before anything is deployed.
 - **`rolled_back.no_data`** is a rollback because the new version could not be validated (no invocation datapoints, or CloudWatch unreadable). In a
   strict stage its action is never "push again": "Check the logs and metrics of the green version, then re-deploy or call platform."
 - **`outcome.json`** (schemaVersion 1) is written by `deploy` next to the result file (`draft-deploy-outcome.json` in its directory), or to
