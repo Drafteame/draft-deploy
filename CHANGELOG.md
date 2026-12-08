@@ -1,3 +1,9 @@
+## v0.13.1 (2026-12-08)
+
+### Bug Fixes
+
+- report every rollout configuration problem at once, span tree goldens and blocked deploy outcome [DEV-888] [DEV-1020] (#105)
+
 ## v0.13.0 (2026-12-08)
 
 ### Features
