@@ -311,15 +311,16 @@ func (r *Recovery) owner() (store.Owner, int64, error) {
 	return o, int64(attempt), err
 }
 
-// releaseSHA reads GITHUB_SHA, the commit the operation will record
-// (model.Op.ReleaseSHA, contract-14). Like the run id and the attempt it is
+// releaseSHA reads the commit the operation will record (model.Op.ReleaseSHA, contract-14): the one checked out for the deploy
+// (run.CheckoutSHA: DEPLOY_COMMIT, else GITHUB_SHA, which is the commit the workflow was launched from and not the deployed one
+// when a run deploys an explicit version). Like the run id and the attempt it is
 // required in the recoverable mode: missing, or not 40 lowercase hex characters
 // (64 for a SHA-256 repository), the deploy is refused before anything is
 // reserved, written or built.
 func (r *Recovery) releaseSHA() (string, error) {
-	sha := strings.TrimSpace(r.env("GITHUB_SHA"))
+	sha := run.CheckoutSHA(r.env)
 	if store.ValidateReleaseSHA(sha) != nil {
-		return "", fmt.Errorf("the recoverable mode runs in CI: GITHUB_SHA is missing or not a commit SHA")
+		return "", fmt.Errorf("the recoverable mode runs in CI: DEPLOY_COMMIT or GITHUB_SHA is missing or not a commit SHA")
 	}
 	return sha, nil
 }
@@ -339,7 +340,7 @@ func (r *Recovery) input(ctx context.Context, rr recoveryRun, owner store.Owner,
 	in := run.Input{
 		Concurrency: rr.rollout.Concurrency, Resolved: &rr.rollout,
 		Service: svc.Name, Stage: svc.Stage, Account: rr.accountID, Region: rr.cfg.Region,
-		StackName: r.env(EnvStackName), RequestID: requestID, Owner: owner, ReleaseID: r.env("GITHUB_SHA"), ReleaseVersion: firstEnv(r.env, "DEPLOY_VERSION", "APP_VERSION"), Actor: r.env("GITHUB_ACTOR"), ReleaseSHA: strings.TrimSpace(r.env("GITHUB_SHA")), RunAttempt: attempt, Reonboard: rr.opts.Reonboard,
+		StackName: r.env(EnvStackName), RequestID: requestID, Owner: owner, ReleaseID: run.CheckoutSHA(r.env), ReleaseVersion: firstEnv(r.env, "DEPLOY_VERSION", "APP_VERSION"), Actor: r.env("GITHUB_ACTOR"), ReleaseSHA: run.CheckoutSHA(r.env), RunAttempt: attempt, Reonboard: rr.opts.Reonboard,
 		Strategy: rr.strategy(), Rollout: *rr.policy, KeepVersions: rr.opts.KeepVersions,
 		FunctionHealth: map[string]alias.Health{},
 	}

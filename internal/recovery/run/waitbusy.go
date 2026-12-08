@@ -23,6 +23,20 @@ const (
 	waitNotifyEvery = time.Minute
 )
 
+// EnvDeployCommit is the commit CHECKED OUT for the deploy (the CI action exports it from `git rev-parse HEAD`). GITHUB_SHA is the
+// commit the workflow was launched from, which is another one when a run deploys an explicit version.
+const EnvDeployCommit = "DEPLOY_COMMIT"
+
+// CheckoutSHA is the commit this process deploys: DEPLOY_COMMIT (the checkout) and, when the CI did not export it, GITHUB_SHA. The
+// result is not validated here: the callers refuse what is not a commit SHA. A set but malformed DEPLOY_COMMIT is NOT replaced
+// by GITHUB_SHA, which would record the wrong commit without a word.
+func CheckoutSHA(getenv func(string) string) string {
+	if s := strings.TrimSpace(getenv(EnvDeployCommit)); s != "" {
+		return s
+	}
+	return strings.TrimSpace(getenv("GITHUB_SHA"))
+}
+
 // EnvWaitBusy is the environment variable behind --wait-busy: a duration (`10m`), or `true` for DefaultWaitBusy.
 const EnvWaitBusy = "DRAFT_DEPLOY_WAIT_BUSY"
 

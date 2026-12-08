@@ -122,6 +122,10 @@ func (r *Recovery) orderedDeploy(ctx context.Context, st run.LedgerReader, pk st
 			if _, werr := r.waitIdle(ctx, st, pk, in, wait); werr != nil {
 				return run.ReportOfError(werr, nil, ""), notes, werr
 			}
+			// Whoever held the service may have put a newer commit live: the same rule as before the first try.
+			if dec := r.ordering(ctx, st, pk, in, false, allowOlder); dec.Verdict == run.VerdictSuperseded {
+				return run.SupersededReport(dec.LiveSHA), notes, nil
+			}
 		case errors.Is(err, planner.ErrStalePackage):
 			dec := r.ordering(ctx, st, pk, in, true, allowOlder)
 			if dec.Verdict == run.VerdictSuperseded {

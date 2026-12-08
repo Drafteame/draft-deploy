@@ -65,3 +65,41 @@ func TestRecoveryPassesTheGithubSHAToTheRun(t *testing.T) {
 		}
 	}
 }
+
+// The operation records the commit CHECKED OUT for the deploy (DEPLOY_COMMIT), not the one the workflow was launched from
+// (GITHUB_SHA, the head of the branch when a run deploys an explicit version). The ordering rule compares against it.
+func TestRecoveryRecordsTheCheckedOutCommitNotTheLaunchedOne(t *testing.T) {
+	deployed := strings.Repeat("ab", 20)
+	for _, tc := range []struct {
+		name, deployCommit, want string
+		refused                  bool
+	}{
+		{"the checkout wins over GITHUB_SHA", deployed, deployed, false},
+		{"no checkout commit exported: GITHUB_SHA", "", testGitSHA, false},
+		{"a malformed one is refused, not replaced by GITHUB_SHA", "main", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &adoptCalls{}
+			h := adoptHook(c, adoptEnv(map[string]string{"GITHUB_SHA": testGitSHA, "DEPLOY_COMMIT": tc.deployCommit}), nil)
+			var got run.Input
+			deploy := h.Deploy
+			h.Deploy = func(ctx context.Context, d run.Deps, in run.Input) (run.Report, error) {
+				got = in
+				return deploy(ctx, d, in)
+			}
+			err := execAdopt(h, Options{})
+			if tc.refused {
+				if err == nil {
+					t.Fatal("a malformed DEPLOY_COMMIT was accepted")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.ReleaseSHA != tc.want || got.ReleaseID != tc.want {
+				t.Fatalf("ReleaseSHA %q ReleaseID %q, want %q", got.ReleaseSHA, got.ReleaseID, tc.want)
+			}
+		})
+	}
+}

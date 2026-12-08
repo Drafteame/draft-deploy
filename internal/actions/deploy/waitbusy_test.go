@@ -208,3 +208,67 @@ func TestWaitPrintsANoticeAnnotation(t *testing.T) {
 		}
 	}
 }
+
+// The older commit B, with C live and no allow-older: superseded on every path that can reach a deploy (before the package,
+// after a stale package, and after waiting out a BUSY lease in the retry loop); allow-older turns it off in all of them.
+func TestOlderCommitIsSupersededOnEveryPath(t *testing.T) {
+	history := chain{"C": "B", "B": "A", "A": ""}
+	newL := func() *ledgerSim { return &ledgerSim{gen: 9, live: "C", now: time.Unix(1_000_000, 0)} }
+	in := run.Input{Service: "svc", Stage: "dev", ReleaseSHA: "B"}
+	for _, allowOlder := range []bool{false, true} {
+		wantSuperseded := !allowOlder
+		check := func(path string, rep run.Report, err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatalf("%s: %v", path, err)
+			}
+			if got := rep.SupersededBy == "C"; got != wantSuperseded {
+				t.Fatalf("%s allowOlder=%v: report %+v, superseded = %v, want %v", path, allowOlder, rep, got, wantSuperseded)
+			}
+		}
+		{ // before the package
+			l := newL()
+			rep, early, _ := newWaiter(t, history, &bytes.Buffer{}, l).beforePackage(t.Context(), l, "pk", in, 15*time.Minute, allowOlder)
+			if (early != nil) != wantSuperseded {
+				t.Fatalf("before the package allowOlder=%v: early = %v", allowOlder, early)
+			}
+			if early != nil {
+				check("before the package", rep, nil)
+			}
+		}
+		{ // after a stale package
+			l := newL()
+			base := int64(8)
+			sin := in
+			sin.PreparedBase = &base
+			rep, err := l.deploy(t.Context(), sin)
+			rep, _, err = newWaiter(t, history, &bytes.Buffer{}, l).orderedDeploy(t.Context(), l, "pk", sin, 15*time.Minute, allowOlder, rep, err, l.deploy)
+			if wantSuperseded {
+				check("after a stale package", rep, err)
+			} else if rep.SupersededBy != "" {
+				t.Fatalf("after a stale package: superseded although allowOlder")
+			}
+		}
+		{ // after waiting out a BUSY lease: the holder put C live
+			l := newL()
+			l.busy = true
+			r := newWaiter(t, history, &bytes.Buffer{}, l)
+			r.WaitSleep = func(context.Context, time.Duration) error {
+				l.mu.Lock()
+				l.busy, l.gen, l.live = false, l.gen+1, "C"
+				l.mu.Unlock()
+				return nil
+			}
+			rep, err := l.deploy(t.Context(), in)
+			rep, _, err = r.orderedDeploy(t.Context(), l, "pk", in, 15*time.Minute, allowOlder, rep, err, l.deploy)
+			if wantSuperseded {
+				check("after a busy wait", rep, err)
+				if len(l.deployed) != 0 {
+					t.Fatalf("after a busy wait: deployed %v, want nothing", l.deployed)
+				}
+			} else if l.live != "B" {
+				t.Fatalf("after a busy wait with allowOlder: live = %s, want B deployed", l.live)
+			}
+		}
+	}
+}
