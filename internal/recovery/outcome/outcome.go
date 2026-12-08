@@ -181,7 +181,7 @@ var catalog = map[ID]entry{
 		func(f Facts) string {
 			return fmt.Sprintf("A newer commit (%s) is already live; this deploy would have replaced it with an older one. Nothing changed in AWS.", short(f.LiveSHA))
 		},
-		text("Nothing to do. To deploy this older commit on purpose, start a manual redeploy with an explicit version (it passes --allow-older)."), "CONTRACTS.md"},
+		text("To deploy this older commit on purpose, start a manual redeploy with an explicit version (it passes --allow-older)."), "CONTRACTS.md"},
 	Busy: {SeverityError,
 		func(f Facts) string { return f.subject() + " was not deployed: another deploy is running" },
 		func(f Facts) string { return busyWhy(f) + waitedNote(f) },
