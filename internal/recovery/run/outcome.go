@@ -149,9 +149,10 @@ func classifyOutcome(err error, rep Report, service, stage string) (outcome.ID, 
 		return outcome.AWSError, f
 	case errors.As(err, &split) && split.SplitAlias:
 		// An earlier deploy stopped midway and left the alias at a rollout stage; the preflight refuses before any reservation.
+		// It is the interrupted outcome: the earlier deploy was left half way and the way out is resume or rollback.
 		f.Function = shortFunction(split.FunctionName, service, stage)
 		f.Detail = fmt.Sprintf("alias %s of %s already splits traffic: an earlier deploy stopped midway and left a rollout stage in place", split.Alias, f.Function)
-		return outcome.BlockedOther, f
+		return outcome.Interrupted, f
 	}
 	f.Detail = firstLine(err)
 	switch telemetry.ClassifyError(err) {

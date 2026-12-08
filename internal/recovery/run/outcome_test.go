@@ -47,7 +47,7 @@ func TestClassifyOutcomeRealCases(t *testing.T) {
 		{"invalid config", fmt.Errorf("%w: bad", ErrInvalidInput), Report{}, "dev", outcome.ConfigError, "platform-test was not deployed: the configuration is invalid"},
 		{"preflight", &OperationFailedError{OpID: "op-4", Reason: model.FailPreflightRefused}, Report{}, "dev", outcome.PreflightFailed, "platform-test was not deployed: the new version failed the preflight check"},
 		{"split alias left by an earlier deploy", fmt.Errorf("%w\nan earlier deploy left it", deployer.RoleCompatibilityError{FunctionName: "platform-test-dev-tracehttp", Alias: "live", SplitAlias: true}), Report{}, "dev",
-			outcome.BlockedOther, "tracehttp is blocked"},
+			outcome.Interrupted, "tracehttp: the deploy was interrupted"},
 		{"noop", nil, Report{Result: "SUCCEEDED", NoChange: true}, "dev", outcome.NoOp, "platform-test: nothing to deploy"},
 		{"succeeded", nil, Report{Result: "SUCCEEDED"}, "dev", outcome.Succeeded, "platform-test was deployed"},
 		{"unknown", errors.New("boom"), Report{}, "dev", outcome.Failed, "platform-test was not deployed"},
