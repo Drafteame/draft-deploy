@@ -77,6 +77,72 @@ type Facts struct {
 	Waited, WaitCap time.Duration
 	// LiveSHA is the commit that is live (superseded).
 	LiveSHA string
+	// Reason is the short reason Function failed ("HTTP 500", "too many errors"). Also are the other functions that failed in the
+	// same run with theirs; with any, the title and the why of a rollback or a failed preflight name all of them.
+	Reason string
+	Also   []FailedFunction
+}
+
+// FailedFunction is a function that failed with its short reason.
+type FailedFunction struct{ Function, Reason string }
+
+// maxListed is how many failed functions the why lists before "and N more".
+const maxListed = 5
+
+// multi tells the outcomes that name every function that failed (a rollback, a failed preflight) and the failure of more than one.
+func (f Facts) multi(id ID) bool {
+	if len(f.Also) == 0 || f.Function == "" {
+		return false
+	}
+	switch id {
+	case RolledBackHealthcheck, RolledBackErrors, RolledBackNoData, PreflightFailed:
+		return true
+	}
+	return false
+}
+
+// failedList is "a (HTTP 500); b (too many errors); and 3 more", at most maxListed functions.
+func (f Facts) failedList() string {
+	all := append([]FailedFunction{{f.Function, f.Reason}}, f.Also...)
+	var parts []string
+	for i, x := range all {
+		if i == maxListed {
+			parts = append(parts, fmt.Sprintf("and %d more", len(all)-maxListed))
+			break
+		}
+		if x.Reason != "" {
+			parts = append(parts, fmt.Sprintf("%s (%s)", x.Function, x.Reason))
+		} else {
+			parts = append(parts, x.Function)
+		}
+	}
+	return "Failed: " + strings.Join(parts, "; ") + "."
+}
+
+// multiTitleWhy is the title and the why of an outcome in which several functions failed.
+func multiTitleWhy(id ID, f Facts) (title, why string) {
+	n := len(f.Also)
+	noun := "function"
+	if n > 1 {
+		noun = "functions"
+	}
+	who := fmt.Sprintf("%s and %d more %s", f.Function, n, noun)
+	why = f.failedList()
+	switch id {
+	case RolledBackHealthcheck:
+		title = who + " were rolled back: the new versions failed their healthcheck"
+	case RolledBackErrors:
+		title = who + " were rolled back: the new versions had too many errors"
+	case RolledBackNoData:
+		title = who + " were rolled back: the new versions could not be validated"
+	default: // PreflightFailed
+		title = who + " failed the healthcheck before receiving traffic"
+		if f.Reason != "" {
+			title += " (" + f.Reason + ")"
+		}
+		why += " Nothing changed for users; the live versions are unchanged."
+	}
+	return title, why
 }
 
 func (f Facts) subject() string {
@@ -380,9 +446,13 @@ func Build(id ID, f Facts, exit int, warnings []string, fns []Function, env Env)
 	if warnings == nil {
 		warnings = []string{}
 	}
+	title, why := e.title(f), e.why(f)
+	if f.multi(id) {
+		title, why = multiTitleWhy(id, f)
+	}
 	o := Outcome{
 		SchemaVersion: SchemaVersion, ID: id, Severity: e.severity,
-		Title: e.title(f), Why: e.why(f), Action: e.action(f),
+		Title: title, Why: why, Action: e.action(f),
 		Service: f.Service, Stage: f.Stage, Function: f.Function, Operation: f.Operation,
 		ExitCode: exit, Functions: fns, Warnings: warnings,
 	}
@@ -414,6 +484,10 @@ func Of(id ID, f Facts) (title, why, action string) {
 	e, ok := catalog[id]
 	if !ok {
 		e = catalog[Failed]
+	}
+	if f.multi(id) {
+		title, why = multiTitleWhy(id, f)
+		return title, why, e.action(f)
 	}
 	return e.title(f), e.why(f), e.action(f)
 }

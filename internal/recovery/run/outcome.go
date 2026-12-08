@@ -18,6 +18,18 @@ import (
 // ClassifyOutcome says how a deploy ended in the words of the outcome catalog: err is what Deploy returned (nil when it
 // closed SUCCEEDED) and rep the Report built with it.
 func ClassifyOutcome(err error, rep Report, service, stage string) (outcome.ID, outcome.Facts) {
+	id, f := classifyOutcome(err, rep, service, stage)
+	var also *AlsoFailedError
+	if errors.As(err, &also) { // the functions that failed besides the one the outcome is about
+		f.Reason = ShortReason(err)
+		for _, a := range also.Also {
+			f.Also = append(f.Also, outcome.FailedFunction{Function: shortFunction(a.Function, service, stage), Reason: a.Reason})
+		}
+	}
+	return id, f
+}
+
+func classifyOutcome(err error, rep Report, service, stage string) (outcome.ID, outcome.Facts) {
 	f := outcome.Facts{Service: service, Stage: stage, Operation: rep.OperationID}
 	if err == nil {
 		if rep.SupersededBy != "" {
@@ -194,6 +206,47 @@ func firstLine(err error) string {
 	s, _, _ := strings.Cut(err.Error(), "\n")
 	if len(s) > 300 {
 		s = s[:300] + "…"
+	}
+	return s
+}
+
+// AlsoFailed is a function that failed in the same run as the cause of the operation, with a short reason.
+type AlsoFailed struct{ Function, Reason string }
+
+// AlsoFailedError carries the other functions that failed in a run. It is the error of the operation (Err) with them attached for
+// the outcome: errors.As finds the typed cause through it exactly as without it, so nothing about the rollback or the exit code changes.
+type AlsoFailedError struct {
+	Err  error
+	Also []AlsoFailed
+}
+
+func (e *AlsoFailedError) Error() string { return e.Err.Error() }
+
+// Unwrap exposes the error of the operation.
+func (e *AlsoFailedError) Unwrap() error { return e.Err }
+
+// ShortReason is why a function failed in a few words, for the list of a failure of several.
+func ShortReason(err error) string {
+	var hc *alias.HealthcheckError
+	var val *alias.ValidationError
+	switch {
+	case errors.As(err, &hc):
+		if hc.StatusRule && hc.Status > 0 {
+			return fmt.Sprintf("HTTP %d", hc.Status)
+		}
+		return hc.Reason
+	case errors.As(err, &val):
+		switch val.Kind {
+		case alias.ValidationNoData, alias.ValidationCloudWatch:
+			return "no invocation data"
+		case alias.ValidationErrors:
+			return "too many errors"
+		}
+		return "not validated"
+	}
+	s := firstLine(err)
+	if len(s) > 80 {
+		s = s[:80] + "…"
 	}
 	return s
 }

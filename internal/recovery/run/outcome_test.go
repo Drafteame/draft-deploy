@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry/telemetrytest"
+	"github.com/Drafteame/draft-deploy/internal/recovery/testkit/fakes"
 )
 
 func TestClassifyOutcomeRealCases(t *testing.T) {
@@ -100,5 +102,54 @@ func TestPreflightOutcomeSaysNothingChanged(t *testing.T) {
 	o := BuildOutcome(err, Report{Result: "FAILED"}, "platform-test", "dev", outcome.Env{})
 	if o.Why != "Nothing changed for users; the live version is still v399." || o.Action != "Fix the healthcheck or the code and push again." {
 		t.Fatalf("why %q action %q", o.Why, o.Action)
+	}
+}
+
+// Two functions of the same service fail their healthcheck before they get traffic: the outcome names both. The semantics are the
+// cause's (FAILED, nothing moved); the other function only reaches the title, the why and the table.
+func TestFailedPreflightOfTwoFunctionsNamesBoth(t *testing.T) {
+	e, in, _, d := parService(t, 2, 2)
+	// Both preflights are in flight before either answers: the first failure stops new work, not the lanes that already run.
+	var both sync.WaitGroup
+	both.Add(2)
+	for _, k := range []string{"f00", "f01"} {
+		var once sync.Once
+		e.lam.SetInvokeHandler(e.names[k], "2", func(string, []byte) (fakes.InvokeResult, error) {
+			once.Do(both.Done)
+			both.Wait()
+			return fakes.InvokeResult{FunctionError: "Unhandled", Payload: []byte(`{"errorMessage":"boom"}`)}, nil
+		})
+	}
+	rep, err := Deploy(t.Context(), d, in)
+	var he *alias.HealthcheckError
+	if !errors.As(err, &he) || rep.ExitCode == ExitOK {
+		t.Fatalf("err = %v, report = %+v, want a healthcheck failure", err, rep)
+	}
+	o := BuildOutcome(err, rep, "svc", "dev", outcome.Env{})
+	if o.ID != outcome.PreflightFailed {
+		t.Fatalf("outcome %s, want preflight_failed", o.ID)
+	}
+	if !strings.Contains(o.Title, " and 1 more function failed the healthcheck before receiving traffic (function error Unhandled)") {
+		t.Fatalf("title = %q, want it to name one more function", o.Title)
+	}
+	if !strings.Contains(o.Why, "f00") || !strings.Contains(o.Why, "f01") {
+		t.Fatalf("why = %q, want both functions", o.Why)
+	}
+	if len(o.Functions) != 2 {
+		t.Fatalf("functions table = %+v, want both functions", o.Functions)
+	}
+}
+
+func TestMoreThanFiveFailedFunctionsAreSummarised(t *testing.T) {
+	f := outcome.Facts{Service: "svc", Stage: "dev", Function: "f0", Reason: "HTTP 500", Version: "3"}
+	for i := 1; i <= 6; i++ {
+		f.Also = append(f.Also, outcome.FailedFunction{Function: fmt.Sprintf("f%d", i), Reason: "HTTP 500"})
+	}
+	title, why, _ := outcome.Of(outcome.RolledBackHealthcheck, f)
+	if title != "f0 and 6 more functions were rolled back: the new versions failed their healthcheck" {
+		t.Fatalf("title = %q", title)
+	}
+	if want := "Failed: f0 (HTTP 500); f1 (HTTP 500); f2 (HTTP 500); f3 (HTTP 500); f4 (HTTP 500); and 2 more."; why != want {
+		t.Fatalf("why = %q, want %q", why, want)
 	}
 }
