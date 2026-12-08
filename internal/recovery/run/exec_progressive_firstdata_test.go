@@ -69,7 +69,7 @@ func firstDataService(t *testing.T, traffic func(string) bool, hold *int, series
 	t.Helper()
 	e, in, _, d := progService(t, 2, healthy(-1))
 	if hold != nil {
-		r, err := strategy.Resolve("prod", nil, strategy.Flags{StepSeconds: hold})
+		r, err := strategy.Resolve("prod", nil, strategy.Flags{StepSeconds: hold, BakeSeconds: new(int)})
 		if err != nil {
 			t.Fatal(err)
 		}

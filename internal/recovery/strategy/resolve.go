@@ -135,7 +135,7 @@ func defaults(st config.Strategy, strict bool) Rollout {
 	}
 	if st == config.StrategyGradual {
 		if strict {
-			// The progressive plan: every stage dwells DefaultProdStageHold and the 100% step is the end of the plan (no bake).
+			// The progressive plan: every stage dwells DefaultProdStageHold, then the bake at 100% (StrictDefaultBake, see Resolve).
 			r.Steps, r.Step = append([]int(nil), DefaultProdSteps...), DefaultProdStageHold
 		} else {
 			r.Steps, r.Step, r.MetricsDelay, r.EvaluationWindow = []int{10, 50}, secs(45), secs(20), secs(20)
@@ -222,6 +222,12 @@ func Resolve(stage string, svc *config.RolloutSettings, f Flags) (Rollout, error
 			return Rollout{}, invalid("%s does not apply to the %s strategy", src, st)
 		}
 		*s.dst = secs(*v)
+	}
+
+	if r.Strict && st == config.StrategyGradual && p.BakeSeconds == nil && f.BakeSeconds == nil {
+		// A strict progressive plan observes the new version at 100% for StrictDefaultBake (never less than the delay plus the window,
+		// which a bake must cover). It only runs when a function of the plan had traffic: a plan with none is direct (see Build).
+		r.Bake = max(StrictDefaultBake, r.MetricsDelay+r.EvaluationWindow)
 	}
 
 	steps, src := p.Steps, "service.pkl rollout.steps"

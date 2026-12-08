@@ -634,6 +634,8 @@ func (c *Controller) decideCumulative(p Params, b Baseline, w WindowRead, info *
 		kind := ValidationErrors
 		if w.Final && w.Datapoints == 0 {
 			kind = ValidationNoData
+		} else if w.Final { // every stage before passed: the errors showed up with all the traffic on the new version
+			reason = "errors started at 100%: " + reason
 		}
 		return "", &ValidationError{Function: p.Function, Version: p.Version, Reason: reason, Kind: kind}
 	}

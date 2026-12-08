@@ -151,14 +151,20 @@ func (x *executor) releaseStaged(lanes []*laneSteps, rp *strategy.Plan) []laneFa
 	}); len(f) > 0 {
 		return f
 	}
-	if rp.Bake == 0 && rp.Strict {
+	if rp.Strict {
 		// A strict plan does not promote a function that had traffic before the deploy on the healthcheck alone: its new version must
-		// show data. Wait for it, at most StrictDataGrace, since the first stage's move; at the cap it fails closed like a bake. The
-		// check leaves a trace whether it waited or not (final_check).
+		// show data. ONE hold after the 100% does both jobs: the bake (rp.Bake, when the plan has one) or, without a bake, the data grace
+		// (at most StrictDataGrace, only when a function has not shown data yet and ending as soon as it does). Both read cumulatively
+		// since the first stage's move and fail closed at their cap. The check leaves a trace whether it waited or not (final_check).
 		before := x.dataSeenNow()
 		var waited time.Duration
 		var f []laneFailure
-		if x.needsDataGrace(lanes, rp) {
+		switch {
+		case rp.Bake > 0:
+			t0 := x.r.clk.Now()
+			f = x.stageHold(lanes, rp, strategy.Stage{Percent: 100, Hold: rp.Bake, Window: true}, x.stagedKeys(lanes), true)
+			waited = max(x.r.clk.Now().Sub(t0), 0)
+		case x.needsDataGrace(lanes, rp):
 			t0 := x.r.clk.Now()
 			f = x.stageHold(lanes, rp, strategy.Stage{Percent: 100, Hold: strategy.StrictDataGrace, Window: true, UntilData: true}, x.stagedKeys(lanes), true)
 			waited = max(x.r.clk.Now().Sub(t0), 0)

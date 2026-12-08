@@ -30,7 +30,8 @@ import (
 func progService(t *testing.T, n int, series func(e *env, key string) fnSeries) (*env, Input, *cwTimed, Deps) {
 	t.Helper()
 	e, in, cw, d := pollService(t, n, "prod", series)
-	r, err := strategy.Resolve("prod", nil, strategy.Flags{})
+	noBake := 0 // the plan without its default bake: these tests are about the stages and the data grace
+	r, err := strategy.Resolve("prod", nil, strategy.Flags{BakeSeconds: &noBake})
 	if err != nil {
 		t.Fatal(err)
 	}
