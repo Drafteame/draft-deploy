@@ -3,6 +3,7 @@ package alias
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
@@ -104,6 +105,9 @@ type ValidationError struct {
 	// when it failed; set by the executor, empty/zero otherwise.
 	LiveVersion string
 	Percent     int
+	// Waited is how long the final hold lasted when the rollback is for no data, and WaitKind what it was ("grace" or "bake").
+	Waited   time.Duration
+	WaitKind string
 }
 
 func (e *ValidationError) Error() string {

@@ -92,6 +92,10 @@ func TestStrictBakeWithoutDataFailsAtTheBakeCap(t *testing.T) {
 	if m := err.Error(); !strings.Contains(m, "120 s bake") {
 		t.Fatalf("the rollback message does not name the bake: %v", err)
 	}
+	o := BuildOutcome(err, rep, "svc", "prod", outcome.Env{})
+	if !strings.Contains(o.What, "had **no data after a 120 s bake**") {
+		t.Fatalf("outcome what = %q, want the bake that was waited for", o.What)
+	}
 }
 
 // Errors that start at the 100% roll back during the bake, and the catalog says so.

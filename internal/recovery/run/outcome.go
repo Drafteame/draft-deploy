@@ -63,6 +63,7 @@ func classifyOutcome(err error, rep Report, service, stage string) (outcome.ID, 
 		case errors.As(err, &val):
 			f.Function, f.Version = shortFunction(val.Function, service, stage), val.Version
 			f.LiveVersion, f.Percent, f.ErrorRate, f.Threshold = val.LiveVersion, val.Percent, val.ErrorRate, val.Threshold
+			f.Hold, f.HoldKind = val.Waited, val.WaitKind
 			switch val.Kind {
 			case alias.ValidationNoData, alias.ValidationCloudWatch:
 				f.Detail = noDataDetail(val, f.Function)

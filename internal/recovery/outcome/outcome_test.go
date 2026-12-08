@@ -96,6 +96,8 @@ func TestImpactAndWhat(t *testing.T) {
 			"Rolled back automatically · v6 is live again", "rolled_back", "**fn** v7 returned **HTTP 500** to its healthcheck at 50% traffic"},
 		{"rolled back no data", outcome.RolledBackNoData, outcome.Facts{Function: "fn", Version: "7"},
 			"Rolled back automatically", "rolled_back", "**fn** v7 had **no invocation data**"},
+		{"rolled back no data after a grace", outcome.RolledBackNoData, outcome.Facts{Function: "fn", Version: "7", LiveVersion: "6", Hold: 180 * time.Second, HoldKind: "grace"},
+			"Rolled back automatically \u00b7 v6 is live again", "rolled_back", "**fn** v7 had **no data after a 180 s grace**"},
 		{"blocked", outcome.BlockedDrift, outcome.Facts{Function: "fn"},
 			"New deploys are paused until someone recovers it", "paused", "fn is blocked: AWS changed outside draft-deploy"},
 	} {

@@ -83,6 +83,8 @@ type Facts struct {
 	Also   []FailedFunction
 	// Percent is the share of traffic the new version had when it failed (0: unknown or none); ErrorRate and Threshold the
 	// measured error rate and the policy it exceeded, as fractions (0: the rate did not decide).
+	Hold                 time.Duration
+	HoldKind             string
 	Percent              int
 	ErrorRate, Threshold float64
 }
@@ -562,6 +564,9 @@ func whatOf(id ID, f Facts, title string) string {
 		}
 		return fn + more + " had **too many errors**" + at
 	case RolledBackNoData:
+		if f.Hold > 0 && f.HoldKind != "" {
+			return fmt.Sprintf("%s%s had **no data after a %d s %s**", fn, more, int(f.Hold.Seconds()), f.HoldKind)
+		}
 		return fn + more + " had **no invocation data**" + at
 	}
 	return title

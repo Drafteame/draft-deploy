@@ -642,7 +642,14 @@ func (c *Controller) decideCumulative(p Params, b Baseline, w WindowRead, info *
 		} else if w.Final { // every stage before passed: the errors showed up with all the traffic on the new version
 			reason = "errors started at 100%: " + reason
 		}
-		return "", &ValidationError{Function: p.Function, Version: p.Version, Reason: reason, Kind: kind, ErrorRate: ratef, Threshold: thrf}
+		ve := &ValidationError{Function: p.Function, Version: p.Version, Reason: reason, Kind: kind, ErrorRate: ratef, Threshold: thrf}
+		if kind == ValidationNoData && w.Hold > 0 {
+			ve.Waited, ve.WaitKind = w.Hold, "bake"
+			if w.Grace {
+				ve.WaitKind = "grace"
+			}
+		}
+		return "", ve
 	}
 	switch low, judgeable := b.Traffic == telemetry.TrafficLow, w.Judgeable(); {
 	case low && w.Errors > 0:
