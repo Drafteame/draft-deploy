@@ -276,6 +276,14 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 				deferredSplits = append(deferredSplits, split)
 				continue
 			}
+			if errors.As(compatibilityErr, &split) && split.SplitAlias {
+				// An earlier deploy stopped midway: say what to run, and leave an outcome (the deploy fails before it reserves anything).
+				compatibilityErr = fmt.Errorf("%w\nAn earlier deploy of %s left the alias split. Run `draft-deploy status --service-name %s --stage %s` to see the open operation, then finish it with `draft-deploy resume --service-name %s --stage %s` or go back with `draft-deploy rollback --service-name %s --stage %s` (neither needs a takeover first)",
+					compatibilityErr, svcCfg.Name, svcCfg.Name, svcCfg.Stage, svcCfg.Name, svcCfg.Stage, svcCfg.Name, svcCfg.Stage)
+				if rec.Enabled() {
+					deps.Recovery.writeOutcome(compatibilityErr, run.Report{ExitCode: run.ExitFailed}, run.Input{Service: svcCfg.Name, Stage: svcCfg.Stage})
+				}
+			}
 			return compatibilityErr
 		}
 	}

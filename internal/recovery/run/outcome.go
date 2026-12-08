@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/outcome"
 	"github.com/Drafteame/draft-deploy/internal/recovery/planner"
@@ -55,6 +56,7 @@ func classifyOutcome(err error, rep Report, service, stage string) (outcome.ID, 
 		sb      *ServiceBlockedError
 		drift   *planner.DriftError
 		nd      *NotDeployedError
+		split   deployer.RoleCompatibilityError
 	)
 	switch {
 	case errors.As(err, &rolled):
@@ -145,6 +147,11 @@ func classifyOutcome(err error, rep Report, service, stage string) (outcome.ID, 
 	case errors.As(err, &pkg):
 		f.Detail = firstLine(pkg.Cause)
 		return outcome.AWSError, f
+	case errors.As(err, &split) && split.SplitAlias:
+		// An earlier deploy stopped midway and left the alias at a rollout stage; the preflight refuses before any reservation.
+		f.Function = shortFunction(split.FunctionName, service, stage)
+		f.Detail = fmt.Sprintf("alias %s of %s already splits traffic: an earlier deploy stopped midway and left a rollout stage in place", split.Alias, f.Function)
+		return outcome.BlockedOther, f
 	}
 	f.Detail = firstLine(err)
 	switch telemetry.ClassifyError(err) {
