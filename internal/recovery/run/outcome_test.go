@@ -33,6 +33,8 @@ func TestClassifyOutcomeRealCases(t *testing.T) {
 		{"error rate", val(alias.ValidationErrors, "green error rate 0.0320 exceeded policy"), Report{}, "dev", outcome.RolledBackErrors, "tracehttp was rolled back: the new version had too many errors"},
 		{"healthcheck", &RolledBackError{OpID: "op-1", Cause: &alias.HealthcheckError{Function: "platform-test-dev-tracehttp", Reason: "HTTP status 500", Status: 500}}, Report{}, "dev",
 			outcome.RolledBackHealthcheck, "tracehttp was rolled back: the new version failed its healthcheck"},
+		{"preflight healthcheck 500", &alias.HealthcheckError{Function: "platform-test-dev-tracehttp", Qualifier: "400", Reason: "HTTP status 500", Status: 500, StatusRule: true, LiveVersion: "399"}, Report{Result: "FAILED"}, "dev",
+			outcome.PreflightFailed, "tracehttp v400 failed its healthcheck before receiving traffic (HTTP 500)"},
 		{"stale package", &planner.StalePackageError{Base: 61, Current: 62}, Report{}, "dev", outcome.StalePackage, "platform-test was not deployed: another deploy closed first"},
 		{"busy", &BusyError{OpID: "op-9", RunID: "123", LeaseExpiresAt: time.Now().Add(time.Minute).UnixMilli()}, Report{}, "dev", outcome.Busy, "platform-test was not deployed: another deploy is running"},
 		{"drift", &BlockedError{OpID: "op-2", Reason: model.BlockDrift, Cause: &planner.DriftError{}}, Report{}, "dev", outcome.BlockedDrift, "platform-test is blocked: AWS changed outside draft-deploy"},
@@ -89,5 +91,14 @@ func TestNoDataWhyCitesTheBaselineAndTheGrace(t *testing.T) {
 	}
 	if !strings.Contains(o.Action, "logs and metrics of the green version") {
 		t.Fatalf("action = %q, want the strict action (not push again)", o.Action)
+	}
+}
+
+// R5 of the catalog batch: a healthcheck that fails before the new version gets traffic says that nothing changed and what is live.
+func TestPreflightOutcomeSaysNothingChanged(t *testing.T) {
+	err := &alias.HealthcheckError{Function: "platform-test-dev-tracehttp", Qualifier: "400", Reason: "HTTP status 500", Status: 500, StatusRule: true, LiveVersion: "399"}
+	o := BuildOutcome(err, Report{Result: "FAILED"}, "platform-test", "dev", outcome.Env{})
+	if o.Why != "Nothing changed for users; the live version is still v399." || o.Action != "Fix the healthcheck or the code and push again." {
+		t.Fatalf("why %q action %q", o.Why, o.Action)
 	}
 }

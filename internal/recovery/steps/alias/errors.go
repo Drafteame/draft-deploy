@@ -50,6 +50,9 @@ type HealthcheckError struct {
 	NotHTTP bool
 	// StatusRule: the status rule failed (a payload with no statusCode reads as status 0, so Status alone cannot say it).
 	StatusRule bool
+	// LiveVersion is the version the alias keeps serving when the failure is a preflight (the new version never got traffic); set by
+	// the executor, empty otherwise.
+	LiveVersion string
 }
 
 // HTTPRule says that the answer was judged only by the HTTP rule (status or shape): the function ran and answered.

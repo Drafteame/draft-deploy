@@ -60,6 +60,8 @@ type Facts struct {
 	Service, Stage, Function, Operation string
 	// Version is the new version of Function.
 	Version string
+	// LiveVersion is the version that keeps serving when the new one never got traffic (preflight_failed).
+	LiveVersion string
 	// Detail is the number or the line that decided (for example "error rate 3.2% > threshold 0.75%").
 	Detail string
 	// Base and Current are the generations of a stale package.
@@ -204,7 +206,7 @@ var catalog = map[ID]entry{
 	Resumed: {SeverityNotice,
 		func(f Facts) string { return f.subject() + ": the interrupted deploy was resumed" },
 		detailOr("An operation left open by an earlier run was finished by this one."),
-		text("Nothing to do."), "runbook-emergency.md"},
+		text(""), "runbook-emergency.md"},
 	AWSError: {SeverityError,
 		func(f Facts) string { return f.subject() + " was not deployed: AWS returned an error" },
 		detailOr("An AWS call failed."), text(callPlat), "runbook-emergency.md"},
@@ -214,20 +216,40 @@ var catalog = map[ID]entry{
 		text("Run the deploy again in a few minutes. There is nothing to fix in the code."), "RATE-LIMIT.md"},
 	PreflightFailed: {SeverityError,
 		func(f Facts) string {
+			if f.Version != "" { // the healthcheck of the new version before it got traffic
+				title := fmt.Sprintf("%s v%s failed its healthcheck before receiving traffic", f.subject(), f.Version)
+				if f.Detail != "" {
+					title += " (" + f.Detail + ")"
+				}
+				return title
+			}
 			return f.subject() + " was not deployed: the new version failed the preflight check"
 		},
-		detailOr("The new version failed its healthcheck before receiving any traffic."),
-		text("Check the logs of the new version, fix the function and push again. No traffic moved."), "STRATEGIES.md"},
+		func(f Facts) string {
+			if f.Version == "" {
+				return detailOr("The new version failed its healthcheck before receiving any traffic.")(f)
+			}
+			if f.LiveVersion != "" {
+				return "Nothing changed for users; the live version is still v" + f.LiveVersion + "."
+			}
+			return "Nothing changed for users; the live version is unchanged."
+		},
+		func(f Facts) string {
+			if f.Version == "" {
+				return "Check the logs of the new version, fix the function and push again. No traffic moved."
+			}
+			return "Fix the healthcheck or the code and push again."
+		}, "STRATEGIES.md"},
 	ConfigError: {SeverityError,
 		func(f Facts) string { return f.subject() + " was not deployed: the configuration is invalid" },
 		detailOr("The service configuration or the rollout settings are not valid."),
 		text("Fix the configuration named above (service.pkl or the rollout settings) and push again."), "STRATEGIES.md"},
 	Succeeded: {SeverityNotice,
 		func(f Facts) string { return f.subject() + " was deployed" },
-		text("Every function is on the new version."), text("Nothing to do."), "CONTRACTS.md"},
+		text("Every function is on the new version."), text(""), "CONTRACTS.md"},
 	NoOp: {SeverityNotice,
 		func(f Facts) string { return f.subject() + ": nothing to deploy" },
-		text("This package is already what runs in AWS."), text("Nothing to do."), "CONTRACTS.md"},
+		text("This package is already what runs in AWS."), text(""), "CONTRACTS.md"},
 	Failed: {SeverityError,
 		func(f Facts) string { return f.subject() + " was not deployed" },
 		detailOr("The deploy stopped before it changed any traffic."),

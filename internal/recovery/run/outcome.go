@@ -95,6 +95,14 @@ func ClassifyOutcome(err error, rep Report, service, stage string) (outcome.ID, 
 	case errors.As(err, &stale):
 		f.Base, f.Current = stale.Base, stale.Current
 		return outcome.StalePackage, f
+	case errors.As(err, &hc):
+		// The healthcheck of the new version failed before it got traffic (PREFLIGHT): nothing changed, the deploy ends FAILED.
+		f.Function, f.Version, f.LiveVersion = shortFunction(hc.Function, service, stage), hc.Qualifier, hc.LiveVersion
+		f.Detail = hc.Reason
+		if hc.StatusRule && hc.Status > 0 {
+			f.Detail = fmt.Sprintf("HTTP %d", hc.Status)
+		}
+		return outcome.PreflightFailed, f
 	case errors.As(err, &failed):
 		f.Operation = failed.OpID
 		f.Detail = firstLine(failed.Cause)

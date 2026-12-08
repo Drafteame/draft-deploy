@@ -284,7 +284,8 @@ func (r *Recovery) conclude(err error, rep run.Report, in run.Input, rr recovery
 	r.writeOutcome(err, rep, in)
 	if rep.SupersededBy != "" {
 		title, why, action := outcome.Of(outcome.Superseded, outcome.Facts{Service: in.Service, Stage: in.Stage, LiveSHA: rep.SupersededBy})
-		r.notice(title, why+" "+action)
+		// The annotation (one, with "What to do") is the renderer's, from outcome.json: here only the log.
+		log.Infof("%s: %s %s", title, why, action)
 	}
 	if err == nil && rep.ExitCode == run.ExitOK {
 		return nil

@@ -14,7 +14,7 @@ func TestEveryOutcomeHasAWholeMessage(t *testing.T) {
 	f := outcome.Facts{Service: "svc", Stage: "dev", Function: "fn"}
 	for _, id := range outcome.IDs() {
 		o := outcome.Build(id, f, 1, nil, nil, outcome.Env{})
-		if o.ID != id || o.Title == "" || o.Why == "" || o.Action == "" || o.Severity == "" || o.Links.Runbook == "" {
+		if o.ID != id || o.Title == "" || o.Why == "" || (o.Action == "" && o.Severity != outcome.SeverityNotice) || o.Severity == "" || o.Links.Runbook == "" {
 			t.Errorf("%s: incomplete outcome %+v", id, o)
 		}
 		for _, s := range []string{o.Title, o.Why, o.Action} {

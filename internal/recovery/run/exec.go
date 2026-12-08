@@ -495,7 +495,12 @@ func (x *executor) preflight(ps PlanStep) error {
 	if !p.Health.Enabled {
 		return nil // X6 runs no PREFLIGHT without a healthcheck (Move.NoHealthcheck is the other half)
 	}
-	return x.kit.Alias.Preflight(x.ctx, p, b)
+	err = x.kit.Alias.Preflight(x.ctx, p, b)
+	var he *alias.HealthcheckError
+	if errors.As(err, &he) {
+		he.LiveVersion = b.BlueVersion // the outcome says what keeps serving
+	}
+	return err
 }
 
 // updateAlias is the UPDATE_ALIAS of L2: every move of the rollout, with the

@@ -151,6 +151,9 @@ func TestChaos_CH06_1_NewVersionFailsHealthcheckTrafficNeverMoves(t *testing.T) 
 	if !errors.As(err, &he) || rep.ExitCode == ExitOK {
 		t.Fatalf("err = %v, report = %+v, want a healthcheck failure and a non-zero exit code", err, rep)
 	}
+	if he.LiveVersion != "1" {
+		t.Fatalf("LiveVersion = %q, want the version that keeps serving (1)", he.LiveVersion)
+	}
 	if v := e.aliasVersion(t, "a"); v != "1" {
 		t.Fatalf("the alias serves %q, want the previous version 1", v)
 	}
