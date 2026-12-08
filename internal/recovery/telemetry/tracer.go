@@ -186,6 +186,38 @@ func FinishRun(ctx context.Context, res RunResult) {
 	st.span.SetAttributes(collect([]Attributer{attrs(res.attrs(opID))})...)
 }
 
+// ErrorInfo is what a deploy that did not succeed tells the developer (the outcome catalog): deploy.error.*.
+type ErrorInfo struct{ ID, Title, Action string }
+
+// Attrs implements Attributer.
+func (e ErrorInfo) Attrs() []Attr {
+	var b builder
+	b.str(AttrDeployErrorID, e.ID)
+	b.str(AttrDeployErrorTitle, e.Title)
+	b.str(AttrDeployErrorAction, e.Action)
+	return b
+}
+
+// BusyWaitInfo is what deploy.busy_wait measured: how long --wait-busy waited for the lease.
+type BusyWaitInfo struct{ Waited time.Duration }
+
+// Attrs implements Attributer.
+func (b BusyWaitInfo) Attrs() []Attr {
+	var bl builder
+	bl.add(num(AttrBusyWaitedS, int64(b.Waited/time.Second)))
+	return bl
+}
+
+// SetRunError writes deploy.error.* on the run span. Call it before the run ends; it does nothing outside a run.
+func SetRunError(ctx context.Context, e ErrorInfo) {
+	defer func() { _ = recover() }()
+	st := runStateFrom(ctx)
+	if st == nil {
+		return
+	}
+	st.span.SetAttributes(collect([]Attributer{e})...)
+}
+
 type attrs []Attr
 
 func (a attrs) Attrs() []Attr { return a }

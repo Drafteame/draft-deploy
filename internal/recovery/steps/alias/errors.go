@@ -3,6 +3,7 @@ package alias
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
@@ -50,6 +51,11 @@ type HealthcheckError struct {
 	NotHTTP bool
 	// StatusRule: the status rule failed (a payload with no statusCode reads as status 0, so Status alone cannot say it).
 	StatusRule bool
+	// LiveVersion is the version the alias keeps serving when the failure is a preflight (the new version never got traffic); set by
+	// the executor, empty otherwise.
+	LiveVersion string
+	// Percent is the share of traffic the new version had when its healthcheck failed (a rollback); set by the executor.
+	Percent int
 }
 
 // HTTPRule says that the answer was judged only by the HTTP rule (status or shape): the function ran and answered.
@@ -71,12 +77,37 @@ func (e *HealthcheckError) Unwrap() []error {
 	return []error{ErrHealthcheck, e.Cause}
 }
 
+// ValidationKind says why a validation decided to roll back: what the outcome catalog reports.
+type ValidationKind string
+
+// Kinds of a ValidationError.
+const (
+	// ValidationErrors: the new version had errors (any, with low traffic; above the threshold, with traffic).
+	ValidationErrors ValidationKind = "errors"
+	// ValidationNoData: a function with traffic whose new version showed no invocation datapoint.
+	ValidationNoData ValidationKind = "no_data"
+	// ValidationCloudWatch: CloudWatch could not be read, and real traffic is not approved blind.
+	ValidationCloudWatch ValidationKind = "cloudwatch"
+	// ValidationInconclusive: datapoints arrived but fewer invocations than the minimum.
+	ValidationInconclusive ValidationKind = "inconclusive"
+)
+
 // ValidationError is a "roll back" decision.
 type ValidationError struct {
 	Function string
 	Version  string
 	Reason   string
+	Kind     ValidationKind
 	Cause    error // CloudWatch error, when that is the reason
+	// ErrorRate and Threshold are the measured error rate and the policy it exceeded (fractions), when the rate decided.
+	ErrorRate, Threshold float64
+	// LiveVersion is the version the alias serves again after the rollback and Percent the share of traffic the new version had
+	// when it failed; set by the executor, empty/zero otherwise.
+	LiveVersion string
+	Percent     int
+	// Waited is how long the final hold lasted when the rollback is for no data, and WaitKind what it was ("grace" or "bake").
+	Waited   time.Duration
+	WaitKind string
 }
 
 func (e *ValidationError) Error() string {

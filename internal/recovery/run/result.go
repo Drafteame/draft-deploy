@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/outcome"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
@@ -93,6 +94,11 @@ type Report struct {
 	RevertedFunctions []string `json:"revertedFunctions,omitempty"`
 	// Measurements are the stage-metrics lines (CloudWatch ingestion latency study), see Result.Measurements.
 	Measurements []string `json:"measurements,omitempty"`
+	// SupersededBy is the commit that is live when this deploy did nothing because it is the same commit or an older one
+	// (Result SUCCEEDED, NoChange true, exit 0): see Supersede. Additive, omitempty.
+	SupersededBy string `json:"supersededBy,omitempty"`
+	// Functions are the functions that rolled out, for outcome.json. Not part of the result file.
+	Functions []outcome.Function `json:"-"`
 	// ExitCode is what the process should exit with. Not part of the file.
 	ExitCode int `json:"-"`
 }
@@ -186,7 +192,10 @@ func Deploy(ctx context.Context, d Deps, in Input) (rep Report, err error) {
 	if err != nil {
 		return reportOfError(err, nil, traceID), err
 	}
-	defer func() { s.Finish(err) }()
+	defer func() {
+		annotateOutcome(s.Ctx, err, rep, in)
+		s.Finish(err)
+	}()
 	if id := telemetry.TraceID(s.Ctx); id != "" {
 		traceID = id
 	}
@@ -233,7 +242,7 @@ func reportOfStatus(status model.OpStatus, reason model.BlockReason, sk, traceID
 func reportOfError(err error, res *Result, traceID string) Report {
 	rep := Report{SchemaVersion: 1, TraceID: traceID}
 	if res != nil {
-		rep.OperationID, rep.Warnings, rep.ClosedGeneration, rep.Measurements = res.OpID, res.Warnings, res.ClosedGeneration, res.Measurements
+		rep.OperationID, rep.Warnings, rep.ClosedGeneration, rep.Measurements, rep.Functions = res.OpID, res.Warnings, res.ClosedGeneration, res.Measurements, res.Functions
 	}
 	var blocked *BlockedError
 	var rolled *RolledBackError
@@ -272,4 +281,15 @@ func reportOfError(err error, res *Result, traceID string) Report {
 		rep.Result, rep.ExitCode = "FAILED", ExitFailed
 	}
 	return rep
+}
+
+// ReportOfError is the Report of a run that ended with err before or without a Result (see Deploy).
+func ReportOfError(err error, res *Result, traceID string) Report {
+	return reportOfError(err, res, traceID)
+}
+
+// SupersededReport is the Report of a deploy that did nothing because a newer commit (or the same one) is live: SUCCEEDED, no
+// change, exit 0.
+func SupersededReport(liveSHA string) Report {
+	return Report{SchemaVersion: 1, Result: string(model.OpSucceeded), NoChange: true, SupersededBy: liveSHA, ExitCode: ExitOK}
 }

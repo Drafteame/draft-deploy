@@ -57,6 +57,7 @@ func AttrKeys() []attribute.Key { return append([]attribute.Key(nil), attrRegist
 // Span names. The tree is documented in docs/recovery/CONTRACTS.md.
 var (
 	SpanRun             = span("deploy")
+	SpanBusyWait        = span("deploy.wait")
 	SpanPackageFetch    = span("recovery.package.fetch")
 	SpanLeaseAcquire    = span("recovery.lease.acquire")
 	SpanLeaseRenew      = span("recovery.lease.renew")
@@ -104,6 +105,7 @@ var (
 	EventTakeover           = event("takeover")
 	EventDriftDetected      = event("drift.detected")
 	EventReleaseMetadata    = event("release_metadata") // one per function of the plan: kept or reset, and why
+	EventFinalCheck         = event("final_check")      // strict gradual: one per function judged by metrics, what the check after the 100% found
 	EventBlocked            = event("blocked")
 	EventOwnWriteRecognized = event("own_write_recognized")
 	EventVerifyAlreadyDone  = event("verify.already_applied")
@@ -138,6 +140,10 @@ var (
 	AttrDeployOutcome     = key("deploy.outcome")
 	AttrDeployBlockReason = key("deploy.block.reason")
 	AttrDeployBlockStep   = key("deploy.block.step")
+	AttrBusyWaitedS       = key("busy.waited_s")
+	AttrDeployErrorID     = key("deploy.error.id")     // outcome catalog id (rolled_back.no_data, stale_package, ...)
+	AttrDeployErrorTitle  = key("deploy.error.title")  // the one-line title a developer reads
+	AttrDeployErrorAction = key("deploy.error.action") // the one thing to do
 	// Contract additions (S3, R6, L4): request resolution and the actor/reason
 	// of a cancel or a reauthorization. Actor is a hash or a role, reason is
 	// bounded and PII-free (see Actor and MaxReasonBytes).
@@ -202,7 +208,10 @@ var (
 	AttrValidationHealthcheckStatus  = key("validation.healthcheck.status")
 	AttrValidationHealthcheckLatency = key("validation.healthcheck.latency_ms")
 	AttrValidationCloudWatchError    = key("validation.cloudwatch_error")
+	AttrValidationTrafficRateRPS     = key("validation.traffic_rate_rps")     // Baseline: the median rate of the complete minutes of the lookback
+	AttrValidationTrafficRequiredRPS = key("validation.traffic_required_rps") // Baseline: the rate the class with_traffic needs
 	AttrValidationDecision           = key("validation.decision")
+	AttrValidationGraceWaitedMS      = key("validation.grace_waited_ms") // final_check: how long the strict data grace waited for the first datapoint
 
 	AttrPackageHash  = key("package.hash")
 	AttrPackageBytes = key("package.bytes")

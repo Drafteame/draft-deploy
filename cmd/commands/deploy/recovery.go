@@ -12,6 +12,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/pkgstore"
+	runpkg "github.com/Drafteame/draft-deploy/internal/recovery/run"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 )
 
@@ -46,7 +47,7 @@ func preparePackage(ctx context.Context, o deployaction.Options, req deployactio
 	}
 	res, err := build(ctx, prepareaction.Options{
 		ServiceDir: o.ServiceDir, ServiceName: o.ServiceName, Stage: o.Stage, Profile: o.Profile,
-		Bucket: cfg.PackageBucket, StateTable: cfg.StateTable, ReleaseID: os.Getenv("GITHUB_SHA"), Function: o.Function,
+		Bucket: cfg.PackageBucket, StateTable: cfg.StateTable, ReleaseID: runpkg.CheckoutSHA(os.Getenv), Function: o.Function,
 	})
 	if err != nil {
 		return "", err

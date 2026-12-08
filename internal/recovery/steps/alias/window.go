@@ -47,7 +47,11 @@ type WindowRead struct {
 	// complete (all of them when the read was not told which are).
 	Cumulative bool
 	// Final marks the last read of the bake: the cap of the hold, so a function with traffic that still shows no datapoint fails.
-	Final               bool
+	Final bool
+	// Hold is how long the final hold lasted at most, and Grace says it was the strict data grace (otherwise the bake): the
+	// message of a rollback for no data says what was waited for.
+	Hold                time.Duration
+	Grace               bool
 	CompleteErrors      float64
 	CompleteInvocations float64
 	CompleteDatapoints  int
@@ -216,7 +220,7 @@ func (c *Controller) ValidateStageFromWindow(ctx context.Context, p Params, b Ba
 			}
 			if w.Min > 0 && w.Datapoints > 0 && w.Invocations < w.Min {
 				return "", &ValidationError{Function: p.Function, Version: p.Version, Reason: fmt.Sprintf(
-					"inconclusive: only %.0f of the %.0f minimum invocations of green after the hold (a strict stage fails closed)", w.Invocations, w.Min)}
+					"inconclusive: only %.0f of the %.0f minimum invocations of green after the hold (a strict stage fails closed)", w.Invocations, w.Min), Kind: ValidationInconclusive}
 			}
 			return c.decide(p, b, metrics{Errors: w.Errors, Invocations: w.Invocations, Datapoints: w.Datapoints}, &info)
 		},

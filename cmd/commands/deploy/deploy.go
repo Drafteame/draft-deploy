@@ -3,12 +3,15 @@ package deploy
 
 import (
 	"errors"
+	"os"
+	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/Drafteame/draft-deploy/cmd/commands/internal/common"
 	deployaction "github.com/Drafteame/draft-deploy/internal/actions/deploy"
 	"github.com/Drafteame/draft-deploy/internal/pkg/log"
+	runpkg "github.com/Drafteame/draft-deploy/internal/recovery/run"
 )
 
 var opts deployaction.Options
@@ -72,6 +75,9 @@ func init() {
 
 	f.BoolVar(&opts.AllowIAMRemoval, "allow-iam-removal", false, "Recoverable mode: a separate deploy that may only REMOVE IAM permissions (no code or configuration change; needs --reason)")
 
+	f.DurationVar(&opts.WaitBusy, "wait-busy", 0, "Recoverable mode: when another deploy holds the service, wait for its lease up to this long (15m without a value, or DRAFT_DEPLOY_WAIT_BUSY) and then deploy; also makes the newest commit always end live (a deploy of a commit that is already live or older does nothing)")
+	f.Lookup("wait-busy").NoOptDefVal = runpkg.DefaultWaitBusy.String()
+	f.BoolVar(&opts.AllowOlder, "allow-older", false, "Recoverable mode: with --wait-busy, deploy this commit even when a newer one is already live (a deliberate deploy of an older commit; or DRAFT_DEPLOY_ALLOW_OLDER=true)")
 	f.IntVar(&opts.ParallelDeploys, "parallel-deploys", 0, "Recoverable mode: how many deploys of the release (the CI matrix size) share the Lambda API quota of the account; sets the request rate of this process (default 1, or DRAFT_DEPLOY_PARALLEL_DEPLOYS, or rollout.parallelDeploys in service.pkl)")
 
 	deployCmd.MarkFlagsOneRequired("service-dir", "service-name")
@@ -94,6 +100,16 @@ func run(cmd *cobra.Command, _ []string) {
 		*set = cmd.Flags().Changed(name)
 	}
 
+	if opts.WaitBusy == 0 {
+		w, err := runpkg.WaitBusyFromEnv(os.Getenv)
+		if err != nil {
+			log.Exitf(1, "deploy failed: %v", err)
+		}
+		opts.WaitBusy = w
+	}
+	if !opts.AllowOlder {
+		opts.AllowOlder = strings.EqualFold(os.Getenv(runpkg.EnvAllowOlder), "true")
+	}
 	deps := deployaction.DefaultDeps()
 	deps.Recovery = recoveryHook() // inert without --state-table and --package-bucket
 	if err := deployaction.ExecWith(cmd.Context(), opts, deps); err != nil {

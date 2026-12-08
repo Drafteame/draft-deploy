@@ -253,6 +253,9 @@ Neither fallback is silent: each one sets span attributes and adds a warning to 
   `validation.traffic_class_reason`: `metrics_read_failed` (the CloudWatch read failed; the release goes on and keeps its
   watch) or `new_alias` (nothing to measure). `metrics_read_failed` adds the warning "the traffic of the live version could
   not be measured". `unmeasured` is a value of the span only: the persisted class stays empty.
+  The class is decided on the median of the last 5 COMPLETE whole minutes (the newest bucket still being ingested is never
+  read), so a cut of the traffic does not flip it inside those minutes; the span carries `validation.traffic_rate_rps` (the
+  rate measured) and `validation.traffic_required_rps` (the rate `with_traffic` needs).
 - **Release metadata.** The event `release_metadata` of `recovery.plan` (one per function) and, when the function has steps, its
   `deploy.function` span carry `function.release_metadata` (`kept` or `reset`) and `function.release_metadata_reason` when it is
   reset: `code_changed`, `new_function`, `no_environment_declared`, or `live_environment_empty`. The last one is the fallback
@@ -588,7 +591,7 @@ created it, and `resume` only runs from that commit.
 - **Field**: `model.Op.ReleaseSHA` (`json:"releaseSha,omitempty"`, `dynamodbav:"releaseSha,omitempty"`). Name by evidence: the model already
   spells acronyms as `baselineSha256` / `leaseRunId` (camelCase, no all-caps), and the manifest already has `releaseId` (a CI release id,
   telemetry only: `GITHUB_SHA` today feeds `run.Input.ReleaseID`, `deploy.release.id`); `releaseSha` is explicit that it is the commit.
-- **Writer**: whoever CREATES the OP row, in the same write that reserves the service, with the value of `GITHUB_SHA`. Written once, NEVER
+- **Writer**: whoever CREATES the OP row, in the same write that reserves the service, with the commit that is checked out for the deploy: `DEPLOY_COMMIT` (exported by the CI action from `git rev-parse HEAD`) and, without it, `GITHUB_SHA` (the commit the workflow was launched from, which is NOT the deployed one when a run deploys an explicit version; a malformed `DEPLOY_COMMIT` is refused, never replaced). Written once, NEVER
   modified (no `Set("releaseSha", ...)` anywhere). Only two places create an OP row:
   - the deploy reservation (G1): `run/session.go:397-401` (`acquire`, the `model.Op{...}` that goes in the same transaction as
     `AcquireWrite`, origin/rd/integration-preview 8c6a0bc);
@@ -1664,3 +1667,58 @@ and the SHA-256 of that baseline: `OP.baselineRef` and `OP.baselineSha256`, both
   hash checked. Without them (an older op) a reader falls back to listing the prefix; several candidates is an error listing the keys.
 - **Why**: finding the baseline of a past generation without `s3:ListBucket` and without ambiguity when a failed close left an orphan under the same
   generation: the orphan is not the one the OP names.
+
+## Outcome catalog and outcome.json (DEV-1020)
+
+A developer whose deploy did not succeed must understand what happened and what to do without reading the code or the trace. The catalog
+(`internal/recovery/outcome`) has one entry per outcome: a **title** (one line), **why** (with the number that decided), **action** (one thing to do,
+or "Nothing to do."), and **links** (run, trace, logs of the new version, runbook). Everything is English. draft-deploy owns the text; backend-ci only
+renders it (GitHub annotation, job summary, Slack), so it is the same everywhere.
+
+- **IDs**: `rolled_back.healthcheck`, `rolled_back.errors`, `rolled_back.no_data`, `rolled_back.other`, `blocked.drift`, `blocked.rollback_failed`,
+  `blocked.other`, `stale_package`, `superseded`, `busy`, `busy_waiting`, `interrupted`, `resumed`, `aws_error`, `aws_throttled`, `preflight_failed`,
+  `config_error`, `noop`, `succeeded`, `failed` (the fallback). `severity` is the GitHub annotation level: `error`, `warning` or `notice`.
+- **`rolled_back.no_data`** is a rollback because the new version could not be validated (no invocation datapoints, or CloudWatch unreadable). In a
+  strict stage its action is never "push again": "Check the logs and metrics of the green version, then re-deploy or call platform."
+- **`outcome.json`** (schemaVersion 1) is written by `deploy` next to the result file (`draft-deploy-outcome.json` in its directory), or to
+  `DRAFT_DEPLOY_OUTCOME_FILE`. It is written for every end, success included, and never changes the exit code:
+  `id`, `severity`, `title`, `why`, `action`, `service`, `stage`, `function`, `operation`, `exitCode`, `functions[]` (`name`, `class`, `from`, `to`,
+  `result`: the functions that rolled out), `warnings[]` (always present, apart from the text), `links` (`run` from `GITHUB_SERVER_URL`,
+  `GITHUB_REPOSITORY` and `GITHUB_RUN_ID`; `trace` and `logs` on the Datadog site `DD_SITE`, default `datadoghq.com`; `runbook`).
+- **Slack lines** (additive, omitted when empty; schemaVersion stays 1): `impact` answers "were users affected?" in one line and `impactKind` (`none`,
+  `rolled_back`, `paused`, `interrupted`, `live`) picks the icon; `what` is the one line of what failed, with `**bold**` around the function and the number
+  that decided ("**tracehttp** v405 returned **HTTP 500** to its healthcheck", "**fn** v7 had **errors 3.2% > 0.75%** at 20% traffic"); `durationSeconds` is how
+  long the process ran. After a rollback the executor tells the outcome which version is live again and how much traffic the new one had when it failed.
+- **Root span**: `deploy.error.id`, `deploy.error.title` and `deploy.error.action` on `deploy` when the deploy did not succeed.
+- `alias.ValidationError.Kind` (`errors`, `no_data`, `cloudwatch`, `inconclusive`) is how a rollback is told apart without parsing its text.
+- **Several functions that fail.** The title names one function and adds "and N more"; the why lists up to five with their short reason, then "and N more".
+  Which functions are named depends on where the deploy fails. In preflight and in the parallel lanes, every function that was in flight when the first
+  one failed is reported; no new lane is dispatched after the first failure, so a service with more functions than workers reports only the ones that were
+  running. In the validation of the bake (gradual, 100 %), only the FIRST function that fails is reported: the others are not evaluated. Reporting them
+  would need their verdicts computed in memory from the window reads; it is not done, and rollback semantics are the same either way.
+
+## `--wait-busy` and the ordering of commits (DEV-1019)
+
+Without it a second deploy of a service whose lease is taken fails at once: `BUSY`, exit 5, nothing changed in AWS. With two merges in a row the
+newer commit would never deploy. `--wait-busy[=<duration>]` (default cap 15 min; or `DRAFT_DEPLOY_WAIT_BUSY` = a duration or `true`) is for CI,
+on `deploy` and on `prepare` (recoverable mode only). Everything below is off without it.
+
+- **Wait.** While the service is BUSY it polls its STATE every 15 s (the injected clock) until it is free. `deploy.wait` is the span
+  (`busy.waited_s`). It prints a `::notice` annotation when it starts and every minute: "Waiting for operation op-… in run <link>, lease expires at …".
+  BLOCKED is not waited for (it needs a person). At the cap it ends `BUSY` (exit 5, outcome `busy`, with how long it waited).
+- **Where.** BEFORE `prepare` reads `STATE.generation` (a package prepared while a deploy is open starts one generation behind and would be stale), and
+  again when `deploy` answers BUSY (the race between the wait and the lease).
+- **A dead holder is not waited for.** If the lease of the holder ran out and the state is still BUSY, its operation stays open and nobody runs it: waiting cannot
+  free it. The wait ends at once with `busy` and the message says the operation is open and that `status` names the command (`resume` or `takeover`).
+  A wait never takes over.
+- **The newest commit ends live.** The live release is the `releaseSha` of the newest generation closed by a SUCCEEDED deploy (a ROLLED_BACK close is skipped).
+  Before the lease, a deploy whose commit has a descendant live ends `superseded` (SUCCEEDED, `noChange`, `supersededBy`, exit 0, notice "a newer commit (<sha>)
+  is already live; nothing to do"). The same commit live does not skip the deploy (a redeploy refreshes what is not in git). On a stale package: the same commit or a
+  descendant live is `superseded`; a commit NEWER than the live one deploys again once, against the generation read now (the package does not depend on it).
+  So with A holding and B (older) and C (newer) waiting, C ends live whichever takes the lease first.
+- **Git.** The order comes from `git merge-base --is-ancestor` in the checkout. Without git, with a commit missing (a shallow clone) or with histories that do not
+  line up, the rule cannot decide: the deploy behaves as before and the report carries a warning. The CI checkout needs the whole history (`fetch-depth: 0`, or a
+  blobless unshallow fetch): the live commit can be any number of commits behind.
+- **`--allow-older`** (or `DRAFT_DEPLOY_ALLOW_OLDER=true`) turns the rule off: a deliberate deploy of an older commit (a manual rollback by redeploy).
+  Automatic deploys never pass it. The manual deploy workflow (`deploy_manual_all`) passes it when its `version` input is explicit, because a manual
+  redeploy of an older commit is intentional; without it that redeploy would end `superseded` and change nothing. The `superseded` action says so.

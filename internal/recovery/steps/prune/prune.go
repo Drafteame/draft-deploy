@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
@@ -209,7 +210,10 @@ func (r Result) Summary() string {
 	if r.InputErr != nil {
 		return fmt.Sprintf("%s: nothing deleted: %v", r.Function, r.InputErr)
 	}
-	return fmt.Sprintf("%s: deleted %d, protected %d, failed %d", r.Function, len(r.Deleted), len(r.Protected), len(r.Failed))
+	if len(r.Failed) > 0 { // the error of the first failure: the count alone does not say why
+		return fmt.Sprintf("%s: deleted %d, protected %d, failed %d (first: version %s: %v)", r.Function, len(r.Deleted), len(r.Protected), len(r.Failed), r.Failed[0].Version, r.Failed[0].Err)
+	}
+	return fmt.Sprintf("%s: deleted %d, protected %d, failed 0", r.Function, len(r.Deleted), len(r.Protected))
 }
 
 // Prune lists and deletes old versions per function. It never returns an
@@ -394,11 +398,37 @@ func decide(ctx context.Context, l Lister, fn Function) (Result, []string) {
 
 // deleteVersion deletes one version: deleted says AWS deleted it now; a NotFound is neither deleted nor a failure
 // (already gone: a retry).
+// deleteAttempts is how many times a DeleteFunction that AWS throttles is tried (the prune runs outside the retry policy of the
+// engine and the limiter does not retry). deleteBackoff is the pause after the first throttle, and doubles in effect (n x).
+const deleteAttempts = 3
+
+var deleteBackoff = 500 * time.Millisecond
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
 func deleteVersion(ctx context.Context, d Deleter, name, v string) (deleted bool, failed *DeleteFailure) {
 	if err := ctx.Err(); err != nil {
 		return false, &DeleteFailure{Version: v, Err: err}
 	}
-	_, err := d.DeleteFunction(ctx, &lambda.DeleteFunctionInput{FunctionName: aws.String(name), Qualifier: aws.String(v)})
+	var err error
+	for attempt := 1; ; attempt++ {
+		_, err = d.DeleteFunction(ctx, &lambda.DeleteFunctionInput{FunctionName: aws.String(name), Qualifier: aws.String(v)})
+		if err == nil || attempt >= deleteAttempts || telemetry.ClassifyError(err) != telemetry.ClassThrottle {
+			break // only a throttle is retried: any other error says what it says
+		}
+		if sleepCtx(ctx, time.Duration(attempt)*deleteBackoff) != nil {
+			break
+		}
+	}
 	var nf *lambdatypes.ResourceNotFoundException
 	switch {
 	case errors.As(err, &nf):

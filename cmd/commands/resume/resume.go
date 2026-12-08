@@ -186,7 +186,7 @@ func resumeInput(in run.Input) (run.ResumeInput, error) {
 		return run.ResumeInput{}, errors.New("resume needs a GitHub token in GITHUB_TOKEN (actions: write) to ask about the previous run")
 	}
 	return run.ResumeInput{
-		Input: in, Repo: r, CheckoutSHA: firstNonEmpty(getenv("GITHUB_SHA")),
+		Input: in, Repo: r, CheckoutSHA: run.CheckoutSHA(getenv),
 		GitHub: &recoverpkg.GitHubREST{Token: token, BaseURL: firstNonEmpty(getenv("GITHUB_API_URL"), recoverpkg.DefaultGitHubAPI)},
 	}, nil
 }

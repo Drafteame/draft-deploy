@@ -29,7 +29,10 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/pkg/log"
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/outcome"
 	"github.com/Drafteame/draft-deploy/internal/recovery/pkgstore"
+	"github.com/Drafteame/draft-deploy/internal/recovery/run"
+	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 
 	"github.com/Drafteame/draft-deploy/internal/pkg/awsclient"
 )
@@ -49,6 +52,9 @@ type Options struct {
 	// ReleaseID is the optional CI release that originated the package. It is
 	// recorded in the manifest but does not change the package hash.
 	ReleaseID string
+	// WaitBusy (--wait-busy), when positive, makes prepare wait while another run holds the service, up to that long, BEFORE it
+	// reads STATE.generation: a package prepared while a deploy is open would start one generation behind and be stale.
+	WaitBusy time.Duration
 	// Function limits the package to one function key (--function): only it is
 	// read, built and uploaded, and the manifest says so (Manifest.Scope). Empty:
 	// the whole service.
@@ -207,7 +213,14 @@ func Run(ctx context.Context, opts Options, d Deps) (*Result, error) {
 		if d.DynamoDB == nil {
 			return nil, errors.New("state table set but no DynamoDB client")
 		}
-		g, err := readGeneration(ctx, d.DynamoDB, opts.StateTable, model.PartitionKey(d.Account, d.Region, svc.Name, svc.Stage))
+		pk := model.PartitionKey(d.Account, d.Region, svc.Name, svc.Stage)
+		if opts.WaitBusy > 0 {
+			rd := stateGetter{c: d.DynamoDB, table: opts.StateTable}
+			if _, err := run.WaitIdle(ctx, rd, pk, run.WaitOptions{Cap: opts.WaitBusy, Notify: waitNotice(svc.Name, svc.Stage)}); err != nil {
+				return nil, err
+			}
+		}
+		g, err := readGeneration(ctx, d.DynamoDB, opts.StateTable, pk)
 		if err != nil {
 			return nil, err
 		}
@@ -389,6 +402,44 @@ func sortedCopy(in []string) []string {
 	out := slices.Clone(in)
 	slices.Sort(out)
 	return out
+}
+
+// stateGetter reads the STATE row with the one call prepare may make (a strongly consistent GetItem): what --wait-busy polls.
+type stateGetter struct {
+	c     StateReader
+	table string
+}
+
+func (g stateGetter) GetState(ctx context.Context, pk string) (model.State, error) {
+	out, err := g.c.GetItem(ctx, &dynamodb.GetItemInput{
+		TableName: awssdk.String(g.table),
+		Key: map[string]ddbtypes.AttributeValue{
+			"PK": &ddbtypes.AttributeValueMemberS{Value: pk},
+			"SK": &ddbtypes.AttributeValueMemberS{Value: model.SKState},
+		},
+		ConsistentRead: awssdk.Bool(true),
+	})
+	if err != nil {
+		return model.State{}, fmt.Errorf("reading state from table %q: %w", g.table, err)
+	}
+	if len(out.Item) == 0 {
+		return model.State{}, store.ErrNotFound
+	}
+	var st model.State
+	if err := attributevalue.UnmarshalMap(out.Item, &st); err != nil {
+		return model.State{}, fmt.Errorf("decoding state row: %w", err)
+	}
+	return st, nil
+}
+
+// waitNotice logs what a wait tells the developer, as a GitHub notice annotation too.
+func waitNotice(service, stage string) func(outcome.Facts) {
+	return func(f outcome.Facts) {
+		f.Service, f.Stage = service, stage
+		title, why, action := outcome.Of(outcome.BusyWaiting, f)
+		log.Infof("%s %s %s", title, why, action)
+		fmt.Printf("::notice title=%s::%s\n", outcome.EscapeProperty(title), outcome.EscapeData(why+" "+action))
+	}
 }
 
 // readGeneration reads STATE.generation with one consistent, read-only

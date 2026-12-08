@@ -84,13 +84,9 @@ func (c *Controller) Baseline(ctx context.Context, p Params) (b Baseline, err er
 		} else {
 			info = c.trafficInfo(b)
 			info.WindowS = b.WindowS
+			info.TrafficRateRPS, info.TrafficRequiredRPS = b.TrafficRateRPS, b.TrafficRequiredRPS
 		}
 		return b, nil
-	}
-	m, window, err := c.baselineMetrics(ctx, p.Function, p.Alias, cur.version)
-	if err != nil {
-		info.CloudWatchError = true
-		return b, fmt.Errorf("%w: %w", ErrBaselineUnavailable, err)
 	}
 	cfg := c.cfg.Rollout
 	required := cfg.MinInvocations
@@ -98,10 +94,13 @@ func (c *Controller) Baseline(ctx context.Context, p Params) (b Baseline, err er
 		// Fixed reference inputs, not the stage and hold of the plan (see strategy.ReferenceStagePct).
 		required = strategy.RequiredBlueInvocationsReference(cfg.TrafficLookback, cfg.MinInvocations)
 	}
-	b.Traffic = telemetry.TrafficClass(strategy.ClassifyTraffic(m.Datapoints, m.Invocations, required))
-	b.Invocations = int64(m.Invocations)
-	b.WindowS = int64(window / time.Second)
+	b, err = c.baselineTraffic(ctx, b, p.Function, p.Alias, cur.version, required)
+	if err != nil {
+		info.CloudWatchError = true
+		return b, fmt.Errorf("%w: %w", ErrBaselineUnavailable, err)
+	}
 	info = c.trafficInfo(b)
+	info.TrafficRateRPS, info.TrafficRequiredRPS = b.TrafficRateRPS, b.TrafficRequiredRPS
 	if b.Traffic == telemetry.TrafficLow && !p.Health.Enabled {
 		return b, ErrHealthcheckRequired
 	}
@@ -581,7 +580,7 @@ func (c *Controller) judge(ctx context.Context, p Params, b Baseline, info *tele
 	m, err := c.metrics(ctx, p.Function, p.Alias, p.Version)
 	if err != nil {
 		info.CloudWatchError = true
-		return "", &ValidationError{Function: p.Function, Version: p.Version, Reason: "CloudWatch cannot be read; real traffic is not approved blind", Cause: err}
+		return "", &ValidationError{Function: p.Function, Version: p.Version, Reason: "CloudWatch cannot be read; real traffic is not approved blind", Kind: ValidationCloudWatch, Cause: err}
 	}
 	return c.decide(p, b, m, info)
 }
@@ -597,16 +596,21 @@ func (c *Controller) decide(p Params, b Baseline, m metrics, info *telemetry.Val
 	info.ErrorRate = rate
 	low := b.Traffic == telemetry.TrafficLow
 	var reason string
+	kind := ValidationErrors
 	switch {
 	case low && m.Errors > 0:
 		reason = fmt.Sprintf("green had %.0f errors with low traffic", m.Errors)
 	case !low && m.Datapoints == 0:
-		reason = "no invocation datapoints for green"
+		reason, kind = "no invocation datapoints for green", ValidationNoData
 	case !low && rate > cfg.ErrorRateThreshold:
 		reason = fmt.Sprintf("green error rate %.4f exceeded policy (errors=%.0f invocations=%.0f)", rate, m.Errors, m.Invocations)
 	}
 	if reason != "" {
-		return "", &ValidationError{Function: p.Function, Version: p.Version, Reason: reason}
+		ve := &ValidationError{Function: p.Function, Version: p.Version, Reason: reason, Kind: kind}
+		if kind == ValidationErrors && !low {
+			ve.ErrorRate, ve.Threshold = rate, cfg.ErrorRateThreshold
+		}
+		return "", ve
 	}
 	return canonical(struct {
 		Decision    string `json:"decision"`
@@ -630,8 +634,22 @@ func (c *Controller) decideCumulative(p Params, b Baseline, w WindowRead, info *
 	if w.Invocations > 0 {
 		info.ErrorRate = w.Errors / w.Invocations
 	}
+	var ratef, thrf float64 // set when the rate decides
 	fail := func(reason string) (string, error) {
-		return "", &ValidationError{Function: p.Function, Version: p.Version, Reason: reason}
+		kind := ValidationErrors
+		if w.Final && w.Datapoints == 0 {
+			kind = ValidationNoData
+		} else if w.Final { // every stage before passed: the errors showed up with all the traffic on the new version
+			reason = "errors started at 100%: " + reason
+		}
+		ve := &ValidationError{Function: p.Function, Version: p.Version, Reason: reason, Kind: kind, ErrorRate: ratef, Threshold: thrf}
+		if kind == ValidationNoData && w.Hold > 0 {
+			ve.Waited, ve.WaitKind = w.Hold, "bake"
+			if w.Grace {
+				ve.WaitKind = "grace"
+			}
+		}
+		return "", ve
 	}
 	switch low, judgeable := b.Traffic == telemetry.TrafficLow, w.Judgeable(); {
 	case low && w.Errors > 0:
@@ -647,12 +665,13 @@ func (c *Controller) decideCumulative(p Params, b Baseline, w WindowRead, info *
 		}{"promote", "healthcheck"}), nil
 	case w.Final && w.Datapoints == 0:
 		// The cap of the bake with traffic and not one datapoint of the new version since the first stage's move.
-		return fail(fmt.Sprintf("no invocation datapoints for green over the rollout (blue had %.0f invocations over the same range)", w.BlueInvocations))
+		return fail(noDataReason(b, w))
 	case judgeable:
 		// Judgeable: the rate is the cumulative one of the whole read (partial buckets too, so a burst in the last minute is
 		// seen; the completeness only decides WHEN a rate can be judged). It fails only when it exceeds the threshold AND is
 		// more than double the old version's rate over the same range (the threshold alone when the old one has no data).
 		if w.RateFails(cfg.ErrorRateThreshold) {
+			ratef, thrf = info.ErrorRate, cfg.ErrorRateThreshold
 			return fail(fmt.Sprintf("green error rate %.4f exceeded policy over the stages so far and more than double blue's (errors=%.0f invocations=%.0f; blue errors=%.0f invocations=%.0f)",
 				info.ErrorRate, w.Errors, w.Invocations, w.BlueErrors, w.BlueInvocations))
 		}
@@ -727,4 +746,27 @@ func (c *Controller) validateRestored(ctx context.Context, p Params, b Baseline)
 		},
 	})
 	return err
+}
+
+// noDataReason is the message of a rollback for no data at the cap of the final hold. It cites the classification made BEFORE the
+// deploy (the blue version had traffic then) and what was waited for, so it never reads as if blue had no traffic.
+func noDataReason(b Baseline, w WindowRead) string {
+	const head = "no invocation datapoints for green over the rollout"
+	if b.WindowS <= 0 || w.Hold <= 0 {
+		return fmt.Sprintf("%s (blue had %.0f invocations over the same range)", head, w.BlueInvocations)
+	}
+	wait := "bake"
+	if w.Grace {
+		wait = "grace"
+	}
+	return fmt.Sprintf("%s: blue had %d invocations in the %s before the deploy; the new version had none after a %d s %s",
+		head, b.Invocations, seconds(b.WindowS), int64(w.Hold/time.Second), wait)
+}
+
+// seconds writes a span of seconds the way the messages do: "5 min" when it is whole minutes, "180 s" otherwise.
+func seconds(n int64) string {
+	if n >= 60 && n%60 == 0 {
+		return fmt.Sprintf("%d min", n/60)
+	}
+	return fmt.Sprintf("%d s", n)
 }

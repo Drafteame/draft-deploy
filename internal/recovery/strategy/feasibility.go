@@ -23,6 +23,16 @@ const (
 // it dominates (a configured hold is never shortened).
 const FirstDatapointMaxWait = 90 * time.Second
 
+// StrictDataGrace is how long a strict progressive plan waits, after the 100% move, for a function that had traffic before the
+// deploy and whose new version has not shown one datapoint yet (Lambda publishes metrics 1 to 2 minutes late: p95 of a complete
+// bucket is 64 s, so 180 s leaves margin). The wait ends as soon as the data arrives. At its end a function that is still
+// silent fails closed (rolled_back.no_data); a function that had no traffic before is judged by the healthcheck and never waits.
+const StrictDataGrace = 180 * time.Second
+
+// StrictDefaultBake is the observation at 100% of a strict progressive plan when bakeSeconds is not set. The bake is the single hold
+// after the 100%: it replaces the data grace (the same polls, the same cap), it does not add to it.
+const StrictDefaultBake = 120 * time.Second
+
 // Reference inputs of the classification of strict stages (DEV-930): the first stage percentage and the cap of the
 // reference stage (10 percent with a 120 s hold). The classification does NOT follow the stages and holds of the plan that runs (the progressive
 // plan has 5% and 45 s, below the 64 s ingestion latency, which would make the requirement infinite): it uses these fixed

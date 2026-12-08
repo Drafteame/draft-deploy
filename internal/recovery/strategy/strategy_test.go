@@ -32,8 +32,8 @@ func TestResolveDefaults(t *testing.T) {
 		// dev and feature: direct to 100% then a 60 s watch. prod and every other stage: the progressive plan.
 		{"dev", config.StrategyDirect, nil, 0, 0, false, sec(30), sec(30), 10, sec(1), sec(60)},
 		{"feature", config.StrategyDirect, nil, 0, 0, false, sec(30), sec(30), 10, sec(1), sec(60)},
-		{"prod", config.StrategyGradual, []int{5, 20, 50, 75}, sec(45), 0, true, sec(60), sec(60), 10, sec(3), 0},
-		{"staging", config.StrategyGradual, []int{5, 20, 50, 75}, sec(45), 0, true, sec(60), sec(60), 10, sec(3), 0},
+		{"prod", config.StrategyGradual, []int{5, 20, 50, 75}, sec(45), sec(120), true, sec(60), sec(60), 10, sec(3), 0},
+		{"staging", config.StrategyGradual, []int{5, 20, 50, 75}, sec(45), sec(120), true, sec(60), sec(60), 10, sec(3), 0},
 	}
 	for _, c := range cases {
 		r, err := Resolve(c.stage, nil, Flags{})
@@ -49,18 +49,25 @@ func TestResolveDefaults(t *testing.T) {
 
 func TestResolveGradualDefaults(t *testing.T) {
 	r, err := Resolve("prod", nil, Flags{Strategy: "gradual"})
-	if err != nil || !slices.Equal(r.Steps, []int{5, 20, 50, 75}) || r.Step != sec(45) || r.Bake != 0 {
+	if err != nil || !slices.Equal(r.Steps, []int{5, 20, 50, 75}) || r.Step != sec(45) || r.Bake != StrictDefaultBake {
 		t.Fatalf("prod gradual: %+v %v", r, err)
 	}
 	if p := r.Policy(); !slices.Equal(p.Steps, []int{5, 20, 50, 75, 100}) || p.Interval != sec(45) {
 		t.Fatalf("prod policy: %+v", p)
 	}
-	// a one-step gradual is what replaces the retired canary; the bake of a gradual stays opt-in
-	if c, err := Resolve("prod", nil, Flags{Strategy: "gradual", Steps: []int{10}}); err != nil || !slices.Equal(c.Steps, []int{10}) || c.Step != sec(45) || c.Bake != 0 {
+	// a one-step gradual is what replaces the retired canary; a strict one bakes 120 s by default
+	if c, err := Resolve("prod", nil, Flags{Strategy: "gradual", Steps: []int{10}}); err != nil || !slices.Equal(c.Steps, []int{10}) || c.Step != sec(45) || c.Bake != sec(120) {
 		t.Fatalf("prod one-step gradual: %+v %v", c, err)
 	}
 	if b, err := Resolve("prod", nil, Flags{BakeSeconds: ip(120)}); err != nil || b.Bake != sec(120) {
 		t.Fatalf("prod bake: %+v %v", b, err)
+	}
+	// bakeSeconds 0 turns the strict default off; a longer delay and window lift the default to what the bake must cover
+	if b, err := Resolve("prod", nil, Flags{BakeSeconds: ip(0)}); err != nil || b.Bake != 0 {
+		t.Fatalf("prod bake 0: %+v %v", b, err)
+	}
+	if b, err := Resolve("prod", nil, Flags{EvaluationSeconds: ip(120)}); err != nil || b.Bake != sec(180) {
+		t.Fatalf("prod bake with a 120 s window: %+v %v", b, err)
 	}
 	r, err = Resolve("dev", nil, Flags{Strategy: "gradual"})
 	if err != nil || r.Step > RelaxedMaxWait {
@@ -206,8 +213,8 @@ func TestBuildPlan(t *testing.T) {
 		bake     time.Duration
 	}{
 		{"direct", direct, map[string]model.TrafficClass{"a": hi}, config.StrategyDirect, false, 0, false, nil, 0},
-		{"prod default", prod, map[string]model.TrafficClass{"a": hi, "b": lo}, config.StrategyGradual, false, 4, true, []string{"b"}, 0},
-		{"one-step gradual with traffic", oneStep, map[string]model.TrafficClass{"a": hi, "b": lo}, config.StrategyGradual, false, 1, true, []string{"b"}, 0},
+		{"prod default", prod, map[string]model.TrafficClass{"a": hi, "b": lo}, config.StrategyGradual, false, 4, true, []string{"b"}, sec(120)},
+		{"one-step gradual with traffic", oneStep, map[string]model.TrafficClass{"a": hi, "b": lo}, config.StrategyGradual, false, 1, true, []string{"b"}, sec(120)},
 		{"one-step gradual all low", oneStep, map[string]model.TrafficClass{"a": lo, "b": ""}, config.StrategyDirect, true, 0, false, []string{"a", "b"}, 0},
 		{"one-step gradual none", oneStep, nil, config.StrategyDirect, true, 0, false, nil, 0},
 		{"gradual", gradual, map[string]model.TrafficClass{"a": hi}, config.StrategyGradual, false, 4, true, nil, sec(180)},

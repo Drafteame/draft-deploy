@@ -281,10 +281,20 @@ func TestChaos_CH01_3_two_merges_deploy_the_same_service(t *testing.T) {
 	hA, hB := setup(e)
 	reps, errs := e.cghRace(cghMerge{4821, shaA, hA}, cghMerge{4822, shaB, hB})
 	win, lose := splitWinner(t, reps, errs)
-	busy := requireBusy(t, reps[lose], errs[lose])
-	winRun := []string{"4821/1", "4822/1"}[win]
-	if busy.RunID != winRun || busy.OpID != reps[win].OperationID {
-		t.Fatalf("the loser is told the service is held by run %q operation %q, want run %s operation %s", busy.RunID, busy.OpID, winRun, reps[win].OperationID)
+	// Two results are valid for the loser, by timing: it reached the reservation while the winner held it (busy, told who holds
+	// the service), or after the winner closed (its package, prepared against generation 1, is a stale package at generation 2).
+	// Either way it touched nothing: the outcome check below proves it.
+	var staleLoser *planner.StalePackageError
+	if errors.As(errs[lose], &staleLoser) {
+		if staleLoser.Base != 1 || staleLoser.Current != 2 || reps[lose].ExitCode != ExitFailed {
+			t.Fatalf("the loser = %+v, %v; want busy or the stale package (base 1, current 2)", reps[lose], errs[lose])
+		}
+	} else {
+		busy := requireBusy(t, reps[lose], errs[lose])
+		winRun := []string{"4821/1", "4822/1"}[win]
+		if busy.RunID != winRun || busy.OpID != reps[win].OperationID {
+			t.Fatalf("the loser is told the service is held by run %q operation %q, want run %s operation %s", busy.RunID, busy.OpID, winRun, reps[win].OperationID)
+		}
 	}
 	e.chaosOutcome(t).require(t, "two merges at once", want) // the loser made no Lambda call, wrote no row and no object
 	if st := e.state(t); st.LeaseEpoch != 1 || st.Generation != 2 || st.Availability != model.AvailabilityAvailable {

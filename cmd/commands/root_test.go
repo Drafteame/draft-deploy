@@ -62,9 +62,9 @@ func TestDeployWithoutStateTableIsUnchanged(t *testing.T) {
 	// --adopt-drift and --reason (R5) are the other one: they say why what AWS holds
 	// is the starting point of THIS deploy. All of them are refused before any AWS call
 	// unless the recoverable mode is on (internal/actions/deploy tests). So is
-	// --allow-iam-removal (it shares --reason), --parallel-deploys (it sizes the limiter), and --concurrency / --rollout-watch-seconds / --rollout-traffic-lookback-seconds.
+	// --wait-busy and --allow-older (DEV-1019: the lease wait and the ordering of commits), --allow-iam-removal (it shares --reason), --parallel-deploys (it sizes the limiter), and --concurrency / --rollout-watch-seconds / --rollout-traffic-lookback-seconds.
 	wantDeployFlags := []string{
-		"reauthorize", "reauthorize-reason", "reonboard", "adopt-drift", "reason", "allow-iam-removal", "parallel-deploys", "concurrency", "rollout-watch-seconds", "rollout-traffic-lookback-seconds",
+		"reauthorize", "reauthorize-reason", "reonboard", "adopt-drift", "reason", "allow-iam-removal", "parallel-deploys", "wait-busy", "allow-older", "concurrency", "rollout-watch-seconds", "rollout-traffic-lookback-seconds",
 		"dry-run", "function", "keep-versions", "parallel", "profile",
 		"rollout", "rollout-bake-seconds", "rollout-error-threshold",
 		"rollout-evaluation-seconds", "rollout-metrics-delay-seconds",

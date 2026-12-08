@@ -18,6 +18,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
+	"github.com/Drafteame/draft-deploy/internal/recovery/outcome"
 	"github.com/Drafteame/draft-deploy/internal/recovery/ratelimit"
 	"github.com/Drafteame/draft-deploy/internal/recovery/recover"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
@@ -50,6 +51,8 @@ type Result struct {
 	// Measurements are the `stage-metrics function=<f> firstDatapointAfterSec=<n|none> minInvocationsAfterSec=<n|none>
 	// invocations=<n> errors=<n> stage=<pct>` lines of the stage holds, one per function with traffic and stage.
 	Measurements []string
+	// Functions are the functions that rolled out (class of the live version, versions from and to), for outcome.json.
+	Functions []outcome.Function
 }
 
 // Workaround is the way out the operator is told when a plan needs a validation
@@ -82,7 +85,7 @@ func (s *Session) Execute() (*Result, error) {
 func newExecutor(s *Session) *executor {
 	x := &executor{
 		s: s, r: s.r, kit: s.Kit, plan: s.Plan, ctx: s.Ctx, opID: s.r.opID,
-		baselines: map[string]alias.Baseline{}, versions: map[string]string{}, attempted: map[string]bool{}, restored: map[string]bool{}, lastMove: map[string]alias.Move{}, unvalidated: map[string]bool{},
+		baselines: map[string]alias.Baseline{}, versions: map[string]string{}, attempted: map[string]bool{}, restored: map[string]bool{}, lastMove: map[string]alias.Move{}, unvalidated: map[string]bool{}, dataSeen: map[string]bool{},
 		keyOfName: map[string]string{}, failedRows: map[string]model.Step{}, opRev: s.Op.Revision, status: s.Op.Status, phase: s.Op.Phase,
 	}
 	for _, f := range s.Plan.Functions {
@@ -138,6 +141,7 @@ type executor struct {
 	lastMove     map[string]alias.Move // the move being attempted, by function key
 	moveOrder    []string              // function keys in the order their alias was first asked to move
 	unvalidated  map[string]bool       // restored, but the validation after the restore failed
+	dataSeen     map[string]bool       // functions whose new version has shown a datapoint in a CloudWatch read of this run
 	failedRow    *model.Step           // the ledger step that was failing when the first error arrived
 	justRestored string                // the function restored by the step that is failing
 	keyOfName    map[string]string
@@ -491,7 +495,12 @@ func (x *executor) preflight(ps PlanStep) error {
 	if !p.Health.Enabled {
 		return nil // X6 runs no PREFLIGHT without a healthcheck (Move.NoHealthcheck is the other half)
 	}
-	return x.kit.Alias.Preflight(x.ctx, p, b)
+	err = x.kit.Alias.Preflight(x.ctx, p, b)
+	var he *alias.HealthcheckError
+	if errors.As(err, &he) {
+		he.LiveVersion = b.BlueVersion // the outcome says what keeps serving
+	}
+	return err
 }
 
 // updateAlias is the UPDATE_ALIAS of L2: every move of the rollout, with the
@@ -576,6 +585,7 @@ func (x *executor) rollbackIfMoved(key string, p alias.Params, b alias.Baseline,
 	if b.BlueVersion == "" {
 		return cause
 	}
+	x.annotateRollback(key, b, cause)
 	// The cause travels in a box so that "the rollback and its validation went
 	// through" is a pointer comparison (errors of any type are not always comparable).
 	box := &causeBox{err: cause}
@@ -801,7 +811,12 @@ func (x *executor) wasAttempted(key string) bool {
 func (x *executor) result() *Result {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	return &Result{OpID: x.opID, Status: x.status, Warnings: slices.Clone(x.warnings), Measurements: slices.Clone(x.measurements)}
+	var fns []outcome.Function
+	for key, b := range x.baselines {
+		fns = append(fns, outcome.Function{Name: key, Class: string(b.Traffic), From: b.BlueVersion, To: x.versions[key]})
+	}
+	slices.SortFunc(fns, func(a, b outcome.Function) int { return strings.Compare(a.Name, b.Name) })
+	return &Result{OpID: x.opID, Status: x.status, Warnings: slices.Clone(x.warnings), Measurements: slices.Clone(x.measurements), Functions: fns}
 }
 
 // verifiedNotAppliedMove: the step that failed is an UPDATE_ALIAS the engine closed FAILED
@@ -1533,5 +1548,20 @@ func (x *executor) recordStepCause(row model.Step, err error) {
 	w := store.UpdateRow(model.Key{PK: x.s.PK, SK: row.SK}, cur.Revision, []store.Change{store.Set("failureCause", laneCauseText(err))})
 	if _, werr := retryWrite(x.ctx, x.r.clk, func() (store.WriteInfo, error) { return x.s.Lease.TransactInfo(x.ctx, w) }); werr != nil {
 		x.warn(fmt.Sprintf("the failure cause of step %d was not recorded: %v", n, werr))
+	}
+}
+
+// annotateRollback tells the outcome what keeps serving after the rollback and how much traffic the new version had when it failed.
+func (x *executor) annotateRollback(key string, b alias.Baseline, cause error) {
+	x.mu.Lock()
+	percent := x.lastMove[key].GreenPercent
+	x.mu.Unlock()
+	var hc *alias.HealthcheckError
+	var val *alias.ValidationError
+	switch {
+	case errors.As(cause, &hc):
+		hc.LiveVersion, hc.Percent = b.BlueVersion, percent
+	case errors.As(cause, &val):
+		val.LiveVersion, val.Percent = b.BlueVersion, percent
 	}
 }

@@ -3,6 +3,8 @@ package run
 import (
 	"context"
 	"encoding/json"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry/telemetrytest"
 	"strings"
 	"sync"
 	"testing"
@@ -67,7 +69,7 @@ func firstDataService(t *testing.T, traffic func(string) bool, hold *int, series
 	t.Helper()
 	e, in, _, d := progService(t, 2, healthy(-1))
 	if hold != nil {
-		r, err := strategy.Resolve("prod", nil, strategy.Flags{StepSeconds: hold})
+		r, err := strategy.Resolve("prod", nil, strategy.Flags{StepSeconds: hold, BakeSeconds: new(int)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -103,20 +105,49 @@ func TestProgressiveFirstStageWaitsForTheFirstDatapoint(t *testing.T) {
 	}
 }
 
-// (2) No datapoint ever: the first stage advances at the 90 s maximum, the plan completes with no failure, and the later stages
-// are not extended (6 + 3 + 3 + 3 polls).
+// (2) No datapoint ever and a baseline with traffic: the first stage advances at the 90 s maximum, the later stages follow,
+// and the strict grace (StrictDataGrace) ends the deploy as a rollback because the new version has no data.
 func TestProgressiveFirstStageStopsWaitingAtTheMaximum(t *testing.T) {
 	e, in, cw, d := firstDataService(t, allTraffic, nil, func(string) fnSeries { return fnSeries{arrive: -1} })
+	rep, err := Deploy(t.Context(), d, in)
+	if err == nil || rep.Result != string(model.OpRolledBack) {
+		t.Fatalf("Deploy: %v %+v", err, rep)
+	}
+	e.requireAliasesOn(t, 2, "1")
+	requireFinalCheck(t, rep, "decision=no_data graceWaitedMs=180000")
+	// The message cites the classification made before the deploy, not blue's traffic during the rollout.
+	if m := err.Error(); !strings.Contains(m, "blue had") || !strings.Contains(m, "invocations in the 5 min before the deploy") || !strings.Contains(m, "the new version had none after a 180 s grace") {
+		t.Fatalf("the rollback message does not cite the baseline and the grace: %v", err)
+	}
+	if want := 6 + 3 + 3 + 3 + int(strategy.StrictDataGrace/(15*time.Second)); cw.polls() != want {
+		t.Fatalf("%d polls, want %d (90 s, 45 s x3, then the %v grace)", cw.polls(), want, strategy.StrictDataGrace)
+	}
+}
+
+// DEV-1019: the same service with a low-traffic baseline has no data to wait for: the healthcheck decides, as before.
+func TestProgressiveNoDataWithLowBaselineSucceeds(t *testing.T) {
+	e, in, cw, d := firstDataService(t, func(string) bool { return false }, nil, func(string) fnSeries { return fnSeries{arrive: -1} })
 	rep, err := Deploy(t.Context(), d, in)
 	if err != nil || rep.Result != string(model.OpSucceeded) {
 		t.Fatalf("Deploy: %v %+v", err, rep)
 	}
 	e.requireAliasesOn(t, 2, "2")
-	if cw.polls() != 6+3+3+3 {
-		t.Fatalf("%d polls, want 15 (90 s in the first stage, 45 s in the others)", cw.polls())
+	if cw.polls() > 6+3+3+3 {
+		t.Fatalf("%d polls: no grace should run for a low baseline", cw.polls())
 	}
-	if len(rep.Warnings) != 0 {
-		t.Fatalf("warnings %v", rep.Warnings)
+}
+
+// DEV-1019: data that shows up inside the grace (after the 75% stage ended) stops it and the deploy succeeds.
+func TestProgressiveDataWithinTheGraceSucceeds(t *testing.T) {
+	e, in, cw, d := firstDataService(t, allTraffic, nil, func(string) fnSeries { return fnSeries{arrive: 240 * time.Second, inv: 1000} })
+	rep, err := Deploy(t.Context(), d, in)
+	if err != nil || rep.Result != string(model.OpSucceeded) {
+		t.Fatalf("Deploy: %v %+v", err, rep)
+	}
+	requireFinalCheck(t, rep, "decision=waited_")
+	e.requireAliasesOn(t, 2, "2")
+	if full := 6 + 3 + 3 + 3 + int(strategy.StrictDataGrace/(15*time.Second)); cw.polls() >= full {
+		t.Fatalf("%d polls: the grace was not cut short by the data", cw.polls())
 	}
 }
 
@@ -178,5 +209,49 @@ func TestProgressiveFirstStageHoldLongerThanTheMaximumDominates(t *testing.T) {
 	e.requireAliasesOn(t, 2, "2")
 	if want := len(in.Resolved.Steps) * 8; cw.polls() != want {
 		t.Fatalf("%d polls, want %d (8 per stage)", cw.polls(), want)
+	}
+}
+
+// requireFinalCheck: a strict plan leaves a final-check line (and the final_check event) for every function judged by metrics.
+func requireFinalCheck(t *testing.T, rep Report, want string) {
+	t.Helper()
+	n := 0
+	for _, m := range rep.Measurements {
+		if strings.HasPrefix(m, "final-check ") {
+			n++
+			if !strings.Contains(m, want) {
+				t.Fatalf("final-check line %q, want it to contain %q", m, want)
+			}
+		}
+	}
+	if n == 0 {
+		t.Fatalf("no final-check line in %v", rep.Measurements)
+	}
+}
+
+// DEV-1019: data already seen in an earlier stage skips the grace but still leaves the trace: data_present, waited 0.
+func TestProgressiveFinalCheckIsTracedWhenTheGraceIsSkipped(t *testing.T) {
+	e, in, cw, d := firstDataService(t, allTraffic, nil, func(string) fnSeries { return fnSeries{arrive: 20 * time.Second, inv: 1000} })
+	rec, ctx := telemetrytest.NewRecorder(t)
+	rep, err := Deploy(ctx, d, in)
+	if err != nil || rep.Result != string(model.OpSucceeded) {
+		t.Fatalf("Deploy: %v %+v", err, rep)
+	}
+	e.requireAliasesOn(t, 2, "2")
+	requireFinalCheck(t, rep, "decision=data_present graceWaitedMs=0")
+	events := 0
+	for _, s := range rec.Spans() {
+		for _, ev := range s.EventsNamed(telemetry.EventFinalCheck) {
+			events++
+			if ev.Attrs["validation.decision"].AsString() != "data_present" {
+				t.Fatalf("final_check decision = %q, want data_present", ev.Attrs["validation.decision"].AsString())
+			}
+		}
+	}
+	if events == 0 {
+		t.Fatal("no final_check event in the trace")
+	}
+	if cw.polls() > 6+3+3+3 {
+		t.Fatalf("%d polls: the grace must not run when data was seen", cw.polls())
 	}
 }

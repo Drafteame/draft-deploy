@@ -11,6 +11,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
 	"github.com/Drafteame/draft-deploy/internal/recovery/strategy"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
@@ -359,15 +360,37 @@ func (x *executor) failParallel(fails []laneFailure) (*Result, error) {
 	}
 	x.rowFixed = true
 	x.mu.Unlock()
+	var also []AlsoFailed
 	for i, f := range fails {
 		if i != best {
 			x.warn(fmt.Sprintf("function %q also failed; the cause of the operation is the failure of the lowest ledger step", f.key))
+			also = append(also, AlsoFailed{Function: x.failedName(f), Reason: ShortReason(f.err)})
 		}
 	}
 	if open := x.kit.Engine.Open(); len(open) > 0 && x.ctx.Err() == nil {
 		return x.block(model.BlockAWSResultUnknown, lowestSeq(open), errors.Join(cause, &RestoreError{Pending: true}))
 	}
-	return x.failStep(cause)
+	res, err := x.failStep(cause)
+	if err != nil && len(also) > 0 {
+		err = &AlsoFailedError{Err: err, Also: also} // the semantics are the cause's; the others only reach the outcome
+	}
+	return res, err
+}
+
+// failedName is the AWS function name of a failed lane: the one its error names, or the one of its plan.
+func (x *executor) failedName(f laneFailure) string {
+	var hc *alias.HealthcheckError
+	var val *alias.ValidationError
+	switch {
+	case errors.As(f.err, &hc) && hc.Function != "":
+		return hc.Function
+	case errors.As(f.err, &val) && val.Function != "":
+		return val.Function
+	}
+	if p, _, _, err := x.splits(f.key); err == nil && p.Function != "" {
+		return p.Function
+	}
+	return f.key
 }
 
 // failureSeq is the ledger step a failure is about, MaxInt64 when it has none (a failed ping, a panic).
