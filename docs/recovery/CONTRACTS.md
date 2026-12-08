@@ -591,7 +591,7 @@ created it, and `resume` only runs from that commit.
 - **Field**: `model.Op.ReleaseSHA` (`json:"releaseSha,omitempty"`, `dynamodbav:"releaseSha,omitempty"`). Name by evidence: the model already
   spells acronyms as `baselineSha256` / `leaseRunId` (camelCase, no all-caps), and the manifest already has `releaseId` (a CI release id,
   telemetry only: `GITHUB_SHA` today feeds `run.Input.ReleaseID`, `deploy.release.id`); `releaseSha` is explicit that it is the commit.
-- **Writer**: whoever CREATES the OP row, in the same write that reserves the service, with the value of `GITHUB_SHA`. Written once, NEVER
+- **Writer**: whoever CREATES the OP row, in the same write that reserves the service, with the commit that is checked out for the deploy: `DEPLOY_COMMIT` (exported by the CI action from `git rev-parse HEAD`) and, without it, `GITHUB_SHA` (the commit the workflow was launched from, which is NOT the deployed one when a run deploys an explicit version; a malformed `DEPLOY_COMMIT` is refused, never replaced). Written once, NEVER
   modified (no `Set("releaseSha", ...)` anywhere). Only two places create an OP row:
   - the deploy reservation (G1): `run/session.go:397-401` (`acquire`, the `model.Op{...}` that goes in the same transaction as
     `AcquireWrite`, origin/rd/integration-preview 8c6a0bc);
