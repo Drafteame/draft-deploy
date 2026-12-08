@@ -165,6 +165,16 @@ func (f Facts) status() string {
 	return fmt.Sprintf("`draft-deploy status --service-name %s --stage %s`", orDots(f.Service), orDots(f.Stage))
 }
 
+// resume and rollback are the commands that close an operation an earlier run left open. Neither needs a takeover first: they
+// take the reservation themselves once it has expired.
+func (f Facts) resume() string {
+	return fmt.Sprintf("`draft-deploy resume --service-name %s --stage %s`", orDots(f.Service), orDots(f.Stage))
+}
+
+func (f Facts) rollback() string {
+	return fmt.Sprintf("`draft-deploy rollback --service-name %s --stage %s`", orDots(f.Service), orDots(f.Stage))
+}
+
 func orDots(s string) string {
 	if s == "" {
 		return "<service>"
@@ -241,7 +251,9 @@ var catalog = map[ID]entry{
 	BlockedOther: {SeverityError,
 		func(f Facts) string { return f.subject() + " is blocked" },
 		detailOr("An operation left the service blocked and it needs a person."),
-		func(f Facts) string { return "Run " + f.status() + " to see why and the command that continues." }, "runbook-emergency.md"},
+		func(f Facts) string {
+			return "Run " + f.status() + " to see why. If an operation is open, finish it with " + f.resume() + " or go back with " + f.rollback() + "."
+		}, "runbook-emergency.md"},
 	StalePackage: {SeverityError,
 		func(f Facts) string { return f.subject() + " was not deployed: another deploy closed first" },
 		func(f Facts) string {
@@ -258,7 +270,7 @@ var catalog = map[ID]entry{
 		func(f Facts) string { return f.subject() + " was not deployed: another deploy is running" },
 		func(f Facts) string { return busyWhy(f) + waitedNote(f) },
 		func(f Facts) string {
-			return "Wait for that run to finish and deploy again. If it is dead, its lease ends but the operation stays open: run " + f.status() + " and follow the command it prints (`resume` or `takeover`)."
+			return "Wait for that run to finish and deploy again. If it is dead, its lease ends but the operation stays open: run " + f.status() + ", then finish it with " + f.resume() + " or go back with " + f.rollback() + "."
 		}, "runbook-emergency.md"},
 	BusyWaiting: {SeverityNotice,
 		func(f Facts) string { return f.subject() + " is waiting for another deploy" },
@@ -273,7 +285,7 @@ var catalog = map[ID]entry{
 		func(f Facts) string { return f.subject() + ": the deploy was interrupted" },
 		detailOr("The run was canceled or lost its lease while an operation was open."),
 		func(f Facts) string {
-			return "Deploy again. If it says the operation is open, run " + f.status() + " and follow the command it prints (`resume` or `takeover`)."
+			return "Run " + f.status() + ". If the operation is open, finish it with " + f.resume() + " or go back with " + f.rollback() + ". Deploying again is refused while it is open."
 		}, "runbook-emergency.md"},
 	Resumed: {SeverityNotice,
 		func(f Facts) string { return f.subject() + ": the interrupted deploy was resumed" },
@@ -438,8 +450,11 @@ type Outcome struct {
 type Env struct {
 	// RunURL is the CI run (GITHUB_SERVER_URL/GITHUB_REPOSITORY/actions/runs/GITHUB_RUN_ID).
 	RunURL string
-	// TraceID opens the operation in Datadog; empty when tracing is off.
+	// TraceID is the trace of the operation; empty when tracing is off. It is not linked: the spans go to CI Visibility.
 	TraceID string
+	// RunID and Attempt are the GitHub run of this process; the trace link is the pipeline execution of that run, so without
+	// a run (a laptop) there is no trace link.
+	RunID, Attempt string
 	// DDSite is the Datadog site (default datadoghq.com).
 	DDSite string
 	// Version is the release version of the deploy (the Datadog `version` tag), for the logs link.
@@ -479,8 +494,12 @@ func Build(id ID, f Facts, exit int, warnings []string, fns []Function, env Env)
 	o.What = whatOf(id, f, title)
 	o.DurationSeconds = int(env.Duration.Round(time.Second) / time.Second)
 	o.Links.Run = env.RunURL
-	if env.TraceID != "" {
-		o.Links.Trace = "https://app." + site + "/apm/trace/" + url.PathEscape(env.TraceID)
+	if env.RunID != "" {
+		attempt := env.Attempt
+		if attempt == "" {
+			attempt = "1"
+		}
+		o.Links.Trace = "https://app." + site + "/ci/pipeline-executions?query=@ci.pipeline.id:" + env.RunID + "-" + attempt
 	}
 	if f.Service != "" && f.Stage != "" {
 		q := fmt.Sprintf("service:%s env:%s", f.Service, f.Stage)

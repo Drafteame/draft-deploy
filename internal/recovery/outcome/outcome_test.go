@@ -41,7 +41,7 @@ func TestNoDataActionInProdIsNotPushAgain(t *testing.T) {
 }
 
 func TestOutcomeJSONShape(t *testing.T) {
-	env := outcome.Env{RunURL: "https://github.com/o/r/actions/runs/1", TraceID: "abc", Version: "sha1"}
+	env := outcome.Env{RunURL: "https://github.com/o/r/actions/runs/1", TraceID: "abc", RunID: "4815", Attempt: "2", Version: "sha1"}
 	o := outcome.Build(outcome.Busy, outcome.Facts{Service: "svc", Stage: "dev", HolderOp: "op-1", HolderRun: "7"}, 5, nil, nil, env)
 	path := filepath.Join(t.TempDir(), "outcome.json")
 	if err := outcome.Write(path, o); err != nil {
@@ -64,7 +64,7 @@ func TestOutcomeJSONShape(t *testing.T) {
 		t.Errorf("warnings must be an empty array, not absent or null: %s", b)
 	}
 	links := got["links"].(map[string]any)
-	if links["run"] != env.RunURL || !strings.Contains(links["trace"].(string), "/apm/trace/abc") || !strings.Contains(links["logs"].(string), "service%3Asvc") {
+	if links["run"] != env.RunURL || links["trace"] != "https://app.datadoghq.com/ci/pipeline-executions?query=@ci.pipeline.id:4815-2" || !strings.Contains(links["logs"].(string), "service%3Asvc") {
 		t.Errorf("links = %v", links)
 	}
 }
@@ -107,5 +107,35 @@ func TestImpactAndWhat(t *testing.T) {
 				t.Fatalf("impact %q (%s), what %q, duration %d", o.Impact, o.ImpactKind, o.What, o.DurationSeconds)
 			}
 		})
+	}
+}
+
+// The spans of a deploy go to CI Visibility, so the trace link is the pipeline execution of the GitHub run; without a run
+// (a laptop) there is no trace link at all.
+func TestTraceLinkIsThePipelineExecutionAndNeedsARun(t *testing.T) {
+	laptop := outcome.Build(outcome.Busy, outcome.Facts{Service: "svc", Stage: "dev"}, 5, nil, nil, outcome.Env{TraceID: "abc"})
+	if laptop.Links.Trace != "" {
+		t.Fatalf("trace link without a run = %q, want none", laptop.Links.Trace)
+	}
+	ci := outcome.Build(outcome.Busy, outcome.Facts{Service: "svc", Stage: "dev"}, 5, nil, nil, outcome.Env{RunID: "99", DDSite: "datadoghq.eu"})
+	if want := "https://app.datadoghq.eu/ci/pipeline-executions?query=@ci.pipeline.id:99-1"; ci.Links.Trace != want {
+		t.Fatalf("trace link = %q, want %q (attempt defaults to 1)", ci.Links.Trace, want)
+	}
+}
+
+// Neither busy, interrupted nor blocked.other send the developer to a takeover: resume and rollback take the reservation
+// themselves, so the action names those two with their exact commands.
+func TestRecoveryActionsNameResumeAndRollback(t *testing.T) {
+	f := outcome.Facts{Service: "svc", Stage: "dev"}
+	for _, id := range []outcome.ID{outcome.Busy, outcome.Interrupted, outcome.BlockedOther} {
+		a := outcome.Build(id, f, 2, nil, nil, outcome.Env{}).Action
+		for _, want := range []string{"`draft-deploy status --service-name svc --stage dev`", "`draft-deploy resume --service-name svc --stage dev`", "`draft-deploy rollback --service-name svc --stage dev`"} {
+			if !strings.Contains(a, want) {
+				t.Errorf("%s action %q lacks %s", id, a, want)
+			}
+		}
+		if strings.Contains(a, "takeover") {
+			t.Errorf("%s action %q still mentions takeover", id, a)
+		}
 	}
 }

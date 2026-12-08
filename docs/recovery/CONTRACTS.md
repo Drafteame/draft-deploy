@@ -1686,7 +1686,8 @@ renders it (GitHub annotation, job summary, Slack), so it is the same everywhere
   `DRAFT_DEPLOY_OUTCOME_FILE`. It is written for every end, success included, and never changes the exit code:
   `id`, `severity`, `title`, `why`, `action`, `service`, `stage`, `function`, `operation`, `exitCode`, `functions[]` (`name`, `class`, `from`, `to`,
   `result`: the functions that rolled out), `warnings[]` (always present, apart from the text), `links` (`run` from `GITHUB_SERVER_URL`,
-  `GITHUB_REPOSITORY` and `GITHUB_RUN_ID`; `trace` and `logs` on the Datadog site `DD_SITE`, default `datadoghq.com`; `runbook`).
+  `GITHUB_REPOSITORY` and `GITHUB_RUN_ID`; `trace`, the pipeline execution `/ci/pipeline-executions?query=@ci.pipeline.id:<run id>-<attempt>` (the spans go to CI Visibility, not APM; omitted when there is no GitHub run, as on a laptop), and `logs` on the Datadog site `DD_SITE`, default `datadoghq.com`; `runbook`).
+- **Recovery actions** (`busy`, `interrupted`, `blocked.other`) name `status`, then `resume` (finish the open operation) or `rollback` (go back), with the service and stage filled in. Neither needs a `takeover` first: they take the reservation themselves, and a takeover only adds the 5 minutes of its own reservation. A deploy refused because an earlier deploy left an alias split (`deployer.RoleCompatibilityError`, before any reservation) ends `blocked.other` with the same commands.
 - **Slack lines** (additive, omitted when empty; schemaVersion stays 1): `impact` answers "were users affected?" in one line and `impactKind` (`none`,
   `rolled_back`, `paused`, `interrupted`, `live`) picks the icon; `what` is the one line of what failed, with `**bold**` around the function and the number
   that decided ("**tracehttp** v405 returned **HTTP 500** to its healthcheck", "**fn** v7 had **errors 3.2% > 0.75%** at 20% traffic"); `durationSeconds` is how
@@ -1711,7 +1712,7 @@ on `deploy` and on `prepare` (recoverable mode only). Everything below is off wi
 - **Where.** BEFORE `prepare` reads `STATE.generation` (a package prepared while a deploy is open starts one generation behind and would be stale), and
   again when `deploy` answers BUSY (the race between the wait and the lease).
 - **A dead holder is not waited for.** If the lease of the holder ran out and the state is still BUSY, its operation stays open and nobody runs it: waiting cannot
-  free it. The wait ends at once with `busy` and the message says the operation is open and that `status` names the command (`resume` or `takeover`).
+  free it. The wait ends at once with `busy` and the message says the operation is open and that `status` names the command (`resume` or `rollback`).
   A wait never takes over.
 - **The newest commit ends live.** The live release is the `releaseSha` of the newest generation closed by a SUCCEEDED deploy (a ROLLED_BACK close is skipped).
   Before the lease, a deploy whose commit has a descendant live ends `superseded` (SUCCEEDED, `noChange`, `supersededBy`, exit 0, notice "a newer commit (<sha>)

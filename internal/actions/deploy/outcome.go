@@ -35,6 +35,9 @@ func (r *Recovery) outcomeEnv(in run.Input) outcome.Env {
 	if server != "" && repo != "" && id != "" {
 		env.RunURL = server + "/" + repo + "/actions/runs/" + id
 	}
+	if id != "" {
+		env.RunID, env.Attempt = id, r.env("GITHUB_RUN_ATTEMPT")
+	}
 	return env
 }
 
