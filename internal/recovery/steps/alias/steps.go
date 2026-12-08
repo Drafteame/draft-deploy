@@ -652,7 +652,7 @@ func (c *Controller) decideCumulative(p Params, b Baseline, w WindowRead, info *
 		}{"promote", "healthcheck"}), nil
 	case w.Final && w.Datapoints == 0:
 		// The cap of the bake with traffic and not one datapoint of the new version since the first stage's move.
-		return fail(fmt.Sprintf("no invocation datapoints for green over the rollout (blue had %.0f invocations over the same range)", w.BlueInvocations))
+		return fail(noDataReason(b, w))
 	case judgeable:
 		// Judgeable: the rate is the cumulative one of the whole read (partial buckets too, so a burst in the last minute is
 		// seen; the completeness only decides WHEN a rate can be judged). It fails only when it exceeds the threshold AND is
@@ -732,4 +732,27 @@ func (c *Controller) validateRestored(ctx context.Context, p Params, b Baseline)
 		},
 	})
 	return err
+}
+
+// noDataReason is the message of a rollback for no data at the cap of the final hold. It cites the classification made BEFORE the
+// deploy (the blue version had traffic then) and what was waited for, so it never reads as if blue had no traffic.
+func noDataReason(b Baseline, w WindowRead) string {
+	const head = "no invocation datapoints for green over the rollout"
+	if b.WindowS <= 0 || w.Hold <= 0 {
+		return fmt.Sprintf("%s (blue had %.0f invocations over the same range)", head, w.BlueInvocations)
+	}
+	wait := "bake"
+	if w.Grace {
+		wait = "grace"
+	}
+	return fmt.Sprintf("%s: blue had %d invocations in the %s before the deploy; the new version had none after a %d s %s",
+		head, b.Invocations, seconds(b.WindowS), int64(w.Hold/time.Second), wait)
+}
+
+// seconds writes a span of seconds the way the messages do: "5 min" when it is whole minutes, "180 s" otherwise.
+func seconds(n int64) string {
+	if n >= 60 && n%60 == 0 {
+		return fmt.Sprintf("%d min", n/60)
+	}
+	return fmt.Sprintf("%d s", n)
 }

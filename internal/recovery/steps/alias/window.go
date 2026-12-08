@@ -47,7 +47,11 @@ type WindowRead struct {
 	// complete (all of them when the read was not told which are).
 	Cumulative bool
 	// Final marks the last read of the bake: the cap of the hold, so a function with traffic that still shows no datapoint fails.
-	Final               bool
+	Final bool
+	// Hold is how long the final hold lasted at most, and Grace says it was the strict data grace (otherwise the bake): the
+	// message of a rollback for no data says what was waited for.
+	Hold                time.Duration
+	Grace               bool
 	CompleteErrors      float64
 	CompleteInvocations float64
 	CompleteDatapoints  int

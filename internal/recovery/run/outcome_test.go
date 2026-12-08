@@ -3,6 +3,7 @@ package run
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -73,5 +74,20 @@ func TestRolledBackDeployTagsTheRootSpanWithTheCatalogMessage(t *testing.T) {
 	run.RequireAttr(t, "deploy.error.id", "rolled_back.no_data")
 	if got := run.String("deploy.error.action"); got == "" || run.String("deploy.error.title") == "" {
 		t.Fatalf("deploy.error.title/action missing on the root span")
+	}
+}
+
+// DEV-1019: a rollback for no data in a strict stage cites the classification made before the deploy and the grace, never "blue had 0".
+func TestNoDataWhyCitesTheBaselineAndTheGrace(t *testing.T) {
+	reason := "no invocation datapoints for green over the rollout: blue had 3600 invocations in the 5 min before the deploy; the new version had none after a 180 s grace"
+	err := &RolledBackError{OpID: "op-bf8fa1406cd36349", Cause: fmt.Errorf("alias: %w", &alias.ValidationError{
+		Function: "platform-test-dev-tracehttp", Version: "397", Reason: reason, Kind: alias.ValidationNoData})}
+	o := BuildOutcome(err, Report{ExitCode: ExitNotDeployed}, "platform-test", "prod", outcome.Env{})
+	want := "CloudWatch had no invocation data for the new version: blue had 3600 invocations in the 5 min before the deploy; the new version had none after a 180 s grace"
+	if o.ID != outcome.RolledBackNoData || o.Why != want {
+		t.Fatalf("outcome = %s, why %q, want %s with %q", o.ID, o.Why, outcome.RolledBackNoData, want)
+	}
+	if !strings.Contains(o.Action, "logs and metrics of the green version") {
+		t.Fatalf("action = %q, want the strict action (not push again)", o.Action)
 	}
 }

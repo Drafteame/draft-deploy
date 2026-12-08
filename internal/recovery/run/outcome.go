@@ -166,6 +166,10 @@ func noDataDetail(v *alias.ValidationError, fn string) string {
 	if v.Kind == alias.ValidationCloudWatch {
 		return "CloudWatch could not be read, so the traffic of " + fn + " is not approved blind"
 	}
+	// The reason of the validation already says what blue did before the deploy and what was waited for.
+	if tail, ok := strings.CutPrefix(v.Reason, "no invocation datapoints for green over the rollout: "); ok {
+		return tail
+	}
 	return fmt.Sprintf("no invocation datapoints for version %s of %s", v.Version, fn)
 }
 

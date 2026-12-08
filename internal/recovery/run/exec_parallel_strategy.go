@@ -507,6 +507,7 @@ func (x *executor) stageHold(lanes []*laneSteps, rp *strategy.Plan, st strategy.
 		if pl := byKey[part[i]]; pl != nil {
 			r := pl.read
 			r.Cumulative, r.Min, r.Final = true, rp.MinInvocations, bake
+			r.Hold, r.Grace = st.Hold, st.UntilData
 			w = &r
 		}
 		if err := x.rollbackIfMoved(part[i], p, b, x.inStage(x.stageCtx(part[i]), withFunction(stage, p.Function), func(c context.Context) error { return x.kit.Alias.ValidateStageFromWindow(c, p, b, w) })); err != nil {

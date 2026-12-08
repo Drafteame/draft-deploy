@@ -115,6 +115,10 @@ func TestProgressiveFirstStageStopsWaitingAtTheMaximum(t *testing.T) {
 	}
 	e.requireAliasesOn(t, 2, "1")
 	requireFinalCheck(t, rep, "decision=no_data graceWaitedMs=180000")
+	// The message cites the classification made before the deploy, not blue's traffic during the rollout.
+	if m := err.Error(); !strings.Contains(m, "blue had") || !strings.Contains(m, "invocations in the 5 min before the deploy") || !strings.Contains(m, "the new version had none after a 180 s grace") {
+		t.Fatalf("the rollback message does not cite the baseline and the grace: %v", err)
+	}
 	if want := 6 + 3 + 3 + 3 + int(strategy.StrictDataGrace/(15*time.Second)); cw.polls() != want {
 		t.Fatalf("%d polls, want %d (90 s, 45 s x3, then the %v grace)", cw.polls(), want, strategy.StrictDataGrace)
 	}
