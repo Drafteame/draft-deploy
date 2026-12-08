@@ -1685,6 +1685,10 @@ renders it (GitHub annotation, job summary, Slack), so it is the same everywhere
   `id`, `severity`, `title`, `why`, `action`, `service`, `stage`, `function`, `operation`, `exitCode`, `functions[]` (`name`, `class`, `from`, `to`,
   `result`: the functions that rolled out), `warnings[]` (always present, apart from the text), `links` (`run` from `GITHUB_SERVER_URL`,
   `GITHUB_REPOSITORY` and `GITHUB_RUN_ID`; `trace` and `logs` on the Datadog site `DD_SITE`, default `datadoghq.com`; `runbook`).
+- **Slack lines** (additive, omitted when empty; schemaVersion stays 1): `impact` answers "were users affected?" in one line and `impactKind` (`none`,
+  `rolled_back`, `paused`, `interrupted`, `live`) picks the icon; `what` is the one line of what failed, with `**bold**` around the function and the number
+  that decided ("**tracehttp** v405 returned **HTTP 500** to its healthcheck", "**fn** v7 had **errors 3.2% > 0.75%** at 20% traffic"); `durationSeconds` is how
+  long the process ran. After a rollback the executor tells the outcome which version is live again and how much traffic the new one had when it failed.
 - **Root span**: `deploy.error.id`, `deploy.error.title` and `deploy.error.action` on `deploy` when the deploy did not succeed.
 - `alias.ValidationError.Kind` (`errors`, `no_data`, `cloudwatch`, `inconclusive`) is how a rollback is told apart without parsing its text.
 - **Several functions that fail.** The title names one function and adds "and N more"; the why lists up to five with their short reason, then "and N more".

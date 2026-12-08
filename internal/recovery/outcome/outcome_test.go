@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/outcome"
 )
@@ -73,5 +74,36 @@ func TestSupersededActionMentionsTheManualRedeploy(t *testing.T) {
 	o := outcome.Build(outcome.Superseded, outcome.Facts{Service: "svc", Stage: "dev", LiveSHA: "0123456789abcdef"}, 0, nil, nil, outcome.Env{})
 	if !strings.Contains(o.Action, "--allow-older") || o.Action != "To deploy this older commit on purpose, start a manual redeploy with an explicit version (it passes --allow-older)." {
 		t.Fatalf("action = %q, want only the --allow-older manual redeploy", o.Action)
+	}
+}
+
+// The impact and what lines answer, in order, "were users affected?" and "what failed?" with the number that decided.
+func TestImpactAndWhat(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		id           outcome.ID
+		f            outcome.Facts
+		impact, kind string
+		what         string
+	}{
+		{"preflight", outcome.PreflightFailed, outcome.Facts{Function: "tracehttp", Version: "405", LiveVersion: "404", Detail: "HTTP 500"},
+			"No users affected · v404 is still live", "none", "**tracehttp** v405 returned **HTTP 500** to its healthcheck"},
+		{"preflight several", outcome.PreflightFailed, outcome.Facts{Function: "a", Version: "5", Detail: "HTTP 500", Also: []outcome.FailedFunction{{Function: "b"}}},
+			"No users affected", "none", "**a** v5 and 1 more returned **HTTP 500** to its healthcheck"},
+		{"rolled back errors", outcome.RolledBackErrors, outcome.Facts{Function: "fn", Version: "7", LiveVersion: "6", Percent: 20, ErrorRate: 0.032, Threshold: 0.0075},
+			"Rolled back automatically · v6 is live again", "rolled_back", "**fn** v7 had **errors 3.2% > 0.75%** at 20% traffic"},
+		{"rolled back healthcheck", outcome.RolledBackHealthcheck, outcome.Facts{Function: "fn", Version: "7", LiveVersion: "6", Percent: 50, Reason: "HTTP 500"},
+			"Rolled back automatically · v6 is live again", "rolled_back", "**fn** v7 returned **HTTP 500** to its healthcheck at 50% traffic"},
+		{"rolled back no data", outcome.RolledBackNoData, outcome.Facts{Function: "fn", Version: "7"},
+			"Rolled back automatically", "rolled_back", "**fn** v7 had **no invocation data**"},
+		{"blocked", outcome.BlockedDrift, outcome.Facts{Function: "fn"},
+			"New deploys are paused until someone recovers it", "paused", "fn is blocked: AWS changed outside draft-deploy"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := outcome.Build(tc.id, tc.f, 1, nil, nil, outcome.Env{Duration: 252 * time.Second})
+			if o.Impact != tc.impact || o.ImpactKind != tc.kind || o.What != tc.what || o.DurationSeconds != 252 {
+				t.Fatalf("impact %q (%s), what %q, duration %d", o.Impact, o.ImpactKind, o.What, o.DurationSeconds)
+			}
+		})
 	}
 }

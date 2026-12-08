@@ -62,6 +62,7 @@ func classifyOutcome(err error, rep Report, service, stage string) (outcome.ID, 
 		switch {
 		case errors.As(err, &val):
 			f.Function, f.Version = shortFunction(val.Function, service, stage), val.Version
+			f.LiveVersion, f.Percent, f.ErrorRate, f.Threshold = val.LiveVersion, val.Percent, val.ErrorRate, val.Threshold
 			switch val.Kind {
 			case alias.ValidationNoData, alias.ValidationCloudWatch:
 				f.Detail = noDataDetail(val, f.Function)
@@ -71,7 +72,8 @@ func classifyOutcome(err error, rep Report, service, stage string) (outcome.ID, 
 				return outcome.RolledBackErrors, f
 			}
 		case errors.As(err, &hc):
-			f.Function = shortFunction(hc.Function, service, stage)
+			f.Function, f.Version = shortFunction(hc.Function, service, stage), hc.Qualifier
+			f.LiveVersion, f.Percent, f.Reason = hc.LiveVersion, hc.Percent, ShortReason(hc)
 			f.Detail = fmt.Sprintf("the healthcheck of %s failed: %s", f.Function, hc.Reason)
 			return outcome.RolledBackHealthcheck, f
 		}

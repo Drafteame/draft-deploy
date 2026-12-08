@@ -53,6 +53,8 @@ type HealthcheckError struct {
 	// LiveVersion is the version the alias keeps serving when the failure is a preflight (the new version never got traffic); set by
 	// the executor, empty otherwise.
 	LiveVersion string
+	// Percent is the share of traffic the new version had when its healthcheck failed (a rollback); set by the executor.
+	Percent int
 }
 
 // HTTPRule says that the answer was judged only by the HTTP rule (status or shape): the function ran and answered.
@@ -96,6 +98,12 @@ type ValidationError struct {
 	Reason   string
 	Kind     ValidationKind
 	Cause    error // CloudWatch error, when that is the reason
+	// ErrorRate and Threshold are the measured error rate and the policy it exceeded (fractions), when the rate decided.
+	ErrorRate, Threshold float64
+	// LiveVersion is the version the alias serves again after the rollback and Percent the share of traffic the new version had
+	// when it failed; set by the executor, empty/zero otherwise.
+	LiveVersion string
+	Percent     int
 }
 
 func (e *ValidationError) Error() string {

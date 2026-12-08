@@ -606,7 +606,11 @@ func (c *Controller) decide(p Params, b Baseline, m metrics, info *telemetry.Val
 		reason = fmt.Sprintf("green error rate %.4f exceeded policy (errors=%.0f invocations=%.0f)", rate, m.Errors, m.Invocations)
 	}
 	if reason != "" {
-		return "", &ValidationError{Function: p.Function, Version: p.Version, Reason: reason, Kind: kind}
+		ve := &ValidationError{Function: p.Function, Version: p.Version, Reason: reason, Kind: kind}
+		if kind == ValidationErrors && !low {
+			ve.ErrorRate, ve.Threshold = rate, cfg.ErrorRateThreshold
+		}
+		return "", ve
 	}
 	return canonical(struct {
 		Decision    string `json:"decision"`
@@ -630,6 +634,7 @@ func (c *Controller) decideCumulative(p Params, b Baseline, w WindowRead, info *
 	if w.Invocations > 0 {
 		info.ErrorRate = w.Errors / w.Invocations
 	}
+	var ratef, thrf float64 // set when the rate decides
 	fail := func(reason string) (string, error) {
 		kind := ValidationErrors
 		if w.Final && w.Datapoints == 0 {
@@ -637,7 +642,7 @@ func (c *Controller) decideCumulative(p Params, b Baseline, w WindowRead, info *
 		} else if w.Final { // every stage before passed: the errors showed up with all the traffic on the new version
 			reason = "errors started at 100%: " + reason
 		}
-		return "", &ValidationError{Function: p.Function, Version: p.Version, Reason: reason, Kind: kind}
+		return "", &ValidationError{Function: p.Function, Version: p.Version, Reason: reason, Kind: kind, ErrorRate: ratef, Threshold: thrf}
 	}
 	switch low, judgeable := b.Traffic == telemetry.TrafficLow, w.Judgeable(); {
 	case low && w.Errors > 0:
@@ -659,6 +664,7 @@ func (c *Controller) decideCumulative(p Params, b Baseline, w WindowRead, info *
 		// seen; the completeness only decides WHEN a rate can be judged). It fails only when it exceeds the threshold AND is
 		// more than double the old version's rate over the same range (the threshold alone when the old one has no data).
 		if w.RateFails(cfg.ErrorRateThreshold) {
+			ratef, thrf = info.ErrorRate, cfg.ErrorRateThreshold
 			return fail(fmt.Sprintf("green error rate %.4f exceeded policy over the stages so far and more than double blue's (errors=%.0f invocations=%.0f; blue errors=%.0f invocations=%.0f)",
 				info.ErrorRate, w.Errors, w.Invocations, w.BlueErrors, w.BlueInvocations))
 		}

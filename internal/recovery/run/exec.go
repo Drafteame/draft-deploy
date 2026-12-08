@@ -585,6 +585,7 @@ func (x *executor) rollbackIfMoved(key string, p alias.Params, b alias.Baseline,
 	if b.BlueVersion == "" {
 		return cause
 	}
+	x.annotateRollback(key, b, cause)
 	// The cause travels in a box so that "the rollback and its validation went
 	// through" is a pointer comparison (errors of any type are not always comparable).
 	box := &causeBox{err: cause}
@@ -1547,5 +1548,20 @@ func (x *executor) recordStepCause(row model.Step, err error) {
 	w := store.UpdateRow(model.Key{PK: x.s.PK, SK: row.SK}, cur.Revision, []store.Change{store.Set("failureCause", laneCauseText(err))})
 	if _, werr := retryWrite(x.ctx, x.r.clk, func() (store.WriteInfo, error) { return x.s.Lease.TransactInfo(x.ctx, w) }); werr != nil {
 		x.warn(fmt.Sprintf("the failure cause of step %d was not recorded: %v", n, werr))
+	}
+}
+
+// annotateRollback tells the outcome what keeps serving after the rollback and how much traffic the new version had when it failed.
+func (x *executor) annotateRollback(key string, b alias.Baseline, cause error) {
+	x.mu.Lock()
+	percent := x.lastMove[key].GreenPercent
+	x.mu.Unlock()
+	var hc *alias.HealthcheckError
+	var val *alias.ValidationError
+	switch {
+	case errors.As(cause, &hc):
+		hc.LiveVersion, hc.Percent = b.BlueVersion, percent
+	case errors.As(cause, &val):
+		val.LiveVersion, val.Percent = b.BlueVersion, percent
 	}
 }

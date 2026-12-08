@@ -106,4 +106,7 @@ func TestStrictBakeRollsBackWhenErrorsStartAt100(t *testing.T) {
 	if id != outcome.RolledBackErrors || !strings.Contains(f.Detail, "errors started at 100%") {
 		t.Fatalf("outcome %s detail %q, want rolled_back.errors saying the errors started at 100%%", id, f.Detail)
 	}
+	if f.LiveVersion != "1" || f.Percent != 100 || f.Threshold <= 0 || f.ErrorRate <= f.Threshold {
+		t.Fatalf("facts live %q percent %d rate %v threshold %v, want v1 live again, 100%% and the rate over the policy", f.LiveVersion, f.Percent, f.ErrorRate, f.Threshold)
+	}
 }

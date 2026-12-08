@@ -3,11 +3,15 @@ package deploy
 import (
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Drafteame/draft-deploy/internal/pkg/log"
 	"github.com/Drafteame/draft-deploy/internal/recovery/outcome"
 	"github.com/Drafteame/draft-deploy/internal/recovery/run"
 )
+
+// processStart is when this process began: the duration of the deploy the outcome reports (package, wait and rollout included).
+var processStart = time.Now()
 
 // EnvOutcomeFile names the outcome file (outcome.json). Without it the file is written next to the result file.
 const EnvOutcomeFile = "DRAFT_DEPLOY_OUTCOME_FILE"
@@ -26,7 +30,7 @@ func (r *Recovery) outcomePath() string {
 
 // outcomeEnv is where the links of the outcome point to, from the CI environment.
 func (r *Recovery) outcomeEnv(in run.Input) outcome.Env {
-	env := outcome.Env{DDSite: r.env("DD_SITE"), Version: in.ReleaseVersion}
+	env := outcome.Env{DDSite: r.env("DD_SITE"), Version: in.ReleaseVersion, Duration: time.Since(processStart)}
 	server, repo, id := strings.TrimRight(r.env("GITHUB_SERVER_URL"), "/"), r.env("GITHUB_REPOSITORY"), r.env("GITHUB_RUN_ID")
 	if server != "" && repo != "" && id != "" {
 		env.RunURL = server + "/" + repo + "/actions/runs/" + id

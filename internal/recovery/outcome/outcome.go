@@ -81,6 +81,10 @@ type Facts struct {
 	// same run with theirs; with any, the title and the why of a rollback or a failed preflight name all of them.
 	Reason string
 	Also   []FailedFunction
+	// Percent is the share of traffic the new version had when it failed (0: unknown or none); ErrorRate and Threshold the
+	// measured error rate and the policy it exceeded, as fractions (0: the rate did not decide).
+	Percent              int
+	ErrorRate, Threshold float64
 }
 
 // FailedFunction is a function that failed with its short reason.
@@ -419,6 +423,13 @@ type Outcome struct {
 	// Warnings are the things that did not stop the deploy; always present, possibly empty.
 	Warnings []string `json:"warnings"`
 	Links    Links    `json:"links"`
+	// Impact answers "were users affected?" in one line and ImpactKind says which answer it is (none, rolled_back, paused,
+	// interrupted, live), so a renderer picks the icon. What is the one line of what failed, with **bold** for the function and
+	// the number that decided. DurationSeconds is how long the deploy ran (0: unknown). All additive and omitted when empty.
+	Impact          string `json:"impact,omitempty"`
+	ImpactKind      string `json:"impactKind,omitempty"`
+	What            string `json:"what,omitempty"`
+	DurationSeconds int    `json:"durationSeconds,omitempty"`
 }
 
 // Env is where the links point to.
@@ -431,6 +442,8 @@ type Env struct {
 	DDSite string
 	// Version is the release version of the deploy (the Datadog `version` tag), for the logs link.
 	Version string
+	// Duration is how long the deploy ran (zero: unknown).
+	Duration time.Duration
 	// RunbookBase is the URL the runbook files hang from (default: the docs of draft-deploy on main).
 	RunbookBase string
 }
@@ -460,6 +473,9 @@ func Build(id ID, f Facts, exit int, warnings []string, fns []Function, env Env)
 	if site == "" {
 		site = "datadoghq.com"
 	}
+	o.Impact, o.ImpactKind = impactOf(id, f)
+	o.What = whatOf(id, f, title)
+	o.DurationSeconds = int(env.Duration.Round(time.Second) / time.Second)
 	o.Links.Run = env.RunURL
 	if env.TraceID != "" {
 		o.Links.Trace = "https://app." + site + "/apm/trace/" + url.PathEscape(env.TraceID)
@@ -477,6 +493,78 @@ func Build(id ID, f Facts, exit int, warnings []string, fns []Function, env Env)
 	}
 	o.Links.Runbook = strings.TrimRight(base, "/") + "/" + e.runbook
 	return o
+}
+
+// impactOf is the answer to "were users affected?" and its kind. Only the outcomes that end without changing anything for users
+// say so; a deploy that stopped midway (interrupted) does not know.
+func impactOf(id ID, f Facts) (text, kind string) {
+	live := func(suffix string) string {
+		if f.LiveVersion == "" {
+			return ""
+		}
+		return " \u00b7 v" + f.LiveVersion + suffix
+	}
+	switch id {
+	case RolledBackHealthcheck, RolledBackErrors, RolledBackNoData, RolledBackOther:
+		return "Rolled back automatically" + live(" is live again"), "rolled_back"
+	case BlockedDrift, BlockedRollbackFailed, BlockedOther:
+		return "New deploys are paused until someone recovers it", "paused"
+	case Interrupted:
+		return "The deploy stopped before it finished; check its state", "interrupted"
+	case PreflightFailed:
+		return "No users affected" + live(" is still live"), "none"
+	case StalePackage, Busy, AWSError, AWSThrottled, ConfigError, Failed:
+		return "No users affected", "none"
+	}
+	return "", ""
+}
+
+// whatOf is the line of what failed: the function and the number that decided in **bold**, or the title when there is no more to say.
+func whatOf(id ID, f Facts, title string) string {
+	if f.Function == "" {
+		return title
+	}
+	fn := "**" + f.Function + "**"
+	if f.Version != "" {
+		fn += " v" + f.Version
+	}
+	more := ""
+	if n := len(f.Also); n > 0 && f.multi(id) {
+		more = fmt.Sprintf(" and %d more", n)
+	}
+	at := ""
+	if f.Percent > 0 {
+		at = fmt.Sprintf(" at %d%% traffic", f.Percent)
+	}
+	switch id {
+	case PreflightFailed, RolledBackHealthcheck:
+		if f.Version == "" {
+			return title
+		}
+		if strings.HasPrefix(f.Detail, "HTTP ") || strings.HasPrefix(f.Reason, "HTTP ") {
+			code := f.Detail
+			if id == RolledBackHealthcheck {
+				code = f.Reason
+			}
+			return fn + more + " returned **" + code + "** to its healthcheck" + at
+		}
+		why := f.Detail
+		if id == RolledBackHealthcheck {
+			why = f.Reason
+		}
+		if why == "" {
+			return fn + more + " failed its healthcheck" + at
+		}
+		return fn + more + " failed its healthcheck: **" + why + "**" + at
+	case RolledBackErrors:
+		if f.Threshold > 0 {
+			return fmt.Sprintf("%s%s had **errors %.1f%% > %.2f%%**%s", fn, more, f.ErrorRate*100, f.Threshold*100, at)
+		}
+		return fn + more + " had **too many errors**" + at
+	case RolledBackNoData:
+		return fn + more + " had **no invocation data**" + at
+	}
+	return title
 }
 
 // Of returns the catalog text of an outcome without a document (the span attributes use it).
