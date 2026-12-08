@@ -1687,6 +1687,11 @@ renders it (GitHub annotation, job summary, Slack), so it is the same everywhere
   `GITHUB_REPOSITORY` and `GITHUB_RUN_ID`; `trace` and `logs` on the Datadog site `DD_SITE`, default `datadoghq.com`; `runbook`).
 - **Root span**: `deploy.error.id`, `deploy.error.title` and `deploy.error.action` on `deploy` when the deploy did not succeed.
 - `alias.ValidationError.Kind` (`errors`, `no_data`, `cloudwatch`, `inconclusive`) is how a rollback is told apart without parsing its text.
+- **Several functions that fail.** The title names one function and adds "and N more"; the why lists up to five with their short reason, then "and N more".
+  Which functions are named depends on where the deploy fails. In preflight and in the parallel lanes, every function that was in flight when the first
+  one failed is reported; no new lane is dispatched after the first failure, so a service with more functions than workers reports only the ones that were
+  running. In the validation of the bake (gradual, 100 %), only the FIRST function that fails is reported: the others are not evaluated. Reporting them
+  would need their verdicts computed in memory from the window reads; it is not done, and rollback semantics are the same either way.
 
 ## `--wait-busy` and the ordering of commits (DEV-1019)
 
