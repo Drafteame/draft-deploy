@@ -514,16 +514,19 @@ const (
 // Threshold are written only for TrafficWithTraffic; the healthcheck fields
 // only when a healthcheck ran (HealthcheckStatus != 0).
 type ValidationInfo struct {
-	TrafficClass         TrafficClass
-	TrafficClassReason   string // why the class is TrafficUnmeasured
-	Invocations          int64
-	WindowS              int64
-	ErrorRate            float64
-	Threshold            float64
-	HealthcheckStatus    int64
-	HealthcheckLatencyMS int64
-	CloudWatchError      bool // CloudWatch could not be read (the decision fell back)
-	Decision             Decision
+	TrafficClass       TrafficClass
+	TrafficClassReason string // why the class is TrafficUnmeasured
+	// TrafficRateRPS and TrafficRequiredRPS are the numbers behind the class of the Baseline: the rate measured (the median of
+	// the complete minutes of the lookback) and the one the class needs, in requests per second.
+	TrafficRateRPS, TrafficRequiredRPS float64
+	Invocations                        int64
+	WindowS                            int64
+	ErrorRate                          float64
+	Threshold                          float64
+	HealthcheckStatus                  int64
+	HealthcheckLatencyMS               int64
+	CloudWatchError                    bool // CloudWatch could not be read (the decision fell back)
+	Decision                           Decision
 }
 
 // Attrs implements Attributer.
@@ -533,6 +536,10 @@ func (v ValidationInfo) Attrs() []Attr {
 	b.str(AttrValidationTrafficClassReason, v.TrafficClassReason)
 	b.add(num(AttrValidationInvocations, v.Invocations))
 	b.add(num(AttrValidationWindowS, v.WindowS))
+	if v.TrafficRateRPS > 0 || v.TrafficRequiredRPS > 0 {
+		b.add(flt(AttrValidationTrafficRateRPS, v.TrafficRateRPS))
+		b.add(flt(AttrValidationTrafficRequiredRPS, v.TrafficRequiredRPS))
+	}
 	if v.TrafficClass == TrafficWithTraffic {
 		b.add(flt(AttrValidationErrorRate, v.ErrorRate))
 		b.add(flt(AttrValidationThreshold, v.Threshold))

@@ -233,6 +233,9 @@ type Baseline struct {
 	Traffic     telemetry.TrafficClass
 	Invocations int64
 	WindowS     int64
+	// TrafficRateRPS and TrafficRequiredRPS are the numbers behind Traffic (the rate that was measured and the one the class
+	// needs, in requests per second). Not persisted: they are the trace of the classification.
+	TrafficRateRPS, TrafficRequiredRPS float64
 	// TrafficReason says why Traffic is empty when it should have been measured (TrafficReasonNewAlias,
 	// TrafficReasonReadFailed). Not persisted: it is the trace of a fallback.
 	TrafficReason string

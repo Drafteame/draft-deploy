@@ -208,6 +208,8 @@ var (
 	AttrValidationHealthcheckStatus  = key("validation.healthcheck.status")
 	AttrValidationHealthcheckLatency = key("validation.healthcheck.latency_ms")
 	AttrValidationCloudWatchError    = key("validation.cloudwatch_error")
+	AttrValidationTrafficRateRPS     = key("validation.traffic_rate_rps")     // Baseline: the median rate of the complete minutes of the lookback
+	AttrValidationTrafficRequiredRPS = key("validation.traffic_required_rps") // Baseline: the rate the class with_traffic needs
 	AttrValidationDecision           = key("validation.decision")
 	AttrValidationGraceWaitedMS      = key("validation.grace_waited_ms") // final_check: how long the strict data grace waited for the first datapoint
 

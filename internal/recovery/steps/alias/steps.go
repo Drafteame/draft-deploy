@@ -84,13 +84,9 @@ func (c *Controller) Baseline(ctx context.Context, p Params) (b Baseline, err er
 		} else {
 			info = c.trafficInfo(b)
 			info.WindowS = b.WindowS
+			info.TrafficRateRPS, info.TrafficRequiredRPS = b.TrafficRateRPS, b.TrafficRequiredRPS
 		}
 		return b, nil
-	}
-	m, window, err := c.baselineMetrics(ctx, p.Function, p.Alias, cur.version)
-	if err != nil {
-		info.CloudWatchError = true
-		return b, fmt.Errorf("%w: %w", ErrBaselineUnavailable, err)
 	}
 	cfg := c.cfg.Rollout
 	required := cfg.MinInvocations
@@ -98,10 +94,13 @@ func (c *Controller) Baseline(ctx context.Context, p Params) (b Baseline, err er
 		// Fixed reference inputs, not the stage and hold of the plan (see strategy.ReferenceStagePct).
 		required = strategy.RequiredBlueInvocationsReference(cfg.TrafficLookback, cfg.MinInvocations)
 	}
-	b.Traffic = telemetry.TrafficClass(strategy.ClassifyTraffic(m.Datapoints, m.Invocations, required))
-	b.Invocations = int64(m.Invocations)
-	b.WindowS = int64(window / time.Second)
+	b, err = c.baselineTraffic(ctx, b, p.Function, p.Alias, cur.version, required)
+	if err != nil {
+		info.CloudWatchError = true
+		return b, fmt.Errorf("%w: %w", ErrBaselineUnavailable, err)
+	}
 	info = c.trafficInfo(b)
+	info.TrafficRateRPS, info.TrafficRequiredRPS = b.TrafficRateRPS, b.TrafficRequiredRPS
 	if b.Traffic == telemetry.TrafficLow && !p.Health.Enabled {
 		return b, ErrHealthcheckRequired
 	}

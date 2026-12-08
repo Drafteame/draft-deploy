@@ -253,6 +253,9 @@ Neither fallback is silent: each one sets span attributes and adds a warning to 
   `validation.traffic_class_reason`: `metrics_read_failed` (the CloudWatch read failed; the release goes on and keeps its
   watch) or `new_alias` (nothing to measure). `metrics_read_failed` adds the warning "the traffic of the live version could
   not be measured". `unmeasured` is a value of the span only: the persisted class stays empty.
+  The class is decided on the median of the last 5 COMPLETE whole minutes (the newest bucket still being ingested is never
+  read), so a cut of the traffic does not flip it inside those minutes; the span carries `validation.traffic_rate_rps` (the
+  rate measured) and `validation.traffic_required_rps` (the rate `with_traffic` needs).
 - **Release metadata.** The event `release_metadata` of `recovery.plan` (one per function) and, when the function has steps, its
   `deploy.function` span carry `function.release_metadata` (`kept` or `reset`) and `function.release_metadata_reason` when it is
   reset: `code_changed`, `new_function`, `no_environment_declared`, or `live_environment_empty`. The last one is the fallback
