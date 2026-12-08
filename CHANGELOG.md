@@ -1,3 +1,9 @@
+## v0.12.2 (2026-12-08)
+
+### Bug Fixes
+
+- **release**: perf commits bump the patch version (#103)
+
 ## v0.12.1 (2026-12-04)
 
 ### Bug Fixes
