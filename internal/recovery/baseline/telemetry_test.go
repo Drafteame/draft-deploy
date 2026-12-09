@@ -1,6 +1,8 @@
 package baseline
 
 import (
+	"go.opentelemetry.io/otel/codes"
+
 	"context"
 	"strings"
 	"testing"
@@ -97,7 +99,10 @@ func TestPutSpanCanceledContext(t *testing.T) {
 	cancel()
 	_, err := NewS3(newFakeS3(), testBucket).Put(ctx, "svc", "dev", 1, fullSnapshot())
 	isErr(t, err, context.Canceled)
-	rec.One(t, telemetry.SpanBaselinePut).RequireError(t, telemetry.ClassCanceled)
+	// A cancellation alone does not mark a span below the deploy span: the deploy span decides.
+	if rec.One(t, telemetry.SpanBaselinePut).StatusCode == codes.Error {
+		t.Fatal("a canceled span must not be marked")
+	}
 }
 
 func TestGetSpanHangsFromContextWithHashAndBytes(t *testing.T) {

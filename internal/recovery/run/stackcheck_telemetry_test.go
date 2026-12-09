@@ -72,6 +72,12 @@ func TestTelemetryAWSErrorKeepsItsClass(t *testing.T) {
 			if !errors.Is(err, run.ErrStackUnverified) || errors.Is(err, run.ErrStackExists) {
 				t.Fatalf("err = %v", err)
 			}
+			if tc.class == telemetry.ClassCanceled { // below the deploy span a cancellation alone does not mark a span
+				if got := rec.One(t, telemetry.SpanOnboard).StatusCode; got == codes.Error {
+					t.Fatalf("a canceled onboard span has status %v, want it unmarked", got)
+				}
+				return
+			}
 			rec.One(t, telemetry.SpanOnboard).RequireError(t, tc.class)
 		})
 	}

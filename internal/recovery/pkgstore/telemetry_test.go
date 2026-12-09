@@ -1,6 +1,8 @@
 package pkgstore_test
 
 import (
+	"go.opentelemetry.io/otel/codes"
+
 	"context"
 	"errors"
 	"testing"
@@ -111,7 +113,10 @@ func TestVerifySpanCanceledContext(t *testing.T) {
 	if _, err := newPkg(t).verify(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("got %v", err)
 	}
-	rec.One(t, telemetry.SpanPackageFetch).RequireError(t, telemetry.ClassCanceled)
+	// A cancellation alone does not mark a span below the deploy span: the deploy span decides.
+	if rec.One(t, telemetry.SpanPackageFetch).StatusCode == codes.Error {
+		t.Fatal("a canceled span must not be marked")
+	}
 }
 
 func TestVerifySpanInvalidHashHasNoHashAttribute(t *testing.T) {

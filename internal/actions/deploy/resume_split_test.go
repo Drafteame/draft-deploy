@@ -99,8 +99,12 @@ func TestPreflightOfSplitAliasIsDeferredOnlyByResume(t *testing.T) {
 			err := ExecWith(t.Context(), opts, deps)
 			if tc.wantErr {
 				var ce deployer.RoleCompatibilityError
-				if !errors.As(err, &ce) || err.Error() != msg {
+				if !errors.As(err, &ce) || !strings.HasPrefix(err.Error(), msg) {
 					t.Fatalf("err = %v, want %q", err, msg)
+				}
+				// A deploy tells what to run; a resume refuses with the bare message (it is the command that was run).
+				if hint := strings.Contains(err.Error(), "draft-deploy resume --service-name svc --stage dev"); hint == tc.deferral {
+					t.Fatalf("err = %v: the resume/rollback hint must be present exactly when the command is a deploy", err)
 				}
 			} else if err != nil {
 				t.Fatalf("err = %v", err)

@@ -35,6 +35,11 @@ func (r *Recovery) outcomeEnv(in run.Input) outcome.Env {
 	if server != "" && repo != "" && id != "" {
 		env.RunURL = server + "/" + repo + "/actions/runs/" + id
 	}
+	// The trace link is the pipeline execution of this run: only in GitHub Actions. From a laptop GITHUB_RUN_ID is the id of
+	// some other run and the link would lead to a pipeline that has nothing to do with this deploy.
+	if id != "" && r.env("GITHUB_ACTIONS") == "true" {
+		env.RunID, env.Attempt = id, r.env("GITHUB_RUN_ATTEMPT")
+	}
 	return env
 }
 

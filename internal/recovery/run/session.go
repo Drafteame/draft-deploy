@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Drafteame/draft-deploy/internal/deployer"
@@ -242,11 +243,13 @@ type Session struct {
 	metadata     map[string]MetadataDecision
 	planWarnings []string
 
-	cancel  context.CancelCauseFunc
-	endRun  func(error)
-	renewer *renewer
-	once    sync.Once
-	r       *runner // what Execute needs from Run (Deps, Input, clock)
+	cancel context.CancelCauseFunc
+	endRun func(error)
+	// interrupted is set when the run ended at a clean cut after a stop from outside (yieldOnInterrupt): its deploy span is not an error.
+	interrupted atomic.Bool
+	renewer     *renewer
+	once        sync.Once
+	r           *runner // what Execute needs from Run (Deps, Input, clock)
 }
 
 // guardCall is engine.GuardCall of the session's engine, for the steps that build their specs
@@ -270,6 +273,9 @@ func (s *Session) Finish(err error) {
 			s.cancel(context.Canceled)
 		}
 		if s.endRun != nil {
+			if s.interrupted.Load() {
+				err = nil // a tidy cancel is not a failure: no error status, deploy.outcome=interrupted says what happened
+			}
 			s.endRun(err)
 		}
 	})

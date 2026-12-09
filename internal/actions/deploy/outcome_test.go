@@ -38,3 +38,17 @@ func TestOutcomeFileIsWrittenNextToTheResultFile(t *testing.T) {
 		t.Fatal("DRAFT_DEPLOY_OUTCOME_FILE was not honored:", err)
 	}
 }
+
+// The trace link is the pipeline execution of the run: only in GitHub Actions. A laptop that exports a GITHUB_RUN_ID (the
+// recovery commands need a real, completed one) must not get a link to a pipeline that is not this deploy.
+func TestOutcomeEnvLinksTheTraceOnlyInGitHubActions(t *testing.T) {
+	env := map[string]string{"GITHUB_RUN_ID": "42", "GITHUB_RUN_ATTEMPT": "2"}
+	r := &Recovery{Getenv: func(k string) string { return env[k] }}
+	if got := r.outcomeEnv(run.Input{}); got.RunID != "" {
+		t.Fatalf("laptop: run id %q, want none", got.RunID)
+	}
+	env["GITHUB_ACTIONS"] = "true"
+	if got := r.outcomeEnv(run.Input{}); got.RunID != "42" || got.Attempt != "2" {
+		t.Fatalf("CI: run %q attempt %q, want 42 and 2", got.RunID, got.Attempt)
+	}
+}

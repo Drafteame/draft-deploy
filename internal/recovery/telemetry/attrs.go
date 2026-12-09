@@ -114,6 +114,9 @@ const (
 	OutcomeFailed     Outcome = "failed"
 	OutcomeBusy       Outcome = "busy"
 	OutcomeCanceled   Outcome = "canceled" // R6: the operation was canceled
+	// OutcomeInterrupted is a run stopped from outside at a clean cut: the operation stays open and the reservation was released. It is
+	// not a failure: the span carries this outcome and no error status.
+	OutcomeInterrupted Outcome = "interrupted"
 )
 
 // Resolution is deploy.request.resolution: what the request id lookup (S3)

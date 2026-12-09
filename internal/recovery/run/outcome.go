@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/outcome"
 	"github.com/Drafteame/draft-deploy/internal/recovery/planner"
@@ -19,6 +20,20 @@ import (
 // closed SUCCEEDED) and rep the Report built with it.
 func ClassifyOutcome(err error, rep Report, service, stage string) (outcome.ID, outcome.Facts) {
 	id, f := classifyOutcome(err, rep, service, stage)
+	switch id {
+	case outcome.Interrupted, outcome.Busy, outcome.BlockedOther:
+		src := rep.Functions
+		if len(src) == 0 {
+			src = rep.Observed
+		}
+		for _, fn := range src {
+			if fn.From == "" {
+				continue // a function created by this deploy has no previous version to go back to
+			}
+			fn.Name = shortFunction(fn.Name, service, stage)
+			f.State = append(f.State, fn)
+		}
+	}
 	var also *AlsoFailedError
 	if errors.As(err, &also) { // the functions that failed besides the one the outcome is about
 		f.Reason = ShortReason(err)
@@ -55,6 +70,7 @@ func classifyOutcome(err error, rep Report, service, stage string) (outcome.ID, 
 		sb      *ServiceBlockedError
 		drift   *planner.DriftError
 		nd      *NotDeployedError
+		split   deployer.RoleCompatibilityError
 	)
 	switch {
 	case errors.As(err, &rolled):
@@ -145,6 +161,12 @@ func classifyOutcome(err error, rep Report, service, stage string) (outcome.ID, 
 	case errors.As(err, &pkg):
 		f.Detail = firstLine(pkg.Cause)
 		return outcome.AWSError, f
+	case errors.As(err, &split) && split.SplitAlias:
+		// An earlier deploy stopped midway and left the alias at a rollout stage; the preflight refuses before any reservation.
+		// It is the interrupted outcome: the earlier deploy was left half way and the way out is resume or rollback.
+		f.Function = shortFunction(split.FunctionName, service, stage)
+		f.Detail = fmt.Sprintf("alias %s of %s already splits traffic: an earlier deploy stopped midway and left a rollout stage in place", split.Alias, f.Function)
+		return outcome.Interrupted, f
 	}
 	f.Detail = firstLine(err)
 	switch telemetry.ClassifyError(err) {
@@ -163,12 +185,20 @@ func classifyOutcome(err error, rep Report, service, stage string) (outcome.ID, 
 func BuildOutcome(err error, rep Report, service, stage string, env outcome.Env) outcome.Outcome {
 	id, f := ClassifyOutcome(err, rep, service, stage)
 	fns := append([]outcome.Function(nil), rep.Functions...)
+	stopped := id == outcome.Interrupted || id == outcome.Busy || id == outcome.BlockedOther
 	for i := range fns {
+		if !stopped {
+			fns[i].Percent = 0 // the share of traffic is only told while the deploy is stopped midway
+		}
 		switch {
 		case id == outcome.Succeeded:
 			fns[i].Result = "SUCCEEDED"
 		case strings.HasPrefix(string(id), "rolled_back"):
 			fns[i].Result = "ROLLED_BACK"
+		case stopped && fns[i].Percent > 0 && fns[i].Percent < 100:
+			fns[i].Result = outcome.ResultSplit // live traffic is split between the previous and the new version right now
+		case stopped && fns[i].Percent >= 100:
+			fns[i].Result = outcome.ResultMoved // the alias is whole on the new version but the deploy did not finish
 		case strings.HasPrefix(string(id), "blocked"):
 			fns[i].Result = "BLOCKED"
 		default:

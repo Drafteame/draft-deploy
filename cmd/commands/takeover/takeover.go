@@ -176,6 +176,10 @@ func run(cmd *cobra.Command, o *options) error {
 	}
 	_, _ = fmt.Fprintf(out, ".\nOperation %s, reservation turn %d, step %d recorded. The reservation lasts 5 minutes and this command does not renew it.\n",
 		res.OpID, res.Lease.Epoch, res.StepSeq)
+	// Next step: the takeover is not needed before resume or rollback (they take the reservation themselves), and its own
+	// reservation blocks both until it expires.
+	_, _ = fmt.Fprintf(out, "Next: once the reservation has expired (5 minutes), finish the operation with `draft-deploy resume --service-name %s --stage %s` or go back with `draft-deploy rollback --service-name %s --stage %s`. Both take the reservation themselves, so a takeover is only needed to stop the old run from writing.\n",
+		o.Service, o.Stage, o.Service, o.Stage)
 	return nil
 }
 

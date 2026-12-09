@@ -3,6 +3,7 @@ package deploy
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 
@@ -113,12 +114,29 @@ func run(cmd *cobra.Command, _ []string) {
 	deps := deployaction.DefaultDeps()
 	deps.Recovery = recoveryHook() // inert without --state-table and --package-bucket
 	if err := deployaction.ExecWith(cmd.Context(), opts, deps); err != nil {
-		var exit *deployaction.ExitError
-		if errors.As(err, &exit) {
-			log.Exitf(exit.Code, "deploy failed: %v", err)
+		warn, line, code := endOfDeploy(err)
+		if warn {
+			log.Warn(line)
+			log.Terminate(code)
 		}
-		log.Exitf(1, "deploy failed: %v", err)
+		log.Exit(code, line)
 	}
+}
+
+// endOfDeploy is what the command says and exits with when the deploy returned err. A run stopped from outside at a clean cut (nothing
+// half done, the reservation released) is not a failure: a warning "deploy interrupted: ...", exit code as ever (4). Everything else is
+// "deploy failed: ..." at error level.
+func endOfDeploy(err error) (warn bool, line string, code int) {
+	code = 1
+	var exit *deployaction.ExitError
+	if errors.As(err, &exit) {
+		code = exit.Code
+	}
+	var interrupted *runpkg.InterruptedError
+	if errors.As(err, &interrupted) {
+		return true, fmt.Sprintf("deploy interrupted: %v", err), code
+	}
+	return false, fmt.Sprintf("deploy failed: %v", err), code
 }
 
 func GetCmd() *cobra.Command {

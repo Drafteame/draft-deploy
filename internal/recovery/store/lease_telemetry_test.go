@@ -281,10 +281,9 @@ func TestAcquireSpanCanceledContext(t *testing.T) {
 		t.Fatal("want an error")
 	}
 	sp := acquireSpan(t, rec)
-	if sp.StatusCode != codes.Error {
-		t.Fatal("the span must fail")
+	if sp.StatusCode == codes.Error { // a cancellation alone does not mark a span below the deploy span
+		t.Fatal("a canceled span must not be marked")
 	}
-	sp.RequireError(t, telemetry.ClassCanceled)
 	sp.RequireNoAttr(t, "lease.outcome")
 }
 

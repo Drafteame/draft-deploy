@@ -60,6 +60,7 @@ type TakeoverStore interface {
 	GetOp(ctx context.Context, pk, opID string) (model.Op, error)
 	ListSteps(ctx context.Context, pk, opID string) ([]model.Step, error)
 	TakeOverWrite(seen model.State, owner store.Owner) (store.Write, *store.Lease, error)
+	TakeTurnWrite(seen model.State, owner store.Owner) (store.Write, *store.Lease, error)
 	TakeOver(ctx context.Context, pk string, owner store.Owner) (*store.Lease, error)
 	TransactInfo(ctx context.Context, ws ...store.Write) (store.WriteInfo, error)
 	NowMillis() int64
@@ -133,15 +134,14 @@ func Takeover(ctx context.Context, st TakeoverStore, gh awsapi.GitHub, in Takeov
 		}
 		return TakeoverResult{Lease: l, OpID: seen.ActiveOperationID, Replayed: true}, nil
 	}
-	if seen.LeaseOwner == "" || seen.ActiveOperationID == "" {
+	released := seen.LeaseOwner == "" && seen.ActiveOperationID != "" && seen.Availability == model.AvailabilityBusy
+	if (seen.LeaseOwner == "" && !released) || seen.ActiveOperationID == "" {
 		return TakeoverResult{}, fmt.Errorf("%w: service is %s with no lease owner or active operation", ErrNothingToTakeOver, seen.Availability)
 	}
-	if left := seen.LeaseExpiresAt - st.NowMillis(); left >= 0 {
-		return TakeoverResult{}, fmt.Errorf("%w: %s holds it for %s more", ErrLeaseNotExpired, seen.LeaseRunID, time.Duration(left)*time.Millisecond)
-	}
-	if seen.LeaseRunID == in.Owner.RunID {
-		return TakeoverResult{}, fmt.Errorf("%w: %s", ErrTakeoverOwnRun, seen.LeaseRunID)
-	}
+	// A BUSY service with an open operation and no owner is one whose run yielded the reservation after a
+	// clean interrupt (run: yieldOnInterrupt): its process ended by itself, so there is no lease to wait for
+	// and no run to ask GitHub about.
+	confirmedBy, canceled := "run "+seen.LeaseRunID+" completed", false
 	op, err := st.GetOp(ctx, in.PK, seen.ActiveOperationID)
 	if err != nil {
 		return TakeoverResult{}, fmt.Errorf("takeover: read op: %w", err)
@@ -149,17 +149,30 @@ func Takeover(ctx context.Context, st TakeoverStore, gh awsapi.GitHub, in Takeov
 	if op.Status.IsFinal() {
 		return TakeoverResult{}, fmt.Errorf("%w: %s is %s", ErrNotTakeable, seen.ActiveOperationID, op.Status)
 	}
-	canceled, err := confirmEnded(ctx, gh, in, seen.LeaseRunID)
-	if err != nil {
-		return TakeoverResult{}, err
+	if released {
+		confirmedBy = "the previous run released the reservation when it was interrupted"
+	} else {
+		if left := seen.LeaseExpiresAt - st.NowMillis(); left >= 0 {
+			return TakeoverResult{}, fmt.Errorf("%w: %s holds it for %s more", ErrLeaseNotExpired, seen.LeaseRunID, time.Duration(left)*time.Millisecond)
+		}
+		if seen.LeaseRunID == in.Owner.RunID {
+			return TakeoverResult{}, fmt.Errorf("%w: %s", ErrTakeoverOwnRun, seen.LeaseRunID)
+		}
+		canceled, err = confirmEnded(ctx, gh, in, seen.LeaseRunID)
+		if err != nil {
+			return TakeoverResult{}, err
+		}
 	}
 	steps, err := st.ListSteps(ctx, in.PK, seen.ActiveOperationID)
 	if err != nil {
 		return TakeoverResult{}, fmt.Errorf("takeover: list steps: %w", err)
 	}
 	seq := nextStepSeq(steps)
-	confirmedBy := "run " + seen.LeaseRunID + " completed"
-	take, lease, err := st.TakeOverWrite(seen, in.Owner)
+	takeWrite := st.TakeOverWrite
+	if released {
+		takeWrite = st.TakeTurnWrite // no owner to fence: the same turn write `cancel` uses, which keeps the conditions on STATE
+	}
+	take, lease, err := takeWrite(seen, in.Owner)
 	if err != nil {
 		return TakeoverResult{}, fmt.Errorf("takeover: %w", err)
 	}

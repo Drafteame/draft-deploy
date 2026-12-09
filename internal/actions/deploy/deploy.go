@@ -34,6 +34,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/pkg/awsclient"
 	"github.com/Drafteame/draft-deploy/internal/recovery"
 	"github.com/Drafteame/draft-deploy/internal/recovery/lambdaclient"
+	"github.com/Drafteame/draft-deploy/internal/recovery/outcome"
 	"github.com/Drafteame/draft-deploy/internal/recovery/run"
 )
 
@@ -255,6 +256,9 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 	// deferredSplits are the split aliases a resume does not refuse here: the operation it takes over may have split them itself,
 	// and only its ledger can tell (run.CheckSplitAliases, before anything is taken). Any other preflight error returns as always.
 	var deferredSplits []deployer.RoleCompatibilityError
+	// observedState is where the preflight found each alias; firstSplit is the first refusal for an alias that splits traffic.
+	var observedState []outcome.Function
+	var firstSplit error
 	// The preflight reads through the process Limiter, sized for the release before the first call:
 	// 30 processes each reading every function of the service would otherwise start unpaced.
 	if err := sizeLimiter(rec, deps.Recovery, opts, svcCfg); err != nil {
@@ -268,16 +272,40 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 		}
 		observed, observeErr := preflight.ObserveRole(ctx, desired.AWSName, desired.Alias)
 		if observeErr != nil {
+			if firstSplit != nil {
+				break // the split already decides the outcome
+			}
 			return fmt.Errorf("checking execution role compatibility: %w", observeErr)
+		}
+		if observed.AliasExists {
+			from, to, percent := observed.Split()
+			observedState = append(observedState, outcome.Function{Name: desired.AWSName, From: from, To: to, Percent: percent})
 		}
 		if compatibilityErr := deployer.CheckRoleCompatibility(desired, observed); compatibilityErr != nil {
 			var split deployer.RoleCompatibilityError
-			if rec.Enabled() && deps.Recovery.DeferSplitAlias && errors.As(compatibilityErr, &split) && split.SplitAlias {
-				deferredSplits = append(deferredSplits, split)
+			if errors.As(compatibilityErr, &split) && split.SplitAlias {
+				if rec.Enabled() && deps.Recovery.DeferSplitAlias {
+					deferredSplits = append(deferredSplits, split)
+					continue
+				}
+				if firstSplit == nil {
+					firstSplit = compatibilityErr // the rest of the functions are still read: the outcome says where each one stands
+				}
 				continue
 			}
-			return compatibilityErr
+			if firstSplit == nil {
+				return compatibilityErr
+			}
 		}
+	}
+	if firstSplit != nil {
+		// An earlier deploy stopped midway: say what to run, and leave an outcome (the deploy fails before it reserves anything).
+		firstSplit = fmt.Errorf("%w\nAn earlier deploy of %s left the alias split. Run `draft-deploy status --service-name %s --stage %s` to see the open operation, then finish it with `draft-deploy resume --service-name %s --stage %s` or go back with `draft-deploy rollback --service-name %s --stage %s` (neither needs a takeover first)",
+			firstSplit, svcCfg.Name, svcCfg.Name, svcCfg.Stage, svcCfg.Name, svcCfg.Stage, svcCfg.Name, svcCfg.Stage)
+		if rec.Enabled() {
+			deps.Recovery.writeOutcome(firstSplit, run.Report{ExitCode: run.ExitFailed, Observed: observedState}, run.Input{Service: svcCfg.Name, Stage: svcCfg.Stage})
+		}
+		return firstSplit
 	}
 	var policy *deployer.RolloutConfig
 	var rollout strategy.Rollout
@@ -304,7 +332,7 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 	}
 	if rec.Enabled() {
 		// Recoverable deploy: from here on the steps are the ledger's, not this function's.
-		return deps.Recovery.exec(ctx, rec, recoveryRun{opts: opts, rollout: rollout, cfg: cfg, accountID: accountID, serviceDir: serviceDir, svcCfg: svcCfg, funcs: funcs, policy: policy, httpAPI: httpDesired, deferredSplits: deferredSplits})
+		return deps.Recovery.exec(ctx, rec, recoveryRun{opts: opts, rollout: rollout, observed: observedState, cfg: cfg, accountID: accountID, serviceDir: serviceDir, svcCfg: svcCfg, funcs: funcs, policy: policy, httpAPI: httpDesired, deferredSplits: deferredSplits})
 	}
 	if httpDesired.Name != "" {
 		client := httpapi.NewAWSClientWithLambda(cfg, accountID, lambdaclient.ClassicLambda(cfg, nil))

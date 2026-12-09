@@ -87,6 +87,10 @@ type Facts struct {
 	HoldKind             string
 	Percent              int
 	ErrorRate, Threshold float64
+	// State is where each function stands when the deploy stopped with an operation open (interrupted, busy, blocked.other): From is
+	// the live version before the deploy, To the new one and Percent the share of traffic the new one has (0: not moved, 100: moved
+	// whole). Names are short. See stateLine.
+	State []Function
 }
 
 // FailedFunction is a function that failed with its short reason.
@@ -161,8 +165,98 @@ func (f Facts) subject() string {
 	return "The service"
 }
 
+// movedState splits State into what a stopped deploy moved: the functions split between two versions and the ones moved whole.
+func (f Facts) movedState() (split, whole []Function) {
+	for _, s := range f.State {
+		switch {
+		case s.To == "" || s.Percent <= 0:
+		case s.Percent >= 100:
+			whole = append(whole, s)
+		default:
+			split = append(split, s)
+		}
+	}
+	return split, whole
+}
+
+// stateLine says where each function that moved stands, or that nothing changed: the sentence of interrupted, and of busy and
+// blocked.other when an alias is split. Empty when the state is unknown.
+func (f Facts) stateLine() string {
+	split, whole := f.movedState()
+	var parts []string
+	for _, s := range split {
+		parts = append(parts, fmt.Sprintf("%s %d%% on v%s (new) \u00b7 %d%% on v%s (previous)", s.Name, s.Percent, s.To, 100-s.Percent, s.From))
+	}
+	for _, s := range whole {
+		parts = append(parts, fmt.Sprintf("%s 100%% on v%s (new)", s.Name, s.To))
+	}
+	if len(parts) > 0 {
+		lead := "Live traffic moved: "
+		if len(split) > 0 {
+			lead = "Live traffic is split: "
+		}
+		line := lead + strings.Join(parts, "; ") + "."
+		if len(parts) < len(f.State) {
+			line += " Other functions unchanged."
+		}
+		return line
+	}
+	var live []string
+	same := true
+	for _, s := range f.State {
+		if s.From == "" {
+			continue
+		}
+		same = same && s.From == f.State[0].From
+		live = append(live, s.Name+" v"+s.From)
+	}
+	switch {
+	case len(live) == 0:
+		return ""
+	case same:
+		return "Nothing changed, still on v" + f.State[0].From + "."
+	}
+	return "Nothing changed, still on " + strings.Join(live, ", ") + "."
+}
+
+// stateAction is what to do with an open operation whose state is known: finish it or go back, and that deploys wait. Empty when the
+// state is unknown (the callers then name the commands).
+func (f Facts) stateAction() string {
+	if f.stateLine() == "" {
+		return ""
+	}
+	split, whole := f.movedState()
+	if moved := append(split, whole...); len(moved) > 0 {
+		return "Resume to finish the rollout, or roll back to " + versionsOf(moved, "the previous versions") + ". New deploys wait until then."
+	}
+	if f.Operation == "" {
+		return "Nothing to recover: deploy again."
+	}
+	return "Resume to finish the deploy, or roll back to stay on " + versionsOf(f.State, "the live versions") + ". New deploys wait until then."
+}
+
+// versionsOf is "v411" when every function was on the same version before, else the fallback words.
+func versionsOf(fns []Function, several string) string {
+	for _, s := range fns {
+		if s.From != fns[0].From {
+			return several
+		}
+	}
+	return "v" + fns[0].From
+}
+
 func (f Facts) status() string {
 	return fmt.Sprintf("`draft-deploy status --service-name %s --stage %s`", orDots(f.Service), orDots(f.Stage))
+}
+
+// resume and rollback are the commands that close an operation an earlier run left open. Neither needs a takeover first: they
+// take the reservation themselves once it has expired.
+func (f Facts) resume() string {
+	return fmt.Sprintf("`draft-deploy resume --service-name %s --stage %s`", orDots(f.Service), orDots(f.Stage))
+}
+
+func (f Facts) rollback() string {
+	return fmt.Sprintf("`draft-deploy rollback --service-name %s --stage %s`", orDots(f.Service), orDots(f.Stage))
 }
 
 func orDots(s string) string {
@@ -241,7 +335,12 @@ var catalog = map[ID]entry{
 	BlockedOther: {SeverityError,
 		func(f Facts) string { return f.subject() + " is blocked" },
 		detailOr("An operation left the service blocked and it needs a person."),
-		func(f Facts) string { return "Run " + f.status() + " to see why and the command that continues." }, "runbook-emergency.md"},
+		func(f Facts) string {
+			if split, _ := f.movedState(); len(split) > 0 {
+				return f.stateAction()
+			}
+			return "Run " + f.status() + " to see why. If an operation is open, finish it with " + f.resume() + " or go back with " + f.rollback() + "."
+		}, "runbook-emergency.md"},
 	StalePackage: {SeverityError,
 		func(f Facts) string { return f.subject() + " was not deployed: another deploy closed first" },
 		func(f Facts) string {
@@ -258,7 +357,7 @@ var catalog = map[ID]entry{
 		func(f Facts) string { return f.subject() + " was not deployed: another deploy is running" },
 		func(f Facts) string { return busyWhy(f) + waitedNote(f) },
 		func(f Facts) string {
-			return "Wait for that run to finish and deploy again. If it is dead, its lease ends but the operation stays open: run " + f.status() + " and follow the command it prints (`resume` or `takeover`)."
+			return "Wait for that run to finish and deploy again. If it is dead, its lease ends but the operation stays open: run " + f.status() + ", then finish it with " + f.resume() + " or go back with " + f.rollback() + "."
 		}, "runbook-emergency.md"},
 	BusyWaiting: {SeverityNotice,
 		func(f Facts) string { return f.subject() + " is waiting for another deploy" },
@@ -273,7 +372,10 @@ var catalog = map[ID]entry{
 		func(f Facts) string { return f.subject() + ": the deploy was interrupted" },
 		detailOr("The run was canceled or lost its lease while an operation was open."),
 		func(f Facts) string {
-			return "Deploy again. If it says the operation is open, run " + f.status() + " and follow the command it prints (`resume` or `takeover`)."
+			if a := f.stateAction(); a != "" {
+				return a
+			}
+			return "Run " + f.status() + ". If the operation is open, finish it with " + f.resume() + " or go back with " + f.rollback() + ". Deploying again is refused while it is open."
 		}, "runbook-emergency.md"},
 	Resumed: {SeverityNotice,
 		func(f Facts) string { return f.subject() + ": the interrupted deploy was resumed" },
@@ -391,6 +493,14 @@ func IDs() []ID {
 	return out
 }
 
+// Results of a function (functions[].result) that only a deploy stopped midway can have, besides SUCCEEDED, ROLLED_BACK, BLOCKED and
+// NOT_DEPLOYED: the alias is split between the previous and the new version (0 < percent < 100), or whole on the new version
+// without the deploy having finished (percent 100).
+const (
+	ResultSplit = "SPLIT"
+	ResultMoved = "MOVED"
+)
+
 // Function is one row of the per-function table.
 type Function struct {
 	Name   string `json:"name"`
@@ -398,6 +508,8 @@ type Function struct {
 	From   string `json:"from,omitempty"`
 	To     string `json:"to,omitempty"`
 	Result string `json:"result,omitempty"`
+	// Percent is the share of live traffic that To has while the deploy is stopped midway (interrupted, busy, blocked.other only).
+	Percent int `json:"percent,omitempty"`
 }
 
 // Links of an outcome. Empty ones are omitted.
@@ -438,19 +550,55 @@ type Outcome struct {
 type Env struct {
 	// RunURL is the CI run (GITHUB_SERVER_URL/GITHUB_REPOSITORY/actions/runs/GITHUB_RUN_ID).
 	RunURL string
-	// TraceID opens the operation in Datadog; empty when tracing is off.
+	// TraceID is the trace of the operation; empty when tracing is off. It is not linked: the spans go to CI Visibility.
 	TraceID string
+	// RunID and Attempt are the GitHub run of this process; the trace link is the pipeline execution of that run, so without
+	// a run (a laptop) there is no trace link.
+	RunID, Attempt string
 	// DDSite is the Datadog site (default datadoghq.com).
 	DDSite string
 	// Version is the release version of the deploy (the Datadog `version` tag), for the logs link.
 	Version string
 	// Duration is how long the deploy ran (zero: unknown).
 	Duration time.Duration
-	// RunbookBase is the URL the runbook files hang from (default: the docs of draft-deploy on main).
+	// RunbookBase, when set, is the URL the runbook files of the catalog hang from. Empty (the default): the Runbook link is the
+	// section of the published docs page that explains the outcome (DocsBase + resultsPage + "#" + the anchor of the outcome).
 	RunbookBase string
+	// DocsBase is the published docs site (default DefaultDocsBase).
+	DocsBase string
 }
 
-const defaultRunbookBase = "https://github.com/Drafteame/draft-deploy/blob/main/docs/recovery/"
+// DefaultDocsBase is the root of the published developer docs. It is the only place the host appears.
+const DefaultDocsBase = "https://draftea.mintlify.io"
+
+// resultsPage is the page of the docs that has one heading per outcome.
+const resultsPage = "/platform-engineering/services/draft-deploy/read-a-result"
+
+// anchors maps each outcome id to the anchor of its heading in the results page. They are the ids the docs site generates from
+// the headings (a heading titled like the message, without the service name), checked in the rendered page. A heading that is
+// renamed in the docs must be renamed here: TestEveryOutcomeHasAnAnchor keeps the map complete.
+var anchors = map[ID]string{
+	Succeeded:             "deployed",
+	NoOp:                  "nothing-to-deploy",
+	RolledBackHealthcheck: "rolled-back-the-new-version-failed-its-healthcheck",
+	RolledBackErrors:      "rolled-back-the-new-version-had-too-many-errors",
+	RolledBackNoData:      "rolled-back-the-new-version-could-not-be-validated",
+	RolledBackOther:       "rolled-back",
+	PreflightFailed:       "not-deployed-the-new-version-failed-the-preflight-check",
+	BlockedDrift:          "blocked-aws-changed-outside-draft-deploy",
+	BlockedRollbackFailed: "blocked-the-deploy-stopped-midway-and-could-not-be-restored",
+	BlockedOther:          "blocked",
+	Interrupted:           "the-deploy-was-interrupted",
+	Resumed:               "the-interrupted-deploy-was-resumed",
+	Busy:                  "not-deployed-another-deploy-is-running",
+	BusyWaiting:           "waiting-for-another-deploy",
+	Superseded:            "a-newer-commit-is-already-live",
+	StalePackage:          "not-deployed-another-deploy-closed-first",
+	ConfigError:           "not-deployed-the-configuration-is-invalid",
+	AWSError:              "not-deployed-aws-returned-an-error",
+	AWSThrottled:          "not-deployed-aws-throttled-the-deploy",
+	Failed:                "not-deployed",
+}
 
 // Build renders the outcome id with facts into the document backend-ci reads.
 func Build(id ID, f Facts, exit int, warnings []string, fns []Function, env Env) Outcome {
@@ -479,8 +627,12 @@ func Build(id ID, f Facts, exit int, warnings []string, fns []Function, env Env)
 	o.What = whatOf(id, f, title)
 	o.DurationSeconds = int(env.Duration.Round(time.Second) / time.Second)
 	o.Links.Run = env.RunURL
-	if env.TraceID != "" {
-		o.Links.Trace = "https://app." + site + "/apm/trace/" + url.PathEscape(env.TraceID)
+	if env.RunID != "" {
+		attempt := env.Attempt
+		if attempt == "" {
+			attempt = "1"
+		}
+		o.Links.Trace = "https://app." + site + "/ci/pipeline-executions?query=@ci.pipeline.id:" + env.RunID + "-" + attempt
 	}
 	if f.Service != "" && f.Stage != "" {
 		q := fmt.Sprintf("service:%s env:%s", f.Service, f.Stage)
@@ -489,11 +641,15 @@ func Build(id ID, f Facts, exit int, warnings []string, fns []Function, env Env)
 		}
 		o.Links.Logs = "https://app." + site + "/logs?query=" + url.QueryEscape(q)
 	}
-	base := env.RunbookBase
-	if base == "" {
-		base = defaultRunbookBase
+	if env.RunbookBase != "" {
+		o.Links.Runbook = strings.TrimRight(env.RunbookBase, "/") + "/" + e.runbook
+		return o
 	}
-	o.Links.Runbook = strings.TrimRight(base, "/") + "/" + e.runbook
+	docs := env.DocsBase
+	if docs == "" {
+		docs = DefaultDocsBase
+	}
+	o.Links.Runbook = strings.TrimRight(docs, "/") + resultsPage + "#" + anchors[id]
 	return o
 }
 
@@ -506,12 +662,19 @@ func impactOf(id ID, f Facts) (text, kind string) {
 		}
 		return " \u00b7 v" + f.LiveVersion + suffix
 	}
+	// A split alias is what users get right now: busy and blocked.other say it with the same sentence as interrupted.
+	if split, _ := f.movedState(); len(split) > 0 && (id == Busy || id == BlockedOther) {
+		return f.stateLine(), "live"
+	}
 	switch id {
 	case RolledBackHealthcheck, RolledBackErrors, RolledBackNoData, RolledBackOther:
 		return "Rolled back automatically" + live(" is live again"), "rolled_back"
 	case BlockedDrift, BlockedRollbackFailed, BlockedOther:
 		return "New deploys are paused until someone recovers it", "paused"
 	case Interrupted:
+		if line := f.stateLine(); line != "" {
+			return line, "interrupted"
+		}
 		return "The deploy stopped before it finished; check its state", "interrupted"
 	case PreflightFailed:
 		return "No users affected" + live(" is still live"), "none"
