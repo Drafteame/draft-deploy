@@ -27,6 +27,13 @@ const (
 	RolledBackErrors      ID = "rolled_back.errors"
 	RolledBackNoData      ID = "rolled_back.no_data"
 	RolledBackOther       ID = "rolled_back.other"
+	// Outcomes of the recovery commands, written by rollback, revert, adopt, takeover and cancel.
+	RolledBackByCommand   ID = "rolled_back.by_command"
+	RolledBackUnhealthy   ID = "rolled_back.unhealthy"
+	Reverted              ID = "reverted"
+	Adopted               ID = "adopted"
+	TookOver              ID = "took_over"
+	Cancelled             ID = "cancelled"
 	BlockedDrift          ID = "blocked.drift"
 	BlockedRollbackFailed ID = "blocked.rollback_failed"
 	BlockedOther          ID = "blocked.other"
@@ -91,6 +98,11 @@ type Facts struct {
 	// the live version before the deploy, To the new one and Percent the share of traffic the new one has (0: not moved, 100: moved
 	// whole). Names are short. See stateLine.
 	State []Function
+	// Generation is the generation the command left the service at (reverted: the one it went back to; adopted: the one that records
+	// what AWS holds). Actor and Given are who ran adopt or cancel (a hash or a role, never a name) and the reason they gave.
+	Generation int64
+	Actor      string
+	Given      string
 }
 
 // FailedFunction is a function that failed with its short reason.
@@ -318,6 +330,53 @@ var catalog = map[ID]entry{
 		func(f Facts) string { return f.subject() + " was rolled back" },
 		detailOr("A step failed after traffic moved and the previous version was restored."),
 		text("Open the trace to see which step failed, fix the cause and push again. The previous version is live."), "STRATEGIES.md"},
+	RolledBackByCommand: {SeverityNotice,
+		func(f Facts) string { return f.subject() + " was rolled back by a person" },
+		func(f Facts) string {
+			return withDetail("The operation was rolled back by a person with `rollback`. The previous version is live again.", f)
+		},
+		text("Nothing. Check the cause in the trace of the interrupted deploy and fix it before the next deploy."), "runbook-emergency.md"},
+	RolledBackUnhealthy: {SeverityWarning,
+		func(f Facts) string {
+			return f.subject() + " was rolled back, but the previous version is not healthy"
+		},
+		func(f Facts) string {
+			return withDetail("The aliases are back, and the healthcheck of the restored version failed.", f)
+		},
+		text("Open the logs of the restored version now. If it keeps failing, call platform."), "runbook-emergency.md"},
+	Reverted: {SeverityNotice,
+		func(f Facts) string {
+			if f.Generation > 0 {
+				return fmt.Sprintf("%s was reverted to generation %d", f.subject(), f.Generation)
+			}
+			return f.subject() + " was reverted to an earlier generation"
+		},
+		func(f Facts) string {
+			return withDetail("A person moved the live aliases back to an earlier generation. Not reverted: IAM, triggers, HTTP API, concurrency, tags and data.", f)
+		},
+		text("Fix forward and deploy again. The Warnings list what the revert did not undo."), "runbook-emergency.md"},
+	Adopted: {SeverityNotice,
+		func(f Facts) string { return f.subject() + ": the change made by hand was adopted" },
+		func(f Facts) string {
+			s := "A person changed AWS by hand and recorded it as the new baseline"
+			if f.Generation > 0 {
+				s += fmt.Sprintf(" (generation %d)", f.Generation)
+			}
+			return s + "." + f.givenNote()
+		},
+		text("Nothing. The next deploy starts from that baseline."), "runbook-emergency.md"},
+	TookOver: {SeverityNotice,
+		func(f Facts) string { return f.subject() + ": the reservation was taken over" },
+		text("The run that held the service ended, and this command took its reservation."),
+		func(f Facts) string {
+			return "Once the new reservation has expired (5 minutes), run " + f.resume() + " or " + f.rollback() + ". They take the reservation themselves, so a takeover is not needed first."
+		}, "runbook-emergency.md"},
+	Cancelled: {SeverityNotice,
+		func(f Facts) string { return f.subject() + ": the stuck deploy was cancelled" },
+		func(f Facts) string {
+			return "The operation never touched AWS (only PREFLIGHT) and was closed." + f.givenNote()
+		},
+		text("Nothing. Deploy again."), "runbook-emergency.md"},
 	BlockedDrift: {SeverityError,
 		func(f Facts) string { return f.subject() + " is blocked: AWS changed outside draft-deploy" },
 		detailOr("A resource changed in AWS since the last good deploy."),
@@ -430,6 +489,25 @@ var catalog = map[ID]entry{
 		text("Open the trace to see why. If the cause is not in your change, call platform."), "runbook-emergency.md"},
 }
 
+// withDetail appends the line a command adds (the functions it restored, the ones that failed their healthcheck) to a fixed why.
+func withDetail(why string, f Facts) string {
+	if f.Detail == "" {
+		return why
+	}
+	return why + " " + f.Detail
+}
+
+// givenNote is who ran the command and the reason they gave, when known.
+func (f Facts) givenNote() string {
+	switch {
+	case f.Given != "" && f.Actor != "":
+		return fmt.Sprintf(" Reason: %s (by %s)", f.Given, f.Actor)
+	case f.Given != "":
+		return " Reason: " + f.Given
+	}
+	return ""
+}
+
 func busyWhy(f Facts) string {
 	s := "Another deploy holds the service"
 	switch {
@@ -492,6 +570,13 @@ func IDs() []ID {
 	}
 	return out
 }
+
+// Results of a function (functions[].result) that only a recovery command has: the alias was put back on the version it had before
+// the deploy (rollback keeps ROLLED_BACK), moved to the version of an earlier generation (revert) or recorded as it is (adopt).
+const (
+	ResultReverted = "REVERTED"
+	ResultAdopted  = "ADOPTED"
+)
 
 // Results of a function (functions[].result) that only a deploy stopped midway can have, besides SUCCEEDED, ROLLED_BACK, BLOCKED and
 // NOT_DEPLOYED: the alias is split between the previous and the new version (0 < percent < 100), or whole on the new version
@@ -598,6 +683,12 @@ var anchors = map[ID]string{
 	AWSError:              "not-deployed-aws-returned-an-error",
 	AWSThrottled:          "not-deployed-aws-throttled-the-deploy",
 	Failed:                "not-deployed",
+	RolledBackByCommand:   "rolled-back-by-a-person",
+	RolledBackUnhealthy:   "rolled-back-but-the-previous-version-is-not-healthy",
+	Reverted:              "reverted-to-generation-n",
+	Adopted:               "the-change-made-by-hand-was-adopted",
+	TookOver:              "the-reservation-was-taken-over",
+	Cancelled:             "the-stuck-deploy-was-cancelled",
 }
 
 // Build renders the outcome id with facts into the document backend-ci reads.
@@ -670,6 +761,19 @@ func impactOf(id ID, f Facts) (text, kind string) {
 	case RolledBackHealthcheck, RolledBackErrors, RolledBackNoData, RolledBackOther:
 		return "Rolled back automatically" + live(" is live again"), "rolled_back"
 	case BlockedDrift, BlockedRollbackFailed, BlockedOther:
+		return "New deploys are paused until someone recovers it", "paused"
+	case RolledBackByCommand:
+		return "Rolled back by a person" + live(" is live again"), "rolled_back"
+	case RolledBackUnhealthy:
+		return "Rolled back, but the restored version failed its healthcheck", "rolled_back"
+	case Reverted:
+		if f.Generation > 0 {
+			return fmt.Sprintf("Reverted to generation %d by a person", f.Generation), "rolled_back"
+		}
+		return "Reverted by a person", "rolled_back"
+	case Adopted, Cancelled:
+		return "No users affected", "none"
+	case TookOver:
 		return "New deploys are paused until someone recovers it", "paused"
 	case Interrupted:
 		if line := f.stateLine(); line != "" {

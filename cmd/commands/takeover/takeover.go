@@ -18,7 +18,9 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery"
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/outcome"
 	recoverpkg "github.com/Drafteame/draft-deploy/internal/recovery/recover"
+	runpkg "github.com/Drafteame/draft-deploy/internal/recovery/run"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
@@ -137,6 +139,7 @@ race): retry later; 1 any other error.`,
 }
 
 func run(cmd *cobra.Command, o *options) error {
+	runpkg.ClearOutcomeFile(os.Getenv) // a stale file of an earlier command must never be read as this one's outcome
 	o.Repo = firstNonEmpty(o.Repo, os.Getenv("GITHUB_REPOSITORY"))
 	if o.RunID == 0 {
 		o.RunID, _ = strconv.ParseInt(os.Getenv("GITHUB_RUN_ID"), 10, 64)
@@ -165,6 +168,8 @@ func run(cmd *cobra.Command, o *options) error {
 		}
 		return err
 	}
+	// takeover does not read AWS, so there is no per-function state to tell: the operation is open and `status` says where it stands.
+	runpkg.WriteCommandOutcome(os.Getenv, outcome.TookOver, outcome.Facts{Service: o.Service, Stage: o.Stage, Operation: res.OpID}, 0, nil, nil)
 	out := cmd.OutOrStdout()
 	if res.Replayed {
 		_, _ = fmt.Fprintf(out, "Already taken over by this process (turn %d). Nothing written.\n", res.Lease.Epoch)

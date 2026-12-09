@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "took_over",
+  "severity": "notice",
+  "title": "svc: the reservation was taken over",
+  "why": "The run that held the service ended, and this command took its reservation.",
+  "action": "Once the new reservation has expired (5 minutes), run `draft-deploy resume --service-name svc --stage dev` or `draft-deploy rollback --service-name svc --stage dev`. They take the reservation themselves, so a takeover is not needed first.",
+  "service": "svc",
+  "stage": "dev",
+  "operation": "op-X",
+  "exitCode": 0,
+  "warnings": [],
+  "links": {
+    "run": "https://github.com/Drafteame/api/actions/runs/4822",
+    "logs": "https://app.datadoghq.com/logs?query=service%3Asvc+env%3Adev",
+    "runbook": "https://draftea.mintlify.io/platform-engineering/services/draft-deploy/read-a-result#the-reservation-was-taken-over"
+  },
+  "impact": "New deploys are paused until someone recovers it",
+  "impactKind": "paused",
+  "what": "svc: the reservation was taken over"
+}

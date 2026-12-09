@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "cancelled",
+  "severity": "notice",
+  "title": "orders: the stuck deploy was cancelled",
+  "why": "The operation never touched AWS (only PREFLIGHT) and was closed. Reason: wrong package (by sha256:6672eda08d89d2c1)",
+  "action": "Nothing. Deploy again.",
+  "service": "orders",
+  "stage": "prod",
+  "operation": "op1",
+  "exitCode": 0,
+  "warnings": [],
+  "links": {
+    "run": "https://github.com/Drafteame/api/actions/runs/4822",
+    "logs": "https://app.datadoghq.com/logs?query=service%3Aorders+env%3Aprod",
+    "runbook": "https://draftea.mintlify.io/platform-engineering/services/draft-deploy/read-a-result#the-stuck-deploy-was-cancelled"
+  },
+  "impact": "No users affected",
+  "impactKind": "none",
+  "what": "orders: the stuck deploy was cancelled"
+}

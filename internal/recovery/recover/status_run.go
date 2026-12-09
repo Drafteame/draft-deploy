@@ -152,23 +152,29 @@ type CancelOptions struct {
 
 // RunCancel runs `cancel`.
 func RunCancel(ctx context.Context, env CommandEnv, opts CancelOptions) error {
+	_, err := RunCancelResult(ctx, env, opts)
+	return err
+}
+
+// RunCancelResult runs `cancel` and returns what it closed (the zero CancelResult when it closed nothing).
+func RunCancelResult(ctx context.Context, env CommandEnv, opts CancelOptions) (CancelResult, error) {
 	if rerr := validateCancelReason(opts.Reason); rerr != nil {
 		// Checked before anything else: a bad reason never reaches AWS.
 		if !env.Config.Enabled() {
-			return ErrRecoveryDisabled
+			return CancelResult{}, ErrRecoveryDisabled
 		}
-		return rerr
+		return CancelResult{}, rerr
 	}
 	st, _, err := env.open(ctx)
 	if err != nil {
-		return err
+		return CancelResult{}, err
 	}
 	if env.Lease == nil {
-		return errors.New("cancel needs the reservation of the recoverable mode, which is not wired in this build")
+		return CancelResult{}, errors.New("cancel needs the reservation of the recoverable mode, which is not wired in this build")
 	}
 	account, region, err := env.identity(ctx, opts.Account, opts.Region)
 	if err != nil {
-		return err
+		return CancelResult{}, err
 	}
 	runID := statusOr(opts.RunID, "local")
 	res, err := NewCanceller(st, env.Lease(st)).Cancel(ctx, CancelRequest{
@@ -176,9 +182,9 @@ func RunCancel(ctx context.Context, env CommandEnv, opts CancelOptions) error {
 		Owner: "cancel:" + runID + ":" + env.newID(), RunID: runID, Reason: opts.Reason, Actor: opts.Actor,
 	})
 	if err != nil {
-		return err
+		return CancelResult{}, err
 	}
 	_, err = fmt.Fprintf(env.Out, "Cancelled operation %s of %s/%s (generation stays %d). Reason: %s\n",
 		res.OperationID, opts.Service, opts.Stage, res.Generation, res.Reason)
-	return err
+	return res, err
 }

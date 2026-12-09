@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "id": "rolled_back.by_command",
+  "severity": "notice",
+  "title": "svc was rolled back by a person",
+  "why": "The operation was rolled back by a person with `rollback`. The previous version is live again. Aliases back on their previous version: payments, api. Functions created by the deploy, deleted: new.",
+  "action": "Nothing. Check the cause in the trace of the interrupted deploy and fix it before the next deploy.",
+  "service": "svc",
+  "stage": "prod",
+  "operation": "op-9",
+  "exitCode": 0,
+  "functions": [
+    {
+      "name": "payments",
+      "result": "ROLLED_BACK"
+    },
+    {
+      "name": "api",
+      "result": "ROLLED_BACK"
+    }
+  ],
+  "warnings": [
+    "the IAM permissions the deploy added stay"
+  ],
+  "links": {
+    "run": "https://github.com/Drafteame/api/actions/runs/4822",
+    "logs": "https://app.datadoghq.com/logs?query=service%3Asvc+env%3Aprod",
+    "runbook": "https://draftea.mintlify.io/platform-engineering/services/draft-deploy/read-a-result#rolled-back-by-a-person"
+  },
+  "impact": "Rolled back by a person",
+  "impactKind": "rolled_back",
+  "what": "svc was rolled back by a person"
+}
