@@ -14,8 +14,11 @@ import (
 
 	"github.com/Drafteame/draft-deploy/internal/pkg/log"
 	"github.com/Drafteame/draft-deploy/internal/recovery"
+	"github.com/Drafteame/draft-deploy/internal/recovery/outcome"
 	recoverpkg "github.com/Drafteame/draft-deploy/internal/recovery/recover"
+	runpkg "github.com/Drafteame/draft-deploy/internal/recovery/run"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
 // options are the flags of the command.
@@ -90,6 +93,7 @@ process or its run is not confirmed ended (retry later), 1 any other error.`,
 }
 
 func run(cmd *cobra.Command, o *options) error {
+	runpkg.ClearOutcomeFile(os.Getenv) // a stale file of an earlier command must never be read as this one's outcome
 	// 1. What needs no AWS is checked first: no reason, no actor, no opt-in, no
 	// process identity never reaches a client.
 	// Who triggered THIS run (a re-run by someone else is theirs), then who started the
@@ -143,6 +147,7 @@ func run(cmd *cobra.Command, o *options) error {
 		}
 		return err
 	}
+	writeOutcome(o, actor, reason, res)
 	out := cmd.OutOrStdout()
 	kind := "operation " + res.OperationID
 	if res.Free {
@@ -154,6 +159,19 @@ func run(cmd *cobra.Command, o *options) error {
 		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", w)
 	}
 	return nil
+}
+
+// writeOutcome writes outcome.json (DRAFT_DEPLOY_OUTCOME_FILE, or next to DRAFT_DEPLOY_RESULT_FILE) for an adopt that closed: adopted. The actor
+// is written as the hash the operation records, never the login. It never changes the exit code.
+func writeOutcome(o *options, actor, reason string, res recoverpkg.AdoptResult) {
+	fns := make([]outcome.Function, len(res.Functions))
+	for i, n := range res.Functions {
+		fns[i] = outcome.Function{Name: runpkg.ShortFunction(n, o.Service, o.Stage), Result: outcome.ResultAdopted}
+	}
+	runpkg.WriteCommandOutcome(os.Getenv, outcome.Adopted, outcome.Facts{
+		Service: o.Service, Stage: o.Stage, Operation: res.OperationID, Generation: res.Generation,
+		Actor: telemetry.ActorHash(actor).String(), Given: reason,
+	}, 0, res.Warnings, fns)
 }
 
 func firstNonEmpty(vs ...string) string {

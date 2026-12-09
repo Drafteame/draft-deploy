@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "id": "adopted",
+  "severity": "notice",
+  "title": "svc: the change made by hand was adopted",
+  "why": "A person changed AWS by hand and recorded it as the new baseline (generation 4). Reason: alias moved by hand (by sha256:6672eda08d89d2c1)",
+  "action": "Nothing. The next deploy starts from that baseline.",
+  "service": "svc",
+  "stage": "dev",
+  "operation": "<op>",
+  "exitCode": 0,
+  "functions": [
+    {
+      "name": "api",
+      "result": "ADOPTED"
+    }
+  ],
+  "warnings": [],
+  "links": {
+    "run": "https://github.com/Drafteame/platform-test/actions/runs/4822",
+    "logs": "https://app.datadoghq.com/logs?query=service%3Asvc+env%3Adev",
+    "runbook": "https://draftea.mintlify.io/platform-engineering/services/draft-deploy/read-a-result#the-change-made-by-hand-was-adopted"
+  },
+  "impact": "No users affected",
+  "impactKind": "none",
+  "what": "svc: the change made by hand was adopted"
+}

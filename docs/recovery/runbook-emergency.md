@@ -552,6 +552,21 @@ IN_PROGRESS, otherwise it is a real error). What you see: the provisioned concur
 provisioned concurrency config (`get-provisioned-concurrency-config`), wait until the config is READY (and the alias serves one
 version), and then `resume` (or run the deploy again). Do not change the alias weights by hand unless section 5 applies.
 
+### 12.4 What each command writes (`outcome.json`)
+
+When `DRAFT_DEPLOY_OUTCOME_FILE` is set (or `DRAFT_DEPLOY_RESULT_FILE`, and then `draft-deploy-outcome.json` next to it), a command that ended well writes
+the message the workflow shows in the annotation, the job summary and Slack. The exit code does not change. A command that was refused, blocked, found the
+service busy or lost its reservation writes no file (and removes the one of an earlier command): read its exit code in the table above.
+
+| Command | Exit | `outcome.json` id |
+|---|---|---|
+| `rollback` | 0 | `rolled_back.by_command` |
+| `rollback`, `revert` | 6 | `rolled_back.unhealthy` |
+| `revert` | 0 | `reverted` |
+| `adopt` | 0 | `adopted` |
+| `takeover` | 0 | `took_over` |
+| `cancel` | 0 | `cancelled` |
+
 ## 13. Checklist for the person who follows this
 
 1. `status`: not BUSY, reservation expired or none (section 3).
@@ -761,6 +776,9 @@ so. If a version disappeared meanwhile: with no alias moved the operation ends `
 
 `revert` writes the result file (`DRAFT_DEPLOY_RESULT_FILE`) like deploy: `result`, `operationId`, `closedGeneration`, plus `fromGeneration`, `toGeneration` and
 `revertedFunctions` (CONTRACTS, "REVERT operation").
+
+`revert` also writes `outcome.json` (`reverted`, or `rolled_back.unhealthy` with exit 6) when `DRAFT_DEPLOY_OUTCOME_FILE` or the result file is set. See
+"What each command writes" in section 12.
 
 Verify afterwards (READ): `status` shows the service `AVAILABLE` at the new generation, and section 4 shows each alias on the version you expected.
 

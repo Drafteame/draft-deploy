@@ -84,6 +84,13 @@ func (x *executor) closeWith(dir model.Direction, cause error) (*Result, error) 
 	if dir == model.DirectionRollback {
 		telemetry.FinishRun(x.s.Ctx, telemetry.RunResult{Outcome: telemetry.OutcomeRolledBack})
 		res.Status = model.OpRolledBack
+		x.mu.Lock()
+		moved, start, end := slices.Clone(x.moveOrder), x.rbStart, x.rbEnd
+		x.mu.Unlock()
+		if !start.IsZero() {
+			res.RollbackStartedAt, res.RollbackFinishedAt = start.Unix(), end.Unix()
+		}
+		res.PreviousCommit = previousCommitOf(x.ctx, x.r.d.Store, x.s.PK, op.BaseGeneration, moved)
 		return res, &RolledBackError{OpID: x.opID, Cause: cause}
 	}
 	telemetry.FinishRun(x.s.Ctx, telemetry.RunResult{Outcome: telemetry.OutcomeSucceeded})

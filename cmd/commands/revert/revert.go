@@ -23,6 +23,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery"
 	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/outcome"
 	recoverpkg "github.com/Drafteame/draft-deploy/internal/recovery/recover"
 	runpkg "github.com/Drafteame/draft-deploy/internal/recovery/run"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
@@ -215,6 +216,7 @@ healthcheck.`,
 }
 
 func run(cmd *cobra.Command, o *options) error {
+	runpkg.ClearOutcomeFile(os.Getenv) // a stale file of an earlier command must never be read as this one's outcome
 	resultFile := os.Getenv(runpkg.EnvResultFile)
 	if resultFile != "" { // a stale file of an earlier command must never be read as this one's result
 		_ = os.Remove(resultFile)
@@ -255,11 +257,45 @@ func run(cmd *cobra.Command, o *options) error {
 	if werr := runpkg.WriteResultFile(resultFile, rep); werr != nil {
 		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %v\n", werr) // the exit code still says how it ended
 	}
+	writeOutcome(o, res, err)
 	if code := exitCodeFor(err); code != 0 && code != ExitFailed {
 		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Error: %v\n", err)
 		exit(code)
 	}
 	return err
+}
+
+// writeOutcome writes outcome.json (DRAFT_DEPLOY_OUTCOME_FILE, or next to DRAFT_DEPLOY_RESULT_FILE) when the revert closed: reverted, or
+// rolled_back.unhealthy (exit 6) when a function failed its healthcheck after the move. The other ends write none. It never changes the exit code.
+func writeOutcome(o *options, res recoverpkg.RevertResult, err error) {
+	if res.Status != model.OpSucceeded || (err != nil && !errors.Is(err, recoverpkg.ErrRevertUnhealthy)) {
+		return
+	}
+	names := append(append([]string{}, res.Moved...), res.AlreadyThere...)
+	slices.Sort(names)
+	short := func(ns []string) []string {
+		out := make([]string, len(ns))
+		for i, n := range ns {
+			out[i] = runpkg.ShortFunction(n, o.Service, o.Stage)
+		}
+		return out
+	}
+	var fns []outcome.Function
+	for _, n := range short(names) {
+		fns = append(fns, outcome.Function{Name: n, Result: outcome.ResultReverted})
+	}
+	f := outcome.Facts{Service: o.Service, Stage: o.Stage, Operation: res.OpID, Generation: res.ToGeneration}
+	var notes []string
+	if len(res.Moved) > 0 {
+		notes = append(notes, "Aliases moved to their target version: "+strings.Join(short(res.Moved), ", ")+".")
+	}
+	id, exit := outcome.Reverted, 0
+	if err != nil {
+		id, exit = outcome.RolledBackUnhealthy, ExitRevertUnhealthy
+		notes = append(notes, "Failed the healthcheck: "+strings.Join(short(res.Unhealthy), "; ")+".")
+	}
+	f.Detail = strings.Join(notes, " ")
+	runpkg.WriteCommandOutcome(os.Getenv, id, f, exit, res.Warnings, fns)
 }
 
 // exitCodeFor maps the error of Revert to the exit code: 5 when the service is busy (nothing changed,

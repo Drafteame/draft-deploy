@@ -8,7 +8,9 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery"
+	"github.com/Drafteame/draft-deploy/internal/recovery/outcome"
 	recoverpkg "github.com/Drafteame/draft-deploy/internal/recovery/recover"
+	runpkg "github.com/Drafteame/draft-deploy/internal/recovery/run"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 )
 
@@ -51,6 +53,7 @@ Needs --state-table and --package-bucket (or their environment variables).`,
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			runpkg.ClearOutcomeFile(os.Getenv) // a stale file of an earlier command must never be read as this one's outcome
 			env, err := newEnv(cmd, profile)
 			if err != nil {
 				return err
@@ -61,7 +64,14 @@ Needs --state-table and --package-bucket (or their environment variables).`,
 				}
 			}
 			opts.Actor = recoverpkg.CancelActorFromEnv(os.Getenv)
-			return recoverpkg.RunCancel(cmd.Context(), env, opts)
+			res, err := recoverpkg.RunCancelResult(cmd.Context(), env, opts)
+			if err == nil {
+				runpkg.WriteCommandOutcome(os.Getenv, outcome.Cancelled, outcome.Facts{
+					Service: opts.Service, Stage: opts.Stage, Operation: res.OperationID, Generation: res.Generation,
+					Actor: opts.Actor.String(), Given: res.Reason,
+				}, 0, nil, nil)
+			}
+			return err
 		},
 	}
 	f := cmd.Flags()

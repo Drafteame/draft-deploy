@@ -21,7 +21,9 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery"
 	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/outcome"
 	recoverpkg "github.com/Drafteame/draft-deploy/internal/recovery/recover"
+	runpkg "github.com/Drafteame/draft-deploy/internal/recovery/run"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
 	httpapisteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/httpapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
@@ -220,6 +222,7 @@ function failed its healthcheck, 1 any other error.`,
 }
 
 func run(cmd *cobra.Command, o *options) error {
+	runpkg.ClearOutcomeFile(os.Getenv) // a stale file of an earlier command must never be read as this one's outcome
 	o.Repo = firstNonEmpty(o.Repo, os.Getenv("GITHUB_REPOSITORY"))
 	if o.RunID == 0 {
 		o.RunID, _ = strconv.ParseInt(os.Getenv("GITHUB_RUN_ID"), 10, 64)
@@ -252,6 +255,7 @@ func run(cmd *cobra.Command, o *options) error {
 		FunctionHealth: health, SkipHealthcheck: o.SkipHealthcheck, AcceptIrreversible: o.AcceptIrreversible,
 	})
 	report(cmd.OutOrStdout(), o, res)
+	writeOutcome(o, res, err)
 	if code := exitCodeFor(err); code != 0 && code != ExitFailed {
 		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Error: %v\n", err)
 		exit(code)
@@ -305,6 +309,41 @@ func report(out io.Writer, o *options, res recoverpkg.RollbackResult) {
 	for _, w := range res.Warnings {
 		_, _ = fmt.Fprintf(out, "Warning: %s\n", w)
 	}
+}
+
+// writeOutcome writes outcome.json (DRAFT_DEPLOY_OUTCOME_FILE, or next to DRAFT_DEPLOY_RESULT_FILE) when the rollback closed: rolled_back.by_command,
+// or rolled_back.unhealthy (exit 6) when a restored function failed its healthcheck. The other ends write none. It never changes the exit code.
+func writeOutcome(o *options, res recoverpkg.RollbackResult, err error) {
+	if res.Status != model.OpRolledBack || (err != nil && !errors.Is(err, recoverpkg.ErrRollbackUnhealthy)) {
+		return
+	}
+	short := func(names []string) []string {
+		out := make([]string, len(names))
+		for i, n := range names {
+			out[i] = runpkg.ShortFunction(n, o.Service, o.Stage)
+		}
+		return out
+	}
+	f := outcome.Facts{Service: o.Service, Stage: o.Stage, Operation: res.OpID, Generation: res.ClosedGeneration}
+	var fns []outcome.Function
+	for _, n := range short(res.Restored) {
+		fns = append(fns, outcome.Function{Name: n, Result: "ROLLED_BACK"})
+	}
+	id := outcome.RolledBackByCommand
+	var notes []string
+	if len(res.Restored) > 0 {
+		notes = append(notes, "Aliases back on their previous version: "+strings.Join(short(res.Restored), ", ")+".")
+	}
+	if len(res.Deleted) > 0 {
+		notes = append(notes, "Functions created by the deploy, deleted: "+strings.Join(short(res.Deleted), ", ")+".")
+	}
+	exit := 0
+	if err != nil {
+		id, exit = outcome.RolledBackUnhealthy, ExitRollbackUnhealthy
+		notes = append(notes, "Failed the healthcheck: "+strings.Join(short(res.Unhealthy), "; ")+".")
+	}
+	f.Detail = strings.Join(notes, " ")
+	runpkg.WriteCommandOutcome(os.Getenv, id, f, exit, res.Warnings, fns)
 }
 
 // loadHealth reads the service the way deploy does (the service directory by --service-dir or
