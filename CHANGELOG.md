@@ -1,3 +1,9 @@
+## v0.13.2 (2026-12-09)
+
+### Bug Fixes
+
+- **recovery**: say what to run after an interrupted deploy, and open the right trace [DEV-1049] (#106)
+
 ## v0.13.1 (2026-12-08)
 
 ### Bug Fixes
