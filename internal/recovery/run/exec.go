@@ -53,6 +53,11 @@ type Result struct {
 	Measurements []string
 	// Functions are the functions that rolled out (class of the live version, versions from and to), for outcome.json.
 	Functions []outcome.Function
+	// PreviousCommit, RollbackStartedAt and RollbackFinishedAt are set when the operation closed ROLLED_BACK, for outcome.json:
+	// the commit the functions went back to ("" when not known for certain) and when the first alias went back and the last
+	// one finished (Unix seconds UTC, 0 when not measured).
+	PreviousCommit                        string
+	RollbackStartedAt, RollbackFinishedAt int64
 }
 
 // Workaround is the way out the operator is told when a plan needs a validation
@@ -103,6 +108,8 @@ type executor struct {
 	// parallel is set while the phases run in a worker pool: a failing function does not restore its own
 	// alias in the step (the restore of every moved alias is one pooled pass after the join).
 	parallel bool
+	// rbStart and rbEnd bracket the alias restores of this run (first one started, last one finished); zero when none.
+	rbStart, rbEnd time.Time
 	// resuming: the staged release runs for a resumed operation (resume_staged.go): a move already done is not repeated.
 	resuming bool
 	// rplan is the strategy.Plan of this run (nil without Input.Resolved); forceDirect: the plan degraded a
@@ -598,7 +605,7 @@ func (x *executor) rollbackIfMoved(key string, p alias.Params, b alias.Baseline,
 		if x.parallel {
 			return cause // the pooled restore after the join puts it back (judged from AWS)
 		}
-		rolledBack, err = x.kit.Alias.RestoreAfterResolvedMove(x.ctx, p, b, box)
+		rolledBack, err = x.timedRestore(func() (bool, error) { return x.kit.Alias.RestoreAfterResolvedMove(x.ctx, p, b, box) })
 	case moveNotApplied:
 		// The step is FAILED (verified not applied): nothing moved, nothing to restore.
 		// The error is the verified one, not the lost answer, so it blocks as a failed
@@ -618,7 +625,7 @@ func (x *executor) rollbackIfMoved(key string, p alias.Params, b alias.Baseline,
 		if x.parallel {
 			return cause // see above
 		}
-		rolledBack, err = x.kit.Alias.RollbackAfterFailure(x.ctx, p, b, x.wasAttempted(key), box)
+		rolledBack, err = x.timedRestore(func() (bool, error) { return x.kit.Alias.RollbackAfterFailure(x.ctx, p, b, x.wasAttempted(key), box) })
 	}
 	if rolledBack && err == error(box) {
 		x.mu.Lock()
@@ -1293,7 +1300,7 @@ func (x *executor) restoreOne(ctx context.Context, key string) restoreOutcome {
 		return restoreOutcome{restored: true} // nothing moved or already back: nothing to restore
 	}
 	box := &causeBox{}
-	rolledBack, err := x.kit.Alias.RestoreAfterResolvedMove(ctx, p, b, box)
+	rolledBack, err := x.timedRestore(func() (bool, error) { return x.kit.Alias.RestoreAfterResolvedMove(ctx, p, b, box) })
 	switch {
 	case rolledBack && err == error(box):
 		x.mu.Lock()

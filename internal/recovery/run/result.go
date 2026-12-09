@@ -102,6 +102,9 @@ type Report struct {
 	// Observed is where the preflight found each function (From: live version; To and Percent when an alias splits traffic): the state
 	// that interrupted, busy and blocked.other tell when the run itself moved nothing. Not part of the result file.
 	Observed []outcome.Function `json:"-"`
+	// PreviousCommit, RollbackStartedAt and RollbackFinishedAt are the rollback facts of Result, for outcome.json. Not part of the file.
+	PreviousCommit                        string `json:"-"`
+	RollbackStartedAt, RollbackFinishedAt int64  `json:"-"`
 	// ExitCode is what the process should exit with. Not part of the file.
 	ExitCode int `json:"-"`
 }
@@ -262,6 +265,9 @@ func reportOfError(err error, res *Result, traceID string) Report {
 		}
 	case errors.As(err, &rolled):
 		rep.Result, rep.OperationID, rep.ExitCode = string(model.OpRolledBack), rolled.OpID, ExitNotDeployed
+		if res != nil {
+			rep.PreviousCommit, rep.RollbackStartedAt, rep.RollbackFinishedAt = res.PreviousCommit, res.RollbackStartedAt, res.RollbackFinishedAt
+		}
 	case errors.As(err, &blocked):
 		rep.Result, rep.Reason, rep.OperationID, rep.ExitCode = string(model.OpBlocked), string(blocked.Reason), blocked.OpID, ExitBlocked
 	case res != nil && res.OpID != "":

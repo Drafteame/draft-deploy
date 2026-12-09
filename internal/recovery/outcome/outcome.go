@@ -629,6 +629,13 @@ type Outcome struct {
 	ImpactKind      string `json:"impactKind,omitempty"`
 	What            string `json:"what,omitempty"`
 	DurationSeconds int    `json:"durationSeconds,omitempty"`
+	// PreviousCommit, PreviousVersion, RollbackStartedAt and RollbackFinishedAt are written only by a deploy that rolled itself
+	// back (rolled_back.*), and each only when known: the full 40 character commit SHA of the code the functions went back to and
+	// its release version, and when the first alias went back and the last one finished (Unix seconds UTC). Additive.
+	PreviousCommit     string `json:"previousCommit,omitempty"`
+	PreviousVersion    string `json:"previousVersion,omitempty"`
+	RollbackStartedAt  int64  `json:"rollbackStartedAt,omitempty"`
+	RollbackFinishedAt int64  `json:"rollbackFinishedAt,omitempty"`
 }
 
 // Env is where the links point to.
