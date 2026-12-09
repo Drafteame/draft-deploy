@@ -482,3 +482,59 @@ func TestStatusNextLineMatchesTheInterruptedAction(t *testing.T) {
 		}
 	}
 }
+
+// An operation BLOCKED by a stop from outside (MANUAL_INTERVENTION) with every step closed has nothing to adopt: status says resume or
+// rollback, the commands of the interrupted outcome. Drift still says adopt, and a step half done keeps the table.
+func TestStatusBlockedWithNothingHalfDoneSuggestsResumeOrRollback(t *testing.T) {
+	t.Parallel()
+	resume, rollback := "draft-deploy resume --service-name orders --stage dev", "draft-deploy rollback --service-name orders --stage dev"
+	for _, tc := range []struct {
+		name   string
+		reason model.BlockReason
+		last   model.StepStatus
+		want   string // prefix of the suggested command
+		alt    string
+	}{
+		{"stopped from outside, all steps confirmed", model.BlockManualIntervention, model.StepConfirmed, resume, rollback},
+		{"drift, all steps confirmed", model.BlockDrift, model.StepConfirmed, "draft-deploy adopt --service-name orders --stage dev", ""},
+		{"stopped from outside, a step UNKNOWN", model.BlockManualIntervention, model.StepUnknown, "draft-deploy adopt --service-name orders --stage dev", ""},
+		{"stopped from outside, a step INTENT", model.BlockManualIntervention, model.StepIntent, "draft-deploy adopt --service-name orders --stage dev", ""},
+		{"lease lost keeps its command", model.BlockLeaseLost, model.StepConfirmed, "draft-deploy takeover --service-name orders --stage dev", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			e := newStatusEnv(t)
+			pk := statusTestPK("orders", "dev")
+			op := statusTestOp(pk, "op1", model.OpBlocked)
+			op.BlockReason, op.BlockedStep = tc.reason, 5
+			st := statusTestState(pk, model.AvailabilityBlocked, "op1")
+			st.LeaseOwner, st.LeaseEpoch, st.LeaseRunID, st.LeaseExpiresAt = "run-9", 3, "9001/1", statusTestNow.UnixMilli()+120_000
+			e.put(st, op,
+				statusTestStep(pk, "op1", 4, model.StepPreflight, model.StepConfirmed),
+				statusTestStep(pk, "op1", 5, model.StepUpdateAlias, tc.last))
+			got, err := statusReader(e).Service(t.Context(), statusReq("orders", "dev"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := got.Block
+			if b == nil || !strings.HasPrefix(b.SuggestedCommand, tc.want) || b.AlternativeCommand != tc.alt {
+				t.Fatalf("block %+v, want %q and %q", b, tc.want, tc.alt)
+			}
+			var out bytes.Buffer
+			if err := got.WriteText(&out, statusTestNow); err != nil {
+				t.Fatal(err)
+			}
+			next := "Next:         " + b.SuggestedCommand
+			if tc.alt != "" {
+				next += ", or " + tc.alt
+				action := outcome.Build(outcome.Interrupted, outcome.Facts{Service: "orders", Stage: "dev"}, 4, nil, nil, outcome.Env{}).Action
+				if !strings.Contains(action, "`"+resume+"`") || !strings.Contains(action, "`"+rollback+"`") {
+					t.Errorf("the interrupted action %q does not name the commands of status", action)
+				}
+			}
+			if !strings.Contains(out.String(), next) || (tc.alt == "" && strings.Contains(out.String(), ", or draft-deploy")) {
+				t.Errorf("text lacks %q:\n%s", next, out.String())
+			}
+		})
+	}
+}

@@ -137,6 +137,9 @@ type StatusBlock struct {
 	BlockedStep      int64             `json:"blockedStep"`
 	Step             *StatusStep       `json:"step"`
 	SuggestedCommand string            `json:"suggestedCommand"`
+	// AlternativeCommand is the other way out, `rollback`, when SuggestedCommand is `resume` for an operation with no step half done
+	// (additive, omitted otherwise).
+	AlternativeCommand string `json:"alternativeCommand,omitempty"`
 }
 
 // ServiceStatus is the document written by `status --json`.
@@ -385,12 +388,31 @@ func statusBlockOf(state model.State, op *model.Op, steps []StatusStep, req Stat
 	}
 	b.Message = statusReasonText(b.Reason)
 	b.SuggestedCommand = statusSuggestedCommand(b.Reason, req.Service, req.Stage)
+	if op != nil && op.Status == model.OpBlocked && b.Reason != model.BlockDrift && statusIsAdopt(b.SuggestedCommand) && statusNothingHalfDone(steps) {
+		// Stopped from outside with every step closed: nothing is drifted or half applied, so adopt (which accepts what AWS holds)
+		// is wrong. The operation is open and `resume` or `rollback` take it, the same commands the interrupted outcome names.
+		b.Message = "the deploy was stopped from outside and no step is half done; the operation is still open"
+		b.SuggestedCommand = statusResumeCommand(req.Service, req.Stage)
+		b.AlternativeCommand = fmt.Sprintf("draft-deploy rollback --service-name %s --stage %s", req.Service, req.Stage)
+	}
 	for i := range steps {
 		if steps[i].Number == b.BlockedStep && b.BlockedStep != 0 {
 			b.Step = &steps[i]
 		}
 	}
 	return b
+}
+
+func statusIsAdopt(cmd string) bool { return strings.HasPrefix(cmd, "draft-deploy adopt ") }
+
+// statusNothingHalfDone: the ledger has steps and none is INTENT or UNKNOWN.
+func statusNothingHalfDone(steps []StatusStep) bool {
+	for _, st := range steps {
+		if st.Status == model.StepIntent || st.Status == model.StepUnknown {
+			return false
+		}
+	}
+	return true
 }
 
 // WriteJSON writes the status as indented JSON.
@@ -452,7 +474,11 @@ func (s ServiceStatus) WriteText(w io.Writer, now time.Time) error {
 		} else if k.BlockedStep != 0 {
 			b.f("At step:      %d (not recorded)\n", k.BlockedStep)
 		}
-		b.f("Next:         %s\n", k.SuggestedCommand)
+		if k.AlternativeCommand != "" {
+			b.f("Next:         %s, or %s\n", k.SuggestedCommand, k.AlternativeCommand)
+		} else {
+			b.f("Next:         %s\n", k.SuggestedCommand)
+		}
 	}
 	for _, st := range s.Steps {
 		b.f("  step %d  %s  %s\n", st.Number, st.Kind, st.Status)

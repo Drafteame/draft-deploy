@@ -125,6 +125,7 @@ Permissions the operator needs (a role that lacks one fails with `AccessDenied`;
    | `Availability` | `Reservation` | What it means for this runbook |
    |---|---|---|
    | `AVAILABLE` | none | Nobody holds the service. You may move the alias, then adopt (an emergency change by hand). |
+   | `BLOCKED` | any, the reason `MANUAL_INTERVENTION`, every step `CONFIRMED` (none `INTENT` or `UNKNOWN`) | The deploy was stopped from outside and no step is half done: nothing drifted, so **do not adopt**. `status` prints `Next:` with `resume` and `rollback`; either takes the reservation once it has expired (or at once after a takeover). Adopt is for `DRIFT`. |
    | `BLOCKED` | `expired at ...` | Safe to move the alias. `adopt` will take the reservation over (needs `GITHUB_TOKEN`, section 7). |
    | `BLOCKED` | `expires at ...` (future) | **Wait.** The run that blocked it may still be alive. Re-run `status` until it says `expired`. |
    | `BUSY` | `expires at ...` (future) | A deploy is running. `adopt` refuses a BUSY service. Do **not** move the alias: wait for it. |

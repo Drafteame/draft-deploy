@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
@@ -19,28 +20,34 @@ import (
 //   - the cause of the cancellation is a plain context.Canceled (a lost or unrenewable lease has its own cause);
 //   - the error that stopped the run is the cancellation itself: no step failed, no result is unknown, no
 //     write was refused and no restoration is pending;
-//   - the engine has no step open and the ledger has no step in INTENT or UNKNOWN (nothing in flight);
+//   - nothing is in flight: no step is open in the engine and none is INTENT or UNKNOWN in the ledger, except a validation
+//     (VALIDATE_STAGE, VALIDATE_SERVICE). A validation only reads CloudWatch, it changes nothing in AWS, and resume runs it again
+//     whatever state its row was left in, so a signal in the hold or while validating is as clean as one between two steps;
 //   - the operation is RUNNING and FORWARD.
 //
 // Anything else (killed in the middle of a step, a ledger that cannot be read, a failed release) returns false
 // and the caller blocks the operation as it always did, with the lease kept until it expires. The release is
 // fenced with this lease and conditioned on BUSY: a lease that is not ours is never touched.
 func (x *executor) yieldOnInterrupt(err error) (res *Result, yielded bool, out error) {
-	if !x.cleanInterrupt(err) {
+	if why := x.cleanInterrupt(err); why != "" {
+		x.declined(why)
 		return nil, false, nil
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(x.ctx), blockTimeout)
 	defer cancel()
 	op, oerr := x.r.d.Store.GetOp(ctx, x.s.PK, x.opID)
 	if oerr != nil || op.Status != model.OpRunning || op.Direction != model.DirectionForward {
+		x.declined(fmt.Sprintf("the operation is not RUNNING forward (read: %v)", oerr))
 		return nil, false, nil
 	}
 	rows, lerr := x.r.d.Store.ListSteps(ctx, x.s.PK, x.opID)
 	if lerr != nil {
+		x.declined(fmt.Sprintf("the ledger could not be read: %v", lerr))
 		return nil, false, nil
 	}
 	for _, r := range rows {
-		if r.Status == model.StepIntent || r.Status == model.StepUnknown {
+		if (r.Status == model.StepIntent || r.Status == model.StepUnknown) && !observationOnly(r.Kind) {
+			x.declined(fmt.Sprintf("step %s (%s) is %s in the ledger", r.SK, r.Kind, r.Status))
 			return nil, false, nil
 		}
 	}
@@ -48,14 +55,24 @@ func (x *executor) yieldOnInterrupt(err error) (res *Result, yielded bool, out e
 		x.s.renewer.Stop() // no renewal may land after the release
 	}
 	if yerr := x.s.Lease.Yield(ctx); yerr != nil {
+		x.declined(fmt.Sprintf("the reservation could not be released: %v", yerr))
 		return nil, false, nil
 	}
 	return x.result(), true, fmt.Errorf("run: interrupted between steps, operation %s is still RUNNING and the reservation was released: %w", x.opID, context.Canceled)
 }
 
-func (x *executor) cleanInterrupt(err error) bool {
+// declined says why a run stopped from outside was not released, so that the log of a blocked cancel is not a mystery. Only when the
+// work context was canceled: any other failure is not an interruption.
+func (x *executor) declined(why string) {
+	if x.ctx.Err() != nil {
+		x.warn("interrupted, but not at a clean cut, so the operation is blocked and the reservation kept: " + strings.Join(strings.Fields(why), " "))
+	}
+}
+
+// cleanInterrupt returns "" when the cut is clean, else why it is not.
+func (x *executor) cleanInterrupt(err error) string {
 	if x.ctx.Err() == nil || context.Cause(x.ctx) != context.Canceled || !errors.Is(err, context.Canceled) {
-		return false
+		return fmt.Sprintf("the cause is not a plain cancellation (context: %v, cause: %v, error: %v)", x.ctx.Err(), context.Cause(x.ctx), err)
 	}
 	var (
 		unknown *engine.UnknownError
@@ -65,7 +82,18 @@ func (x *executor) cleanInterrupt(err error) bool {
 	)
 	if errors.As(err, &unknown) || errors.As(err, &failed) || errors.As(err, &write) || errors.As(err, &restore) ||
 		errors.Is(err, engine.ErrResultUnknown) || errors.Is(err, store.ErrLeaseLost) || errors.Is(err, ErrRenewalFailed) {
-		return false
+		return fmt.Sprintf("a step failed or its result is unknown: %v", err)
 	}
-	return len(x.kit.Engine.Open()) == 0
+	for _, open := range x.kit.Engine.Open() {
+		if !observationOnly(open.Kind) {
+			return fmt.Sprintf("step %d (%s) is open", stepSeq(open), open.Kind)
+		}
+	}
+	return ""
+}
+
+// observationOnly says whether a step that was cut cannot have changed anything in AWS: the validations read the metrics and
+// the resume of an operation runs them again (resume_exec.go).
+func observationOnly(k model.StepKind) bool {
+	return k == model.StepValidateStage || k == model.StepValidateService
 }
