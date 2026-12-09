@@ -813,7 +813,8 @@ func (x *executor) result() *Result {
 	defer x.mu.Unlock()
 	var fns []outcome.Function
 	for key, b := range x.baselines {
-		fns = append(fns, outcome.Function{Name: key, Class: string(b.Traffic), From: b.BlueVersion, To: x.versions[key]})
+		// Percent is the last move attempted: it says where the alias stands when the run stops between steps (interrupted).
+		fns = append(fns, outcome.Function{Name: key, Class: string(b.Traffic), From: b.BlueVersion, To: x.versions[key], Percent: x.lastMove[key].GreenPercent})
 	}
 	slices.SortFunc(fns, func(a, b outcome.Function) int { return strings.Compare(a.Name, b.Name) })
 	return &Result{OpID: x.opID, Status: x.status, Warnings: slices.Clone(x.warnings), Measurements: slices.Clone(x.measurements), Functions: fns}

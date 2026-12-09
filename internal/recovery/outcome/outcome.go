@@ -87,6 +87,10 @@ type Facts struct {
 	HoldKind             string
 	Percent              int
 	ErrorRate, Threshold float64
+	// State is where each function stands when the deploy stopped with an operation open (interrupted, busy, blocked.other): From is
+	// the live version before the deploy, To the new one and Percent the share of traffic the new one has (0: not moved, 100: moved
+	// whole). Names are short. See stateLine.
+	State []Function
 }
 
 // FailedFunction is a function that failed with its short reason.
@@ -159,6 +163,86 @@ func (f Facts) subject() string {
 		return f.Service
 	}
 	return "The service"
+}
+
+// movedState splits State into what a stopped deploy moved: the functions split between two versions and the ones moved whole.
+func (f Facts) movedState() (split, whole []Function) {
+	for _, s := range f.State {
+		switch {
+		case s.To == "" || s.Percent <= 0:
+		case s.Percent >= 100:
+			whole = append(whole, s)
+		default:
+			split = append(split, s)
+		}
+	}
+	return split, whole
+}
+
+// stateLine says where each function that moved stands, or that nothing changed: the sentence of interrupted, and of busy and
+// blocked.other when an alias is split. Empty when the state is unknown.
+func (f Facts) stateLine() string {
+	split, whole := f.movedState()
+	var parts []string
+	for _, s := range split {
+		parts = append(parts, fmt.Sprintf("%s %d%% on v%s (new) \u00b7 %d%% on v%s (previous)", s.Name, s.Percent, s.To, 100-s.Percent, s.From))
+	}
+	for _, s := range whole {
+		parts = append(parts, fmt.Sprintf("%s 100%% on v%s (new)", s.Name, s.To))
+	}
+	if len(parts) > 0 {
+		lead := "Live traffic moved: "
+		if len(split) > 0 {
+			lead = "Live traffic is split: "
+		}
+		line := lead + strings.Join(parts, "; ") + "."
+		if len(parts) < len(f.State) {
+			line += " Other functions unchanged."
+		}
+		return line
+	}
+	var live []string
+	same := true
+	for _, s := range f.State {
+		if s.From == "" {
+			continue
+		}
+		same = same && s.From == f.State[0].From
+		live = append(live, s.Name+" v"+s.From)
+	}
+	switch {
+	case len(live) == 0:
+		return ""
+	case same:
+		return "Nothing changed, still on v" + f.State[0].From + "."
+	}
+	return "Nothing changed, still on " + strings.Join(live, ", ") + "."
+}
+
+// stateAction is what to do with an open operation whose state is known: finish it or go back, and that deploys wait. Empty when the
+// state is unknown (the callers then name the commands).
+func (f Facts) stateAction() string {
+	if f.stateLine() == "" {
+		return ""
+	}
+	split, whole := f.movedState()
+	if moved := append(split, whole...); len(moved) > 0 {
+		return "Resume to finish the rollout, or roll back to " + versionsOf(moved, "the previous versions") + ". New deploys wait until then."
+	}
+	if f.Operation == "" {
+		return "Nothing to recover: deploy again."
+	}
+	return "Resume to finish the deploy, or roll back to stay on " + versionsOf(f.State, "the live versions") + ". New deploys wait until then."
+}
+
+// versionsOf is "v411" when every function was on the same version before, else the fallback words.
+func versionsOf(fns []Function, several string) string {
+	for _, s := range fns {
+		if s.From != fns[0].From {
+			return several
+		}
+	}
+	return "v" + fns[0].From
 }
 
 func (f Facts) status() string {
@@ -252,6 +336,9 @@ var catalog = map[ID]entry{
 		func(f Facts) string { return f.subject() + " is blocked" },
 		detailOr("An operation left the service blocked and it needs a person."),
 		func(f Facts) string {
+			if split, _ := f.movedState(); len(split) > 0 {
+				return f.stateAction()
+			}
 			return "Run " + f.status() + " to see why. If an operation is open, finish it with " + f.resume() + " or go back with " + f.rollback() + "."
 		}, "runbook-emergency.md"},
 	StalePackage: {SeverityError,
@@ -285,6 +372,9 @@ var catalog = map[ID]entry{
 		func(f Facts) string { return f.subject() + ": the deploy was interrupted" },
 		detailOr("The run was canceled or lost its lease while an operation was open."),
 		func(f Facts) string {
+			if a := f.stateAction(); a != "" {
+				return a
+			}
 			return "Run " + f.status() + ". If the operation is open, finish it with " + f.resume() + " or go back with " + f.rollback() + ". Deploying again is refused while it is open."
 		}, "runbook-emergency.md"},
 	Resumed: {SeverityNotice,
@@ -410,6 +500,8 @@ type Function struct {
 	From   string `json:"from,omitempty"`
 	To     string `json:"to,omitempty"`
 	Result string `json:"result,omitempty"`
+	// Percent is the share of live traffic that To has while the deploy is stopped midway (interrupted, busy, blocked.other only).
+	Percent int `json:"percent,omitempty"`
 }
 
 // Links of an outcome. Empty ones are omitted.
@@ -562,12 +654,19 @@ func impactOf(id ID, f Facts) (text, kind string) {
 		}
 		return " \u00b7 v" + f.LiveVersion + suffix
 	}
+	// A split alias is what users get right now: busy and blocked.other say it with the same sentence as interrupted.
+	if split, _ := f.movedState(); len(split) > 0 && (id == Busy || id == BlockedOther) {
+		return f.stateLine(), "live"
+	}
 	switch id {
 	case RolledBackHealthcheck, RolledBackErrors, RolledBackNoData, RolledBackOther:
 		return "Rolled back automatically" + live(" is live again"), "rolled_back"
 	case BlockedDrift, BlockedRollbackFailed, BlockedOther:
 		return "New deploys are paused until someone recovers it", "paused"
 	case Interrupted:
+		if line := f.stateLine(); line != "" {
+			return line, "interrupted"
+		}
 		return "The deploy stopped before it finished; check its state", "interrupted"
 	case PreflightFailed:
 		return "No users affected" + live(" is still live"), "none"

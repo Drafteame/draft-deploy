@@ -99,6 +99,9 @@ type Report struct {
 	SupersededBy string `json:"supersededBy,omitempty"`
 	// Functions are the functions that rolled out, for outcome.json. Not part of the result file.
 	Functions []outcome.Function `json:"-"`
+	// Observed is where the preflight found each function (From: live version; To and Percent when an alias splits traffic): the state
+	// that interrupted, busy and blocked.other tell when the run itself moved nothing. Not part of the result file.
+	Observed []outcome.Function `json:"-"`
 	// ExitCode is what the process should exit with. Not part of the file.
 	ExitCode int `json:"-"`
 }

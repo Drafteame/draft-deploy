@@ -20,6 +20,20 @@ import (
 // closed SUCCEEDED) and rep the Report built with it.
 func ClassifyOutcome(err error, rep Report, service, stage string) (outcome.ID, outcome.Facts) {
 	id, f := classifyOutcome(err, rep, service, stage)
+	switch id {
+	case outcome.Interrupted, outcome.Busy, outcome.BlockedOther:
+		src := rep.Functions
+		if len(src) == 0 {
+			src = rep.Observed
+		}
+		for _, fn := range src {
+			if fn.From == "" {
+				continue // a function created by this deploy has no previous version to go back to
+			}
+			fn.Name = shortFunction(fn.Name, service, stage)
+			f.State = append(f.State, fn)
+		}
+	}
 	var also *AlsoFailedError
 	if errors.As(err, &also) { // the functions that failed besides the one the outcome is about
 		f.Reason = ShortReason(err)
@@ -172,6 +186,9 @@ func BuildOutcome(err error, rep Report, service, stage string, env outcome.Env)
 	id, f := ClassifyOutcome(err, rep, service, stage)
 	fns := append([]outcome.Function(nil), rep.Functions...)
 	for i := range fns {
+		if id != outcome.Interrupted && id != outcome.Busy && id != outcome.BlockedOther {
+			fns[i].Percent = 0 // the share of traffic is only told while the deploy is stopped midway
+		}
 		switch {
 		case id == outcome.Succeeded:
 			fns[i].Result = "SUCCEEDED"

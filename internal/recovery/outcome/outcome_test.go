@@ -139,3 +139,24 @@ func TestRecoveryActionsNameResumeAndRollback(t *testing.T) {
 		}
 	}
 }
+
+// The state line names every function that moved; with several previous versions the action does not pick one.
+func TestStateLineOfSeveralFunctions(t *testing.T) {
+	f := outcome.Facts{Service: "svc", Stage: "dev", Operation: "op-1", State: []outcome.Function{
+		{Name: "a", From: "4", To: "5", Percent: 50}, {Name: "b", From: "7", To: "8", Percent: 100}, {Name: "c", From: "2"}}}
+	o := outcome.Build(outcome.Interrupted, f, 4, nil, nil, outcome.Env{})
+	if want := "Live traffic is split: a 50% on v5 (new) · 50% on v4 (previous); b 100% on v8 (new). Other functions unchanged."; o.Impact != want {
+		t.Fatalf("impact = %q, want %q", o.Impact, want)
+	}
+	if want := "Resume to finish the rollout, or roll back to the previous versions. New deploys wait until then."; o.Action != want {
+		t.Fatalf("action = %q, want %q", o.Action, want)
+	}
+	still := outcome.Facts{Operation: "op-1", State: []outcome.Function{{Name: "a", From: "4"}, {Name: "b", From: "7"}}}
+	if got := outcome.Build(outcome.Interrupted, still, 4, nil, nil, outcome.Env{}).Impact; got != "Nothing changed, still on a v4, b v7." {
+		t.Fatalf("impact = %q", got)
+	}
+	none := outcome.Facts{State: []outcome.Function{{Name: "a", From: "4"}}}
+	if got := outcome.Build(outcome.Interrupted, none, 4, nil, nil, outcome.Env{}).Action; got != "Nothing to recover: deploy again." {
+		t.Fatalf("action without an operation = %q", got)
+	}
+}

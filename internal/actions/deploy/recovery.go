@@ -146,6 +146,8 @@ type recoveryRun struct {
 	httpAPI httpapi.Desired
 	// deferredSplits are the split aliases the preflight left for run.CheckSplitAliases (Recovery.DeferSplitAlias).
 	deferredSplits []deployer.RoleCompatibilityError
+	// observed is where the preflight found each function, for the outcomes that tell the state of an open operation.
+	observed []outcome.Function
 }
 
 // exec is the recoverable deploy. The requirements of run.Input come first and in
@@ -281,6 +283,7 @@ func (r *Recovery) conclude(err error, rep run.Report, in run.Input, rr recovery
 	if werr := run.WriteResultFile(r.env(run.EnvResultFile), rep); werr != nil {
 		log.Warnf("recoverable deploy: %v", werr) // the exit code still says how it ended
 	}
+	rep.Observed = rr.observed
 	r.writeOutcome(err, rep, in)
 	if rep.SupersededBy != "" {
 		title, why, action := outcome.Of(outcome.Superseded, outcome.Facts{Service: in.Service, Stage: in.Stage, LiveSHA: rep.SupersededBy})

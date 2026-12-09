@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
@@ -18,8 +19,10 @@ type RoleObservation struct {
 	LiveVersion  string
 	CurrentRole  string
 	SplitAlias   bool
-	Exists       bool
-	AliasExists  bool
+	// Weights are the additional version weights of the alias while it splits traffic (version to share of the traffic, 0 to 1).
+	Weights     map[string]float64
+	Exists      bool
+	AliasExists bool
 }
 
 type RoleCompatibilityError struct {
@@ -36,6 +39,23 @@ func (e RoleCompatibilityError) Error() string {
 		return fmt.Sprintf("%s: alias %s already splits traffic; gradual rollout is blocked", e.FunctionName, e.Alias)
 	}
 	return fmt.Sprintf("%s: execution role change is not supported during gradual rollout\nAlias: %s → version %s\nCurrent: %s\nDesired: %s", e.FunctionName, e.Alias, e.LiveVersion, e.CurrentRole, e.DesiredRole)
+}
+
+// Split says where the alias stands for the outcome: From is the version the traffic comes from, To the version the alias points to and
+// Percent its share. A rollout move points the alias at the NEW version and leaves the rest on the previous one (the additional
+// weight), so the share of the new version is what the additional versions leave.
+func (o RoleObservation) Split() (from, to string, percent int) {
+	if !o.SplitAlias {
+		return o.LiveVersion, "", 0
+	}
+	var rest float64
+	for v, w := range o.Weights {
+		rest += w
+		if from == "" || w > o.Weights[from] {
+			from = v
+		}
+	}
+	return from, o.LiveVersion, int(math.Round((1 - rest) * 100))
 }
 
 func CheckRoleCompatibility(desired config.ResolvedFunction, observed RoleObservation) error {
@@ -84,6 +104,9 @@ func (d *Deployer) ObserveRole(ctx context.Context, functionName, alias string) 
 	result.AliasExists = true
 	result.LiveVersion = aws.ToString(aliasOutput.FunctionVersion)
 	result.SplitAlias = aliasOutput.RoutingConfig != nil && len(aliasOutput.RoutingConfig.AdditionalVersionWeights) > 0
+	if result.SplitAlias {
+		result.Weights = aliasOutput.RoutingConfig.AdditionalVersionWeights
+	}
 	if result.LiveVersion == "" {
 		return RoleObservation{}, fmt.Errorf("alias %s for function %s has no published version", alias, functionName)
 	}
