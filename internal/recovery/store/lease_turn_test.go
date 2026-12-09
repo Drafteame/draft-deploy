@@ -197,3 +197,37 @@ func TestReturnTurnAfterLosingTheTurn(t *testing.T) {
 		t.Fatalf("state changed: %+v", got)
 	}
 }
+
+// TestYieldDropsOnlyTheLeaseAndIsFenced: the holder lets go and STATE keeps BUSY, the operation, the
+// generation and the epoch; a lease that is not the current one cannot do it.
+func TestYieldDropsOnlyTheLeaseAndIsFenced(t *testing.T) {
+	t.Parallel()
+	s, clock := newLeaseStore(t)
+	seedAvailable(t, s, 1, 0)
+	old := mustAcquire(t, s, ownerN(t, 1), 1, "op1")
+	before := getState(t, s)
+	// A holder that was replaced cannot yield the new holder's reservation.
+	expireAndTakeOver(t, s, clock, ownerN(t, 2))
+	if err := old.Yield(t.Context()); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("stale Yield err = %v, want ErrLeaseLost", err)
+	}
+	cur := getState(t, s)
+	if cur.LeaseOwner != ownerN(t, 2).Name {
+		t.Fatalf("a stale lease touched STATE: %+v", cur)
+	}
+
+	s2, _ := newLeaseStore(t)
+	seedAvailable(t, s2, 1, 0)
+	l := mustAcquire(t, s2, ownerN(t, 1), 1, "op1")
+	before = getState(t, s2)
+	if err := l.Yield(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	st := getState(t, s2)
+	if st.LeaseOwner != "" || st.LeaseRunID != "" || st.LeaseExpiresAt != 0 {
+		t.Fatalf("the lease is still there: %+v", st)
+	}
+	if st.Availability != model.AvailabilityBusy || st.ActiveOperationID != "op1" || st.Generation != before.Generation || st.LeaseEpoch != before.LeaseEpoch {
+		t.Fatalf("Yield changed more than the lease: before %+v after %+v", before, st)
+	}
+}

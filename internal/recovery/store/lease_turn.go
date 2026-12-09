@@ -131,3 +131,30 @@ func (l *Lease) ReturnTurn(ctx context.Context) error {
 	l.mu.Unlock()
 	return nil
 }
+
+// YieldWrite is the write that lets go of the reservation of an operation that stays open: fenced
+// with this lease, it removes ONLY leaseOwner, leaseExpiresAt and leaseRunId. availability (BUSY),
+// activeOperationId, generation and leaseEpoch are kept, so the next holder (resume, rollback,
+// takeover) takes the turn at once with TakeTurnWrite instead of waiting for the expiry. It is
+// refused unless the service is BUSY (a BLOCKED service keeps its lease).
+func (l *Lease) YieldWrite() Write {
+	return UpdateState(l.PK, l.Fence(), []Change{
+		Remove(attrLeaseOwner), Remove(attrLeaseExpiresAt), Remove(attrLeaseRunID),
+	}, Eq(attrAvailability, model.AvailabilityBusy))
+}
+
+// Yield runs YieldWrite. The lease is unusable after. A fence that fails means somebody else holds
+// the turn: ErrLeaseLost, nothing was written.
+func (l *Lease) Yield(ctx context.Context) error {
+	if err := l.GuardWrite(); err != nil {
+		return err
+	}
+	if err := l.s.Do(ctx, l.YieldWrite()); err != nil {
+		return l.lostIfRefused(err)
+	}
+	l.setExpiry(0)
+	l.mu.Lock()
+	l.released = true
+	l.mu.Unlock()
+	return nil
+}

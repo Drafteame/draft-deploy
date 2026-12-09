@@ -1437,6 +1437,9 @@ func (x *executor) latestIsReferenced() bool {
 
 // fail blocks the operation for err and returns the Result with *BlockedError.
 func (x *executor) fail(err error) (*Result, error) {
+	if res, ok, yerr := x.yieldOnInterrupt(err); ok {
+		return res, yerr
+	}
 	if cause := context.Cause(x.ctx); x.ctx.Err() != nil && cause != nil && !errors.Is(err, cause) {
 		err = errors.Join(err, cause) // the work context was canceled: say why (lease)
 	}
