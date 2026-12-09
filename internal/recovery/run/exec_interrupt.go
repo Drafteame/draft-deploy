@@ -9,6 +9,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
 // yieldOnInterrupt ends a run that was stopped from outside (SIGINT or SIGTERM, the work context canceled
@@ -58,6 +59,8 @@ func (x *executor) yieldOnInterrupt(err error) (res *Result, yielded bool, out e
 		x.declined(fmt.Sprintf("the reservation could not be released: %v", yerr))
 		return nil, false, nil
 	}
+	x.s.interrupted.Store(true)
+	telemetry.FinishRun(x.s.Ctx, telemetry.RunResult{Outcome: telemetry.OutcomeInterrupted})
 	return x.result(), true, fmt.Errorf("run: interrupted between steps, operation %s is still RUNNING and the reservation was released: %w", x.opID, context.Canceled)
 }
 
@@ -86,7 +89,7 @@ func (x *executor) cleanInterrupt(err error) string {
 	}
 	for _, open := range x.kit.Engine.Open() {
 		if !observationOnly(open.Kind) {
-			return fmt.Sprintf("step %d (%s) is open", stepSeq(open), open.Kind)
+			return fmt.Sprintf("step %d (%s) is %s in the engine", stepSeq(open), open.Kind, open.Status)
 		}
 	}
 	return ""

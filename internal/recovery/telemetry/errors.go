@@ -51,9 +51,14 @@ func truncate(s string, limit int) string {
 // description is the error class, not the message, so the error text lives only
 // in error.message; the first error of a span wins (a later one does not
 // replace the message, type or stack). A canceled context is recorded like any
-// other error (status Error, error.class=canceled, message and stack), so a
-// deploy cut by SIGTERM or a runner timeout shows in Datadog's Errors tab; the
-// deploy result is G1's deploy.outcome, set separately.
+// other error (status Error, error.class=canceled, message and stack): a deploy
+// cut by SIGTERM or a runner timeout in the middle of a step IS a failure to
+// look at (the operation blocks), so it shows in Datadog's Errors tab. The one
+// exception is a run stopped from outside at a clean cut (nothing half done,
+// operation open, reservation released): its caller ends the deploy span with
+// no error (run.Session.Finish) and deploy.outcome=interrupted is the signal, so
+// a tidy cancel does not pollute the failure rate or the alerts. The deploy
+// result is G1's deploy.outcome, set separately.
 //
 // The error text is the only value that may carry data of AWS: never copy it
 // to another attribute.
