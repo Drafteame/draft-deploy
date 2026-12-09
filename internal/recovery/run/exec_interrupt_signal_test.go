@@ -35,19 +35,20 @@ const (
 
 // sigintObserved is what the child tells the parent about the run it left.
 type sigintObserved struct {
-	Err          string `json:"err"`
-	Result       string `json:"result"`
-	ExitCode     int    `json:"exitCode"`
-	Outcome      string `json:"outcome"`
-	LeaseOwner   string `json:"leaseOwner"`
-	Availability string `json:"availability"`
-	OpStatus     string `json:"opStatus"`
-	OpDirection  string `json:"opDirection"`
-	NewPercent   int    `json:"newPercent"`
-	SpanError    bool   `json:"spanError"`
-	SpanOutcome  string `json:"spanOutcome"`
-	Cause        string `json:"cause"`
-	OpenSteps    int    `json:"openSteps"`
+	Err          string   `json:"err"`
+	Result       string   `json:"result"`
+	ExitCode     int      `json:"exitCode"`
+	Outcome      string   `json:"outcome"`
+	LeaseOwner   string   `json:"leaseOwner"`
+	Availability string   `json:"availability"`
+	OpStatus     string   `json:"opStatus"`
+	OpDirection  string   `json:"opDirection"`
+	NewPercent   int      `json:"newPercent"`
+	SpanError    bool     `json:"spanError"`
+	SpanOutcome  string   `json:"spanOutcome"`
+	Cause        string   `json:"cause"`
+	OpenSteps    int      `json:"openSteps"`
+	ErrorSpans   []string `json:"errorSpans"`
 }
 
 // TestSIGINTChild is the child of TestRealSIGINTInTheHoldIsACleanCut: it does nothing unless the parent started it.
@@ -98,6 +99,11 @@ func TestSIGINTChild(t *testing.T) {
 	span := rec.One(t, telemetry.SpanRun)
 	obs.SpanError = span.StatusCode == codes.Error
 	obs.SpanOutcome = span.String("deploy.outcome")
+	for _, sp := range rec.Spans() {
+		if sp.StatusCode == codes.Error {
+			obs.ErrorSpans = append(obs.ErrorSpans, sp.Name)
+		}
+	}
 	b, _ := json.Marshal(obs)
 	fmt.Println(sigintResult + string(b))
 }
@@ -167,6 +173,9 @@ func TestRealSIGINTInTheHoldIsACleanCut(t *testing.T) {
 			if obs.Outcome != "interrupted" || obs.Result != "IN_PROGRESS" || obs.LeaseOwner != "" || obs.Availability != "BUSY" ||
 				obs.OpStatus != "RUNNING" || obs.OpDirection != "FORWARD" || obs.NewPercent != 10 || obs.OpenSteps != 0 {
 				t.Fatalf("not a clean cut: %+v", *obs)
+			}
+			if len(obs.ErrorSpans) > 0 {
+				t.Fatalf("spans with error status after a clean interrupt: %v", obs.ErrorSpans)
 			}
 			if obs.SpanError || obs.SpanOutcome != "interrupted" {
 				t.Fatalf("deploy span: error %v, outcome %q, want no error and interrupted: %+v", obs.SpanError, obs.SpanOutcome, *obs)

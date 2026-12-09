@@ -71,3 +71,40 @@ func TestPercentIsOnlyForStoppedDeploys(t *testing.T) {
 		t.Fatalf("functions = %+v, want the percent of an interrupted deploy", o.Functions)
 	}
 }
+
+// functions[].result tells where each function stands: SPLIT while its alias splits traffic in a deploy stopped midway, MOVED when
+// the alias is whole on the new version but the deploy did not finish, NOT_DEPLOYED when it never moved, and the usual SUCCEEDED,
+// ROLLED_BACK and BLOCKED elsewhere. The share of traffic is only in the outcomes of a deploy stopped midway.
+func TestFunctionResultTellsWhereTheFunctionStands(t *testing.T) {
+	split := outcome.Function{Name: "platform-test-dev-tracehttp", From: "416", To: "417", Percent: 10}
+	whole := outcome.Function{Name: "platform-test-dev-eventtracktest", From: "565", To: "566", Percent: 100}
+	idle := outcome.Function{Name: "platform-test-dev-traceconsumer", From: "364", To: "365"}
+	stopped := Report{OperationID: "op-1", Functions: []outcome.Function{split, whole, idle}}
+	interrupted := fmt.Errorf("stopped: %w", context.Canceled)
+	for _, tc := range []struct {
+		name string
+		err  error
+		rep  Report
+		want []string // result of split, whole, idle
+		pct  []int
+	}{
+		{"interrupted with a split alias", interrupted, stopped, []string{"SPLIT", "MOVED", "NOT_DEPLOYED"}, []int{10, 100, 0}},
+		{"blocked.other with a split alias", &BlockedError{OpID: "op-1", Reason: model.BlockManualIntervention}, stopped, []string{"SPLIT", "MOVED", "BLOCKED"}, []int{10, 100, 0}},
+		{"blocked by drift is still blocked", &BlockedError{OpID: "op-1", Reason: model.BlockDrift, Cause: errors.New("drift")}, stopped, []string{"BLOCKED", "BLOCKED", "BLOCKED"}, []int{0, 0, 0}},
+		{"rolled back", &RolledBackError{OpID: "op-1", Cause: errors.New("x")}, stopped, []string{"ROLLED_BACK", "ROLLED_BACK", "ROLLED_BACK"}, []int{0, 0, 0}},
+		{"succeeded", nil, Report{Result: "SUCCEEDED", Functions: []outcome.Function{split, whole, idle}}, []string{"SUCCEEDED", "SUCCEEDED", "SUCCEEDED"}, []int{0, 0, 0}},
+		{"failed before any alias moved", errors.New("boom"), Report{Functions: []outcome.Function{idle, idle, idle}}, []string{"NOT_DEPLOYED", "NOT_DEPLOYED", "NOT_DEPLOYED"}, []int{0, 0, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := BuildOutcome(tc.err, tc.rep, "platform-test", "dev", outcome.Env{})
+			if len(o.Functions) != 3 {
+				t.Fatalf("functions = %+v", o.Functions)
+			}
+			for i, f := range o.Functions {
+				if f.Result != tc.want[i] || f.Percent != tc.pct[i] {
+					t.Errorf("function %d (%s): result %q percent %d, want %q %d", i, f.Name, f.Result, f.Percent, tc.want[i], tc.pct[i])
+				}
+			}
+		})
+	}
+}

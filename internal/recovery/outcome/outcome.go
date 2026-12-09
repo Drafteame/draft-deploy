@@ -493,6 +493,14 @@ func IDs() []ID {
 	return out
 }
 
+// Results of a function (functions[].result) that only a deploy stopped midway can have, besides SUCCEEDED, ROLLED_BACK, BLOCKED and
+// NOT_DEPLOYED: the alias is split between the previous and the new version (0 < percent < 100), or whole on the new version
+// without the deploy having finished (percent 100).
+const (
+	ResultSplit = "SPLIT"
+	ResultMoved = "MOVED"
+)
+
 // Function is one row of the per-function table.
 type Function struct {
 	Name   string `json:"name"`

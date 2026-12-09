@@ -177,9 +177,21 @@ func TestEndWorksWithACanceledContext(t *testing.T) {
 	cancel()
 	end(cctx.Err())
 
-	s := rec.One(t, telemetry.SpanValidate)
-	// Like any other error (PLAN): it must show in Datadog's Errors tab.
-	s.RequireError(t, telemetry.ClassCanceled)
+	// A span below the deploy span is not marked by a cancellation alone: the deploy span decides whether the stop was a failure.
+	if got := rec.One(t, telemetry.SpanValidate).StatusCode; got == codes.Error {
+		t.Fatalf("a canceled inner span has status %v, want it unmarked", got)
+	}
+}
+
+// The deploy span itself IS marked by a cancellation when its caller passes the error (a cut that is not a clean interrupt).
+func TestCanceledDeploySpanIsAnError(t *testing.T) {
+	t.Parallel()
+	rec, ctx := telemetrytest.NewRecorder(t)
+	cctx, cancel := context.WithCancel(ctx)
+	cctx, end := telemetry.Start(cctx, telemetry.SpanRun)
+	cancel()
+	end(cctx.Err())
+	rec.One(t, telemetry.SpanRun).RequireError(t, telemetry.ClassCanceled)
 }
 
 func TestDeferredEndSurvivesAPanic(t *testing.T) {

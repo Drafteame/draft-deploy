@@ -51,13 +51,15 @@ func truncate(s string, limit int) string {
 // description is the error class, not the message, so the error text lives only
 // in error.message; the first error of a span wins (a later one does not
 // replace the message, type or stack). A canceled context is recorded like any
-// other error (status Error, error.class=canceled, message and stack): a deploy
-// cut by SIGTERM or a runner timeout in the middle of a step IS a failure to
-// look at (the operation blocks), so it shows in Datadog's Errors tab. The one
-// exception is a run stopped from outside at a clean cut (nothing half done,
-// operation open, reservation released): its caller ends the deploy span with
-// no error (run.Session.Finish) and deploy.outcome=interrupted is the signal, so
-// a tidy cancel does not pollute the failure rate or the alerts. The deploy
+// other error on the deploy span (status Error, error.class=canceled, message and
+// stack): a deploy cut by SIGTERM or a runner timeout in the middle of a step IS a
+// failure to look at (the operation blocks), so it shows in Datadog's Errors tab.
+// The exception is a run stopped from outside at a clean cut (nothing half done,
+// operation open, reservation released): its caller ends the deploy span with no
+// error (run.Session.Finish) and deploy.outcome=interrupted is the signal, so a
+// tidy cancel does not pollute the failure rate or the alerts. For the same reason
+// no span BELOW the deploy span is marked by a cancellation alone (the step, the
+// stage or the phase that was cut): the deploy span decides. The deploy
 // result is G1's deploy.outcome, set separately.
 //
 // The error text is the only value that may carry data of AWS: never copy it
@@ -71,6 +73,11 @@ func SetError(span trace.Span, err error) {
 		return
 	}
 	class := ClassifyError(err)
+	if ro, ok := span.(sdktrace.ReadOnlySpan); ok && class == ClassCanceled && ro.Name() != SpanRun.String() {
+		// A step, a phase or a stage cut by a cancellation is not marked: whether the stop was a failure is the verdict of the run
+		// (the deploy span), which a clean interrupt ends without error and a dirty cut, a rollback or a failure end with one.
+		return
+	}
 	kv := collect([]Attributer{
 		rawStr(AttrErrorMessage, truncate(err.Error(), MaxErrorMessageBytes)),
 		str(AttrErrorType, fmt.Sprintf("%T", err)),

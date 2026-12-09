@@ -62,8 +62,19 @@ func (x *executor) yieldOnInterrupt(err error) (res *Result, yielded bool, out e
 	}
 	x.s.interrupted.Store(true)
 	telemetry.FinishRun(x.s.Ctx, telemetry.RunResult{Outcome: telemetry.OutcomeInterrupted})
-	return x.result(), true, fmt.Errorf("run: interrupted between steps, operation %s is still RUNNING and the reservation was released: %w", x.opID, context.Canceled)
+	return x.result(), true, &InterruptedError{OpID: x.opID}
 }
+
+// InterruptedError is how a run that was stopped from outside at a clean cut ends: the operation is still RUNNING and the reservation
+// was released. It is not a failure (the command logs it as a warning, exit 4) and it is how errors.Is(err, context.Canceled) stays true.
+type InterruptedError struct{ OpID string }
+
+func (e *InterruptedError) Error() string {
+	return fmt.Sprintf("run: interrupted between steps, operation %s is still RUNNING and the reservation was released: %v", e.OpID, context.Canceled)
+}
+
+// Unwrap makes errors.Is(err, context.Canceled) true.
+func (e *InterruptedError) Unwrap() error { return context.Canceled }
 
 // declined says why a run stopped from outside was not released, so that the log of a blocked cancel is not a mystery. Only when the
 // work context was canceled: any other failure is not an interruption.

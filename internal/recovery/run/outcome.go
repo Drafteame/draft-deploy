@@ -185,8 +185,9 @@ func classifyOutcome(err error, rep Report, service, stage string) (outcome.ID, 
 func BuildOutcome(err error, rep Report, service, stage string, env outcome.Env) outcome.Outcome {
 	id, f := ClassifyOutcome(err, rep, service, stage)
 	fns := append([]outcome.Function(nil), rep.Functions...)
+	stopped := id == outcome.Interrupted || id == outcome.Busy || id == outcome.BlockedOther
 	for i := range fns {
-		if id != outcome.Interrupted && id != outcome.Busy && id != outcome.BlockedOther {
+		if !stopped {
 			fns[i].Percent = 0 // the share of traffic is only told while the deploy is stopped midway
 		}
 		switch {
@@ -194,6 +195,10 @@ func BuildOutcome(err error, rep Report, service, stage string, env outcome.Env)
 			fns[i].Result = "SUCCEEDED"
 		case strings.HasPrefix(string(id), "rolled_back"):
 			fns[i].Result = "ROLLED_BACK"
+		case stopped && fns[i].Percent > 0 && fns[i].Percent < 100:
+			fns[i].Result = outcome.ResultSplit // live traffic is split between the previous and the new version right now
+		case stopped && fns[i].Percent >= 100:
+			fns[i].Result = outcome.ResultMoved // the alias is whole on the new version but the deploy did not finish
 		case strings.HasPrefix(string(id), "blocked"):
 			fns[i].Result = "BLOCKED"
 		default:

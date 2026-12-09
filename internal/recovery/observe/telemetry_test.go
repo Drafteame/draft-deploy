@@ -1,6 +1,8 @@
 package observe_test
 
 import (
+	"go.opentelemetry.io/otel/codes"
+
 	"context"
 	"errors"
 	"testing"
@@ -142,9 +144,14 @@ func TestObserveSpanCanceledContext(t *testing.T) {
 	if _, err := observe.Observe(ctx, l, aliasLive, []observe.Target{{Key: "a", Name: "svc-dev-a"}}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("got %v", err)
 	}
-	rec.One(t, telemetry.SpanObserve).RequireError(t, telemetry.ClassCanceled)
+	// A cancellation alone does not mark a span below the deploy span: the deploy span decides.
+	if rec.One(t, telemetry.SpanObserve).StatusCode == codes.Error {
+		t.Fatal("a canceled span must not be marked")
+	}
 	for _, fn := range rec.Named(telemetry.SpanObserveFunction) {
-		fn.RequireError(t, telemetry.ClassCanceled)
+		if fn.StatusCode == codes.Error {
+			t.Fatal("a canceled span must not be marked")
+		}
 	}
 }
 

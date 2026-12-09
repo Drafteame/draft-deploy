@@ -110,7 +110,10 @@ func TestPruneSpanCanceledContext(t *testing.T) {
 	cancel()
 	f := &fakeLambda{versions: map[string][]string{"fn": versions(9)}}
 	Prune(ctx, f, f, []Function{obs(Function{Name: "fn"})})
-	rec.One(t, telemetry.SpanPrune).RequireError(t, telemetry.ClassCanceled)
+	// A cancellation alone does not mark a span below the deploy span: the deploy span decides.
+	if rec.One(t, telemetry.SpanPrune).StatusCode == codes.Error {
+		t.Fatal("a canceled span must not be marked")
+	}
 }
 
 func TestPruneWithoutProviderIsUnchanged(t *testing.T) {

@@ -135,6 +135,10 @@ func requireCleanCut(t *testing.T, e *env, rep Report, err error, st model.State
 	if err == nil || errors.As(err, &be) || !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want an interruption that is not a block", err)
 	}
+	var ie *InterruptedError
+	if !errors.As(err, &ie) || rep.ExitCode != 4 {
+		t.Fatalf("err = %T, exit %d, want *InterruptedError and exit 4", err, rep.ExitCode)
+	}
 	if st.LeaseOwner != "" || st.LeaseExpiresAt != 0 || st.Availability != model.AvailabilityBusy {
 		t.Fatalf("state = %+v, want BUSY with the reservation released", st)
 	}
@@ -258,6 +262,14 @@ func TestInterruptWithEveryStepConfirmedAndTheAliasSplit(t *testing.T) {
 	}
 	if want := "Live traffic is split: f00 10% on v2 (new) \u00b7 90% on v1 (previous); f01 10% on v2 (new) \u00b7 90% on v1 (previous)."; o.Impact != want {
 		t.Fatalf("impact = %q, want %q", o.Impact, want)
+	}
+	for _, f := range o.Functions {
+		if f.Result != "SPLIT" || f.Percent != 10 || f.From != "1" || f.To != "2" {
+			t.Fatalf("function %+v, want result SPLIT at 10%% from v1 to v2", f)
+		}
+	}
+	if len(o.Functions) != 2 {
+		t.Fatalf("functions = %+v", o.Functions)
 	}
 	if want := "Resume to finish the rollout, or roll back to v1. New deploys wait until then."; o.Action != want {
 		t.Fatalf("action = %q, want %q", o.Action, want)
