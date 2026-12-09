@@ -1,3 +1,9 @@
+## v0.14.0 (2026-12-09)
+
+### Features
+
+- record the deploy version in the ledger for the rollback outcome [DEV-779] (#108)
+
 ## v0.13.2 (2026-12-09)
 
 ### Bug Fixes
