@@ -209,7 +209,7 @@ func BuildOutcome(err error, rep Report, service, stage string, env outcome.Env)
 	o := outcome.Build(id, f, rep.ExitCode, rep.Warnings, fns, env)
 	if strings.HasPrefix(string(id), "rolled_back") && rep.Result == string(model.OpRolledBack) {
 		// Only a deploy that rolled itself back knows these (the rollback and revert commands build their own outcome).
-		o.PreviousCommit, o.RollbackStartedAt, o.RollbackFinishedAt = rep.PreviousCommit, rep.RollbackStartedAt, rep.RollbackFinishedAt
+		o.PreviousCommit, o.PreviousVersion, o.RollbackStartedAt, o.RollbackFinishedAt = rep.PreviousCommit, rep.PreviousVersion, rep.RollbackStartedAt, rep.RollbackFinishedAt
 	}
 	return o
 }

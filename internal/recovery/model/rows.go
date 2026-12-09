@@ -93,6 +93,9 @@ type Op struct {
 	// the package. Empty means an OP created before the field or without it;
 	// there is NO fallback (resume refuses it).
 	ReleaseSHA string `json:"releaseSha,omitempty" dynamodbav:"releaseSha,omitempty"`
+	// ReleaseVersion is the release version (DEPLOY_VERSION) of the deploy that created the operation, trimmed, written once
+	// with the OP row. Optional: absent when the deploy had none and on operations created before the field existed.
+	ReleaseVersion string `json:"releaseVersion,omitempty" dynamodbav:"releaseVersion,omitempty"`
 	// Reauthorization of a package prepared against an old generation (L4,
 	// `reauthorize`). Separate from AdoptActor and AdoptReason on purpose: an op
 	// can carry an adopted drift AND a reauthorization, and each one is its own
