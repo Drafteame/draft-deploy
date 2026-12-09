@@ -20,58 +20,68 @@ type previousLedger interface {
 
 var commitSHA40 = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
-// previousCommitOf is the commit of the code the rolled back functions went back to, read from the ledger: for each function,
-// the release SHA of the newest generation (at or before base, the generation the rolled back deploy started from) that a
-// SUCCEEDED deploy closed with the function in it. A close that ended ROLLED_BACK did not change the code and is skipped.
-// "" when it is not known for certain: a generation that is missing or was closed by something else than a deploy (adopt,
-// revert, onboard), a deploy without a valid 40 character SHA, the lookback exhausted, or functions that went back to
-// different commits. The reason is logged. It never returns the SHA of the deploy that rolled back.
-func previousCommitOf(ctx context.Context, st previousLedger, pk string, base int64, fns []string) string {
+// previousCommitOf is the commit (and, when recorded, the release version) of the code the rolled back functions went back to,
+// read from the ledger: for each function, the closing operation is the newest generation (at or before base, the generation
+// the rolled back deploy started from) that a SUCCEEDED deploy closed with the function in it; its release SHA is the commit and
+// its releaseVersion the version. A close that ended ROLLED_BACK did not change the code and is skipped. The commit is "" when it
+// is not known for certain: a generation that is missing or was closed by something else than a deploy (adopt, revert, onboard),
+// a deploy without a valid 40 character SHA, the lookback exhausted, or functions that went back to different commits. The
+// version is "" when the commit is, when the closing deploy recorded none (old generations) or when the functions went back to
+// different versions. Every omission is logged. It never returns the SHA of the deploy that rolled back.
+func previousCommitOf(ctx context.Context, st previousLedger, pk string, base int64, fns []string) (sha, version string) {
 	if len(fns) == 0 {
-		return ""
+		return "", ""
 	}
-	byFn := map[string]string{}
+	shas, vers := map[string]string{}, map[string]string{}
 	for _, fn := range fns {
-		sha, why := previousCommitOfFunction(ctx, st, pk, base, fn)
+		s, v, why := previousCommitOfFunction(ctx, st, pk, base, fn)
 		if why != "" {
 			log.Infof("outcome: previousCommit omitted: %s for function %s", why, fn)
-			return ""
+			return "", ""
 		}
-		byFn[fn] = sha
+		shas[fn], vers[fn] = s, v
 	}
-	var first string
+	sha = shas[fns[0]]
+	for _, fn := range fns {
+		if shas[fn] != sha {
+			log.Infof("outcome: previousCommit omitted: the rolled back functions went back to different commits (%s)", describeCommits(shas))
+			return "", ""
+		}
+	}
+	version = vers[fns[0]]
 	for _, fn := range fns {
 		switch {
-		case first == "":
-			first = byFn[fn]
-		case byFn[fn] != first:
-			log.Infof("outcome: previousCommit omitted: the rolled back functions went back to different commits (%s)", describeCommits(byFn))
-			return ""
+		case vers[fn] == "":
+			log.Infof("outcome: previousVersion omitted: the deploy of commit %s recorded no release version (function %s)", sha[:7], fn)
+			return sha, ""
+		case vers[fn] != version:
+			log.Infof("outcome: previousVersion omitted: the rolled back functions went back to different versions (%s)", describeVersions(vers))
+			return sha, ""
 		}
 	}
-	return first
+	return sha, version
 }
 
-func previousCommitOfFunction(ctx context.Context, st previousLedger, pk string, base int64, fn string) (sha, why string) {
+func previousCommitOfFunction(ctx context.Context, st previousLedger, pk string, base int64, fn string) (sha, version, why string) {
 	for g := base; g >= 1 && g > base-liveLookback; g-- {
 		ops, err := st.ListOpsClosedAt(ctx, pk, g)
 		if err != nil {
-			return "", "the ledger could not be read"
+			return "", "", "the ledger could not be read"
 		}
 		if len(ops) != 1 {
-			return "", "generation " + itoa(g) + " has no single closing operation"
+			return "", "", "generation " + itoa(g) + " has no single closing operation"
 		}
 		op := ops[0]
 		switch {
 		case op.Status == model.OpRolledBack:
 			continue
 		case op.Kind != model.OpKindDeploy || op.Status != model.OpSucceeded:
-			return "", "generation " + itoa(g) + " was not closed by a deploy"
+			return "", "", "generation " + itoa(g) + " was not closed by a deploy"
 		}
 		opID := strings.TrimPrefix(op.SK, "OP#")
 		rows, err := st.ListFunctions(ctx, pk, opID)
 		if err != nil {
-			return "", "the ledger could not be read"
+			return "", "", "the ledger could not be read"
 		}
 		if !slices.ContainsFunc(rows, func(r model.FunctionRow) bool {
 			return r.SK == model.FunctionSK(opID, fn) && r.Classification != model.ClassNoop
@@ -79,11 +89,20 @@ func previousCommitOfFunction(ctx context.Context, st previousLedger, pk string,
 			continue // the deploy did not touch this function: its code is older
 		}
 		if !commitSHA40.MatchString(op.ReleaseSHA) {
-			return "", "the deploy of generation " + itoa(g) + " has no valid release SHA"
+			return "", "", "the deploy of generation " + itoa(g) + " has no valid release SHA"
 		}
-		return op.ReleaseSHA, ""
+		return op.ReleaseSHA, op.ReleaseVersion, ""
 	}
-	return "", "no deploy that touched the function within " + itoa(liveLookback) + " generations"
+	return "", "", "no deploy that touched the function within " + itoa(liveLookback) + " generations"
+}
+
+func describeVersions(byFn map[string]string) string {
+	var parts []string
+	for fn, v := range byFn {
+		parts = append(parts, fn+"="+v)
+	}
+	slices.Sort(parts)
+	return strings.Join(parts, ", ")
 }
 
 func describeCommits(byFn map[string]string) string {

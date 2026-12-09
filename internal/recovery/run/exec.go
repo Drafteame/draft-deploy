@@ -56,7 +56,7 @@ type Result struct {
 	// PreviousCommit, RollbackStartedAt and RollbackFinishedAt are set when the operation closed ROLLED_BACK, for outcome.json:
 	// the commit the functions went back to ("" when not known for certain) and when the first alias went back and the last
 	// one finished (Unix seconds UTC, 0 when not measured).
-	PreviousCommit                        string
+	PreviousCommit, PreviousVersion       string
 	RollbackStartedAt, RollbackFinishedAt int64
 }
 

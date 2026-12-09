@@ -59,3 +59,19 @@ func TestGetOpOfARowWithoutReleaseSHADecodesEmpty(t *testing.T) {
 		t.Fatalf("op = %+v", got)
 	}
 }
+
+// The release version of an OP round trips through the store, and a row written without it (every older operation) still reads.
+func TestOpReleaseVersionRoundTripAndOldRowsStillRead(t *testing.T) {
+	t.Parallel()
+	s, _, _ := newTestStore(t)
+	with, without := testOp("op-with", 1, model.OpRunning), testOp("op-without", 2, model.OpRunning)
+	with.ReleaseVersion = "v1.2.3"
+	mustDo(t, s, Create(with))
+	mustDo(t, s, Create(without))
+	if got := mustGetOp(t, s, "op-with").ReleaseVersion; got != "v1.2.3" {
+		t.Fatalf("releaseVersion = %q, want v1.2.3", got)
+	}
+	if got := mustGetOp(t, s, "op-without").ReleaseVersion; got != "" {
+		t.Fatalf("releaseVersion = %q, want none", got)
+	}
+}
