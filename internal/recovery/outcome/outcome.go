@@ -468,10 +468,8 @@ type Env struct {
 	DocsBase string
 }
 
-// DefaultDocsBase is the root of the published developer docs.
-// TODO: not verifiable from the repos (the docs site is published by Mintlify from the docs repository, whose config does
-// not carry its hostname): confirm it. It is the only place the host appears, so changing it here changes every link.
-const DefaultDocsBase = "https://docs.draftea.com"
+// DefaultDocsBase is the root of the published developer docs. It is the only place the host appears.
+const DefaultDocsBase = "https://draftea.mintlify.io"
 
 // resultsPage is the page of the docs that has one heading per outcome.
 const resultsPage = "/platform-engineering/services/draft-deploy/read-a-result"
