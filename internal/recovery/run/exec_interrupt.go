@@ -18,7 +18,8 @@ import (
 //
 // The cut is clean only when ALL of these hold, read from the ledger with a context of its own (the work
 // context is canceled):
-//   - the cause of the cancellation is a plain context.Canceled (a lost or unrenewable lease has its own cause);
+//   - the context was canceled from outside, whatever the cause says (context.Canceled, or "interrupt signal received" from
+//     signal.NotifyContext); a lost or unrenewable lease has its own cause and is not an interruption;
 //   - the error that stopped the run is the cancellation itself: no step failed, no result is unknown, no
 //     write was refused and no restoration is pending;
 //   - nothing is in flight: no step is open in the engine and none is INTENT or UNKNOWN in the ledger, except a validation
@@ -74,8 +75,13 @@ func (x *executor) declined(why string) {
 
 // cleanInterrupt returns "" when the cut is clean, else why it is not.
 func (x *executor) cleanInterrupt(err error) string {
-	if x.ctx.Err() == nil || context.Cause(x.ctx) != context.Canceled || !errors.Is(err, context.Canceled) {
-		return fmt.Sprintf("the cause is not a plain cancellation (context: %v, cause: %v, error: %v)", x.ctx.Err(), context.Cause(x.ctx), err)
+	// The cause of a stop from outside is whatever the parent canceled with: context.Canceled for a plain cancel, but "interrupt signal
+	// received" for the signal.NotifyContext of main.go. Only the causes of our own (a lease lost or not renewable) are not an
+	// interruption.
+	cause := context.Cause(x.ctx)
+	if x.ctx.Err() != context.Canceled || !errors.Is(err, context.Canceled) ||
+		errors.Is(cause, ErrRenewalFailed) || errors.Is(cause, store.ErrLeaseLost) || errors.Is(cause, store.ErrLeaseExpired) || errors.Is(cause, store.ErrLeaseTooShort) {
+		return fmt.Sprintf("the cause is not a stop from outside (context: %v, cause: %v, error: %v)", x.ctx.Err(), cause, err)
 	}
 	var (
 		unknown *engine.UnknownError
