@@ -433,6 +433,11 @@ func (s ServiceStatus) WriteText(w io.Writer, now time.Time) error {
 	} else {
 		b.s("Operation:    none\n")
 	}
+	if s.Lease == nil && s.Availability == model.AvailabilityBusy && s.Operation != nil && !s.Operation.Status.IsFinal() && !s.InterruptedOnboarding {
+		// The run that held the service was interrupted at a clean cut and released the reservation itself:
+		// nothing is running and nothing has to expire, so either command takes it now.
+		b.f("Next:         %s, or draft-deploy rollback --service-name %s --stage %s\n", statusResumeCommand(s.Service, s.Stage), s.Service, s.Stage)
+	}
 	if s.OnboardingInProgress {
 		b.s("Onboarding:   in progress (the first deploy of this service reserved it and holds a valid lease; no operation row yet)\n")
 	}

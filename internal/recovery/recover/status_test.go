@@ -14,6 +14,7 @@ import (
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/outcome"
 )
 
 func statusReq(service, stage string) StatusRequest {
@@ -441,5 +442,43 @@ func TestStatusFunctionsShowsEveryLaneIndependently(t *testing.T) {
 	}
 	if len(statusFunctionsOf([]StatusStep{{Number: 1, Kind: model.StepEnsureIAM, Status: model.StepConfirmed}})) != 0 {
 		t.Fatal("a ledger with only global steps has no per-function state")
+	}
+}
+
+// A service whose run released the reservation after a clean interrupt (BUSY, open operation, no lease) says
+// to run resume or rollback now.
+func TestStatusTextOfAReleasedReservationNamesResumeAndRollback(t *testing.T) {
+	var out strings.Builder
+	st := ServiceStatus{Registered: true, Service: "api", Stage: "dev", Availability: model.AvailabilityBusy,
+		Operation: &StatusOperation{ID: "op-1", Status: model.OpRunning}}
+	if err := st.WriteText(&out, statusTestNow); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	for _, want := range []string{"Reservation:  none", "Next:         draft-deploy resume --service-name api --stage dev, or draft-deploy rollback --service-name api --stage dev"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("status text lacks %q:\n%s", want, got)
+		}
+	}
+	out.Reset()
+	st.Operation.Status = model.OpSucceeded
+	if err := st.WriteText(&out, statusTestNow); err != nil || strings.Contains(out.String(), "Next:") {
+		t.Fatalf("a closed operation got a Next line: %v\n%s", err, out.String())
+	}
+}
+
+// The Next line of status and the action of the interrupted outcome name the same two commands.
+func TestStatusNextLineMatchesTheInterruptedAction(t *testing.T) {
+	var out strings.Builder
+	st := ServiceStatus{Registered: true, Service: "api", Stage: "dev", Availability: model.AvailabilityBusy,
+		Operation: &StatusOperation{ID: "op-1", Status: model.OpRunning, Direction: model.DirectionForward}}
+	if err := st.WriteText(&out, statusTestNow); err != nil {
+		t.Fatal(err)
+	}
+	action := outcome.Build(outcome.Interrupted, outcome.Facts{Service: "api", Stage: "dev"}, 4, nil, nil, outcome.Env{}).Action
+	for _, cmd := range []string{"draft-deploy resume --service-name api --stage dev", "draft-deploy rollback --service-name api --stage dev"} {
+		if !strings.Contains(out.String(), cmd) || !strings.Contains(action, "`"+cmd+"`") {
+			t.Errorf("%q must be in the status text and in the action:\n%s\n%s", cmd, out.String(), action)
+		}
 	}
 }
