@@ -461,11 +461,46 @@ type Env struct {
 	Version string
 	// Duration is how long the deploy ran (zero: unknown).
 	Duration time.Duration
-	// RunbookBase is the URL the runbook files hang from (default: the docs of draft-deploy on main).
+	// RunbookBase, when set, is the URL the runbook files of the catalog hang from. Empty (the default): the Runbook link is the
+	// section of the published docs page that explains the outcome (DocsBase + resultsPage + "#" + the anchor of the outcome).
 	RunbookBase string
+	// DocsBase is the published docs site (default DefaultDocsBase).
+	DocsBase string
 }
 
-const defaultRunbookBase = "https://github.com/Drafteame/draft-deploy/blob/main/docs/recovery/"
+// DefaultDocsBase is the root of the published developer docs.
+// TODO: not verifiable from the repos (the docs site is published by Mintlify from the docs repository, whose config does
+// not carry its hostname): confirm it. It is the only place the host appears, so changing it here changes every link.
+const DefaultDocsBase = "https://docs.draftea.com"
+
+// resultsPage is the page of the docs that has one heading per outcome.
+const resultsPage = "/platform-engineering/services/draft-deploy/read-a-result"
+
+// anchors maps each outcome id to the anchor of its heading in the results page. They are the ids the docs site generates from
+// the headings (a heading titled like the message, without the service name), checked in the rendered page. A heading that is
+// renamed in the docs must be renamed here: TestEveryOutcomeHasAnAnchor keeps the map complete.
+var anchors = map[ID]string{
+	Succeeded:             "deployed",
+	NoOp:                  "nothing-to-deploy",
+	RolledBackHealthcheck: "rolled-back-the-new-version-failed-its-healthcheck",
+	RolledBackErrors:      "rolled-back-the-new-version-had-too-many-errors",
+	RolledBackNoData:      "rolled-back-the-new-version-could-not-be-validated",
+	RolledBackOther:       "rolled-back",
+	PreflightFailed:       "not-deployed-the-new-version-failed-the-preflight-check",
+	BlockedDrift:          "blocked-aws-changed-outside-draft-deploy",
+	BlockedRollbackFailed: "blocked-the-deploy-stopped-midway-and-could-not-be-restored",
+	BlockedOther:          "blocked",
+	Interrupted:           "the-deploy-was-interrupted",
+	Resumed:               "the-interrupted-deploy-was-resumed",
+	Busy:                  "not-deployed-another-deploy-is-running",
+	BusyWaiting:           "waiting-for-another-deploy",
+	Superseded:            "a-newer-commit-is-already-live",
+	StalePackage:          "not-deployed-another-deploy-closed-first",
+	ConfigError:           "not-deployed-the-configuration-is-invalid",
+	AWSError:              "not-deployed-aws-returned-an-error",
+	AWSThrottled:          "not-deployed-aws-throttled-the-deploy",
+	Failed:                "not-deployed",
+}
 
 // Build renders the outcome id with facts into the document backend-ci reads.
 func Build(id ID, f Facts, exit int, warnings []string, fns []Function, env Env) Outcome {
@@ -508,11 +543,15 @@ func Build(id ID, f Facts, exit int, warnings []string, fns []Function, env Env)
 		}
 		o.Links.Logs = "https://app." + site + "/logs?query=" + url.QueryEscape(q)
 	}
-	base := env.RunbookBase
-	if base == "" {
-		base = defaultRunbookBase
+	if env.RunbookBase != "" {
+		o.Links.Runbook = strings.TrimRight(env.RunbookBase, "/") + "/" + e.runbook
+		return o
 	}
-	o.Links.Runbook = strings.TrimRight(base, "/") + "/" + e.runbook
+	docs := env.DocsBase
+	if docs == "" {
+		docs = DefaultDocsBase
+	}
+	o.Links.Runbook = strings.TrimRight(docs, "/") + resultsPage + "#" + anchors[id]
 	return o
 }
 
