@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/aws/smithy-go"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -501,6 +502,7 @@ func (l *Lambda) CreateFunction(_ context.Context, in *lambda.CreateFunctionInpu
 		for _, a := range in.Layers {
 			cfg.Layers = append(cfg.Layers, types.Layer{Arn: aws.String(a)})
 		}
+		cfg.VpcConfig = vpcResponse(in.VpcConfig)
 		f := &function{
 			latest:       cfg,
 			dirty:        true,
@@ -519,6 +521,17 @@ func (l *Lambda) CreateFunction(_ context.Context, in *lambda.CreateFunctionInpu
 		}
 		return out, nil
 	})
+}
+
+// vpcResponse is the VPC placement a function reports for the one it was given (nil: none).
+func vpcResponse(in *types.VpcConfig) *types.VpcConfigResponse {
+	if in == nil {
+		return nil
+	}
+	return &types.VpcConfigResponse{
+		SubnetIds: slices.Clone(in.SubnetIds), SecurityGroupIds: slices.Clone(in.SecurityGroupIds),
+		Ipv6AllowedForDualStack: in.Ipv6AllowedForDualStack,
+	}
 }
 
 func copyTags(in map[string]string) map[string]string {
@@ -659,6 +672,9 @@ func (l *Lambda) UpdateFunctionConfiguration(_ context.Context, in *lambda.Updat
 			for _, a := range in.Layers {
 				c.Layers = append(c.Layers, types.Layer{Arn: aws.String(a)})
 			}
+		}
+		if in.VpcConfig != nil {
+			c.VpcConfig = vpcResponse(in.VpcConfig)
 		}
 		if in.SnapStart != nil {
 			c.SnapStart = &types.SnapStartResponse{ApplyOn: in.SnapStart.ApplyOn}

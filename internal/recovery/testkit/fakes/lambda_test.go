@@ -210,6 +210,37 @@ func TestLambdaUpdateConfigurationPartial(t *testing.T) {
 	}
 }
 
+// The VPC placement of a function is kept on create and on update, and a configuration update
+// that does not mention it leaves it alone.
+func TestLambdaVPCConfigIsKept(t *testing.T) {
+	t.Parallel()
+	l := newLambda(t)
+	vpc := &types.VpcConfig{SubnetIds: []string{"subnet-1", "subnet-2"}, SecurityGroupIds: []string{"sg-1"}}
+	if _, err := l.UpdateFunctionConfiguration(t.Context(), &lambda.UpdateFunctionConfigurationInput{FunctionName: aws.String(fn), VpcConfig: vpc}); err != nil {
+		t.Fatal(err)
+	}
+	if c := latest(t, l); c.VpcConfig == nil || len(c.VpcConfig.SubnetIds) != 2 || c.VpcConfig.SecurityGroupIds[0] != "sg-1" {
+		t.Fatalf("VPC after update = %+v", c.VpcConfig)
+	}
+	if _, err := setMemory(t, l, 512, nil); err != nil {
+		t.Fatal(err)
+	}
+	if c := latest(t, l); c.VpcConfig == nil || len(c.VpcConfig.SubnetIds) != 2 {
+		t.Fatalf("an update of the memory changed the VPC: %+v", c.VpcConfig)
+	}
+	created := newLambda(t)
+	if _, err := created.CreateFunction(t.Context(), &lambda.CreateFunctionInput{
+		FunctionName: aws.String("other"), Runtime: types.RuntimeProvidedal2023, Handler: aws.String("bootstrap"), Role: aws.String("arn:aws:iam::1:role/r"),
+		Code: &types.FunctionCode{ZipFile: []byte("x")}, VpcConfig: vpc,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := created.GetFunction(t.Context(), &lambda.GetFunctionInput{FunctionName: aws.String("other")})
+	if err != nil || got.Configuration.VpcConfig == nil || got.Configuration.VpcConfig.SecurityGroupIds[0] != "sg-1" {
+		t.Fatalf("VPC after create = %+v (%v)", got.Configuration.VpcConfig, err)
+	}
+}
+
 func TestLambdaPublishVersions(t *testing.T) {
 	t.Parallel()
 	l := newLambda(t)
