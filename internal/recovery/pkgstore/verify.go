@@ -176,22 +176,28 @@ func validIdent(what, v string) error {
 
 func (s *Store) readManifest(ctx context.Context, key string) (model.Manifest, string, error) {
 	var m model.Manifest
-	res, err := s.s3.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key)})
-	if err != nil {
+	var body []byte
+	var ver string
+	mapGet := func(err error) error {
 		if isNotFound(err) {
-			return m, "", fmt.Errorf("%w (%s)", ErrPackageIncomplete, key)
+			return fmt.Errorf("%w (%s)", ErrPackageIncomplete, key)
 		}
-		return m, "", fmt.Errorf("reading manifest %s: %w", key, err)
+		return fmt.Errorf("reading manifest %s: %w", key, err)
 	}
-	defer res.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(ctxReader{ctx, res.Body}, MaxManifestBytes+1))
+	err := s.readObject(ctx, "reading manifest", key, mapGet, func(res *s3.GetObjectOutput, r io.Reader) error {
+		b, err := io.ReadAll(io.LimitReader(r, MaxManifestBytes+1))
+		if err != nil {
+			return fmt.Errorf("reading manifest %s: %w", key, err)
+		}
+		body, ver = b, aws.ToString(res.VersionId)
+		return nil
+	})
 	if err != nil {
-		return m, "", fmt.Errorf("reading manifest %s: %w", key, err)
+		return m, "", err
 	}
 	if len(body) > MaxManifestBytes {
 		return m, "", fmt.Errorf("%w: larger than %d bytes", ErrManifestTampered, MaxManifestBytes)
 	}
-	ver := aws.ToString(res.VersionId)
 	if ver == "" {
 		return m, "", fmt.Errorf("manifest %s: %w", key, ErrVersionIDMissing)
 	}
@@ -248,31 +254,32 @@ func checkZipKey(prefix, key string) error {
 
 func (s *Store) hashZip(ctx context.Context, key string, maxZip int64) (VerifiedZip, error) {
 	z := VerifiedZip{Key: key}
-	res, err := s.s3.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key)})
-	if err != nil {
+	mapGet := func(err error) error {
 		if isNotFound(err) {
-			return z, fmt.Errorf("%w: %s", ErrZipMissing, key)
+			return fmt.Errorf("%w: %s", ErrZipMissing, key)
 		}
-		return z, fmt.Errorf("reading zip %s: %w", key, err)
+		return fmt.Errorf("reading zip %s: %w", key, err)
 	}
-	defer res.Body.Close()
-	if res.ContentLength != nil && *res.ContentLength > maxZip {
-		return z, fmt.Errorf("%w: %s is %d bytes (cap %d)", ErrZipTooLarge, key, *res.ContentLength, maxZip)
-	}
-	h := sha256.New()
-	n, err := io.Copy(h, io.LimitReader(ctxReader{ctx, res.Body}, maxZip+1))
-	if err != nil {
-		return z, fmt.Errorf("reading zip %s: %w", key, err)
-	}
-	if n > maxZip {
-		return z, fmt.Errorf("%w: %s exceeds %d bytes", ErrZipTooLarge, key, maxZip)
-	}
-	z.VersionID = aws.ToString(res.VersionId)
-	if z.VersionID == "" {
-		return z, fmt.Errorf("zip %s: %w", key, ErrVersionIDMissing)
-	}
-	z.SHA256, z.Size = hex.EncodeToString(h.Sum(nil)), n
-	return z, nil
+	err := s.readObject(ctx, "reading zip", key, mapGet, func(res *s3.GetObjectOutput, body io.Reader) error {
+		if res.ContentLength != nil && *res.ContentLength > maxZip {
+			return fmt.Errorf("%w: %s is %d bytes (cap %d)", ErrZipTooLarge, key, *res.ContentLength, maxZip)
+		}
+		h := sha256.New()
+		n, err := io.Copy(h, io.LimitReader(body, maxZip+1))
+		if err != nil {
+			return fmt.Errorf("reading zip %s: %w", key, err)
+		}
+		if n > maxZip {
+			return fmt.Errorf("%w: %s exceeds %d bytes", ErrZipTooLarge, key, maxZip)
+		}
+		z.VersionID = aws.ToString(res.VersionId)
+		if z.VersionID == "" {
+			return fmt.Errorf("zip %s: %w", key, ErrVersionIDMissing)
+		}
+		z.SHA256, z.Size = hex.EncodeToString(h.Sum(nil)), n
+		return nil
+	})
+	return z, err
 }
 
 func isNotFound(err error) bool {
