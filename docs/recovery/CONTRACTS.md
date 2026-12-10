@@ -979,6 +979,17 @@ by `go get` as a consequence). No GitHub client library was added: the `GitHub` 
 - Mapping for G1 of the package verification errors (P2): `ErrManifestVersion` goes to `INCOMPATIBLE_EXECUTOR`;
   `ErrPackageIncomplete`, `ErrManifestTampered`, `ErrManifestIdentity`, `ErrZipKeyOutsidePrefix`, `ErrZipMissing`,
   `ErrZipTampered`, `ErrZipTooLarge` and `ErrVersionIDMissing` go to `ARTIFACT_UNAVAILABLE`.
+- Reading a package (the manifest and every ZIP) is bounded by progress, not by total time. An attempt is cancelled
+  when `GetObject` does not answer, or the body brings no new bytes, for 30 s (`packageReadIdleTimeout`); the
+  context of the attempt is cancelled and the body is closed, so a read stuck half way is cut too. A slow download
+  that keeps advancing is never cut. A stalled attempt, and a body that fails mid-read, are read again with the
+  backoff of `ratelimit.ReadPolicy`, up to 3 attempts (`packageReadAttempts`). Both values are constants: there is
+  no flag or config. While a read runs for more than 10 s it logs, every 10 s, the object, the bytes read, the time
+  and the attempt. When every attempt fails, the error wraps `pkgstore.ErrReadStalled`, names the object
+  (`reading zip packages/<service>/<stage>/<hash>/<function>.zip: ... after 3 attempts`) and the run ends as
+  `ARTIFACT_UNAVAILABLE` (exit 1) before any operation, lease or AWS change exists. Nothing needs recovery: run the
+  deploy again with the same request id once S3 answers. A `GetObject` error is not read again here, because the
+  SDK retryer already did.
 
 ## Contract adjustments after the L1 review (rd/k0-contract-3)
 

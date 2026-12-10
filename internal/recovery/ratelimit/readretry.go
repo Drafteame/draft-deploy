@@ -38,6 +38,9 @@ func (p ReadPolicy) attempts() int {
 	return 12
 }
 
+// Delay is the wait after the failed-th failed attempt, for callers that run their own retry loop with this policy.
+func (p ReadPolicy) Delay(failed int, err error) time.Duration { return p.delay(failed, err) }
+
 // delay is the wait after the failed-th failed attempt: equal jitter in [c/2, c],
 // c = min(Max, Base * 2^(failed-1)), and never less than the Retry-After of err.
 func (p ReadPolicy) delay(failed int, err error) time.Duration {

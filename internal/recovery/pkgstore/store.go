@@ -30,6 +30,8 @@ type Store struct {
 	bucket string
 	// sleep waits between retries of a conflicting write; injectable for tests.
 	sleep func(ctx context.Context, d time.Duration) error
+	// rd bounds the reads of package objects (see read.go).
+	rd readTuning
 }
 
 // Retry policy for ConditionalRequestConflict (HTTP 409).
@@ -42,7 +44,7 @@ const (
 
 // New returns a Store over bucket.
 func New(c awsapi.S3, bucket string) *Store {
-	return &Store{s3: c, bucket: bucket, sleep: sleepCtx}
+	return &Store{s3: c, bucket: bucket, sleep: sleepCtx, rd: defaultReadTuning()}
 }
 
 // WithSleep returns a copy whose retry wait is fn (tests use it to avoid real waits).
