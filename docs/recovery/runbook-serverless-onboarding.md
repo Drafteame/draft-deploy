@@ -670,6 +670,27 @@ differences were the Lambda `environment` entries (the read-only role cannot rea
 Without `ruleName` the same plan prints `CREATE` for the rule, target and permission of `usertracking-dev-track-event-eb-1`
 and the warning `event-rule-unmanaged` for the Serverless rule.
 
+### Layers that Serverless built: read the version and pin it
+
+Serverless builds some layers itself, for example the collector config layer `<service>-<stage>-otel-collector-config`, from the
+service's `config/otel-layer` directory. draft-deploy does not build or publish it: the `service.pkl` names it by ARN, with a
+version number. The number is per account, so it is different in dev and in prod, and it has to be fixed by hand before the
+first deploy. A stage with no number fails to evaluate.
+
+What to read (read only), once per stage and right before the migration, because a later Serverless deploy publishes a new
+version:
+
+```bash
+# The latest published version of the layer: the first row. It must be the one the live functions use.
+aws lambda list-layer-versions --region "$REGION" --layer-name "$SERVICE-$STAGE-otel-collector-config" \
+  --max-items 3 --query 'LayerVersions[].[Version,CreatedDate]' --output text
+aws lambda get-function-configuration --region "$REGION" --function-name "<function>:live" --query 'Layers[].Arn' --output text
+```
+
+What to fix: put that number in the stage entry of `otelConfigLayerVersions` in `service.pkl`, with a comment that says where
+it came from. Then run `plan`: the `Lambda layers` check must not report a difference. If the live functions use an older
+version than the latest one, pin the one they use and decide on purpose whether to move to the new one in a later release.
+
 ## Notes and assumptions
 
 - The agent that wrote this runbook did not run any command in it. Commands and expected outputs come from the SPEC,
