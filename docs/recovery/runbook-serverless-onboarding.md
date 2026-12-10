@@ -533,6 +533,30 @@ draft-deploy deploy --service-name "$SERVICE" --stage "$STAGE" --source CI \
   --state-table "$STATE_TABLE" --package-bucket "$PKG_BUCKET"
 ```
 
+Run it from a laptop (dev only) when the migration is done by hand. The recoverable mode only needs these variables to
+exist, so set the same ones as for any local dev deploy (`runbook-pilot-laptop.md`, section 0): `GITHUB_SHA` is the head commit
+of the checkout that holds the service config (`git rev-parse HEAD`), `GITHUB_RUN_ID` is the id of a real completed run of the
+repository (`gh run list --repo "$GITHUB_REPOSITORY" --status completed --limit 40`), `GITHUB_RUN_ATTEMPT=1`,
+`GITHUB_REPOSITORY` is the repository of the service config, and `GITHUB_ACTOR` and `GITHUB_TOKEN` come from `gh`. Use `--source CI`
+as above. Do not invent values: a made-up run id cannot be told from a real one when somebody reads the ledger later.
+
+#### The service already has a ledger and it is EXITED: `--reonboard`
+
+A service that was in draft-deploy and left it (`draft-deploy exit`, see `runbook-exit.md`) keeps its `STATE` row, with
+`exited: true`. `status` prints `Availability: EXITED`, and a plain `deploy` is refused. Migrating it again is a re-onboarding:
+
+```bash
+draft-deploy deploy --reonboard --service-name "$SERVICE" --stage "$STAGE" --source CI \
+  --state-table "$STATE_TABLE" --package-bucket "$PKG_BUCKET"
+```
+
+Before it, read the row (READ): `exited` is true, there is no reservation and the last operation is the `EXIT` one. The Serverless
+stack must be gone (step 2), exactly as for a first onboarding: the same checks run. The photo of what AWS holds now becomes
+the new baseline, at generation `exitedGeneration + 1`, one `ONBOARD` operation is written (linked to the `EXIT` one) and
+`exited` is cleared. Because the row already exists, the "expected `Count: 0`" check above does not apply to this case. The
+history stays. If the process dies in the middle, the service stays `BUSY` and exited, and after the reservation (5 minutes) the same
+command takes it again and finishes.
+
 Verify (READ). Run `draft-deploy status --help` and use the flags it prints, and verify in AWS:
 
 ```bash
@@ -669,6 +693,27 @@ No `CREATE` or `DELETE` of a rule, a target or a permission, and no change to th
 differences were the Lambda `environment` entries (the read-only role cannot read the values, so they print as absent).
 Without `ruleName` the same plan prints `CREATE` for the rule, target and permission of `usertracking-dev-track-event-eb-1`
 and the warning `event-rule-unmanaged` for the Serverless rule.
+
+### Layers that Serverless built: read the version and pin it
+
+Serverless builds some layers itself, for example the collector config layer `<service>-<stage>-otel-collector-config`, from the
+service's `config/otel-layer` directory. draft-deploy does not build or publish it: the `service.pkl` names it by ARN, with a
+version number. The number is per account, so it is different in dev and in prod, and it has to be fixed by hand before the
+first deploy. A stage with no number fails to evaluate.
+
+What to read (read only), once per stage and right before the migration, because a later Serverless deploy publishes a new
+version:
+
+```bash
+# The latest published version of the layer: the first row. It must be the one the live functions use.
+aws lambda list-layer-versions --region "$REGION" --layer-name "$SERVICE-$STAGE-otel-collector-config" \
+  --max-items 3 --query 'LayerVersions[].[Version,CreatedDate]' --output text
+aws lambda get-function-configuration --region "$REGION" --function-name "<function>:live" --query 'Layers[].Arn' --output text
+```
+
+What to fix: put that number in the stage entry of `otelConfigLayerVersions` in `service.pkl`, with a comment that says where
+it came from. Then run `plan`: the `Lambda layers` check must not report a difference. If the live functions use an older
+version than the latest one, pin the one they use and decide on purpose whether to move to the new one in a later release.
 
 ## Notes and assumptions
 
