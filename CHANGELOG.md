@@ -1,3 +1,9 @@
+## v0.14.3 (2026-12-11)
+
+### Bug Fixes
+
+- close the gaps found by the independent review of cancel, IAM removal and log retention [DEV-1059] (#112)
+
 ## v0.14.2 (2026-12-10)
 
 ## v0.14.1 (2026-12-10)
