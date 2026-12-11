@@ -399,10 +399,8 @@ func TestDirectWithoutTrafficHasNoWatchAndWaitsUnderAMinute(t *testing.T) {
 	if n := countSleeps(e, 20*time.Second); n != 0 {
 		t.Fatalf("%d sleeps of 20 s: a direct release without traffic has no watch", n)
 	}
-	// The settle rounds are FinalPings-1 gaps of 1 s; VALIDATE_SERVICE of each of the 3 functions of parService
-	// spaces its own 3 pings by 1 s too (2 gaps each, DEV-1062).
-	if want := strategy.FinalPings - 1 + 3*2; countSleeps(e, time.Second) != want {
-		t.Fatalf("%d gaps of 1 s between the pings, want %d", countSleeps(e, time.Second), want)
+	if n := countSleeps(e, time.Second); n != strategy.FinalPings-1 {
+		t.Fatalf("%d gaps of 1 s between the final pings, want %d", n, strategy.FinalPings-1)
 	}
 	if total >= time.Minute {
 		t.Fatalf("the release slept %s in all, want under a minute", total)

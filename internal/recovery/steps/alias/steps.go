@@ -699,12 +699,9 @@ func (c *Controller) ValidateService(ctx context.Context, p Params, b Baseline) 
 			if !p.Health.Enabled {
 				return `{"healthcheck":"skipped"}`, nil
 			}
-			// The pings are spaced and a throttled one is sent again in place (passThrottle false), so the
-			// engine never repeats the step and the pings that passed.
-			for i := range aliasHealthPings {
-				if err := c.spacePing(ctx, i); err != nil {
-					return "", err
-				}
+			// A throttled ping is sent again in place (passThrottle false), so the engine never repeats the
+			// step and the pings that passed.
+			for range aliasHealthPings {
 				if err := c.healthcheck(ctx, p, p.Alias, &info, false); err != nil {
 					return "", err
 				}
@@ -733,10 +730,7 @@ func (c *Controller) validateRestored(ctx context.Context, p Params, b Baseline)
 			if !p.Health.Enabled {
 				return `{"healthcheck":"skipped"}`, nil
 			}
-			for i := range aliasHealthPings {
-				if err := c.spacePing(ctx, i); err != nil {
-					return "", err
-				}
+			for range aliasHealthPings {
 				herr := c.healthcheck(ctx, p, p.Alias, &info, false)
 				var he *HealthcheckError
 				switch {
@@ -777,12 +771,4 @@ func seconds(n int64) string {
 		return fmt.Sprintf("%d min", n/60)
 	}
 	return fmt.Sprintf("%d s", n)
-}
-
-// spacePing waits (pingGap) before the i-th (from 0) ping of a run of pings to the same function.
-func (c *Controller) spacePing(ctx context.Context, i int) error {
-	if i == 0 {
-		return nil
-	}
-	return c.cfg.Clock.Sleep(ctx, pingGap)
 }

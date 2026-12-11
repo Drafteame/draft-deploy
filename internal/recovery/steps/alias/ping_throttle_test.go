@@ -85,39 +85,44 @@ func (e *env) busyController(t *testing.T, busy time.Duration, retryAfter string
 	return c, inv, clk
 }
 
-// DEV-1062: a function with reserved concurrency 1 stays busy a few hundred ms after each answer. The three
-// pings of ValidateService are spaced, so none is throttled and the step runs once: exactly three answers.
-func TestValidateServicePingsAreSpacedOnAConcurrencyOneFunction(t *testing.T) {
+// DEV-1062: a function with reserved concurrency 1 stays busy a few hundred ms after each answer, so the next ping
+// is throttled. The throttle is resolved in place (backoff), the step is not repeated and the pings that passed are
+// not sent again: exactly three answers.
+func TestValidateServiceThrottledPingsAreRetriedInPlace(t *testing.T) {
 	t.Parallel()
-	e := newEnv(t, false)
-	c, inv, clk := e.busyController(t, 300*time.Millisecond, "")
-	if err := c.ValidateService(t.Context(), e.params(true), alias.Baseline{}); err != nil {
-		t.Fatal(err)
-	}
-	if inv.ok != 3 || inv.throttled != 0 {
-		t.Fatalf("answers = %d, throttled = %d, want 3 and 0 (the step must not be repeated)", inv.ok, inv.throttled)
-	}
-	if got := clk.slept(); got != 2*time.Second {
-		t.Fatalf("waited %v between the pings, want 2s (two gaps of 1s)", got)
+	for name, busy := range map[string]time.Duration{"busy 300ms": 300 * time.Millisecond, "busy 1.5s": 1500 * time.Millisecond} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t, false)
+			c, inv, clk := e.busyController(t, busy, "")
+			if err := c.ValidateService(t.Context(), e.params(true), alias.Baseline{}); err != nil {
+				t.Fatal(err)
+			}
+			if inv.ok != 3 || inv.throttled == 0 {
+				t.Fatalf("answers = %d, throttled = %d, want exactly 3 answers and at least one throttle resolved in place", inv.ok, inv.throttled)
+			}
+			if got := clk.slept(); got > time.Minute {
+				t.Fatalf("waited %v, want at most 1m", got)
+			}
+		})
 	}
 }
 
-// A function busy for longer than the gap throttles the next ping once: it is sent again in place, and the pings
-// that passed are not repeated.
-func TestValidateServiceThrottledPingIsRetriedInPlace(t *testing.T) {
+// The normal path adds no time: a function that is not throttled is pinged three times with no wait at all.
+func TestValidateServiceAddsNoWaitWithoutAThrottle(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t, false)
-	c, inv, _ := e.busyController(t, 1500*time.Millisecond, "")
+	c, inv, clk := e.busyController(t, 0, "")
 	if err := c.ValidateService(t.Context(), e.params(true), alias.Baseline{}); err != nil {
 		t.Fatal(err)
 	}
-	if inv.ok != 3 || inv.throttled == 0 {
-		t.Fatalf("answers = %d, throttled = %d, want exactly 3 answers and at least one throttle retried in place", inv.ok, inv.throttled)
+	if inv.ok != 3 || inv.throttled != 0 || clk.slept() != 0 {
+		t.Fatalf("answers = %d, throttled = %d, waited %v, want 3, 0 and no wait", inv.ok, inv.throttled, clk.slept())
 	}
 }
 
-// A function that stays busy fails the healthcheck, as before, after waiting at most about a minute in total
-// (a Retry-After of an hour counts for one minute and the budget bounds the sum).
+// A function that stays busy fails the healthcheck, as before, after waiting at most a minute in total (a Retry-After
+// of an hour counts for one minute and the budget bounds the sum).
 func TestValidateServiceThrottleWaitIsBoundedToAMinute(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t, false)
@@ -126,9 +131,8 @@ func TestValidateServiceThrottleWaitIsBoundedToAMinute(t *testing.T) {
 	if !errors.Is(err, alias.ErrHealthcheck) {
 		t.Fatalf("err = %v, want the healthcheck failure", err)
 	}
-	// One gap of 1s between the pings, then the retries of the second ping: at most one minute.
-	if got := clk.slept(); got > time.Minute+time.Second {
-		t.Fatalf("waited %v in total, want at most 1m of retries plus the 1s gap", got)
+	if got := clk.slept(); got > time.Minute {
+		t.Fatalf("waited %v in total, want at most 1m", got)
 	}
 	if inv.ok != 1 {
 		t.Fatalf("answers = %d, want 1 (the first ping passed and was not repeated)", inv.ok)

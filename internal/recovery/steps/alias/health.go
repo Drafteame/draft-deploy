@@ -35,14 +35,9 @@ const emptyHealthPayload = `{}`
 //
 // invokeThrottleBudget bounds the total wait of those retries: a Retry-After per attempt could otherwise
 // add up to many minutes. A healthcheck still throttled after that is a failed healthcheck.
-//
-// pingGap spaces the consecutive pings of one function (ValidateService): the invocation of a function with
-// a low reserved concurrency stays busy for a few hundred ms after it answers (the extensions of the runtime
-// finish their work), and a second ping sent right away is throttled.
 const (
 	maxInvokeAttempts    = 12
 	invokeThrottleBudget = time.Minute
-	pingGap              = time.Second
 	aliasHealthPings     = 3
 	healthCheckInterval  = time.Minute
 )

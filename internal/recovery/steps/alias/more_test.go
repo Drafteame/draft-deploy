@@ -232,10 +232,9 @@ func TestHealthyGradualRolloutWaitsAndChecksLikeBlueGreen(t *testing.T) {
 		total += d
 	}
 	stages := len(c.Steps) // 10, 50 and the 100% bake
-	// The three pings of VALIDATE_SERVICE are one second apart: two more sleeps of 1s.
-	want := time.Duration(stages-1)*c.Interval + c.Bake + 2*time.Second
-	if total != want || len(e.clock.Sleeps) != 11 {
-		t.Fatalf("slept %s in %d slices, want %s in 11", total, len(e.clock.Sleeps), want)
+	want := time.Duration(stages-1)*c.Interval + c.Bake
+	if total != want || len(e.clock.Sleeps) != 9 {
+		t.Fatalf("slept %s in %d slices, want %s in 9", total, len(e.clock.Sleeps), want)
 	}
 	// PREFLIGHT + one direct check per stage.
 	if n := e.invokedWith(e.green); n != 1+stages {
