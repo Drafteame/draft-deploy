@@ -394,3 +394,30 @@ func TestIAMRemovalOnlyErrorRemovedExactAndSorted(t *testing.T) {
 		t.Fatalf("RemovalCount = %d", oerr.RemovalCount())
 	}
 }
+
+// The trust services of the role are compared like statements: one that leaves is a removal, one that
+// arrives is an addition, and with --allow-iam-removal an addition is refused.
+func TestCheckIAMRuleTrustServices(t *testing.T) {
+	policy := IAMPolicy{Statements: []IAMStatement{{Effect: "Allow", Actions: []string{"s3:GetObject"}, Resources: []string{"*"}}}}
+	with := func(svcs ...string) IAMPolicy { p := policy; p.TrustServices = svcs; return p }
+	const a, b = "lambda.amazonaws.com", "edgelambda.amazonaws.com"
+
+	_, err := CheckIAMRule(IAMRuleInput{Current: with(a, b), Desired: with(a)})
+	var rem *IAMRemovalError
+	if !errors.As(err, &rem) || len(rem.Removed) != 1 || rem.Removed[0].Resource != b {
+		t.Fatalf("removing %s: err = %v", b, err)
+	}
+	d, err := CheckIAMRule(IAMRuleInput{Current: with(a, b), Desired: with(a), AllowRemoval: true, Reason: "retire it"})
+	if err != nil || !d.RemovalAuthorized || len(d.Removed) != 1 {
+		t.Fatalf("flagged removal: %+v, %v", d, err)
+	}
+	if _, err = CheckIAMRule(IAMRuleInput{Current: with(a), Desired: with(a, b), AllowRemoval: true, Reason: "x"}); !errors.Is(err, ErrIAMRemovalOnly) {
+		t.Fatalf("flagged addition: err = %v", err)
+	}
+	if d, err = CheckIAMRule(IAMRuleInput{Current: with(a), Desired: with(a, b)}); err != nil || len(d.Added) != 1 {
+		t.Fatalf("plain addition: %+v, %v", d, err)
+	}
+	if _, err = CheckIAMRule(IAMRuleInput{Current: with(a, b), Desired: with(b, a)}); err != nil {
+		t.Fatalf("same set in another order: %v", err)
+	}
+}

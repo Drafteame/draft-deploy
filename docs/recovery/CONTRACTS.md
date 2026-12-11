@@ -753,7 +753,7 @@ Secrets are never stored: only references (name and version in SSM or Secrets Ma
 | blockedAt | when it blocked, epoch milliseconds (UTC), written with blockReason; absent in rows from before the field (`status --blocked` shows it as `since`) | tells how long a service has been blocked (C4 alert age) | 1700000000123 |
 | cancelActor / cancelReason | who canceled and why; only if it ended CANCELLED. The actor is a hash or a role, never a name or email; the reason is short and without PII | cancel signs the closure for audit (R6); written in the same fenced transaction that closes the op as CANCELLED, never on a refusal | sha256:0123456789abcdef / stuck deploy |
 | adoptActor / adoptReason | who adopted and why; only if it ended ADOPTED | adopt accepts AWS as is; this signs it for audit | role/platform-oncall |
-| iamRemovalActor / iamRemovalReason | (DEV-904) who ran `deploy --allow-iam-removal` and why; written in the transaction that closes the op, only when the flag was used in the process that closed it. The actor is a hash or a role, never a name or email; the reason is one plain line of at most 512 bytes, validated like an adopt reason | the reason of a permission removal outlives the CI logs | sha256:0123456789abcdef / s3:PutObject is not used since v12 |
+| iamRemovalActor / iamRemovalReason | (DEV-904) who ran `deploy --allow-iam-removal` and why; written in the OP update that moves it to RUNNING, before the first step, and only when the deploy found something to remove (a flag with nothing to remove leaves no trace). `resume` has no flag: it reads the authorization from these fields. The actor is a hash or a role, never a name or email; the reason is one plain line of at most 512 bytes, validated like an adopt reason | the reason of a permission removal outlives the CI logs | sha256:0123456789abcdef / s3:PutObject is not used since v12 |
 
 ONBOARD ops additionally carry `observedRef` (`s3://.../observed-op-0.json`, the photo of AWS).
 
@@ -1077,12 +1077,18 @@ by `go get` as a consequence). No GitHub client library was added: the `GitHub` 
   `--adopt-drift` (they share `--reason`); and the service needs a managed role (no role, or a role by ARN, is refused because the
   IAM rule would not run and the deploy would not be restricted to removals). `--reason` alone is still refused
   (`--reason needs --adopt-drift or --allow-iam-removal`).
-- Where the reason is kept: the SPEC defines no storage for it and `model.Op` has no field for it, so it is NOT persisted in the
-  ledger. The action logs `--allow-iam-removal: ... actor=<GITHUB_ACTOR> reason="..."` in the CI log. A persisted record would be a
-  new `Op` field (contract change, not done here).
+- Where the reason is kept: in the OP (`iamRemovalReason`, `iamRemovalActor`), written in the update that moves the OP to RUNNING,
+  before the first step, and only when the rule found something to remove. A `resume` has no flag: it reads the authorization from
+  those fields, so a process that died before or after the ENSURE_IAM step can be finished. The action also logs
+  `--allow-iam-removal: ... actor=<hash or role> reason="..."` in the CI log: the same actor that is stored (`telemetry.Actor`),
+  never the login.
+- The trust policy goes through the same rule as the statements: each service of `TrustServices` is one permission
+  (`planner.IAMPolicy.TrustServices`). Taking a service out of it is a removal and needs the flag; a deploy that carries the flag
+  cannot add one (`IAMRemovalOnlyError`).
 - Outcomes (`run` tests `TestIAMRemoval_*`): a removal without the flag, without a reason, or together with a code or
-  configuration change is BLOCKED / UNSUPPORTED_CHANGE (exit 2) before any write; with the flag and a reason only the policy
-  write is made.
+  configuration change is BLOCKED / UNSUPPORTED_CHANGE (exit 2) before touching AWS: the OP row exists and the service is left
+  BLOCKED (it is not "before any write": the reservation and the OP are written first); with the flag and a reason only the
+  policy write is made.
 
 ## Telemetry (O0, rd/o0-telemetry)
 
@@ -1439,7 +1445,7 @@ Closes the L4 hole (DEV-821): a package prepared before another deploy must be r
 Additive. The recoverable deploy now applies `logRetentionDays`, as the non-recoverable deploy does (`deployer.applyLogRetention`).
 
 - `awsapi.CloudWatchLogs` (`PutRetentionPolicy`) is a new, separate interface, and `run.Clients.Logs` an optional field (nil: not applied). `fakes.Logs` is its fake. `deployer.SetLogRetention` is an exported wrapper over the unchanged `putLogRetention`, so both modes make the same call and treat a missing group the same way.
-- It is NOT a ledger step and not part of the plan: `run` calls it right before X9 and the close, with the lease held and every call behind the lease Guard. Per function in the manifest with `logRetentionDays` SET and > 0: one `PutRetentionPolicy` (no read first: it is idempotent); `ResourceNotFoundException` is skipped; any other error, or a lost lease, is a WARNING in `Result.Warnings` and never changes the outcome or the exit code.
+- It is NOT a ledger step and not part of the plan: `run` calls it right after the last step, before X9 and before the final checks of the close (the last observation), with the lease held and every call behind the lease Guard. Per function in the manifest with `logRetentionDays` SET and > 0: one `PutRetentionPolicy` (no read first: it is idempotent); `ResourceNotFoundException` is skipped; any other error, or a lost lease, is a WARNING in `Result.Warnings` and never changes the outcome or the exit code.
 - It runs only when the operation ends forward: `Execute` after the last step and `Resume` when it finishes the deploy forward (the cut process may not have reached it). A FAILED, BLOCKED, ROLLED_BACK or ADOPTED operation never applies it (main applies it only after a successful deploy; adopt records what is in AWS and changes nothing).
 - The planner still does not compare it (no drift, no step). It touches no Lambda step, so no T0 mapping changes.
 
@@ -1448,6 +1454,7 @@ Additive. The recoverable deploy now applies `logRetentionDays`, as the non-reco
 
 - `(*Store).TakeTurnWrite(seen, owner)` / `(*Store).TakeTurn(ctx, pk, owner)`: take the turn (new `leaseOwner`, `Incr(leaseEpoch)`, `leaseExpiresAt = now + LeaseDuration`, `leaseRunId`) over a service that has an open operation. It writes ONLY lease attributes: `availability`, `generation` and `activeOperationId` are never written, and the write is conditioned on all three being as read. It works from BUSY, BLOCKED and AVAILABLE, and over an expired lease or no lease at all (unlike `TakeOverWrite`, which needs an owner). A live lease (`leaseExpiresAt >= now`) of another process is refused with `ErrConditionFailed` carrying the current row (`CurrentState`). It does NOT ask GitHub: safe for `cancel` because the new epoch fences the old process before `cancel` reads the steps, and `cancel` only closes an operation with no step that may have touched AWS. `ErrInvalidInput` if STATE has no `activeOperationId`.
 - `(*Lease).ReturnTurnWrite()` / `(*Lease).ReturnTurn(ctx)`: give the turn back, fenced, writing ONLY lease attributes. It puts back the `leaseOwner`, `leaseRunId` and `leaseExpiresAt` that `TakeTurn` found (still expired, so a later `takeover`/`resume` asks GitHub about the real previous run), or removes the three if there were none. `leaseEpoch` stays at the new turn, so the previous process stays fenced. If the fence fails (somebody took the turn) it returns `ErrLeaseLost` and writes nothing. If a lost response makes `TakeTurn` return an existing lease of the same owner, the previous attributes are unknown and `ReturnTurn` removes them.
+- If `Acquire` answers with an unknown result (`store.ErrResultUnknown`, or a timeout) the turn may be ours with nobody holding its fence: `cancel` reads STATE back and, when the lease is ours (same owner and run), takes it again (the store returns the turn it already holds) and gives it back; a lease of someone else is left alone. The turn taken is given back by a guarded `defer`, so it also runs on a panic.
 - `recover.StoreCancelLease` (`NewStoreCancelLease(st)`) adapts both to the existing `recover.CancelLease` interface (unchanged); `cmd/commands/cancel` wires it as `newLease`.
 
 `cancel` semantics (unchanged, now reachable): with the turn held it closes the open operation as CANCELLED and frees the service (AVAILABLE, no `activeOperationId`, lease removed, generation unchanged) in one fenced transaction, only if no step of kind other than PREFLIGHT exists. It works on BUSY with an expired lease, BLOCKED (expired or no lease) and AVAILABLE with an open operation. It refuses, writing nothing but the turn taken and given back: a live lease of another process (`ErrCancelBusy`), an operation with any non-PREFLIGHT step (`ErrCannotCancel`, even INTENT), an operation rolling back (`ErrCannotCancel`), a final operation or a service with no open operation (`ErrNothingToCancel`). On every error after taking the turn it gives it back with a context detached from the caller's (15 s bound), so a cancelled context does not leave the lease held; if even that fails, the lease expires on its own in `LeaseDuration` and is takeable.

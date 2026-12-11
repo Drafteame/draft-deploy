@@ -226,6 +226,7 @@ func (s *Steps) check(ctx context.Context, in EnsureInput) error {
 		if current, err = merge(role.Policies, nil); err != nil {
 			return err
 		}
+		current.TrustServices = slices.Clone(role.Trust)
 	}
 	docs := make(map[string]map[string]any, len(in.Policies))
 	for name, p := range in.Policies {
@@ -235,6 +236,7 @@ func (s *Steps) check(ctx context.Context, in EnsureInput) error {
 	if err != nil {
 		return err
 	}
+	desired.TrustServices = slices.Clone(in.Trust)
 	_, err = planner.CheckIAMRule(planner.IAMRuleInput{
 		Current: current, Desired: desired, AllowRemoval: in.AllowRemoval, Reason: in.Reason,
 		HasCodeChange: in.HasCodeChange, HasConfigChange: in.HasConfigChange,

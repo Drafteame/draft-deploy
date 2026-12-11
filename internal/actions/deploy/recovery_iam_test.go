@@ -12,6 +12,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery"
 	"github.com/Drafteame/draft-deploy/internal/recovery/run"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
 func managedRoleService(ref string) *config.ServiceConfig {
@@ -135,11 +136,20 @@ func TestInputSignsTheIAMRemovalWithAHashOrARole(t *testing.T) {
 	opts := Options{AllowIAMRemoval: true, AdoptReason: "drop s3:Put"}
 
 	in, err := (&Recovery{Getenv: adoptEnv(map[string]string{"GITHUB_ACTOR": "octocat"})}).input(t.Context(), iamRun(opts, managedRoleService("")), owner, 1, "req")
-	if err != nil || !strings.HasPrefix(in.IAMActor, "sha256:") || strings.Contains(in.IAMActor, "octocat") {
+	if err != nil || !strings.HasPrefix(in.IAMActor.String(), "sha256:") || strings.Contains(in.IAMActor.String(), "octocat") {
 		t.Fatalf("actor %q err %v, want a hash that does not contain the login", in.IAMActor, err)
 	}
 	in, err = (&Recovery{Getenv: func(string) string { return "" }}).input(t.Context(), iamRun(opts, managedRoleService("")), owner, 1, "req")
-	if err != nil || in.IAMActor != "role:operator" {
+	if err != nil || in.IAMActor.String() != "role:operator" {
 		t.Fatalf("actor %q err %v, want role:operator", in.IAMActor, err)
+	}
+}
+
+// The log line names the actor that is stored (the hash), never the login.
+func TestIAMRemovalLogLineNamesTheStoredActor(t *testing.T) {
+	actor := telemetry.ActorHash("octocat")
+	line := iamRemovalLogLine(actor, "drop s3:Put")
+	if !strings.Contains(line, "actor="+actor.String()) || strings.Contains(line, "octocat") || !strings.Contains(line, `reason="drop s3:Put"`) {
+		t.Fatalf("line = %q", line)
 	}
 }
