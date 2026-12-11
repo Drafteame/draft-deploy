@@ -115,6 +115,9 @@ type runState struct {
 	span trace.Span
 	info RunInfo
 	ph   *phaseSet // nil in DetailFull and for commands without steps
+
+	start  time.Time // when the deploy started (see WithEarly)
+	liveAt time.Time // the latest alias that reached 100% (AliasAtHundred); zero when none did
 }
 
 func runStateFrom(ctx context.Context) *runState {
@@ -139,13 +142,22 @@ func StartRun(ctx context.Context, info RunInfo, previousTraceParent string) (rc
 	if info.ToolVersion == "" {
 		info.ToolVersion = ToolVersion()
 	}
+	start := time.Now()
+	var before []earlyPhase
+	if e := earlyFrom(ctx); e != nil && phasesFor(info.Command) {
+		if s, p := e.take(); !s.IsZero() {
+			start, before = s, p
+		}
+	}
+	opts = append(opts, trace.WithTimestamp(start))
 	c, sp := startSpan(ctx, SpanRun, opts...)
 	rctx = c
 	if !sp.IsRecording() {
 		return rctx, noopEnd
 	}
 	safeSet(sp, collect([]Attributer{info}))
-	st := &runState{span: sp, info: info}
+	emitEarly(c, before)
+	st := &runState{span: sp, info: info, start: start}
 	rctx = context.WithValue(c, runKey{}, st)
 	if detailOf(ctx) == DetailPhases && phasesFor(info.Command) {
 		st.ph, rctx = newPhaseSet(rctx)
@@ -182,8 +194,14 @@ func FinishRun(ctx context.Context, res RunResult) {
 	}
 	st.mu.Lock()
 	opID := st.info.OpID
+	liveAt, start := st.liveAt, st.start
 	st.mu.Unlock()
 	st.span.SetAttributes(collect([]Attributer{attrs(res.attrs(opID))})...)
+	// Live only when the deploy got there: a rollback, a block or a failure puts neither the attribute nor the event.
+	if res.Outcome == OutcomeSucceeded && !liveAt.IsZero() && !liveAt.Before(start) {
+		st.span.SetAttributes(AttrTimeToLiveMS.Int64(liveAt.Sub(start).Milliseconds()))
+		st.span.AddEvent(EventLive.s, trace.WithTimestamp(liveAt))
+	}
 }
 
 // ErrorInfo is what a deploy that did not succeed tells the developer (the outcome catalog): deploy.error.*.

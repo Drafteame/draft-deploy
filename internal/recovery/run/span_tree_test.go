@@ -63,7 +63,7 @@ func TestSpanTreeOfAnInterruptedAndResumedDeploy(t *testing.T) {
     recovery.takeover
   deploy.publish
     deploy.function
-  deploy.rollout
+  deploy.traffic_swap
     deploy.stage stage.kind=step traffic.percent=50
     deploy.stage stage.kind=bake traffic.percent=100
 recovery.package.fetch
@@ -85,7 +85,7 @@ func TestSpanTreeOfARolledBackDeploy(t *testing.T) {
   deploy.publish
     deploy.function function.class=CODE_ONLY
     deploy.function function.class=CODE_ONLY
-  deploy.rollout
+  deploy.traffic_swap
     deploy.stage stage.kind=step traffic.percent=5
     deploy.stage stage.kind=step traffic.percent=5
     deploy.stage stage.kind=step traffic.percent=20
@@ -100,7 +100,7 @@ func TestSpanTreeOfARolledBackDeploy(t *testing.T) {
 	if got := rec.Tree(treeAttrs...); got != want {
 		t.Fatalf("tree:\n%s\nwant:\n%s", got, want)
 	}
-	rec.One(t, telemetry.SpanRollout).RequireAttr(t, "rollout.decision", "rollback")
+	rec.One(t, telemetry.SpanTrafficSwap).RequireAttr(t, "rollout.decision", "rollback")
 }
 
 // No value of the environment of a function reaches a span of a resumed deploy or of a rolled back one.

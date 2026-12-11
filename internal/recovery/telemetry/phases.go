@@ -59,7 +59,7 @@ const (
 	phaseCount
 )
 
-var phaseSpans = [phaseCount]SpanName{SpanPrepare, SpanPublish, SpanRollout, SpanFinalize}
+var phaseSpans = [phaseCount]SpanName{SpanPrepare, SpanPublish, SpanTrafficSwap, SpanFinalize}
 
 // phasesFor says which commands get the phase model: the ones that execute
 // steps. The others (takeover, adopt, cancel, reauthorize) are one short call
@@ -138,7 +138,7 @@ type node struct {
 	began time.Time               // first contribution
 	sub   map[attribute.Key]int64 // prepare: ms per folded sub-step
 
-	rollout       bool // the deploy.rollout span
+	rollout       bool // the deploy.traffic_swap span
 	failed        bool // a step or a stage under it failed
 	preflightOK   int64
 	preflightFail int64
@@ -265,7 +265,7 @@ func (ps *phaseSet) finish(n *node) {
 }
 
 // prepareSubKeys are the sub-steps whose time deploy.prepare reports, in order.
-var prepareSubKeys = []attribute.Key{AttrPrepareLeaseMS, AttrPreparePackageMS, AttrPrepareObserveMS, AttrPreparePlanMS, AttrPrepareBaselineMS, AttrPrepareValidateMS}
+var prepareSubKeys = []attribute.Key{AttrPrepareLeaseMS, AttrPrepareVerifyMS, AttrPrepareObserveMS, AttrPreparePlanMS, AttrPrepareBaselineMS, AttrPrepareValidateMS}
 
 // subKey maps a folded span to the sub-step it is counted under in deploy.prepare.
 func subKey(name SpanName) (attribute.Key, bool) {
@@ -273,7 +273,7 @@ func subKey(name SpanName) (attribute.Key, bool) {
 	case SpanLeaseAcquire:
 		return AttrPrepareLeaseMS, true
 	case SpanPackageFetch:
-		return AttrPreparePackageMS, true
+		return AttrPrepareVerifyMS, true
 	case SpanObserve:
 		return AttrPrepareObserveMS, true
 	case SpanPlan:
@@ -443,7 +443,7 @@ type StageInfo struct {
 	Start time.Time
 }
 
-// StartStage opens deploy.stage under deploy.rollout for one validation. The
+// StartStage opens deploy.stage under deploy.traffic_swap for one validation. The
 // steps and the validation that run with the returned ctx add to it. In the
 // full detail (or outside a phase run) it does nothing.
 func StartStage(ctx context.Context, si StageInfo) (rctx context.Context, rend func(error)) {
@@ -493,7 +493,7 @@ func PreflightHealth(ctx context.Context) context.Context {
 	return context.WithValue(ctx, healthKey{}, true)
 }
 
-// Health counts one definite health invoke (ok or failed) into deploy.rollout:
+// Health counts one definite health invoke (ok or failed) into deploy.traffic_swap:
 // preflight when ctx came from PreflightHealth, a ping otherwise. No span.
 func Health(ctx context.Context, ok bool) {
 	defer func() { _ = recover() }()
@@ -529,7 +529,7 @@ func Health(ctx context.Context, ok bool) {
 }
 
 // PingWait adds time slept between the health pings of a validation to
-// deploy.rollout (rollout.pings.wait_ms), so the time of the rollout can be told
+// deploy.traffic_swap (rollout.pings.wait_ms), so the time of the rollout can be told
 // apart into waiting and invoking. No span.
 func PingWait(ctx context.Context, d time.Duration) {
 	defer func() { _ = recover() }()
@@ -633,7 +633,7 @@ func (ps *phaseSet) into(ctx context.Context, n *node, fn string) context.Contex
 type rolloutKey struct{}
 
 // InRollout marks ctx so that a validation started from it belongs to
-// deploy.rollout (or to the stage in ctx), not to deploy.prepare.
+// deploy.traffic_swap (or to the stage in ctx), not to deploy.prepare.
 func InRollout(ctx context.Context) context.Context {
 	return context.WithValue(ctx, rolloutKey{}, true)
 }

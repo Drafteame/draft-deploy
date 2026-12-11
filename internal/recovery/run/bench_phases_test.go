@@ -164,7 +164,7 @@ func TestBenchPhases70(t *testing.T) {
 	_ = []string{
 		telemetry.SpanPrepare.String(), telemetry.SpanLeaseAcquire.String(), telemetry.SpanObserve.String(), telemetry.SpanPlan.String(),
 		telemetry.SpanBaselineGet.String(), telemetry.SpanBaselinePut.String(),
-		telemetry.SpanPublish.String(), telemetry.SpanRollout.String(), telemetry.SpanFinalize.String(),
+		telemetry.SpanPublish.String(), telemetry.SpanTrafficSwap.String(), telemetry.SpanFinalize.String(),
 	}
 	for range n {
 		t.Run("run", func(t *testing.T) {

@@ -45,6 +45,7 @@ type Recorder struct {
 
 // Event is a span event.
 type Event struct {
+	Time  time.Time
 	Name  string
 	Attrs map[string]attribute.Value
 }
@@ -138,7 +139,7 @@ func convert(s sdktrace.ReadOnlySpan, rootID string) Span {
 		out.Attrs[string(kv.Key)] = kv.Value
 	}
 	for _, e := range s.Events() {
-		ev := Event{Name: e.Name, Attrs: map[string]attribute.Value{}}
+		ev := Event{Time: e.Time, Name: e.Name, Attrs: map[string]attribute.Value{}}
 		for _, kv := range e.Attributes {
 			ev.Attrs[string(kv.Key)] = kv.Value
 		}

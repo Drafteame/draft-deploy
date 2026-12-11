@@ -32,6 +32,7 @@ import (
 
 	"github.com/Drafteame/draft-deploy/internal/pkg/awsclient"
 	"github.com/Drafteame/draft-deploy/internal/recovery/lambdaclient"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
 // Recovery is the opt-in of the recoverable deploy (Deps.Recovery). The zero value
@@ -221,12 +222,14 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 		notes = n
 	}
 	var prepared PreparedPackage
+	packageStart := time.Now()
 	if in.PackageHash, err = r.Package(ctx, rr.opts, PackageRequest{
 		Service: in.Service, Stage: in.Stage, Account: in.Account, Region: in.Region, RequestID: requestID,
 		StateTable: rcfg.StateTable, Bucket: rcfg.PackageBucket, Clients: clients, Prepared: &prepared,
 	}); err != nil {
 		return fmt.Errorf("preparing the package: %w", err)
 	}
+	telemetry.EarlyPhase(ctx, telemetry.SpanPackage, packageStart, time.Now())
 	in.PreparedBase = prepared.BaseGeneration
 	parallel, err := r.parallelDeploys(rr)
 	if err != nil {

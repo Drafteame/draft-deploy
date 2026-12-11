@@ -36,6 +36,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/lambdaclient"
 	"github.com/Drafteame/draft-deploy/internal/recovery/outcome"
 	"github.com/Drafteame/draft-deploy/internal/recovery/run"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
 // Options holds the deploy command inputs. Exactly one of ServiceDir or
@@ -161,6 +162,8 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 		attribute.Bool("deploy.dry_run", opts.DryRun),
 	))
 	defer func() { otel.End(span, err) }()
+	// The deploy span of the recoverable run starts here, not when its state is read: preflight and package are part of it.
+	ctx = telemetry.WithEarly(ctx)
 
 	var roleResult *resources.RoleResult
 	defer func() {
@@ -264,6 +267,7 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 	if err := sizeLimiter(rec, deps.Recovery, opts, svcCfg); err != nil {
 		return err
 	}
+	preflightStart := time.Now()
 	preflight := deployer.NewWithLambda(cfg, lambdaclient.ClassicLambda(cfg, nil))
 	// The reads go out preflightWorkers at a time through that Limiter; what is done with each answer is done in the
 	// order of funcs, as when they were read one after the other.
@@ -305,6 +309,7 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 			}
 		}
 	}
+	telemetry.EarlyPhase(ctx, telemetry.SpanPreflight, preflightStart, time.Now())
 	if firstSplit != nil {
 		// An earlier deploy stopped midway: say what to run, and leave an outcome (the deploy fails before it reserves anything).
 		firstSplit = fmt.Errorf("%w\nAn earlier deploy of %s left the alias split. Run `draft-deploy status --service-name %s --stage %s` to see the open operation, then finish it with `draft-deploy resume --service-name %s --stage %s` or go back with `draft-deploy rollback --service-name %s --stage %s` (neither needs a takeover first)",

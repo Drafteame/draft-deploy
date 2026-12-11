@@ -8,7 +8,7 @@ la sección "Telemetry" de [CONTRACTS.md](CONTRACTS.md). Esta guía no define na
 El catálogo es cerrado (ver sección 6).
 
 > **Detail (read first).** By default (`DRAFT_DEPLOY_OTEL_DETAIL` unset or `phases`) a run exports the phase model:
-> `deploy` > `deploy.prepare`, `deploy.publish` > `deploy.function` (one per function), `deploy.rollout` >
+> `deploy` > `deploy.preflight`, `deploy.package`, `deploy.prepare`, `deploy.publish` > `deploy.function` (one per function), `deploy.traffic_swap` >
 > `deploy.stage`, `deploy.finalize`. A step, a ledger write, an observation or a validation is not a span there: it is
 > added to the span of its phase as attributes and events, and the AWS calls are the counters `aws.calls`,
 > `aws.retries` and `aws.throttles`. The tree and the queries below, with `recovery.step`, `recovery.observe`,

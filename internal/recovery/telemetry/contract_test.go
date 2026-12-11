@@ -142,7 +142,7 @@ func TestTelemetryIsNoopWithoutProvider(t *testing.T) {
 }
 
 // The fine grained spans are recovery.*; the phase model is deploy and deploy.<phase>.
-var spanNameRE = regexp.MustCompile(`^(recovery(\.[a-z]+)+|deploy(\.[a-z]+)?)$`)
+var spanNameRE = regexp.MustCompile(`^(recovery(\.[a-z]+)+|deploy(\.[a-z_]+)?)$`)
 
 func TestSpanNamesContainNoVariableData(t *testing.T) {
 	t.Parallel()
