@@ -470,6 +470,7 @@ func checkIAM(ctx context.Context, client resources.IAM, d IAMDesired, in Input,
 		if current, err = mergePolicies(role.Policies, nil); err != nil {
 			return planner.IAMDecision{}, telemetry.PlanInfo{}, err
 		}
+		current.TrustServices = slices.Clone(role.Trust)
 	}
 	docs := make(map[string]map[string]any, len(d.Policies))
 	for n, p := range d.Policies {
@@ -479,6 +480,7 @@ func checkIAM(ctx context.Context, client resources.IAM, d IAMDesired, in Input,
 	if err != nil {
 		return planner.IAMDecision{}, telemetry.PlanInfo{}, err
 	}
+	desired.TrustServices = slices.Clone(d.Trust)
 	code, cfg := planChanges(class)
 	dec, err := planner.CheckIAMRule(planner.IAMRuleInput{
 		Current: current, Desired: desired, AllowRemoval: in.AllowIAMRemoval, Reason: in.IAMReason,

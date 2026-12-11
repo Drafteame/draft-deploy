@@ -14,6 +14,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/config"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/planner"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
 // newRemovalOnlySvc is a role with s3:GetObject and s3:PutObject, a package that wants only
@@ -153,12 +154,12 @@ func containsKind(kinds []model.StepKind, k model.StepKind) bool {
 	return false
 }
 
-// DEV-904: the reason and the actor of the removal are written in the OP, in the transaction that closes it. A
-// deploy without the flag leaves both empty.
+// DEV-904: the reason and the actor of the removal are written in the OP before the first step (so a resume finds
+// them). A deploy without the flag leaves both empty.
 func TestIAMRemoval_TheReasonAndTheActorAreKeptInTheOperation(t *testing.T) {
 	s := newRemovalOnlySvc(t)
 	in := s.roleOnlyInput("x1", true, "s3:PutObject is not used since v12")
-	in.IAMActor = "sha256:0123456789abcdef"
+	in.IAMActor = telemetry.ActorHash("octocat")
 
 	rep, err := Deploy(t.Context(), s.deps(), in)
 	if err != nil || rep.Result != "SUCCEEDED" {
@@ -169,7 +170,7 @@ func TestIAMRemoval_TheReasonAndTheActorAreKeptInTheOperation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if op.IAMRemovalReason != "s3:PutObject is not used since v12" || op.IAMRemovalActor != "sha256:0123456789abcdef" {
+	if op.IAMRemovalReason != "s3:PutObject is not used since v12" || op.IAMRemovalActor != telemetry.ActorHash("octocat").String() {
 		t.Fatalf("OP carries reason %q actor %q", op.IAMRemovalReason, op.IAMRemovalActor)
 	}
 	if op.Status != model.OpSucceeded || op.ClosedGeneration == 0 {

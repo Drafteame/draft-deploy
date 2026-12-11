@@ -3,6 +3,7 @@ package iam_test
 import (
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -66,7 +67,8 @@ func TestEnsureIAMTwiceChangesNothingTheSecondTime(t *testing.T) {
 func TestGuardRunsRightBeforeEveryMutation(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.iam.seed(roleName, []string{"old.amazonaws.com"}, config.ManagedBy, map[string]map[string]any{"a": policy("*", "s3:GetObject")})
+	// The role has no trust yet, so adding the service is an addition the rule lets through.
+	e.iam.seed(roleName, nil, config.ManagedBy, map[string]map[string]any{"a": policy("*", "s3:GetObject")})
 	in := input(map[string]map[string]any{"a": policy("*", "s3:GetObject", "s3:PutObject"), "b": policy("*", "sqs:SendMessage")})
 	if _, err := e.steps(e.engine()).EnsureIAM(t.Context(), in); err != nil {
 		t.Fatal(err)
@@ -441,4 +443,66 @@ func TestEnsureIAMUnderThrottlingStillCreatesTheRole(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The trust policy goes through the same add/remove rule as the statements: taking a service out of it is a
+// removal that needs the flag, and a deploy that carries the flag cannot add one.
+func TestTheTrustPolicyFollowsTheIAMRule(t *testing.T) {
+	t.Parallel()
+	const lambda, edge = "lambda.amazonaws.com", "edgelambda.amazonaws.com"
+	pol := map[string]map[string]any{"p": policy(secretARN, "s3:GetObject")}
+	seed := func(e *env, trust ...string) { e.iam.seed(roleName, trust, config.ManagedBy, pol) }
+	withTrust := func(allow bool, trust ...string) iam.EnsureInput {
+		in := input(pol)
+		in.Trust = trust
+		if allow {
+			in.AllowRemoval, in.Reason = true, "retire the edge trust"
+		}
+		return in
+	}
+
+	t.Run("removing a service without the flag is refused before anything is written", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t)
+		seed(e, lambda, edge)
+		_, err := e.steps(e.engine()).EnsureIAM(t.Context(), withTrust(false, lambda))
+		var rej *iam.RemovalRejectedError
+		if !errors.As(err, &rej) || rej.Count != 1 || !errors.Is(err, planner.ErrIAMRemoval) {
+			t.Fatalf("err = %v", err)
+		}
+		if len(e.ledger()) != 0 || e.iam.count("UpdateTrust") != 0 {
+			t.Fatalf("something was written: %+v, %d trust updates", e.ledger(), e.iam.count("UpdateTrust"))
+		}
+	})
+	t.Run("the flag and a reason remove it", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t)
+		seed(e, lambda, edge)
+		if _, err := e.steps(e.engine()).EnsureIAM(t.Context(), withTrust(true, lambda)); err != nil {
+			t.Fatal(err)
+		}
+		if role, _ := e.iam.role(roleName); !slices.Equal(role.Trust, []string{lambda}) {
+			t.Fatalf("trust = %v", role.Trust)
+		}
+	})
+	t.Run("a deploy with the flag cannot add a service", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t)
+		seed(e, lambda)
+		_, err := e.steps(e.engine()).EnsureIAM(t.Context(), withTrust(true, lambda, edge))
+		if !errors.Is(err, planner.ErrIAMRemovalOnly) || e.iam.count("UpdateTrust") != 0 {
+			t.Fatalf("err = %v, %d trust updates", err, e.iam.count("UpdateTrust"))
+		}
+	})
+	t.Run("a normal deploy still adds one", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t)
+		seed(e, lambda)
+		if _, err := e.steps(e.engine()).EnsureIAM(t.Context(), withTrust(false, lambda, edge)); err != nil {
+			t.Fatal(err)
+		}
+		if role, _ := e.iam.role(roleName); len(role.Trust) != 2 {
+			t.Fatalf("trust = %v", role.Trust)
+		}
+	})
 }

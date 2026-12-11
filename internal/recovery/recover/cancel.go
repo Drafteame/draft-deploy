@@ -262,7 +262,7 @@ func cancelValidate(req CancelRequest) error {
 	return nil
 }
 
-func (c *Canceller) cancel(ctx context.Context, req CancelRequest) (CancelResult, error) {
+func (c *Canceller) cancel(ctx context.Context, req CancelRequest) (res CancelResult, err error) {
 	if err := cancelValidate(req); err != nil {
 		return CancelResult{}, err
 	}
@@ -289,23 +289,63 @@ func (c *Canceller) cancel(ctx context.Context, req CancelRequest) (CancelResult
 			}
 			return CancelResult{}, busy
 		}
-		return CancelResult{}, fmt.Errorf("acquiring the reservation of %s/%s: %w", req.Service, req.Stage, err)
+		err = fmt.Errorf("acquiring the reservation of %s/%s: %w", req.Service, req.Stage, err)
+		if acquireResultUnknown(err) {
+			// The write may have landed and only its answer was lost: the turn can be ours and nobody holds its fence.
+			err = errors.Join(err, c.returnUnknownTurn(ctx, pk, req))
+		}
+		return CancelResult{}, err
 	}
 	telemetry.Annotate(ctx, telemetry.LeaseInfo{Outcome: telemetry.LeaseAcquired, Epoch: fence.Epoch})
 	telemetry.UpdateRun(ctx, telemetry.RunInfo{LeaseEpoch: fence.Epoch})
-	res, err := c.cancelHeld(ctx, pk, req, fence)
-	if err != nil {
-		// Give the turn back on every error path, even when ctx is already done
-		// (a cancelled context is the likeliest reason to be here): a lease left
-		// held would block the service for LeaseDuration.
+	// Give the turn back on every path that does not close the operation: an error, and also a panic. A lease left
+	// held would block the service for LeaseDuration. It runs even when ctx is already done (a cancelled context is the
+	// likeliest reason to be here), so it has a context of its own.
+	closed := false
+	defer func() {
+		if closed {
+			return
+		}
 		rctx, stop := context.WithTimeout(context.WithoutCancel(ctx), cancelReleaseTimeout)
 		defer stop()
 		if relErr := c.lease.Release(rctx, pk, fence); relErr != nil && !errors.Is(relErr, store.ErrConditionFailed) {
 			err = errors.Join(err, fmt.Errorf("releasing the reservation: %w", relErr))
 		}
+	}()
+	res, err = c.cancelHeld(ctx, pk, req, fence)
+	if err != nil {
 		return CancelResult{}, err
 	}
+	closed = true
 	return res, nil
+}
+
+// acquireResultUnknown says whether Acquire may have taken the turn without telling: the write has an unknown result, or
+// the call ran out of time.
+func acquireResultUnknown(err error) bool {
+	return errors.Is(err, store.ErrResultUnknown) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// returnUnknownTurn reads STATE back after an Acquire of unknown result and, when the lease is ours (same owner and run),
+// takes it again (the store answers with the turn we already hold) and gives it back. A lease of someone else is left alone.
+func (c *Canceller) returnUnknownTurn(ctx context.Context, pk string, req CancelRequest) error {
+	rctx, stop := context.WithTimeout(context.WithoutCancel(ctx), cancelReleaseTimeout)
+	defer stop()
+	st, err := c.store.GetState(rctx, pk)
+	if err != nil {
+		return fmt.Errorf("reading state to give the turn back: %w", err)
+	}
+	if st.LeaseOwner != req.Owner || st.LeaseRunID != req.RunID {
+		return nil
+	}
+	fence, err := c.lease.Acquire(rctx, pk, req.Owner, req.RunID)
+	if err != nil {
+		return fmt.Errorf("taking the turn again to give it back: %w", err)
+	}
+	if err := c.lease.Release(rctx, pk, fence); err != nil && !errors.Is(err, store.ErrConditionFailed) {
+		return fmt.Errorf("releasing the reservation: %w", err)
+	}
+	return nil
 }
 
 // busy builds the "busy" error from a fresh read of who holds the service.

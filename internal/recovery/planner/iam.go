@@ -33,11 +33,17 @@ import (
 //     is a removal. Adding a Deny pair is also a removal (it takes access away);
 //     removing a Deny pair only widens access and counts as an addition.
 //
+// The trust policy goes through the same rule: each service in
+// IAMPolicy.TrustServices is the pair (Allow, "trust", service). Taking a service
+// out of TrustServices is a removal (it needs --allow-iam-removal) and a deploy
+// that carries the flag cannot add one.
+//
 // The functions here are pure. The plan layer (another task) must fill
 // IAMRuleInput.Current/Desired by merging all the statements of every policy of
 // the role into one IAMPolicy (ParseIAMPolicy on each already-parsed IAM JSON
-// document, then concatenating Statements), and set HasCodeChange and
-// HasConfigChange from the plan.
+// document, then concatenating Statements), set TrustServices to the trust of
+// the role (Current) and of the desired role (Desired), and set HasCodeChange
+// and HasConfigChange from the plan.
 
 var (
 	// ErrIAMRemoval is returned (wrapped by *IAMRemovalError) when the deploy
@@ -60,13 +66,24 @@ type IAMStatement struct {
 	Condition    string // canonical JSON set by ParseIAMPolicy, "" when absent
 }
 
-// IAMPolicy is an IAM policy document reduced to its statements.
+// IAMPolicy is the IAM state of a role reduced to what the rule compares: the
+// statements of its policies and the services its trust policy lets assume it.
 type IAMPolicy struct {
 	Statements []IAMStatement
+	// TrustServices are the service principals of the trust policy
+	// (resources.Role.Trust). Each one is a permission like a statement: a service
+	// removed from the trust policy is a removal and one added is an addition, so
+	// the trust policy cannot dodge the rule.
+	TrustServices []string
 }
 
+// iamTrustAction is the Action of the pair that stands for a trust service
+// (Resource is the service principal). It has no ":" so it never equals an IAM action.
+const iamTrustAction = "trust"
+
 // IAMPair is one compared permission. Action is lowercased; a NotAction or
-// NotResource token is prefixed with "NotAction:" / "NotResource:".
+// NotResource token is prefixed with "NotAction:" / "NotResource:". A trust
+// service is the pair {Allow, "trust", <service>}.
 type IAMPair struct {
 	Effect    string
 	Action    string
@@ -209,6 +226,10 @@ func iamReclassifyDeny(removed, added []IAMPair) (rem, add []IAMPair) {
 
 func iamPairSet(p IAMPolicy) map[IAMPair]IAMPair {
 	out := map[IAMPair]IAMPair{}
+	for _, svc := range p.TrustServices {
+		pr := IAMPair{Effect: "Allow", Action: iamTrustAction, Resource: svc}
+		out[pr] = pr
+	}
 	for _, s := range p.Statements {
 		acts := iamTokens(s.Actions, s.NotActions, "NotAction:", strings.ToLower)
 		ress := iamTokens(s.Resources, s.NotResources, "NotResource:", func(x string) string { return x })

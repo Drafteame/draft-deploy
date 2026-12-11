@@ -173,9 +173,9 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 		return err
 	}
 	if in.AllowIAMRemoval {
-		// The reason is also written in the OP when the deploy closes it (iamRemovalReason). iamRemovalReason
-		// made it a single plain line.
-		log.Infof("--allow-iam-removal: this deploy may only remove IAM permissions; actor=%s reason=%q", r.env("GITHUB_ACTOR"), in.IAMReason)
+		// The reason and the actor go into the OP before the first step when something is removed (iamRemovalReason,
+		// iamRemovalActor). The log carries the same actor that is stored: the hash, never the login.
+		log.Info(iamRemovalLogLine(in.IAMActor, in.IAMReason))
 	}
 	if r.Package == nil {
 		return fmt.Errorf("the recoverable mode needs the package of `prepare`, and none was wired")
@@ -363,7 +363,7 @@ func (r *Recovery) input(ctx context.Context, rr recoveryRun, owner store.Owner,
 			return run.Input{}, err
 		}
 		in.AllowIAMRemoval, in.IAMReason = true, reason
-		in.IAMActor = recover.CancelActorFromEnv(r.env).String()
+		in.IAMActor = recover.CancelActorFromEnv(r.env)
 	}
 	for _, key := range rr.funcs {
 		resolved, err := svc.ResolveFunction(key)

@@ -120,6 +120,33 @@ func TestExecuteDoesNotApplyLogRetentionWhenTheDeployFails(t *testing.T) {
 	}
 }
 
+// A deploy that fails AFTER the alias moved is rolled back (ROLLED_BACK, the previous version restored) and does not set the
+// retention either: the retention is for a deploy that is going to stay (survivor M14 of the DEV-909 review).
+func TestExecuteDoesNotApplyLogRetentionWhenTheDeployIsRolledBack(t *testing.T) {
+	e, h, group := logRetentionEnv(t, 14)
+	e.lam.SetRoller(func() float64 { return 0 }) // the green share gets the invocations
+	e.lam.SetInvokeHandler(e.names["a"], "live", func(version string, _ []byte) (fakes.InvokeResult, error) {
+		if version == "2" {
+			return fakes.InvokeResult{FunctionError: "Unhandled"}, nil
+		}
+		return fakes.InvokeResult{}, nil
+	})
+	_, res, err := execute(t, e, e.execInput(h, "x1"))
+	var rb *RolledBackError
+	if !errors.As(err, &rb) || res.Status != model.OpRolledBack {
+		t.Fatalf("setup: the deploy was not rolled back: err %v result %+v", err, res)
+	}
+	if v := e.aliasVersion(t, "a"); v != "1" {
+		t.Fatalf("setup: the alias is on %q, the move was not undone", v)
+	}
+	if calls := e.logs.Calls(); len(calls) != 0 {
+		t.Fatalf("calls = %+v, a rolled-back deploy set the log retention", calls)
+	}
+	if got, _ := e.logs.Retention(group); got != 0 {
+		t.Fatalf("retention = %d", got)
+	}
+}
+
 // A resumed deploy that finishes forward applies it too: the cut process may not have reached it.
 func TestResumeAppliesLogRetentionWhenItFinishesTheDeploy(t *testing.T) {
 	e, h, group := logRetentionEnv(t, 14)

@@ -3,6 +3,7 @@ package recover
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
@@ -245,4 +246,81 @@ func TestCancelRealLeaseReturnsTheTurnWhenTheCloseFails(t *testing.T) {
 	if st.Availability != model.AvailabilityBusy || st.ActiveOperationID != "op1" || st.LeaseOwner != "run-old" {
 		t.Fatalf("state %+v", st)
 	}
+}
+
+// lostAckLease takes the turn for real and then loses the answer once: the write landed and Acquire says its result is
+// unknown. The next Acquire is the real one.
+type lostAckLease struct {
+	*StoreCancelLease
+	lost bool
+}
+
+func (l *lostAckLease) Acquire(ctx context.Context, pk, owner, runID string) (store.Fence, error) {
+	f, err := l.StoreCancelLease.Acquire(ctx, pk, owner, runID)
+	if err != nil || l.lost {
+		return f, err
+	}
+	l.lost = true
+	return store.Fence{}, fmt.Errorf("transact: %w", store.ErrResultUnknown)
+}
+
+// TestCancelAcquireOfUnknownResultReturnsTheTurnWhenItIsOurs: the turn was taken and the answer was lost, so nobody
+// holds its fence. Cancel reads STATE back, sees its own lease and gives it back; the service does not stay held for the
+// 5 minutes of the lease. (The previous owner is not known any more, so the lease attributes are removed.)
+func TestCancelAcquireOfUnknownResultReturnsTheTurnWhenItIsOurs(t *testing.T) {
+	t.Parallel()
+	e := newStatusEnv(t)
+	pk := cancelSeed(e, model.AvailabilityBlocked, model.OpBlocked, "run-old", -1000)
+	_, err := NewCanceller(e.st, &lostAckLease{StoreCancelLease: NewStoreCancelLease(e.st)}).Cancel(t.Context(), cancelReq("x"))
+	if !errors.Is(err, store.ErrResultUnknown) {
+		t.Fatalf("err=%v, want the unknown result", err)
+	}
+	assertUntouched(t, e, pk, model.AvailabilityBlocked, model.OpBlocked, "")
+}
+
+// TestCancelAcquireOfUnknownResultLeavesAnotherOwnersLeaseAlone: the lease STATE shows is someone else's, so there is no
+// turn of ours to give back and nothing is written.
+func TestCancelAcquireOfUnknownResultLeavesAnotherOwnersLeaseAlone(t *testing.T) {
+	t.Parallel()
+	e := newStatusEnv(t)
+	pk := cancelSeed(e, model.AvailabilityBusy, model.OpRunning, "run-other", 60_000)
+	l := unknownLease{}
+	_, err := NewCanceller(e.st, &l).Cancel(t.Context(), cancelReq("x"))
+	if !errors.Is(err, store.ErrResultUnknown) || l.acquires != 1 || l.releases != 0 {
+		t.Fatalf("err=%v acquires=%d releases=%d", err, l.acquires, l.releases)
+	}
+	if st, _ := e.st.GetState(t.Context(), pk); st.LeaseOwner != "run-other" {
+		t.Fatalf("the lease of the other owner changed: %+v", st)
+	}
+}
+
+// unknownLease answers every Acquire with an unknown result and counts the calls.
+type unknownLease struct{ acquires, releases int }
+
+func (l *unknownLease) Acquire(context.Context, string, string, string) (store.Fence, error) {
+	l.acquires++
+	return store.Fence{}, store.ErrResultUnknown
+}
+
+func (l *unknownLease) Release(context.Context, string, store.Fence) error {
+	l.releases++
+	return nil
+}
+
+// TestCancelReturnsTheTurnWhenItPanics: the turn is given back by a guarded defer, so a panic while cancel holds it does
+// not leave the service held until the lease expires.
+func TestCancelReturnsTheTurnWhenItPanics(t *testing.T) {
+	t.Parallel()
+	e := newStatusEnv(t)
+	pk := cancelSeed(e, model.AvailabilityBlocked, model.OpBlocked, "run-old", -1000)
+	h := cancelHooks{Store: e.st, listSteps: func(context.Context) error { panic("boom") }}
+	func() {
+		defer func() {
+			if r := recover(); r != "boom" {
+				t.Fatalf("recovered %v, want the panic to propagate", r)
+			}
+		}()
+		_, _ = NewCanceller(h, NewStoreCancelLease(e.st)).Cancel(t.Context(), cancelReq("x"))
+	}()
+	assertUntouched(t, e, pk, model.AvailabilityBlocked, model.OpBlocked, "run-old")
 }

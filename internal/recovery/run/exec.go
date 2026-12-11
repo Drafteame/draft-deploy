@@ -218,7 +218,20 @@ func (x *executor) start() error {
 	if err := x.persistBaselines(); err != nil {
 		return err
 	}
-	return x.writeOp(model.OpRunning, x.firstPhase())
+	// The reason and the actor of an IAM removal go into the OP now, in the write that moves it to RUNNING and
+	// before the first step: a crash or a resume then finds the authorization in the OP (resume has no flag).
+	return x.writeOpWith(model.OpRunning, x.firstPhase(), model.DirectionForward, x.iamRemovalAudit())
+}
+
+// iamRemovalAudit is the iamRemovalReason and iamRemovalActor of the OP (DEV-904): only when the deploy carries
+// --allow-iam-removal and the rule found something to remove (a flag with nothing to remove leaves no trace),
+// and only once (a resumed operation already has them).
+func (x *executor) iamRemovalAudit() []store.Change {
+	in := x.r.in
+	if !in.AllowIAMRemoval || in.IAMReason == "" || !x.plan.IAM.RemovalAuthorized || x.s.Op.IAMRemovalReason != "" {
+		return nil
+	}
+	return []store.Change{store.Set("iamRemovalReason", in.IAMReason), store.Set("iamRemovalActor", iamActor(in.IAMActor))}
 }
 
 // observedAlias is the alias of the function as the observation of the plan (this process,
@@ -352,7 +365,12 @@ func (x *executor) writeOp(status model.OpStatus, phase model.Phase) error {
 // writeOpDir is writeOp that can also turn the operation to ROLLBACK (for ever: the
 // condition is that it is still FORWARD).
 func (x *executor) writeOpDir(status model.OpStatus, phase model.Phase, dir model.Direction) error {
-	changes := []store.Change{store.Set("status", status), store.Set("phase", phase)}
+	return x.writeOpWith(status, phase, dir, nil)
+}
+
+// writeOpWith is writeOpDir with more changes for the same OP row.
+func (x *executor) writeOpWith(status model.OpStatus, phase model.Phase, dir model.Direction, extra []store.Change) error {
+	changes := append([]store.Change{store.Set("status", status), store.Set("phase", phase)}, extra...)
 	if dir != model.DirectionForward {
 		changes = append(changes, store.Set("direction", dir))
 	}

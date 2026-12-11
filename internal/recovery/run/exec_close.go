@@ -7,7 +7,6 @@ import (
 	"maps"
 	"slices"
 	"strconv"
-	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
@@ -69,10 +68,6 @@ func (x *executor) closeWith(dir model.Direction, cause error) (*Result, error) 
 	cin := store.CloseInput{
 		PK: x.s.PK, OpID: x.opID, OpRevision: op.Revision, Fence: x.s.Lease.Fence(), BaseGeneration: op.BaseGeneration,
 		Baseline: ref, Direction: dir,
-	}
-	if in := x.r.in; in.AllowIAMRemoval && in.IAMReason != "" {
-		// DEV-904: the reason of the removal stays in the OP, in the transaction that closes it.
-		cin.OpChanges = append(cin.OpChanges, store.Set("iamRemovalReason", in.IAMReason), store.Set("iamRemovalActor", iamActor(in.IAMActor)))
 	}
 	_, err = retryWrite(x.ctx, x.r.clk, func() (store.WriteInfo, error) { return store.WriteInfo{}, x.r.d.Store.Close(x.ctx, cin) })
 	if err != nil {
@@ -286,7 +281,7 @@ func init() {
 // a failure only a warning. It is not a step: it has no ledger row, no INTENT and
 // nothing to verify or retry, so it cannot leave the operation in an ambiguous
 // state. It runs after the last step (the traffic is already where it is going to
-// stay) and before the close, with the lease held, so a deploy that starts right
+// stay) and before the final checks of the close, with the lease held, so a deploy that starts right
 // after the release cannot interleave with it; every call goes through the lease
 // Guard. A rolled-back or failed operation never reaches it, as in the
 // non-recoverable deploy.
@@ -411,9 +406,9 @@ func (g guardedDeleter) DeleteFunction(ctx context.Context, in *lambda.DeleteFun
 }
 
 // iamActor is who signs an IAM removal in the OP: the hash or role the caller passed, "operator" when it passed none.
-func iamActor(a string) string {
-	if strings.TrimSpace(a) == "" {
+func iamActor(a telemetry.Actor) string {
+	if a.String() == "" {
 		return telemetry.ActorRole(telemetry.RoleOperator).String()
 	}
-	return a
+	return a.String()
 }
