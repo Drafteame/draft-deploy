@@ -34,10 +34,27 @@
         "type": "github"
       }
     },
+    "nixpkgs-darwin": {
+      "locked": {
+        "lastModified": 1796950630,
+        "narHash": "sha256-j1iFJvKC281Gaa86UG7NnqKth6Lgh8860ihKcBnQrGA=",
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "4f20addfa414fa0a4a02818ed93f9f0c755d257b",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nixos",
+        "ref": "nixpkgs-26.05-darwin",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
         "flake-utils": "flake-utils",
-        "nixpkgs": "nixpkgs"
+        "nixpkgs": "nixpkgs",
+        "nixpkgs-darwin": "nixpkgs-darwin"
       }
     },
     "systems": {
