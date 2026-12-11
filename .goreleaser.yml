@@ -1,6 +1,6 @@
 # GoReleaser builds the release binaries for GitHub Releases. Nix consumers
-# (backend-ci, api devenv) build from source through flake.nix instead; both
-# inject the same Version variable.
+# (backend-ci, api devenv) download these archives through flake.nix; the
+# release workflow records their per-system hashes after publishing.
 version: 2
 
 project_name: draft-deploy

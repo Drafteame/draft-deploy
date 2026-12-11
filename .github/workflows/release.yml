@@ -1,9 +1,13 @@
 name: Release
 
 # On every push to main: compute the next version from conventional commits,
-# refresh flake.nix (version + vendorHash) so the tagged commit is buildable
-# by Nix consumers (backend-ci, api devenv), bump + changelog + tag with
-# commitizen, then publish binaries with GoReleaser.
+# bump + changelog + tag with commitizen, publish binaries with GoReleaser,
+# then update flake.nix on main with the new version and the hashes of those
+# published binaries.
+#
+# The flake update has to run after GoReleaser: the hashes pin release assets
+# that do not exist before the release job. It lands as a `ci:` commit on main,
+# which this workflow skips, so the release does not trigger another release.
 #
 # Pushes with no bumpable commit (docs, ci, ...) end early instead of failing.
 
@@ -107,21 +111,6 @@ jobs:
           echo "Next version: $version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Update flake.nix (version + vendorHash)
-        if: steps.version.outputs.version != ''
-        run: bash update-nix-hashes.sh "${{ steps.version.outputs.version }}"
-
-      - name: Commit flake.nix
-        if: steps.version.outputs.version != ''
-        run: |
-          git add flake.nix
-          # Already correct if a previous run got this far; do not fail on it.
-          if git diff --cached --quiet -- flake.nix; then
-            echo "flake.nix already up to date for ${{ steps.version.outputs.version }}; nothing to commit."
-          else
-            git commit -m "chore(ci): update flake version and vendor hash for ${{ steps.version.outputs.version }}"
-          fi
-
       - name: Bump, changelog and tag
         if: steps.version.outputs.version != ''
         run: nix develop ./_backend-ci#ci-deploy --command cz bump --changelog --yes --no-verify
@@ -162,3 +151,51 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  update_flake:
+    name: Update flake.nix
+    needs: [bump_version, release]
+    if: needs.bump_version.outputs.version != ''
+    runs-on: blacksmith-4vcpu-ubuntu-2204
+    permissions:
+      contents: write
+      actions: write # required by configure-nix's cache post-step
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: main
+          token: ${{ secrets.ACCESS_TOKEN }}
+
+      - name: Checkout backend-ci
+        uses: actions/checkout@v7
+        with:
+          repository: Drafteame/backend-ci
+          ref: v0
+          path: _backend-ci
+          token: ${{ secrets.ACCESS_TOKEN }}
+
+      - name: Configure git user
+        run: |
+          git config --local user.name "${{ secrets.GIT_NAME || 'draftea-release-bot' }}"
+          git config --local user.email "${{ secrets.GIT_EMAIL || 'infra@draftea.com' }}"
+
+      - name: Configure Nix
+        uses: ./_backend-ci/.github/actions/configure-nix
+
+      - name: Update flake.nix (version + binary hashes)
+        run: bash update-nix-hashes.sh "${{ needs.bump_version.outputs.version }}"
+
+      - name: Commit flake.nix
+        run: |
+          git add flake.nix
+          # Already correct if a previous run got this far; do not fail on it.
+          if git diff --cached --quiet -- flake.nix; then
+            echo "flake.nix already up to date for ${{ needs.bump_version.outputs.version }}; nothing to commit."
+          else
+            git commit -m "ci: update flake version and binary hashes for ${{ needs.bump_version.outputs.version }}"
+          fi
+
+      - name: Push
+        run: git push origin main

@@ -3,6 +3,7 @@
 
 # devenv
 .devenv/
+.direnv/
 
 # compiled binary
 /draft-deploy
