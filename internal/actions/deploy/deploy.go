@@ -265,12 +265,19 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 		return err
 	}
 	preflight := deployer.NewWithLambda(cfg, lambdaclient.ClassicLambda(cfg, nil))
-	for _, key := range funcs {
-		desired, resolveErr := svcCfg.ResolveFunction(key)
-		if resolveErr != nil {
+	// The reads go out preflightWorkers at a time through that Limiter; what is done with each answer is done in the
+	// order of funcs, as when they were read one after the other.
+	resolved := make([]config.ResolvedFunction, len(funcs))
+	for i, key := range funcs {
+		var resolveErr error
+		if resolved[i], resolveErr = svcCfg.ResolveFunction(key); resolveErr != nil {
 			return resolveErr
 		}
-		observed, observeErr := preflight.ObserveRole(ctx, desired.AWSName, desired.Alias)
+	}
+	reads := readRoles(ctx, preflight, resolved, preflightWorkers)
+	for i := range funcs {
+		desired := resolved[i]
+		observed, observeErr := reads[i].observed, reads[i].err
 		if observeErr != nil {
 			if firstSplit != nil {
 				break // the split already decides the outcome
@@ -604,6 +611,35 @@ func deployAll(ctx context.Context, d *deployer.Deployer, svcCfg *config.Service
 	wg.Wait()
 
 	return results
+}
+
+// preflightWorkers is how many functions the preflight reads at once. The Limiter paces every call, so more workers
+// than the control plane rate allows do not read faster: 4 already reach it for a dev release (see
+// internal/bench/prepbench), and 8 leave room for the latency of a slow answer.
+const preflightWorkers = 8
+
+type roleRead struct {
+	observed deployer.RoleObservation
+	err      error
+}
+
+// readRoles reads the execution role and alias of every function, workers at a time, and returns the answers in
+// the order of fns. It does not stop at the first error: the caller decides what an error means for each function.
+func readRoles(ctx context.Context, d *deployer.Deployer, fns []config.ResolvedFunction, workers int) []roleRead {
+	out := make([]roleRead, len(fns))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, max(workers, 1))
+	for i := range fns {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			out[i].observed, out[i].err = d.ObserveRole(ctx, fns[i].AWSName, fns[i].Alias)
+		}()
+	}
+	wg.Wait()
+	return out
 }
 
 // sizeLimiter gives the process Limiter the share of this release (--parallel-deploys, the
