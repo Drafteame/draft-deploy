@@ -232,9 +232,10 @@ func TestHealthyGradualRolloutWaitsAndChecksLikeBlueGreen(t *testing.T) {
 		total += d
 	}
 	stages := len(c.Steps) // 10, 50 and the 100% bake
-	want := time.Duration(stages-1)*c.Interval + c.Bake
-	if total != want || len(e.clock.Sleeps) != 9 {
-		t.Fatalf("slept %s in %d slices, want %s in 9", total, len(e.clock.Sleeps), want)
+	// The three pings of VALIDATE_SERVICE are one second apart: two more sleeps of 1s.
+	want := time.Duration(stages-1)*c.Interval + c.Bake + 2*time.Second
+	if total != want || len(e.clock.Sleeps) != 11 {
+		t.Fatalf("slept %s in %d slices, want %s in 11", total, len(e.clock.Sleeps), want)
 	}
 	// PREFLIGHT + one direct check per stage.
 	if n := e.invokedWith(e.green); n != 1+stages {
@@ -331,8 +332,17 @@ func TestThrottledHealthcheckDuringTheWaitFailsWhenAttemptsRunOut(t *testing.T) 
 	th := &nthThrottle{inner: e.lam, n: 3, upTo: 100}
 	b := alias.Baseline{BlueVersion: e.blue, Traffic: telemetry.TrafficWithTraffic}
 	err := e.controller(th).ValidateStage(t.Context(), e.params(true), b, 3*time.Minute)
-	if !errors.Is(err, alias.ErrHealthcheck) || th.calls != 2+12 { // alias, green, then the 12 attempts of the bounded loop
+	// alias, green, then the attempts of the bounded loop: at most 12, fewer when the waits (backoff with jitter) reach
+	// the one-minute budget first.
+	if !errors.Is(err, alias.ErrHealthcheck) || th.calls < 2+9 || th.calls > 2+12 {
 		t.Fatalf("err = %v after %d invokes", err, th.calls)
+	}
+	var waited time.Duration
+	for _, d := range e.clock.Sleeps {
+		waited += d
+	}
+	if waited > time.Minute {
+		t.Fatalf("waited %s in the retries, want at most 1m", waited)
 	}
 	if got := kinds(e.steps()); got != "VALIDATE_STAGE:FAILED" {
 		t.Fatalf("steps = %s", got)
