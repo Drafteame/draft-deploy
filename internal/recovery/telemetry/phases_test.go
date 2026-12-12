@@ -24,10 +24,10 @@ func TestLeaseRenewIsACounterNotASpan(t *testing.T) {
 	endStep(nil)
 	endRun(nil)
 
-	if got, want := rec.Tree(), "deploy\n  deploy.rollout\n"; got != want {
+	if got, want := rec.Tree(), "deploy\n  deploy.traffic_swap\n"; got != want {
 		t.Fatalf("tree:\n%s\nwant:\n%s", got, want)
 	}
-	rec.One(t, telemetry.SpanRollout).RequireAttr(t, "lease.renewals", int64(3))
+	rec.One(t, telemetry.SpanTrafficSwap).RequireAttr(t, "lease.renewals", int64(3))
 }
 
 // A failed publish step marks its function span; the run keeps no span per step.
@@ -109,7 +109,7 @@ func TestFailedStageIsARollback(t *testing.T) {
 	st.RequireAttr(t, "traffic.percent", int64(25))
 	st.RequireAttr(t, "stage.kind", "step")
 	st.RequireAttr(t, "error.message", "error rate too high")
-	ro := rec.One(t, telemetry.SpanRollout)
+	ro := rec.One(t, telemetry.SpanTrafficSwap)
 	ro.RequireAttr(t, "rollout.decision", "rollback")
 	ro.RequireAttr(t, "rollout.preflight.ok", int64(1))
 	ro.RequireAttr(t, "rollout.pings.ok", int64(1))

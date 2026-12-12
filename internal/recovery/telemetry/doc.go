@@ -23,8 +23,8 @@
 //
 // # Detail
 //
-// By default a run exports the phase model (phases.go): deploy, deploy.prepare,
-// deploy.publish, one deploy.function per function, deploy.rollout and
+// By default a run exports the phase model (phases.go): deploy, deploy.preflight,
+// deploy.package, deploy.prepare, deploy.publish, one deploy.function per function, deploy.traffic_swap and
 // deploy.finalize. The helpers below keep the same signatures, but a step, a
 // ledger write, an observation or a validation is then folded into the span of
 // its phase (attributes, counters and events) instead of being a span. With

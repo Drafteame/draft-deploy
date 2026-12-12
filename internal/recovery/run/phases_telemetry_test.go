@@ -61,7 +61,7 @@ func TestDeployExportsThePhaseTree(t *testing.T) {
   deploy.publish
     deploy.function function.class=CODE_AND_CONFIG
     deploy.function function.class=CODE_AND_CONFIG
-  deploy.rollout
+  deploy.traffic_swap
     deploy.stage
     deploy.stage
     deploy.stage
@@ -81,7 +81,7 @@ func TestDeployExportsThePhaseTree(t *testing.T) {
   deploy.publish
     deploy.function function.class=CODE_AND_CONFIG
     deploy.function function.class=CODE_AND_CONFIG
-  deploy.rollout
+  deploy.traffic_swap
     deploy.stage
     deploy.stage
     deploy.stage
@@ -96,7 +96,7 @@ func TestDeployExportsThePhaseTree(t *testing.T) {
   deploy.publish
     deploy.function function.class=CODE_AND_CONFIG
     deploy.function function.class=CODE_AND_CONFIG
-  deploy.rollout
+  deploy.traffic_swap
 `, checkDirect},
 		"direct, parallel": {func(in *Input) { in.Strategy, in.Concurrency = deployer.RolloutStrategyDirect, 4 }, `deploy
   deploy.finalize
@@ -104,7 +104,7 @@ func TestDeployExportsThePhaseTree(t *testing.T) {
   deploy.publish
     deploy.function function.class=CODE_AND_CONFIG
     deploy.function function.class=CODE_AND_CONFIG
-  deploy.rollout
+  deploy.traffic_swap
 `, checkDirect},
 	}
 	for name, c := range cases {
@@ -152,10 +152,26 @@ func requireVersions(t *testing.T, rec *telemetrytest.Recorder) {
 	}
 }
 
+// requireLive checks that the deploy got live: the time to live is inside the span and deploy.live is the event at that instant.
+func requireLive(t *testing.T, root telemetrytest.Span) {
+	t.Helper()
+	v, ok := root.Attr("deploy.time_to_live_ms")
+	if !ok {
+		t.Fatalf("deploy has no deploy.time_to_live_ms: %v", root.Attrs)
+	}
+	if ms := v.AsInt64(); ms < 0 || ms > root.End.Sub(root.Start).Milliseconds() {
+		t.Errorf("time_to_live_ms = %d, the deploy lasted %s", ms, root.End.Sub(root.Start))
+	}
+	if n := len(root.EventsNamed(telemetry.EventLive)); n != 1 {
+		t.Errorf("deploy.live events = %d, want 1", n)
+	}
+}
+
 func checkGradual(t *testing.T, rec *telemetrytest.Recorder, root telemetrytest.Span) {
 	requireRun(t, root, "gradual")
 	requireVersions(t, rec)
-	ro := rec.One(t, telemetry.SpanRollout)
+	requireLive(t, root)
+	ro := rec.One(t, telemetry.SpanTrafficSwap)
 	ro.RequireAttr(t, "rollout.decision", "promote")
 	ro.RequireAttr(t, "rollout.preflight.ok", int64(2)) // one per function
 	ro.RequireAttr(t, "rollout.preflight.failed", int64(0))
@@ -185,7 +201,7 @@ func checkGradual(t *testing.T, rec *telemetrytest.Recorder, root telemetrytest.
 // functions, every stage with its traffic, its kind and its validation.
 func checkGradual3(t *testing.T, rec *telemetrytest.Recorder, root telemetrytest.Span) {
 	requireRun(t, root, "gradual")
-	ro := rec.One(t, telemetry.SpanRollout)
+	ro := rec.One(t, telemetry.SpanTrafficSwap)
 	ro.RequireAttr(t, "rollout.decision", "promote")
 	if v, ok := ro.Attr("rollout.pings.wait_ms"); !ok || v.AsInt64() <= 0 { // the holds between pings, told apart from the invokes
 		t.Errorf("rollout.pings.wait_ms = %v, want the time slept between pings", v)
@@ -217,7 +233,7 @@ func checkGradual3(t *testing.T, rec *telemetrytest.Recorder, root telemetrytest
 func checkDirect(t *testing.T, rec *telemetrytest.Recorder, root telemetrytest.Span) {
 	requireRun(t, root, "direct")
 	requireVersions(t, rec)
-	ro := rec.One(t, telemetry.SpanRollout)
+	ro := rec.One(t, telemetry.SpanTrafficSwap)
 	ro.RequireAttr(t, "rollout.decision", "promote")
 	ro.RequireAttr(t, "rollout.preflight.ok", int64(2))
 	ro.RequireAttr(t, "rollout.pings.failed", int64(0))
@@ -303,7 +319,7 @@ func requireCovers(t *testing.T, rec *telemetrytest.Recorder, parent telemetryte
 }
 
 // Golden of a preflight failure in one function of four (the shape of a real
-// failed deploy): the error is in deploy, in deploy.rollout, where it happened,
+// failed deploy): the error is in deploy, in deploy.traffic_swap, where it happened,
 // and in the deploy.function of the function that failed; the phases that
 // worked are clean, and a phase carries no attribute of a step or of a function.
 func TestPreflightFailureOfOneFunctionOfFour(t *testing.T) {
@@ -329,12 +345,16 @@ func TestPreflightFailureOfOneFunctionOfFour(t *testing.T) {
 
 	root := rec.One(t, telemetry.SpanRun)
 	root.RequireAttr(t, "deploy.tool.version", "test-1.2.3")
+	root.RequireNoAttr(t, "deploy.time_to_live_ms") // it never got live
+	if n := len(root.EventsNamed(telemetry.EventLive)); n != 0 {
+		t.Errorf("deploy.live events = %d on a deploy that did not get live", n)
+	}
 	if root.StatusCode != codes.Error {
 		t.Errorf("deploy status = %v, want error", root.StatusCode)
 	}
 	prepare := rec.One(t, telemetry.SpanPrepare)
 	publish := rec.One(t, telemetry.SpanPublish)
-	rollout := rec.One(t, telemetry.SpanRollout)
+	rollout := rec.One(t, telemetry.SpanTrafficSwap)
 	for _, ph := range []telemetrytest.Span{prepare, publish} {
 		if ph.StatusCode == codes.Error {
 			t.Errorf("%s has an error: %v", ph.Name, ph.Attrs)
@@ -355,7 +375,7 @@ func TestPreflightFailureOfOneFunctionOfFour(t *testing.T) {
 	}
 	// The rollout is where it happened.
 	if rollout.StatusCode != codes.Error {
-		t.Errorf("deploy.rollout has no error")
+		t.Errorf("deploy.traffic_swap has no error")
 	}
 	rollout.RequireAttr(t, "rollout.decision", "rollback")
 	rollout.RequireAttr(t, "rollout.preflight.failed", int64(1))
@@ -400,7 +420,7 @@ func TestPreflightFailureOfOneFunctionOfFour(t *testing.T) {
 func requireOrdered(t *testing.T, rec *telemetrytest.Recorder) {
 	t.Helper()
 	prepare := rec.One(t, telemetry.SpanPrepare)
-	for _, name := range []telemetry.SpanName{telemetry.SpanPublish, telemetry.SpanFunction, telemetry.SpanRollout, telemetry.SpanFinalize} {
+	for _, name := range []telemetry.SpanName{telemetry.SpanPublish, telemetry.SpanFunction, telemetry.SpanTrafficSwap, telemetry.SpanFinalize} {
 		for _, sp := range rec.Named(name) {
 			if prepare.End.After(sp.Start) {
 				t.Errorf("deploy.prepare ends at %s, after %s starts at %s", prepare.End.Format("15:04:05.000000"), sp.Name, sp.Start.Format("15:04:05.000000"))
@@ -408,9 +428,9 @@ func requireOrdered(t *testing.T, rec *telemetrytest.Recorder) {
 		}
 	}
 	if fin := rec.Named(telemetry.SpanFinalize); len(fin) > 0 {
-		for _, ro := range rec.Named(telemetry.SpanRollout) {
+		for _, ro := range rec.Named(telemetry.SpanTrafficSwap) {
 			if ro.End.After(fin[0].End) {
-				t.Errorf("deploy.rollout ends at %s, after deploy.finalize ends at %s", ro.End.Format("15:04:05.000000"), fin[0].End.Format("15:04:05.000000"))
+				t.Errorf("deploy.traffic_swap ends at %s, after deploy.finalize ends at %s", ro.End.Format("15:04:05.000000"), fin[0].End.Format("15:04:05.000000"))
 			}
 		}
 	}

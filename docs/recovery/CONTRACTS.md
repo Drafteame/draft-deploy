@@ -1170,13 +1170,16 @@ execute steps (`deploy`, `resume`, `rollback`, `revert`) get the phase model; `t
 ```text
 deploy                                 service, stage, deploy.strategy (direct|gradual), deploy.tool.version (the draft-deploy build),
                                        release.id (the commit), generation, outcome,
-                                       deploy.functions.<class> (count per planner class); aws.calls/retries/throttles of the whole run
-├── deploy.prepare                     lease, package, observe, plan, baseline: plan.functions.* (count per class), lease.outcome, ...
+                                       deploy.functions.<class> (count per planner class); aws.calls/retries/throttles of the whole run;
+                                       deploy.time_to_live_ms and the event deploy.live (only a deploy that got live, see below)
+├── deploy.preflight                   reads of the execution role and alias of every function, before anything is built
+├── deploy.package                     compile, zip and upload of the package (`prepare`)
+├── deploy.prepare                     lease, verify, observe, plan, baseline: plan.functions.* (count per class), lease.outcome, ...
 ├── deploy.publish                     IAM and steps without a function
 │   └── deploy.function                one per function: function.name, function.class, lambda.version, lambda.previous_version (what the
 │                                      alias served before the deploy: "51 → 52"; never a child key of lambda.version), lambda.code_sha256,
 │                                      phase.steps, step.retry.count, step.throttled.count, aws.*; error on a failed step
-├── deploy.rollout                     aliases, preflight, VALIDATE_SERVICE: rollout.decision (promote|rollback),
+├── deploy.traffic_swap                aliases, preflight, VALIDATE_SERVICE: rollout.decision (promote|rollback),
 │                                      rollout.preflight.ok/failed, rollout.pings.ok/failed (health invokes; in a direct
 │                                      rollout the final pings live here, there is no span), lease.renewals, aws.*
 │   └── deploy.stage                   one per validated stage (gradual rollouts and the bake): traffic.percent,
@@ -1194,24 +1197,32 @@ Rules of the phase model:
    answered (`validation.healthcheck.status|latency_ms` of the preflight, `rollout.pings.ok|failed`). `deploy.outcome` is
    `succeeded`, `failed`, `rolled_back`, `blocked`, `busy` or `canceled`. A deleted function is a `deploy.function` with
    `function.class=DELETE` under `deploy.finalize`. What happens after the rollout (observe, close, prune, delete) is
-   `deploy.finalize`, never `deploy.prepare`. `deploy.rollout` splits its time: `rollout.pings.wait_ms` (slept between pings) and
+   `deploy.finalize`, never `deploy.prepare`. `deploy.traffic_swap` splits its time: `rollout.pings.wait_ms` (slept between pings) and
    `rollout.http_api.ms` / `finalize.http_api.ms` (the API Gateway reconcile, in the phase where it ran). A reconcile (or trigger
    sync) that runs before the rollout is a contribution of `deploy.publish` (`publish.http_api.ms`): phases are in the order
    things happen, so `deploy.finalize` never starts before `deploy.publish`.
-   `deploy.prepare` says where its time went: `prepare.lease.ms`, `prepare.package.ms`, `prepare.observe.ms`, `prepare.plan.ms`,
+   `deploy.prepare` says where its time went: `prepare.lease.ms`, `prepare.verify.ms`, `prepare.observe.ms`, `prepare.plan.ms`,
    `prepare.baseline.ms`, `prepare.validate.ms` and `prepare.untracked.ms` (no span of the catalog running), and what the
    observation waited for while the functions were still updating (`observe.retries`, `observe.wait_ms`). A lease renewal does not
    stretch a phase. `deploy.function` keeps `lambda.version` = the version the deploy PUBLISHED, also after a rollback.
    `deploy.stage` covers its hold: from the traffic move to the decision (the bake included).
 0. A phase carries attributes of the phase only (counters, lease, plan, prune, `rollout.*`), never those of a step
    (`step.seq`, `step.kind`, `db.*`) or of one function (`function.*`, `lambda.*`); a stage carries its percent and its
-   validation. A step that fails puts its error on the phase where it happened (`deploy.rollout` for a preflight) AND on
+   validation. A step that fails puts its error on the phase where it happened (`deploy.traffic_swap` for a preflight) AND on
    the `deploy.function` of its function (no `step.*` there: a function is not a step); a phase that worked has no error. The facts of the
    alias steps about a function (`lambda.version`, the new one) go to its `deploy.function`. A phase covers its
    children in time (it ends when its last child ends) and `deploy.prepare` ends before the first function starts.
 
+-2. `deploy` covers the whole deploy: it starts when the command starts (before `deploy.preflight`) and ends when the run closes,
+   even though the run only opens its span once the package is ready (the span is opened with that start, and `deploy.preflight` and
+   `deploy.package` are added with their own start and end). `deploy.time_to_live_ms` is the time from that start to the last alias
+   at 100% of its new version, and the event `deploy.live` is at that same instant. A deploy that does not get live (rollback,
+   blocked, failed) or that moves no alias has neither: there is no value to report. A resumed run measures from its own start.
+   The first phases exist only for the commands that run a package (`deploy` and a `resume` started from it).
+
 1. A phase span exists only if something happened in it (no empty span: no `deploy.stage` in a direct rollout), and
-   nothing hangs directly from `deploy` but the four phases.
+   nothing hangs directly from `deploy` but the phases (`deploy.preflight`, `deploy.package`, `deploy.prepare`, `deploy.publish`,
+   `deploy.traffic_swap`, `deploy.finalize`).
 2. A phase lasts from its first contribution to its last, and phases may overlap: a deploy that runs one function at a
    time publishes `a`, rolls it out, then publishes `b`.
 3. A ledger step is not a span: it adds to its function span (publish kinds), to a `deploy.stage` span (VALIDATE_STAGE) or

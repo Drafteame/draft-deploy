@@ -86,18 +86,21 @@ var (
 // these spans in place of the fine grained ones above, which only the full
 // detail (DRAFT_DEPLOY_OTEL_DETAIL=full) exports.
 var (
-	SpanPrepare  = span("deploy.prepare")  // lease, package, observe, plan, baseline
-	SpanPublish  = span("deploy.publish")  // code and configuration of the functions
-	SpanFunction = span("deploy.function") // one per function, under publish
-	SpanRollout  = span("deploy.rollout")  // aliases, health and metrics
-	SpanStage    = span("deploy.stage")    // one per VALIDATE_STAGE (gradual rollouts, bake)
-	SpanFinalize = span("deploy.finalize") // triggers, deletes, prune, close
+	SpanPreflight   = span("deploy.preflight")    // before the package: the reads of the execution roles and aliases
+	SpanPackage     = span("deploy.package")      // compile, zip and upload of the package (prepare)
+	SpanPrepare     = span("deploy.prepare")      // lease, verify, observe, plan, baseline
+	SpanPublish     = span("deploy.publish")      // code and configuration of the functions
+	SpanFunction    = span("deploy.function")     // one per function, under publish
+	SpanTrafficSwap = span("deploy.traffic_swap") // aliases, health and metrics
+	SpanStage       = span("deploy.stage")        // one per VALIDATE_STAGE (gradual rollouts, bake)
+	SpanFinalize    = span("deploy.finalize")     // triggers, deletes, prune, close
 )
 
 // Event names. Each one is a point in time inside a span, for things that
 // repeat or happen at an instant (a retry, a lost lease). Aggregates stay in
 // attributes (step.retry.count) so queries are cheap; events give the detail.
 var (
+	EventLive               = event("deploy.live") // the last alias reached 100% (only a deploy that got there)
 	EventRetry              = event("retry")
 	EventThrottled          = event("throttled")
 	EventLeaseRenewFailed   = event("lease.renew_failed")
@@ -138,6 +141,7 @@ var (
 	AttrDeployToolVersion    = key("deploy.tool.version") // draft-deploy build that ran (the replay to CI Visibility drops service.version)
 	// Result of the run, only on deploy.
 	AttrDeployOutcome     = key("deploy.outcome")
+	AttrTimeToLiveMS      = key("deploy.time_to_live_ms") // from the start of the deploy to the last alias at 100%; absent when it never got there
 	AttrDeployBlockReason = key("deploy.block.reason")
 	AttrDeployBlockStep   = key("deploy.block.step")
 	AttrBusyWaitedS       = key("busy.waited_s")
@@ -239,17 +243,17 @@ var (
 	// Rollout and stage attributes of the phase model.
 	AttrTrafficPercent       = key("traffic.percent")      // deploy.stage: percent of traffic on the new version
 	AttrStageKind            = key("stage.kind")           // deploy.stage: "step" | "bake"
-	AttrRolloutPreflightOK   = key("rollout.preflight.ok") // deploy.rollout: health invokes that passed before the move
+	AttrRolloutPreflightOK   = key("rollout.preflight.ok") // deploy.traffic_swap: health invokes that passed before the move
 	AttrRolloutPreflightFail = key("rollout.preflight.failed")
-	AttrRolloutPingsOK       = key("rollout.pings.ok") // deploy.rollout: health invokes after the move (direct: the final pings)
+	AttrRolloutPingsOK       = key("rollout.pings.ok") // deploy.traffic_swap: health invokes after the move (direct: the final pings)
 	AttrRolloutPingsFail     = key("rollout.pings.failed")
-	AttrRolloutPingsWaitMS   = key("rollout.pings.wait_ms") // deploy.rollout: time slept between the pings (not the invokes)
-	AttrRolloutHTTPAPIMS     = key("rollout.http_api.ms")   // deploy.rollout: time of an HTTP API reconcile that ran inside it
+	AttrRolloutPingsWaitMS   = key("rollout.pings.wait_ms") // deploy.traffic_swap: time slept between the pings (not the invokes)
+	AttrRolloutHTTPAPIMS     = key("rollout.http_api.ms")   // deploy.traffic_swap: time of an HTTP API reconcile that ran inside it
 	AttrFinalizeHTTPAPIMS    = key("finalize.http_api.ms")  // deploy.finalize: time of the HTTP API reconcile
 	AttrPublishHTTPAPIMS     = key("publish.http_api.ms")   // deploy.publish: time of an HTTP API reconcile that ran before the rollout
 	// Where deploy.prepare spent its time (sub-steps folded into the phase) and what it waited for.
 	AttrPrepareLeaseMS     = key("prepare.lease.ms")
-	AttrPreparePackageMS   = key("prepare.package.ms")
+	AttrPrepareVerifyMS    = key("prepare.verify.ms")
 	AttrPrepareObserveMS   = key("prepare.observe.ms")
 	AttrPreparePlanMS      = key("prepare.plan.ms")
 	AttrPrepareBaselineMS  = key("prepare.baseline.ms")
@@ -257,7 +261,7 @@ var (
 	AttrPrepareUntrackedMS = key("prepare.untracked.ms") // the rest: time with no span of the catalog running
 	AttrObserveRetries     = key("observe.retries")      // observations repeated because the functions were still updating
 	AttrObserveWaitMS      = key("observe.wait_ms")      // time slept between those observations
-	AttrRolloutDecision    = key("rollout.decision")     // deploy.rollout: promote | rollback
+	AttrRolloutDecision    = key("rollout.decision")     // deploy.traffic_swap: promote | rollback
 	// Functions of the run by planner class, on deploy.
 	AttrFunctionsNoop          = key("deploy.functions.noop")
 	AttrFunctionsCodeOnly      = key("deploy.functions.code_only")

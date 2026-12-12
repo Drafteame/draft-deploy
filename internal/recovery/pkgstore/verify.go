@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -147,21 +148,31 @@ func (s *Store) Verify(ctx context.Context, service, stage, account, region, has
 	}
 	prefix := Prefix(service, stage, hash)
 	out := &VerifiedPackage{Manifest: m, ManifestKey: mkey, ManifestVersionID: mver, Zips: map[string]VerifiedZip{}}
-	for _, fk := range slices.Sorted(maps.Keys(m.Functions)) {
-		fn := m.Functions[fk]
-		if err := checkZipKey(prefix, fn.ZipKey); err != nil {
+	fks := slices.Sorted(maps.Keys(m.Functions))
+	for _, fk := range fks {
+		if err := checkZipKey(prefix, m.Functions[fk].ZipKey); err != nil {
 			return nil, fmt.Errorf("function %q: %w", fk, err)
 		}
+	}
+	var mu sync.Mutex
+	err = parallel(ctx, s.workers, fks, func(ctx context.Context, fk string) error {
+		fn := m.Functions[fk]
 		z, err := s.hashZip(ctx, fn.ZipKey, cfg.maxZip)
 		if err != nil {
-			return nil, fmt.Errorf("function %q: %w", fk, err)
+			return fmt.Errorf("function %q: %w", fk, err)
 		}
 		if z.SHA256 != fn.ZipSHA256 {
-			return nil, fmt.Errorf("function %q (%s): %w: got %s want %s", fk, fn.ZipKey, ErrZipTampered, z.SHA256, fn.ZipSHA256)
+			return fmt.Errorf("function %q (%s): %w: got %s want %s", fk, fn.ZipKey, ErrZipTampered, z.SHA256, fn.ZipSHA256)
 		}
+		mu.Lock()
 		out.Zips[fk] = z
 		info.Bytes += z.Size
 		info.Files++
+		mu.Unlock()
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	telemetry.Event(ctx, telemetry.EventPackageVerified, info)
 	return out, nil

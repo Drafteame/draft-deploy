@@ -413,7 +413,7 @@ func (c *Controller) move(ctx context.Context, m Move) (engine.Result, error) {
 	case exists && m.From == "" && !m.matches(cur):
 		return engine.Result{}, fmt.Errorf("%w: alias %s already exists", ErrAliasDrift, m.Alias)
 	}
-	return c.cfg.Engine.Run(ctx, engine.Spec{
+	res, err := c.cfg.Engine.Run(ctx, engine.Spec{
 		Kind: kindAlias, Function: m.Function, AfterFailed: m.Rollback,
 		Desired: canonical(moveDesired{Alias: m.Alias, Blue: m.Blue, From: m.From, Function: m.Function, GreenPercent: m.GreenPercent, Version: m.Version}),
 		Call: func(ctx context.Context) (string, error) {
@@ -440,6 +440,10 @@ func (c *Controller) move(ctx context.Context, m Move) (engine.Result, error) {
 			return false, "", nil
 		},
 	})
+	if err == nil && !m.Rollback && m.GreenPercent == 100 {
+		telemetry.AliasAtHundred(ctx) // the deploy is live when the last one gets here
+	}
+	return res, err
 }
 
 // maxMoveAttempts bounds the UpdateAlias calls of one move: the first plus the

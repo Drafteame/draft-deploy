@@ -11,7 +11,9 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -59,6 +61,9 @@ type Options struct {
 	// read, built and uploaded, and the manifest says so (Manifest.Scope). Empty:
 	// the whole service.
 	Function string
+	// BuildWorkers is how many functions are compiled at once. Zero is DRAFT_DEPLOY_BUILD_WORKERS, or the number of
+	// CPUs when that is not set either.
+	BuildWorkers int
 }
 
 // BuildFunc compiles one function and returns its ZIP bytes.
@@ -171,6 +176,23 @@ func Exec(ctx context.Context, opts Options) (*Result, error) {
 	return res, err
 }
 
+// BuildWorkersEnv sets the number of functions compiled at once when Options.BuildWorkers is zero.
+const BuildWorkersEnv = "DRAFT_DEPLOY_BUILD_WORKERS"
+
+// buildWorkers is the size of the compile pool: the option, the environment or one per CPU, never more than the
+// functions to build. A go build already uses several cores (the linker is the serial part), which is why a pool
+// larger than the CPUs does not help.
+func buildWorkers(opts Options, functions int) int {
+	n := opts.BuildWorkers
+	if n < 1 {
+		n, _ = strconv.Atoi(os.Getenv(BuildWorkersEnv))
+	}
+	if n < 1 {
+		n = runtime.NumCPU()
+	}
+	return max(min(n, functions), 1)
+}
+
 func defaultBuild(ctx context.Context, sourceDir, buildTags, goarch string) ([]byte, error) {
 	zipPath, err := build.New(sourceDir, buildTags, goarch).BuildAndPackage(ctx)
 	if err != nil {
@@ -249,7 +271,7 @@ func Run(ctx context.Context, opts Options, d Deps) (*Result, error) {
 	out := make([]built, len(keys))
 	errs := make([]error, len(keys))
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, 4)
+	sem := make(chan struct{}, buildWorkers(opts, len(keys)))
 	for i, key := range keys {
 		wg.Add(1)
 		sem <- struct{}{}

@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -32,7 +33,13 @@ type Store struct {
 	sleep func(ctx context.Context, d time.Duration) error
 	// rd bounds the reads of package objects (see read.go).
 	rd readTuning
+	// workers is how many ZIPs Upload writes and Verify reads at once (1 is one after the other).
+	workers int
 }
+
+// DefaultWorkers is how many ZIPs a Store moves at once. S3 has no per-request quota at this scale (thousands of
+// requests per second per prefix); the limit is the bandwidth of the runner.
+const DefaultWorkers = 8
 
 // Retry policy for ConditionalRequestConflict (HTTP 409).
 const (
@@ -44,7 +51,7 @@ const (
 
 // New returns a Store over bucket.
 func New(c awsapi.S3, bucket string) *Store {
-	return &Store{s3: c, bucket: bucket, sleep: sleepCtx, rd: defaultReadTuning()}
+	return &Store{s3: c, bucket: bucket, sleep: sleepCtx, rd: defaultReadTuning(), workers: DefaultWorkers}
 }
 
 // WithSleep returns a copy whose retry wait is fn (tests use it to avoid real waits).
@@ -52,6 +59,60 @@ func (s *Store) WithSleep(fn func(ctx context.Context, d time.Duration) error) *
 	c := *s
 	c.sleep = fn
 	return &c
+}
+
+// WithWorkers returns a copy that moves n ZIPs at once (n < 1 is DefaultWorkers; 1 is one after the other).
+func (s *Store) WithWorkers(n int) *Store {
+	c := *s
+	if n < 1 {
+		n = DefaultWorkers
+	}
+	c.workers = n
+	return &c
+}
+
+// parallel runs fn for every key, at most workers at a time. The first error to arrive cancels the rest and is the
+// one returned (with one worker that is the first failing key, as in a plain loop).
+func parallel(ctx context.Context, workers int, keys []string, fn func(ctx context.Context, key string) error) error {
+	workers = max(workers, 1)
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		wg    sync.WaitGroup
+		mu    sync.Mutex
+		first error
+	)
+	sem := make(chan struct{}, workers)
+	for _, k := range keys {
+		if cctx.Err() != nil {
+			break
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-cctx.Done():
+		}
+		if cctx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := fn(cctx, k); err != nil {
+				mu.Lock()
+				if first == nil {
+					first = err
+					cancel()
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if first != nil {
+		return first
+	}
+	return ctx.Err()
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {
@@ -103,14 +164,19 @@ func (s *Store) Upload(ctx context.Context, m model.Manifest, zips map[string][]
 			return "", err
 		}
 	}
-	for _, fn := range slices.Sorted(maps.Keys(m.Functions)) {
-		data, ok := zips[fn]
-		if !ok {
+	fns := slices.Sorted(maps.Keys(m.Functions))
+	for _, fn := range fns {
+		if _, ok := zips[fn]; !ok {
 			return "", fmt.Errorf("no zip for function %q", fn)
 		}
-		if err := s.putOnce(ctx, m.Functions[fn].ZipKey, "application/zip", data); err != nil {
-			return "", fmt.Errorf("uploading zip of %s: %w", fn, err)
+	}
+	if err := parallel(ctx, s.workers, fns, func(ctx context.Context, fn string) error {
+		if err := s.putOnce(ctx, m.Functions[fn].ZipKey, "application/zip", zips[fn]); err != nil {
+			return fmt.Errorf("uploading zip of %s: %w", fn, err)
 		}
+		return nil
+	}); err != nil {
+		return "", err
 	}
 	body, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {

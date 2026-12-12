@@ -204,7 +204,8 @@ func TestUploadGivesUpAfterThreeConflicts(t *testing.T) {
 	f := s3fake.New()
 	f.FailPut = func(int, string) error { return &smithy.GenericAPIError{Code: "ConditionalRequestConflict"} }
 	var waits []time.Duration
-	st := pkgstore.New(f, "b").WithSleep(func(_ context.Context, d time.Duration) error {
+	// One worker: the retry policy of a write is what this pins, not how many writes are in flight.
+	st := pkgstore.New(f, "b").WithWorkers(1).WithSleep(func(_ context.Context, d time.Duration) error {
 		waits = append(waits, d)
 		return nil
 	})
@@ -222,7 +223,7 @@ func TestUploadOtherS3ErrorIsNotRetried(t *testing.T) {
 	f := s3fake.New()
 	f.FailPut = func(int, string) error { return &smithy.GenericAPIError{Code: "AccessDenied"} }
 	m, zips := uploadable()
-	if _, err := pkgstore.New(f, "b").Upload(t.Context(), m, zips); err == nil || f.Puts() != 1 {
+	if _, err := pkgstore.New(f, "b").WithWorkers(1).Upload(t.Context(), m, zips); err == nil || f.Puts() != 1 {
 		t.Fatalf("err=%v puts=%d", err, f.Puts())
 	}
 }

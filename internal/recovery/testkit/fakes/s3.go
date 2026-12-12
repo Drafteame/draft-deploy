@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/md5" //nolint:gosec // ETags are MD5 in S3; this is not a security use.
 	"fmt"
+	"hash/fnv"
 	"io"
 	"sort"
 	"strings"
@@ -37,7 +38,6 @@ type bucketState struct {
 type S3 struct {
 	mu      sync.Mutex
 	clock   func() time.Time
-	seq     int64
 	buckets map[string]*bucketState
 }
 
@@ -147,7 +147,6 @@ func (s *S3) PutObject(_ context.Context, in *s3.PutObjectInput, _ ...func(*s3.O
 			return nil, apiError("PreconditionFailed", "At least one of the pre-conditions you specified did not hold")
 		}
 	}
-	s.seq++
 	obj := S3Object{
 		ETag:         fmt.Sprintf(`"%x"`, md5.Sum(body)), //nolint:gosec // see import
 		Body:         body,
@@ -157,7 +156,11 @@ func (s *S3) PutObject(_ context.Context, in *s3.PutObjectInput, _ ...func(*s3.O
 	}
 	out := &s3.PutObjectOutput{ETag: aws.String(obj.ETag)}
 	if b.versioned {
-		obj.VersionID = fmt.Sprintf("v%06d", s.seq)
+		// Derived from the key and its version count, not from a counter shared by every key: writers that put in
+		// parallel (pkgstore.Upload) must leave the same version ids whatever the order of their calls.
+		h := fnv.New32a()
+		_, _ = h.Write([]byte(key))
+		obj.VersionID = fmt.Sprintf("v%08x.%03d", h.Sum32(), len(b.objects[key])+1)
 		out.VersionId = aws.String(obj.VersionID)
 		b.objects[key] = append(b.objects[key], obj)
 	} else {
