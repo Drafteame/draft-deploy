@@ -36,26 +36,26 @@
             else
               nixpkgs.legacyPackages.${system};
           # Kept in sync with .cz.toml by update-nix-hashes.sh after each release.
-          draftDeployVersion = "0.14.5";
+          draftDeployVersion = "0.14.6";
 
           # The release ships these prebuilt binaries; do not compile the CLI from
           # source. The hashes come from the release's checksums.txt.
           sources = {
             "aarch64-darwin" = {
               suffix = "darwin_arm64";
-              hash = "sha256-zwVx21O46i4OqswY40hePsc75bkQaj4wUa0DBpY2sKQ=";
+              hash = "sha256-3BsXAsfTbJ82bYrjpRCHiOCfF5xpd59rfczPY+1AKzk=";
             };
             "x86_64-darwin" = {
               suffix = "darwin_amd64";
-              hash = "sha256-62UHSjz7qz0ygQ+0qyo2dXBvAoQE6e82YSOtbuIcJw8=";
+              hash = "sha256-jDMOHZ2IT0J33DAkdMoUbgD7iQv7X8/t4lDBzR7Xueg=";
             };
             "aarch64-linux" = {
               suffix = "linux_arm64";
-              hash = "sha256-m7qV/gekO+MO7btptoJ3yleVbdDOZU5qQfaKYclas+g=";
+              hash = "sha256-LMR3c51ZfgBoy1iMAecSRJb+pRX2pvlCAvC6I7S29e0=";
             };
             "x86_64-linux" = {
               suffix = "linux_amd64";
-              hash = "sha256-NgHnkIxfk8onF5i8atl/MpGbF0U2nXoOCacTl4iVbow=";
+              hash = "sha256-s149n4puqheVqA3eyRO9QmtAYi+wLDrQc3DZ8zJH8cg=";
             };
           };
 
