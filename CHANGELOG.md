@@ -1,3 +1,9 @@
+## v0.14.6 (2026-12-12)
+
+### Bug Fixes
+
+- retry a throttled VALIDATE_SERVICE ping in place instead of repeating the step [DEV-1062] (#114)
+
 ## v0.14.5 (2026-12-12)
 
 ## v0.14.4 (2026-12-11)
