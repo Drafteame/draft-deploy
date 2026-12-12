@@ -32,10 +32,14 @@ const emptyHealthPayload = `{}`
 // maxInvokeAttempts bounds the in-place retry of a throttled Invoke during a wait: as many attempts
 // as a throttled control plane read gets (ratelimit.ReadPolicy), so a throttle at the ping does not end
 // a deploy the engine would have waited out.
+//
+// invokeThrottleBudget bounds the total wait of those retries: a Retry-After per attempt could otherwise
+// add up to many minutes. A healthcheck still throttled after that is a failed healthcheck.
 const (
-	maxInvokeAttempts   = 12
-	aliasHealthPings    = 3
-	healthCheckInterval = time.Minute
+	maxInvokeAttempts    = 12
+	invokeThrottleBudget = time.Minute
+	aliasHealthPings     = 3
+	healthCheckInterval  = time.Minute
 )
 
 // Status values written when the function answered but the answer was not a
@@ -70,6 +74,7 @@ func (c *Controller) invokeHealth(ctx context.Context, p Params, qualifier strin
 	start := c.now()
 	var out *lambda.InvokeOutput
 	var err error
+	var waited time.Duration
 	for attempt := 1; ; attempt++ {
 		out, err = c.cfg.Invoker.Invoke(ctx, &lambda.InvokeInput{
 			FunctionName:   aws.String(p.Function),
@@ -88,9 +93,16 @@ func (c *Controller) invokeHealth(ctx context.Context, p Params, qualifier strin
 		if ra, ok := ratelimit.RetryAfter(err); ok {
 			wait = max(wait, min(ra, time.Minute)) // what AWS asked for
 		}
+		if left := invokeThrottleBudget - waited; wait > left {
+			wait = left
+		}
+		if wait <= 0 { // the budget is spent: the throttle stands
+			break
+		}
 		if serr := c.cfg.Clock.Sleep(ctx, wait); serr != nil {
 			return serr
 		}
+		waited += wait
 	}
 	if err != nil {
 		switch {

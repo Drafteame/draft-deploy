@@ -703,8 +703,10 @@ func (c *Controller) ValidateService(ctx context.Context, p Params, b Baseline) 
 			if !p.Health.Enabled {
 				return `{"healthcheck":"skipped"}`, nil
 			}
+			// A throttled ping is sent again in place (passThrottle false), so the engine never repeats the
+			// step and the pings that passed.
 			for range aliasHealthPings {
-				if err := c.healthcheck(ctx, p, p.Alias, &info, true); err != nil {
+				if err := c.healthcheck(ctx, p, p.Alias, &info, false); err != nil {
 					return "", err
 				}
 			}
@@ -733,7 +735,7 @@ func (c *Controller) validateRestored(ctx context.Context, p Params, b Baseline)
 				return `{"healthcheck":"skipped"}`, nil
 			}
 			for range aliasHealthPings {
-				herr := c.healthcheck(ctx, p, p.Alias, &info, true)
+				herr := c.healthcheck(ctx, p, p.Alias, &info, false)
 				var he *HealthcheckError
 				switch {
 				case herr == nil:
