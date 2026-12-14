@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/Drafteame/draft-deploy/internal/config"
 	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
@@ -41,6 +42,7 @@ func (x *executor) rolloutPlan(lanes []*laneSteps) (*strategy.Plan, error) {
 		x.forceDirect = true
 		x.warn(fmt.Sprintf("rollout %s degraded to %s: %s", p.Requested, p.Strategy, p.Reason))
 	}
+	x.r.prog.line("%s", rolloutLine(&p))
 	x.rplan = &p
 	return &p, nil
 }
@@ -564,4 +566,24 @@ func (x *executor) inStage(ctx context.Context, si telemetry.StageInfo, f func(c
 func withFunction(si telemetry.StageInfo, fn string) telemetry.StageInfo {
 	si.Function = fn
 	return si
+}
+
+// rolloutLine is the "Rollout:" line of the strategy that runs, written once the traffic of every function is known: the
+// configured strategy can differ from it (a gradual one with no function with traffic goes direct in dev and feature).
+func rolloutLine(p *strategy.Plan) string {
+	if p.Degraded {
+		return fmt.Sprintf("Rollout: strategy=%s (configured %s: %s)", p.Strategy, p.Requested, p.Reason)
+	}
+	if p.Strategy == config.StrategyDirect {
+		if p.Watch == 0 {
+			return "Rollout: strategy=direct (no watch)"
+		}
+		return fmt.Sprintf("Rollout: strategy=direct watch=%s", p.Watch)
+	}
+	steps := make([]int, len(p.Stages))
+	for i, st := range p.Stages {
+		steps[i] = st.Percent
+	}
+	return fmt.Sprintf("Rollout: strategy=%s steps=%v bake=%s (%d judged by metrics, %d by healthcheck only)",
+		p.Strategy, steps, p.Bake, len(p.Judge)-len(p.LowTraffic), len(p.LowTraffic))
 }

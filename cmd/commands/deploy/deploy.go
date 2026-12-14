@@ -13,6 +13,7 @@ import (
 	deployaction "github.com/Drafteame/draft-deploy/internal/actions/deploy"
 	"github.com/Drafteame/draft-deploy/internal/pkg/log"
 	runpkg "github.com/Drafteame/draft-deploy/internal/recovery/run"
+	"github.com/Drafteame/draft-deploy/internal/recovery/strategy"
 )
 
 var opts deployaction.Options
@@ -81,6 +82,8 @@ func init() {
 	f.BoolVar(&opts.AllowOlder, "allow-older", false, "Recoverable mode: with --wait-busy, deploy this commit even when a newer one is already live (a deliberate deploy of an older commit; or DRAFT_DEPLOY_ALLOW_OLDER=true)")
 	f.IntVar(&opts.ParallelDeploys, "parallel-deploys", 0, "Recoverable mode: how many deploys of the release (the CI matrix size) share the Lambda API quota of the account; sets the request rate of this process (default 1, or DRAFT_DEPLOY_PARALLEL_DEPLOYS, or rollout.parallelDeploys in service.pkl)")
 
+	f.BoolVar(&opts.SafeDeploy, "safe-deploy", false, "Recoverable mode: in dev and feature, watch CloudWatch for 60 s after 100% (off by default there) and roll back on an error during the watch; or DRAFT_DEPLOY_SAFE_DEPLOY=true. No effect in prod, which always rolls out progressively")
+
 	deployCmd.MarkFlagsOneRequired("service-dir", "service-name")
 	deployCmd.MarkFlagsMutuallyExclusive("service-dir", "service-name")
 }
@@ -110,6 +113,9 @@ func run(cmd *cobra.Command, _ []string) {
 	}
 	if !opts.AllowOlder {
 		opts.AllowOlder = strings.EqualFold(os.Getenv(runpkg.EnvAllowOlder), "true")
+	}
+	if !opts.SafeDeploy {
+		opts.SafeDeploy = strings.EqualFold(os.Getenv(strategy.EnvSafeDeploy), "true")
 	}
 	deps := deployaction.DefaultDeps()
 	deps.Recovery = recoveryHook() // inert without --state-table and --package-bucket

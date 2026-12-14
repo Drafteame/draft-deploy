@@ -15,6 +15,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/httpapi"
 	"github.com/Drafteame/draft-deploy/internal/pkg/aws"
+	"github.com/Drafteame/draft-deploy/internal/pkg/heartbeat"
 	"github.com/Drafteame/draft-deploy/internal/pkg/log"
 	"github.com/Drafteame/draft-deploy/internal/recovery"
 	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
@@ -102,6 +103,8 @@ type PackageRequest struct {
 // the deploy takes this one: the package is as fresh as the invocation that built it.
 type PreparedPackage struct {
 	BaseGeneration *int64
+	// Functions is how many function packages (zips) that `prepare` built and uploaded.
+	Functions int
 }
 
 // ExitError carries the exit code of a recoverable deploy (run.Exit*): CI and the
@@ -156,6 +159,9 @@ type recoveryRun struct {
 // lease (GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT), the request id, the per function
 // healthchecks (of the selected function only with --function: rr.funcs), and then `prepare`, whose package hash is the last input.
 func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRun) error {
+	began := time.Now()
+	// The heartbeat keeps the log from going silent for long while the deploy compiles, uploads, waits or moves aliases.
+	defer heartbeat.Start(ctx)()
 	owner, attempt, err := r.owner()
 	if err != nil {
 		return err
@@ -230,6 +236,9 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 		return fmt.Errorf("preparing the package: %w", err)
 	}
 	telemetry.EarlyPhase(ctx, telemetry.SpanPackage, packageStart, time.Now())
+	if prepared.Functions > 0 {
+		log.Infof("package: %d zips uploaded in %.1fs", prepared.Functions, time.Since(packageStart).Seconds())
+	}
 	in.PreparedBase = prepared.BaseGeneration
 	parallel, err := r.parallelDeploys(rr)
 	if err != nil {
@@ -239,10 +248,13 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 	if err != nil {
 		return err
 	}
+	heartbeat.SetWaits(run.QuotaWaits(limiter))
+	verifyListener, _ := pkgstore.LogProgress(func(l string) { log.Info(l) })
 	deps := run.Deps{
-		Store: st, Packages: pkgstore.New(clients.S3, rcfg.PackageBucket), Bucket: rcfg.PackageBucket,
+		Store: st, Packages: pkgstore.New(clients.S3, rcfg.PackageBucket).WithProgress(verifyListener), Bucket: rcfg.PackageBucket,
 		Baseline: baseline.NewS3(clients.S3, rcfg.PackageBucket), CFN: awsclient.CloudFormation(rr.cfg),
-		Clients: productionClients(rr.cfg, rr.accountID, limiter),
+		Clients:  productionClients(rr.cfg, rr.accountID, limiter),
+		Progress: func(line string) { log.Info(line) }, Began: began,
 		// The references of the environment are resolved in memory, with the same
 		// resolver the default deploy uses.
 		ResolveEnv: func(ctx context.Context, env map[string]string) error {

@@ -344,8 +344,9 @@ func TestProgressiveCallProfile(t *testing.T) {
 	}
 }
 
-// Dev and feature default: direct to 100%, then a 60 s watch with a healthcheck every 20 s of the NEW version (by qualifier),
-// during the watch. Without a watch the same deploy has the final pings only.
+// A dev watch (here asked for with --rollout-watch-seconds 60; dev and feature have none by default): direct to 100%, then a
+// 60 s watch with a healthcheck every 20 s of the NEW version (by qualifier), during the watch. Without a watch the same
+// deploy has the final pings only.
 func TestDirectWatchPingsEvery20Seconds(t *testing.T) {
 	run := func(t *testing.T, flags strategy.Flags) (pings int, e *env) {
 		e, in, _, d := parService(t, 2, 2)
@@ -367,7 +368,8 @@ func TestDirectWatchPingsEvery20Seconds(t *testing.T) {
 		}
 		return pings, e
 	}
-	pings, e := run(t, strategy.Flags{})
+	sixty := 60
+	pings, e := run(t, strategy.Flags{WatchSeconds: &sixty})
 	zero := 0
 	base, _ := run(t, strategy.Flags{WatchSeconds: &zero})
 	if n := countSleeps(e, 20*time.Second); n != 3 {
@@ -378,8 +380,8 @@ func TestDirectWatchPingsEvery20Seconds(t *testing.T) {
 	}
 }
 
-// DEV-1014 and DEV-917: a direct release in dev whose functions have no traffic has no watch: the final pings, 1 s apart,
-// are the only waits, so the rollout waits 2 s and the release stays far under the minute of the acceptance target.
+// A direct release in dev has no watch by default, whatever the traffic: the final pings, 1 s apart, are the only waits, so
+// the rollout waits 2 s after the code is live.
 func TestDirectWithoutTrafficHasNoWatchAndWaitsUnderAMinute(t *testing.T) {
 	e, in, _, d := parService(t, 3, 3)
 	d.Clients.Metrics = &cwBatch{traffic: func(string) bool { return false }, green: func(string) float64 { return 0 }}
@@ -399,11 +401,11 @@ func TestDirectWithoutTrafficHasNoWatchAndWaitsUnderAMinute(t *testing.T) {
 	if n := countSleeps(e, 20*time.Second); n != 0 {
 		t.Fatalf("%d sleeps of 20 s: a direct release without traffic has no watch", n)
 	}
-	if n := countSleeps(e, time.Second); n != strategy.FinalPings-1 {
+	if n := countSleeps(e, 1*time.Second); n != strategy.FinalPings-1 {
 		t.Fatalf("%d gaps of 1 s between the final pings, want %d", n, strategy.FinalPings-1)
 	}
-	if total >= time.Minute {
-		t.Fatalf("the release slept %s in all, want under a minute", total)
+	if total >= 20*time.Second {
+		t.Fatalf("the release slept %s in all, want the two gaps of the final pings (2 s)", total)
 	}
 }
 

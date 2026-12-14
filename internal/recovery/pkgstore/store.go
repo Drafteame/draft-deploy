@@ -35,6 +35,23 @@ type Store struct {
 	rd readTuning
 	// workers is how many ZIPs Upload writes and Verify reads at once (1 is one after the other).
 	workers int
+	// progress, when set, hears every ZIP that Upload wrote or Verify read (see Progress).
+	progress func(Progress)
+}
+
+// Progress is how far an Upload or a Verify has got: Done of Total ZIPs, Bytes of TotalBytes (the total is 0 when the sizes are
+// not known up front, as in Verify before it has read them).
+type Progress struct {
+	Op                string // "upload" or "verify"
+	Done, Total       int
+	Bytes, TotalBytes int64
+}
+
+// WithProgress returns a copy that reports every ZIP moved to fn, from the goroutine that moved it.
+func (s *Store) WithProgress(fn func(Progress)) *Store {
+	c := *s
+	c.progress = fn
+	return &c
 }
 
 // DefaultWorkers is how many ZIPs a Store moves at once. S3 has no per-request quota at this scale (thousands of
@@ -170,9 +187,26 @@ func (s *Store) Upload(ctx context.Context, m model.Manifest, zips map[string][]
 			return "", fmt.Errorf("no zip for function %q", fn)
 		}
 	}
+	var totalBytes int64
+	for _, fn := range fns {
+		totalBytes += int64(len(zips[fn]))
+	}
+	var pmu sync.Mutex
+	done, doneBytes := 0, int64(0)
+	if s.progress != nil {
+		s.progress(Progress{Op: "upload", Total: len(fns), TotalBytes: totalBytes})
+	}
 	if err := parallel(ctx, s.workers, fns, func(ctx context.Context, fn string) error {
 		if err := s.putOnce(ctx, m.Functions[fn].ZipKey, "application/zip", zips[fn]); err != nil {
 			return fmt.Errorf("uploading zip of %s: %w", fn, err)
+		}
+		if s.progress != nil {
+			pmu.Lock()
+			done++
+			doneBytes += int64(len(zips[fn]))
+			p := Progress{Op: "upload", Done: done, Total: len(fns), Bytes: doneBytes, TotalBytes: totalBytes}
+			s.progress(p) // under the lock: the counts reach the listener in order
+			pmu.Unlock()
 		}
 		return nil
 	}); err != nil {

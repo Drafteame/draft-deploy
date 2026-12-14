@@ -44,14 +44,25 @@ func TestWaitIdleWaitsUntilTheServiceIsFreeAndNotifiesEveryMinute(t *testing.T) 
 	busy := busyState(c, time.Hour) // the holder keeps renewing: far lease
 	reads := []model.State{busy, busy, busy, busy, busy, busy, busy, busy, busy, busy, busy, busy, busy, busy, busy, busy, {Availability: model.AvailabilityAvailable}}
 	var notices []outcome.Facts
+	var ticks []time.Duration
 	waited, err := WaitIdle(t.Context(), &scriptedState{reads: reads}, "pk", WaitOptions{
 		Cap: 15 * time.Minute, Poll: 15 * time.Second, Now: c.Now, Sleep: c.Sleep, Notify: func(f outcome.Facts) { notices = append(notices, f) },
+		Tick: func(waited, limit time.Duration, op string) {
+			if limit != 15*time.Minute || op != "op-a" {
+				t.Errorf("tick with cap %s and holder %q", limit, op)
+			}
+			ticks = append(ticks, waited)
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if waited != 4*time.Minute {
 		t.Fatalf("waited %s, want 4m (16 polls of 15 s)", waited)
+	}
+	// One tick per poll (15 s), so the deploy log says what it waits for between two notices of a minute.
+	if len(ticks) != 16 || ticks[1] != 15*time.Second {
+		t.Fatalf("ticks %v, want one per 15 s poll", ticks)
 	}
 	if len(notices) != 4 || notices[0].HolderOp != "op-a" || notices[0].HolderRun != "77/1" || notices[0].LeaseExpiresAt.IsZero() {
 		t.Fatalf("notices = %+v, want one per minute naming the operation, the run and the lease", notices)

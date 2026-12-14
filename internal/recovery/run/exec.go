@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Drafteame/draft-deploy/internal/config"
 	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
@@ -165,6 +166,7 @@ func (x *executor) execute() (*Result, error) {
 	if err := x.start(); err != nil {
 		return x.failBeforeAlias(err)
 	}
+	x.r.prog.prepareDone()
 	x.warnLatest()
 	x.warnConcurrency()
 	if x.r.in.concurrency() > 1 {
@@ -190,6 +192,13 @@ func (x *executor) start() error {
 	if err := x.checkPlan(); err != nil {
 		return err
 	}
+	pending := map[string]bool{}
+	for _, ps := range x.plan.Steps {
+		if _, done := x.baselines[ps.Function]; ps.Spec.Alias != nil && !done {
+			pending[ps.Function] = true
+		}
+	}
+	x.r.prog.baselinesBegin(len(pending))
 	for _, ps := range x.plan.Steps {
 		if ps.Spec.Alias == nil {
 			continue
@@ -207,12 +216,14 @@ func (x *executor) start() error {
 			return err
 		}
 		x.baselines[ps.Function] = b
+		x.r.prog.baselined()
 		telemetry.SetFunctionPrevious(x.ctx, p.Function, b.BlueVersion)
 		if b.TrafficReason == alias.TrafficReasonReadFailed {
-			// The span says it too (validation.traffic_class=unmeasured): the release goes on and keeps its watch.
-			x.warn(fmt.Sprintf("function %s: the traffic of the live version could not be measured (%s): the direct release keeps its watch", ps.Function, b.TrafficReason))
+			// The span says it too (validation.traffic_class=unmeasured): the release goes on, as its plan says.
+			x.warn(fmt.Sprintf("function %s: the traffic of the live version could not be measured (%s): %s", ps.Function, b.TrafficReason, unmeasuredConsequence(x.r.in.Resolved)))
 		}
 	}
+	x.r.prog.sub("baselines")
 	// Persist every Baseline BEFORE the first alias of any function moves, so a crash
 	// after a move leaves what R3 and R4 need (CONTRACTS, contract-11).
 	if err := x.persistBaselines(); err != nil {
@@ -1592,5 +1603,21 @@ func (x *executor) annotateRollback(key string, b alias.Baseline, cause error) {
 		hc.LiveVersion, hc.Percent = b.BlueVersion, percent
 	case errors.As(cause, &val):
 		val.LiveVersion, val.Percent = b.BlueVersion, percent
+	}
+}
+
+// unmeasuredConsequence says what a function whose traffic could not be measured gets from the plan that runs: a direct release
+// keeps its watch only when the plan has one (dev and feature have none by default, a safe deploy turns it on), and is otherwise
+// judged by the healthcheck pings alone.
+func unmeasuredConsequence(r *strategy.Rollout) string {
+	switch {
+	case r == nil:
+		return "the release goes on"
+	case r.Strategy != config.StrategyDirect:
+		return "it is judged by the healthcheck and the errors of each stage, like any function with little traffic"
+	case r.Watch > 0:
+		return fmt.Sprintf("the direct release keeps its %s watch", r.Watch)
+	default:
+		return "the direct release has no watch: only the final healthcheck pings judge it"
 	}
 }

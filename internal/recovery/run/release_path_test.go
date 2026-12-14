@@ -25,7 +25,9 @@ import (
 // devInput is the input of a deploy to dev as the CLI builds it: the resolved rollout, direct, with the worker pool.
 func devInput(t *testing.T, in Input) Input {
 	t.Helper()
-	r, err := strategy.Resolve("dev", nil, strategy.Flags{})
+	// dev has no watch by default: these tests are about the watch, so it is asked for explicitly.
+	watch := 60
+	r, err := strategy.Resolve("dev", nil, strategy.Flags{WatchSeconds: &watch})
 	if err != nil {
 		t.Fatal(err)
 	}

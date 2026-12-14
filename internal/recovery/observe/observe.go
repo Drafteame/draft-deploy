@@ -90,6 +90,14 @@ func Observe(ctx context.Context, r awsapi.LambdaReader, aliasName string, targe
 // ObserveWith is Observe reading at most workers functions at once (workers < 1 is the default of Observe, 4). Every
 // function is read through r, so the limiter and the read cache of the deploy see each call whatever the number of
 // workers.
+type progressKey struct{}
+
+// WithProgress makes ObserveWith call done once per function it has read (from the goroutine that read it), so a caller can
+// tell a long observation of many functions from a stuck one.
+func WithProgress(ctx context.Context, done func()) context.Context {
+	return context.WithValue(ctx, progressKey{}, done)
+}
+
 func ObserveWith(ctx context.Context, r awsapi.LambdaReader, aliasName string, targets []Target, workers int) (_ model.Snapshot, err error) {
 	if workers < 1 {
 		workers = maxParallel
@@ -142,6 +150,9 @@ dispatch:
 				return
 			}
 			results[i] = fs
+			if done, ok := ctx.Value(progressKey{}).(func()); ok {
+				done()
+			}
 		}()
 	}
 	wg.Wait()

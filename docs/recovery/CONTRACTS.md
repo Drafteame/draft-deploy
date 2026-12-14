@@ -228,7 +228,8 @@ over the last 300 s (the lookback of a gradual one), ending 60 s ago, classified
 effort: a failed read leaves the class empty ("not measured"), never fails the release, and a low class never asks for a healthcheck (a direct release
 did not before). The plan (`strategy.Build`) keeps the watch after 100% only when some function has traffic or was not measured; when every function
 is measured and low, `Plan.Watch` is 0 and the final pings (`pingSpacingSeconds`, 1 s in dev and feature) are the whole judgment. With traffic, the
-watch ends in the shared metrics window judged like any other.
+watch ends in the shared metrics window judged like any other. Dev and feature have no watch by default (`watchSeconds` 0, DEV-1064); a safe deploy
+(`--safe-deploy`, `DRAFT_DEPLOY_SAFE_DEPLOY=true`) sets it to 60 s and judges every function by metrics (`Rollout.Safe`).
 
 ## Release metadata of a function whose code did not change (DEV-1015)
 

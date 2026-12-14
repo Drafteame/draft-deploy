@@ -95,6 +95,18 @@ func TestParallelDeploysIsRecoverableOnly(t *testing.T) {
 	}
 }
 
+// --safe-deploy (or DRAFT_DEPLOY_SAFE_DEPLOY) only makes sense in the recoverable mode: refused before any dependency is touched.
+func TestSafeDeployIsRecoverableOnly(t *testing.T) {
+	deps := Deps{LoadAWSConfig: func(context.Context, string) (awssdk.Config, error) {
+		t.Fatal("a dependency was called before the refusal")
+		return awssdk.Config{}, nil
+	}}
+	err := ExecWith(t.Context(), Options{SafeDeploy: true}, deps)
+	if err == nil || !strings.Contains(err.Error(), "--safe-deploy needs --state-table and --package-bucket") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
 // --function is accepted in recoverable mode: the package step and the deploy run, and the
 // package step sees the selected key (it builds only that function and marks the manifest).
 func TestRecoveryAcceptsFunctionAndHandsItToThePackage(t *testing.T) {

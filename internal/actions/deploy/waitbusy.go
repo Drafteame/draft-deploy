@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Drafteame/draft-deploy/internal/pkg/heartbeat"
 	"github.com/Drafteame/draft-deploy/internal/pkg/log"
 	"github.com/Drafteame/draft-deploy/internal/recovery/outcome"
 	"github.com/Drafteame/draft-deploy/internal/recovery/planner"
@@ -65,6 +66,11 @@ func (r *Recovery) holderRunURL(leaseRun string) string {
 func (r *Recovery) waitIdle(ctx context.Context, st run.StateReader, pk string, in run.Input, wait time.Duration) (time.Duration, error) {
 	return run.WaitIdle(ctx, st, pk, run.WaitOptions{
 		Cap: wait, Now: r.WaitNow, Sleep: r.WaitSleep,
+		Tick: func(waited, limit time.Duration, holderOp string) {
+			line := fmt.Sprintf("waiting for deploy %s of this service, %s of %s", holderOp, waited.Round(time.Second), limit.Round(time.Second))
+			heartbeat.SetStatus(func() string { return line })
+			log.Info(line)
+		},
 		Notify: func(f outcome.Facts) {
 			f.Service, f.Stage = in.Service, in.Stage
 			f.HolderRunURL = r.holderRunURL(f.HolderRun)

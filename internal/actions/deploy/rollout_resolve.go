@@ -20,7 +20,7 @@ func resolveRollout(opts Options, svc *config.ServiceConfig) (strategy.Rollout, 
 
 // rolloutFlags turns the Options into the flags the resolver reads: only the ones the user gave.
 func rolloutFlags(opts Options) (strategy.Flags, error) {
-	f := strategy.Flags{Strategy: opts.Rollout}
+	f := strategy.Flags{Strategy: opts.Rollout, SafeDeploy: opts.SafeDeploy}
 	if opts.RolloutSteps != "" {
 		steps, err := parseRolloutSteps(opts.RolloutSteps)
 		if err != nil {

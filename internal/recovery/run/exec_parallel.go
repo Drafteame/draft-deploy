@@ -169,6 +169,12 @@ func (x *executor) runLanes(lanes []*laneSteps, pick func(*laneSteps) []PlanStep
 				x.noteFailedOf(work[i].key)
 				return err
 			}
+			switch ps.Kind {
+			case model.StepPublishVersion:
+				x.r.prog.functionPublished()
+			case model.StepUpdateAlias:
+				x.r.prog.aliasMoved()
+			}
 		}
 		return nil
 	})
@@ -191,6 +197,7 @@ func (x *executor) executeParallel() (*Result, error) {
 		}
 	}
 	// P1: build.
+	x.r.prog.publishBegin(countSteps(lanes, model.StepPublishVersion))
 	if first, ok := firstOf(lanes, func(l *laneSteps) []PlanStep { return l.build }); ok {
 		if err := x.enterPhase(first.Kind); err != nil {
 			return x.fail(err)
@@ -202,6 +209,7 @@ func (x *executor) executeParallel() (*Result, error) {
 	if err := x.ctx.Err(); err != nil {
 		return x.fail(err)
 	}
+	x.r.prog.publishDone()
 	// B1: every function built and preflighted, nobody moved.
 	// P2: release.
 	if first, ok := firstOf(lanes, func(l *laneSteps) []PlanStep { return l.release }); ok {
@@ -213,24 +221,30 @@ func (x *executor) executeParallel() (*Result, error) {
 	if err != nil {
 		return x.fail(err)
 	}
+	x.r.prog.swapBegin(countSteps(lanes, model.StepUpdateAlias))
 	if rp != nil && rp.Strategy != config.StrategyDirect {
 		if f := x.releaseStaged(lanes, rp); len(f) > 0 {
 			return x.failParallel(f)
 		}
+		x.r.prog.live(" (gradual)")
 	} else {
 		if f := x.runLanes(lanes, func(l *laneSteps) []PlanStep { return l.release }); len(f) > 0 {
 			return x.failParallel(f)
 		}
+		x.r.prog.live("")
 		if f := x.settle(lanes, rp); len(f) > 0 {
 			return x.failParallel(f)
 		}
 		if rp != nil && rp.Watch > 0 {
+			x.r.prog.note(telemetry.SpanTrafficSwap, "watching CloudWatch for %s", rp.Watch)
 			if f := x.sharedWindow(lanes, rp, telemetry.StageInfo{Percent: 100, Bake: true}, rp.Watch, rp.MetricsWindow, nil); len(f) > 0 {
 				return x.failParallel(f)
 			}
 		}
 	}
+	x.r.prog.swapDone()
 	// P3: tail.
+	tailStart := x.r.clk.Now()
 	for _, ps := range tail {
 		if err := x.ctx.Err(); err != nil {
 			return x.fail(err)
@@ -250,7 +264,24 @@ func (x *executor) executeParallel() (*Result, error) {
 			return x.failParallel(f)
 		}
 	}
-	return x.finish()
+	res, err := x.finish()
+	if err == nil {
+		x.r.prog.finalizeDone(tailStart)
+	}
+	return res, err
+}
+
+// countSteps is how many steps of kind the lanes have.
+func countSteps(lanes []*laneSteps, kind model.StepKind) int {
+	n := 0
+	for _, l := range lanes {
+		for _, ps := range append(append([]PlanStep(nil), l.build...), l.release...) {
+			if ps.Kind == kind {
+				n++
+			}
+		}
+	}
+	return n
 }
 
 // firstOf is the first step of the first lane that has one.
