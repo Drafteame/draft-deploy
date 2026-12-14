@@ -45,6 +45,8 @@ must call it before rendering. A matching field is represented by a supported
 | HTTP permission | HTTP route target | Lambda resource policy | compare statement meaning, not only Sid | add equivalent permission |
 | Secrets Manager secret | service `secrets` | the EJSON file, decrypted in memory, against the secret | key NAMES only: added, modified and deleted (`keys.added`, `keys.modified`, `keys.deleted`); values are never read into the plan; keys starting with `_` are ignored | create or update the keys before the functions, delete removed keys once the deploy completes; see [secrets](secrets.md). Type `Secret`; `plan` never writes. A file that cannot be decrypted, a secret that cannot be read, or an empty file against a secret that has keys is a read error. Deleted keys add the warning `secret-keys-deleted-after-deploy` |
 
+A route declared with `method: ANY` is the catch-all route `ANY <path>`. The imported OpenAPI document declares it with the `x-amazon-apigateway-any-method` extension (never an `any` operation), and plan compares it by the same semantic key `ANY <path>` that API Gateway reports for the live route. Next to a specific method on the same path, the specific route keeps catching its method and `ANY` catches the rest.
+
 Route health and Lambda version/deployment pruning are outside this contract.
 The plan must not delete Lambda functions merely because their names share a
 prefix, nor delete historical versions or deployments.

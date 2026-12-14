@@ -188,13 +188,26 @@ func accountFromRole(role string) (string, error) {
 	}
 	return parts[4], nil
 }
+
+// anyMethodExtension is how an OpenAPI document declares the catch-all route
+// `ANY /path` of an HTTP API. `any` is not an OpenAPI operation, so the
+// document must carry the extension instead of a lowercase operation name.
+const anyMethodExtension = "x-amazon-apigateway-any-method"
+
+func operationName(method string) string {
+	if method == "ANY" {
+		return anyMethodExtension
+	}
+	return strings.ToLower(method)
+}
+
 func openAPI(d Desired, cors map[string]any, region string) []byte {
 	paths := map[string]map[string]any{}
 	for _, r := range d.Routes {
 		if paths[r.Path] == nil {
 			paths[r.Path] = map[string]any{}
 		}
-		paths[r.Path][strings.ToLower(r.Method)] = map[string]any{
+		paths[r.Path][operationName(r.Method)] = map[string]any{
 			"responses": map[string]any{
 				"default": map[string]any{
 					"description": fmt.Sprintf("Default response for %s", r.Key),
