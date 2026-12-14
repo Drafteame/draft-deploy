@@ -1,3 +1,10 @@
+## v0.15.0 (2026-12-14)
+
+### Features
+
+- **status**: record who deploys and expose the running release in live (#121)
+- **rollout**: release dev and feature without a watch, with opt-in safe deploy and a deploy log [DEV-1064] (#120)
+
 ## v0.14.7 (2026-12-14)
 
 ### Bug Fixes
