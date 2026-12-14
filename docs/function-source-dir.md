@@ -25,6 +25,22 @@ keeps the lookup under `cmd/`.
 | a directory that does not exist or has no `main.go` | the function fails before anything is built |
 | a symlink that resolves outside the service directory | the function fails before anything is built |
 
+Two functions cannot share a source directory, because they would build the
+same code under two names. The config is refused, with the two function keys
+and the directory in the message, when:
+
+- two `sourceDir` values are the same after cleaning the path
+  (`http/orders` and `http/./orders`);
+- two functions resolve to the same directory once symlinks are resolved: a
+  symlink to another function's directory, a `sourceDir` that points at the
+  `cmd/<other key>/` of another function, or a function without `sourceDir`
+  whose default `cmd/**/<key>/` is the `sourceDir` of another.
+
+The second check runs wherever the service config is loaded (`prepare`,
+`deploy` and `plan`), over every enabled function of the service, even with
+`--function`. A function whose directory cannot be resolved is not reported by
+it: the build fails on that function with its own error.
+
 The directory is checked twice: by the PKL constraint of the package and again
 by draft-deploy, so a `service.pkl` written by hand or built against an older
 package gets the same refusal.

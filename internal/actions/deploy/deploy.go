@@ -558,7 +558,16 @@ func loadServiceConfig(ctx context.Context, serviceDir, stage, accountID, region
 		return nil, fmt.Errorf("evaluating service config: %w", err)
 	}
 
-	return config.Parse(raw)
+	svc, err := config.Parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	// Every command that reads the service goes through here, so a source
+	// directory shared by two functions is refused before anything is built.
+	if err := svc.CheckSourceDirs(serviceDir); err != nil {
+		return nil, err
+	}
+	return svc, nil
 }
 
 // LoadServiceConfig is shared by deploy and the read-only plan command.

@@ -2,8 +2,11 @@ package config
 
 import (
 	"fmt"
+	"maps"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -32,10 +35,53 @@ func validateSourceDirShape(funcKey, sourceDir string) error {
 }
 
 func (s *ServiceConfig) validateSourceDirs() error {
-	for key, fn := range s.Functions {
-		if err := validateSourceDirShape(key, fn.SourceDir); err != nil {
+	keys := slices.Sorted(maps.Keys(s.Functions))
+	seen := make(map[string]string, len(keys))
+	for _, key := range keys {
+		sourceDir := s.Functions[key].SourceDir
+		if err := validateSourceDirShape(key, sourceDir); err != nil {
 			return err
 		}
+		if sourceDir == "" {
+			continue
+		}
+		clean := path.Clean(filepath.ToSlash(sourceDir))
+		if other, ok := seen[clean]; ok {
+			return sharedSourceDirError(other, key, clean)
+		}
+		seen[clean] = key
+	}
+	return nil
+}
+
+func sharedSourceDirError(first, second, dir string) error {
+	return fmt.Errorf("functions %q and %q resolve to the same source directory %q: each function needs its own directory with a main.go", first, second, dir)
+}
+
+// CheckSourceDirs refuses two functions of the service that resolve to the
+// same source directory once symlinks are resolved. That covers a `sourceDir`
+// that points at the cmd/<key>/ of another function and a function without
+// `sourceDir` whose default directory is the `sourceDir` of another.
+//
+// A function whose directory cannot be resolved is skipped here: the build
+// reports it with its own error. Disabled functions are not in Functions and
+// do not take part.
+func (s *ServiceConfig) CheckSourceDirs(serviceDir string) error {
+	keys := slices.Sorted(maps.Keys(s.Functions))
+	seen := make(map[string]string, len(keys))
+	for _, key := range keys {
+		dir, err := s.SourceDirOf(serviceDir, key)
+		if err != nil {
+			continue
+		}
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			continue
+		}
+		if other, ok := seen[resolved]; ok {
+			return sharedSourceDirError(other, key, resolved)
+		}
+		seen[resolved] = key
 	}
 	return nil
 }

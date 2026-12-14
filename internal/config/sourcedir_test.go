@@ -122,3 +122,91 @@ func TestSourceDirOfUsesThePKLValue(t *testing.T) {
 		t.Fatal("a function without sourceDir and outside cmd/ must fail")
 	}
 }
+
+func TestValidateRejectsTwoFunctionsWithTheSameSourceDir(t *testing.T) {
+	tests := []struct {
+		name    string
+		dirs    map[string]string
+		wantErr string
+	}{
+		{name: "same sourceDir", dirs: map[string]string{"a": "http/orders", "b": "http/orders"}, wantErr: `functions "a" and "b" resolve to the same source directory "http/orders"`},
+		{name: "spelled differently but cleaned the same", dirs: map[string]string{"a": "http/orders", "b": "http/./orders"}, wantErr: `functions "a" and "b" resolve to the same source directory "http/orders"`},
+		{name: "double slash", dirs: map[string]string{"a": "http//orders", "b": "http/orders"}, wantErr: `functions "a" and "b" resolve to the same source directory "http/orders"`},
+		{name: "different directories", dirs: map[string]string{"a": "http/orders", "b": "http/payments"}},
+		{name: "functions without sourceDir do not collide here", dirs: map[string]string{"a": "", "b": ""}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &ServiceConfig{Name: "orders", Stage: "dev", Functions: map[string]FunctionConfig{}}
+			for key, dir := range tt.dirs {
+				s.Functions[key] = FunctionConfig{SourceDir: dir}
+			}
+			err := s.Validate()
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("err = %v, want it to contain %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestCheckSourceDirsRejectsTwoFunctionsInTheSameDirectory(t *testing.T) {
+	svc := t.TempDir()
+	writeMain(t, filepath.Join(svc, "cmd", "http", "orders"))
+	writeMain(t, filepath.Join(svc, "cmd", "plain", "worker"))
+	writeMain(t, filepath.Join(svc, "http", "create"))
+	writeMain(t, filepath.Join(svc, "http", "update"))
+	if err := os.Symlink(filepath.Join(svc, "http", "create"), filepath.Join(svc, "create-link")); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name      string
+		functions map[string]FunctionConfig
+		wantErr   string
+	}{
+		{
+			name:      "valid, each function in its own directory",
+			functions: map[string]FunctionConfig{"orders": {}, "create": {SourceDir: "http/create"}, "update": {SourceDir: "http/update"}},
+		},
+		{
+			name:      "a symlink to the directory of another function",
+			functions: map[string]FunctionConfig{"create": {SourceDir: "http/create"}, "createlink": {SourceDir: "create-link"}},
+			wantErr:   `functions "create" and "createlink" resolve to the same source directory`,
+		},
+		{
+			name:      "sourceDir pointing at the cmd directory of another function",
+			functions: map[string]FunctionConfig{"orders": {}, "other": {SourceDir: "cmd/http/orders"}},
+			wantErr:   `functions "orders" and "other" resolve to the same source directory`,
+		},
+		{
+			name:      "a function whose default directory is the sourceDir of another",
+			functions: map[string]FunctionConfig{"worker": {}, "moved": {SourceDir: "cmd/plain/worker"}},
+			wantErr:   `functions "moved" and "worker" resolve to the same source directory`,
+		},
+		{
+			name:      "a function whose directory cannot be resolved is left to the build",
+			functions: map[string]FunctionConfig{"orders": {}, "lost": {}, "gone": {SourceDir: "http/gone"}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &ServiceConfig{Name: "orders", Stage: "dev", Alias: "live", Functions: tt.functions}
+			err := s.CheckSourceDirs(svc)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("err = %v, want it to contain %q", err, tt.wantErr)
+			}
+		})
+	}
+}
