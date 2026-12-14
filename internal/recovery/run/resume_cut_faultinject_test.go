@@ -47,8 +47,8 @@ func cutScenario(t *testing.T) (*env, string) {
 	return e, h
 }
 
-// outcome is what an uncut deploy leaves, without the opaque RevisionIds (a repeated call may bump them).
-type outcome struct {
+// cutOutcome is what an uncut deploy leaves, without the opaque RevisionIds (a repeated call may bump them).
+type cutOutcome struct {
 	Functions  map[string]fnOutcome
 	Generation int64
 	Status     model.OpStatus
@@ -72,7 +72,7 @@ func fnOf(fs model.FunctionSnapshot) fnOutcome {
 	return o
 }
 
-func (e *env) outcome(t *testing.T, opID string) outcome {
+func (e *env) outcome(t *testing.T, opID string) cutOutcome {
 	t.Helper()
 	targets := append(e.targets(), observe.Target{Key: "c", Name: rService + "-" + rStage + "-c"})
 	snap, err := observe.Observe(t.Context(), e.lam, "live", targets)
@@ -80,7 +80,7 @@ func (e *env) outcome(t *testing.T, opID string) outcome {
 		t.Fatal(err)
 	}
 	st := e.state(t)
-	out := outcome{Functions: map[string]fnOutcome{}, Baseline: map[string]fnOutcome{}, Generation: st.Generation, Status: e.op(t, opID).Status}
+	out := cutOutcome{Functions: map[string]fnOutcome{}, Baseline: map[string]fnOutcome{}, Generation: st.Generation, Status: e.op(t, opID).Status}
 	for k, fs := range snap.Functions {
 		out.Functions[k] = fnOf(fs)
 	}
