@@ -39,6 +39,7 @@ type flowEndpoint struct {
 	writes   []string
 	unknown  []string
 	lambdaOp int
+	deny     string // EventBridge operation answered with AccessDeniedException
 }
 
 func (e *flowEndpoint) config() awssdk.Config {
@@ -65,7 +66,13 @@ func (e *flowEndpoint) RoundTrip(r *http.Request) (*http.Response, error) {
 	host := r.URL.Host
 	switch {
 	case strings.HasPrefix(host, "events."):
-		switch op := strings.TrimPrefix(r.Header.Get("X-Amz-Target"), "AWSEvents."); op {
+		op := strings.TrimPrefix(r.Header.Get("X-Amz-Target"), "AWSEvents.")
+		if op != "" && op == e.deny {
+			h := http.Header{}
+			h.Set("X-Amzn-Errortype", "AccessDeniedException")
+			return flowResp(400, h, map[string]string{"message": "User is not authorized to perform: events:" + op}), nil
+		}
+		switch op {
 		case "ListRules":
 			e.rules++
 			return flowResp(200, nil, map[string]any{"Rules": []map[string]any{{"Name": flowLiveRule, "ScheduleExpression": "rate(1 hour)", "State": "ENABLED"}}}), nil
@@ -207,4 +214,38 @@ func TestScheduleGuardStopsPlanAndDeployTheSameWay(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A denied ListRules or ListTargetsByRule stops plan and deploy before any write, and the message names
+// the missing action and the policy that has to allow it.
+func TestScheduleGuardFailsClosedWhenEventBridgeReadsAreDenied(t *testing.T) {
+	t.Setenv("AWS_PROFILE", "")
+	dir := flowServiceDir(t)
+	for _, action := range []string{"ListRules", "ListTargetsByRule"} {
+		t.Run(action, func(t *testing.T) {
+			want := "events:" + action
+			pe := &flowEndpoint{deny: action}
+			var out bytes.Buffer
+			planErr := planaction.ExecWith(context.Background(), planaction.Options{ServiceDir: dir, Stage: "dev"}, &out, flowDeps(pe, flowService("")))
+			if planErr == nil {
+				t.Fatalf("plan must fail, output:\n%s", out.String())
+			}
+			planText := out.String() + planErr.Error()
+			de := &flowEndpoint{deny: action}
+			deployErr := deployaction.ExecWith(context.Background(), deployaction.Options{ServiceDir: dir, Stage: "dev"}, flowDeps(de, flowService("")))
+			if deployErr == nil || errors.Is(deployErr, errReachedBuild) {
+				t.Fatalf("deploy must stop at the guard, got %v", deployErr)
+			}
+			for name, text := range map[string]string{"plan": planText, "deploy": deployErr.Error()} {
+				if !strings.Contains(text, want) || !strings.Contains(text, "DraftDeployRecovery") {
+					t.Errorf("%s message must name %s and the DraftDeployRecovery policy:\n%s", name, want, text)
+				}
+			}
+			for name, e := range map[string]*flowEndpoint{"plan": pe, "deploy": de} {
+				if len(e.writes) != 0 || len(e.unknown) != 0 {
+					t.Errorf("%s: writes=%v unexpected requests=%v", name, e.writes, e.unknown)
+				}
+			}
+		})
+	}
 }

@@ -3,23 +3,41 @@ package eventrule
 import (
 	"context"
 	"errors"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
 	ebtypes "github.com/aws/aws-sdk-go-v2/service/eventbridge/types"
+	"github.com/aws/smithy-go"
 )
 
-// fakeRules is a RuleAPI: rule name -> ARNs of its targets.
+// fakeRules is a RuleAPI that pages like EventBridge: pageSize items per call and a NextToken
+// (the index of the next item) until the list ends. pageSize 0 returns everything in one page.
 type fakeRules struct {
-	rules      map[string][]string
+	rules      map[string][]string // rule name -> ARNs of its targets
 	listErr    error
 	targetsErr error
 	pageSize   int
+	listCalls  int
+	tgtCalls   int
+}
+
+func page[T any](items []T, size int, token *string) (out []T, next *string) {
+	start := 0
+	if token != nil {
+		start, _ = strconv.Atoi(*token)
+	}
+	if size <= 0 || start+size >= len(items) {
+		return items[start:], nil
+	}
+	return items[start : start+size], aws.String(strconv.Itoa(start + size))
 }
 
 func (f *fakeRules) ListRules(_ context.Context, in *eventbridge.ListRulesInput, _ ...func(*eventbridge.Options)) (*eventbridge.ListRulesOutput, error) {
+	f.listCalls++
 	if f.listErr != nil {
 		return nil, f.listErr
 	}
@@ -29,19 +47,23 @@ func (f *fakeRules) ListRules(_ context.Context, in *eventbridge.ListRulesInput,
 			names = append(names, name)
 		}
 	}
-	out := &eventbridge.ListRulesOutput{}
-	for _, n := range names {
+	sort.Strings(names)
+	items, next := page(names, f.pageSize, in.NextToken)
+	out := &eventbridge.ListRulesOutput{NextToken: next}
+	for _, n := range items {
 		out.Rules = append(out.Rules, ebtypes.Rule{Name: aws.String(n)})
 	}
 	return out, nil
 }
 
 func (f *fakeRules) ListTargetsByRule(_ context.Context, in *eventbridge.ListTargetsByRuleInput, _ ...func(*eventbridge.Options)) (*eventbridge.ListTargetsByRuleOutput, error) {
+	f.tgtCalls++
 	if f.targetsErr != nil {
 		return nil, f.targetsErr
 	}
-	out := &eventbridge.ListTargetsByRuleOutput{}
-	for _, arn := range f.rules[aws.ToString(in.Rule)] {
+	items, next := page(f.rules[aws.ToString(in.Rule)], f.pageSize, in.NextToken)
+	out := &eventbridge.ListTargetsByRuleOutput{NextToken: next}
+	for _, arn := range items {
 		out.Targets = append(out.Targets, ebtypes.Target{Arn: aws.String(arn)})
 	}
 	return out, nil
@@ -142,5 +164,33 @@ func TestCheckUndeclaredServerlessSchedulesNoFunctionsReadsNothing(t *testing.T)
 	api := &fakeRules{listErr: errors.New("must not be called")}
 	if err := CheckUndeclaredServerlessSchedules(context.Background(), api, "svc", "dev", nil); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCheckUndeclaredServerlessSchedulesNamesTheMissingPermission(t *testing.T) {
+	rule := "svc-dev-FnEventsRuleSchedule1-ABCDEFGHIJKL"
+	fn := ServerlessScheduleFunction{Key: "fn", AWSName: "svc-dev-fn", Declared: map[string]bool{}}
+	for _, code := range []string{"AccessDeniedException", "AccessDenied"} {
+		denied := &smithy.GenericAPIError{Code: code, Message: "not authorized"}
+		for action, api := range map[string]*fakeRules{
+			"events:ListRules":         {rules: map[string][]string{}, listErr: denied},
+			"events:ListTargetsByRule": {rules: map[string][]string{rule: {arn("svc-dev-fn")}}, targetsErr: denied},
+		} {
+			err := CheckUndeclaredServerlessSchedules(context.Background(), api, "svc", "dev", []ServerlessScheduleFunction{fn})
+			var missing *MissingPermissionError
+			if !errors.As(err, &missing) || missing.Action != action {
+				t.Fatalf("%s/%s: err = %v, want a MissingPermissionError for the action", code, action, err)
+			}
+			if !strings.Contains(err.Error(), action) || !strings.Contains(err.Error(), "DraftDeployRecovery") {
+				t.Errorf("%s/%s: message does not name the action and the policy: %v", code, action, err)
+			}
+		}
+	}
+	// Any other API error stays a plain read error.
+	other := &smithy.GenericAPIError{Code: "ThrottlingException", Message: "slow down"}
+	err := CheckUndeclaredServerlessSchedules(context.Background(), &fakeRules{rules: map[string][]string{}, listErr: other}, "svc", "dev", []ServerlessScheduleFunction{fn})
+	var missing *MissingPermissionError
+	if err == nil || errors.As(err, &missing) {
+		t.Fatalf("a throttle is not a missing permission: %v", err)
 	}
 }

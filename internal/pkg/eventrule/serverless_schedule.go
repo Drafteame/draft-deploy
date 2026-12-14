@@ -2,6 +2,7 @@ package eventrule
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -9,12 +10,40 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
+	"github.com/aws/smithy-go"
 )
 
 // serverlessRuleNameKeep is how many leading characters of a Serverless schedule rule
 // name are deterministic. CloudFormation names the rule "<stack>-<LogicalId>-<12 random>"
 // and cuts the whole name to 64 characters, so the stack and the logical id are cut at 51.
 const serverlessRuleNameKeep = 51
+
+// RecoveryPolicy is the CI policy that has to allow the reads of the guard.
+const RecoveryPolicy = "DraftDeployRecovery"
+
+// MissingPermissionError says which EventBridge read the credentials are not allowed to make.
+// The check fails: nothing is assumed about rules that could not be read.
+type MissingPermissionError struct {
+	Action string
+	Err    error
+}
+
+func (e *MissingPermissionError) Error() string {
+	return fmt.Sprintf("the check of the Serverless schedule rules needs %s and the credentials are denied: add it to the %s policy: %v", e.Action, RecoveryPolicy, e.Err)
+}
+
+func (e *MissingPermissionError) Unwrap() error { return e.Err }
+
+// accessDenied wraps err as a *MissingPermissionError when the API denied the call.
+func accessDenied(action string, err error) error {
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		if code := apiErr.ErrorCode(); code == "AccessDeniedException" || code == "AccessDenied" {
+			return &MissingPermissionError{Action: action, Err: err}
+		}
+	}
+	return err
+}
 
 // maxRulePages caps the pages read while listing rules.
 const maxRulePages = 200
@@ -129,7 +158,7 @@ func listRuleNames(ctx context.Context, api RuleAPI, prefix string) ([]string, e
 	for page := 0; page < maxRulePages; page++ {
 		out, err := api.ListRules(ctx, &eventbridge.ListRulesInput{NamePrefix: aws.String(prefix), NextToken: token})
 		if err != nil {
-			return nil, err
+			return nil, accessDenied("events:ListRules", err)
 		}
 		for _, r := range out.Rules {
 			names = append(names, aws.ToString(r.Name))
@@ -148,7 +177,7 @@ func listTargetARNs(ctx context.Context, api RuleAPI, rule string) ([]string, er
 	for page := 0; page < maxRulePages; page++ {
 		out, err := api.ListTargetsByRule(ctx, &eventbridge.ListTargetsByRuleInput{Rule: aws.String(rule), NextToken: token})
 		if err != nil {
-			return nil, err
+			return nil, accessDenied("events:ListTargetsByRule", err)
 		}
 		for _, t := range out.Targets {
 			arns = append(arns, aws.ToString(t.Arn))
