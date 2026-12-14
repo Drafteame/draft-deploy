@@ -189,6 +189,12 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 			if mappingErr != nil {
 				result.Errors = append(result.Errors, coreplan.ReadError{Resource: &mappingResource, Operation: "API Gateway domain mappings", Err: mappingErr})
 			} else {
+				for i := range mappings {
+					// Name the API that owns a taken key (best effort: the id alone is still reported).
+					if mappings[i].Key == httpDesired.Mapping.Key && mappings[i].APIID != httpDesired.Mapping.APIID {
+						mappings[i].APIName = httpapiAPIName(ctx, httpClient, mappings[i].APIID)
+					}
+				}
 				mappingChanges, mappingWarnings := coreplan.CompareAPIMapping(*httpDesired.Mapping, mappings)
 				result.Changes = append(result.Changes, mappingChanges...)
 				result.Warnings = append(result.Warnings, mappingWarnings...)
@@ -237,6 +243,11 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 	}
 	if len(result.Errors) > 0 {
 		return ExitError{1, errors.New("plan failed with read errors")}
+	}
+	// A taken mapping key is not a difference to apply: a deploy refuses it before it writes anything, so the plan
+	// fails the same way instead of reporting it as one more change.
+	if err := mappingConflict(result); err != nil {
+		return err
 	}
 	if result.HasChanges() {
 		return ExitError{2, errors.New("differences detected")}
@@ -312,4 +323,24 @@ func observeResources(ctx context.Context, service *config.ServiceConfig, cfg aw
 		}
 	}
 	return observed, nil
+}
+
+// httpapiAPIName is the name of the API with that id, or "" when it cannot be read.
+func httpapiAPIName(ctx context.Context, client *httpapi.AWSClient, id string) string {
+	api, err := client.GetAPI(ctx, id)
+	if err != nil {
+		return ""
+	}
+	return api.Name
+}
+
+// mappingConflict is the failure of a plan whose mapping key is taken by another API or stage (exit 1): the message names
+// the key, the domain and the API that owns it, as the warning does. nil when there is no such warning.
+func mappingConflict(result coreplan.Result) error {
+	for _, w := range result.Warnings {
+		if w.Code == coreplan.MappingConflictCode {
+			return ExitError{1, errors.New(w.Message)}
+		}
+	}
+	return nil
 }

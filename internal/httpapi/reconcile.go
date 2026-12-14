@@ -56,7 +56,7 @@ func Preflight(ctx context.Context, client APIGatewayV2, desired Desired) (Desir
 			}
 			for _, mapping := range page.Items {
 				if mapping.Key == desired.Mapping.Key && (desired.Mapping.APIID == "" || CompareMapping(*desired.Mapping, &mapping) == MappingConflict) {
-					return desired, fmt.Errorf("mapping key %q already points to api=%q stage=%q", mapping.Key, mapping.APIID, mapping.Stage)
+					return desired, fmt.Errorf("mapping key %q on %s already points to api %s stage=%q", mapping.Key, desired.Mapping.DomainName, DescribeAPI(ctx, client, mapping.APIID), mapping.Stage)
 				}
 			}
 			if page.Next == "" {
@@ -252,7 +252,7 @@ func validateMapping(ctx context.Context, apiClient APIGatewayV2, desired Desire
 				continue
 			}
 			if CompareMapping(*desired.Mapping, &mapping) == MappingConflict {
-				return false, fmt.Errorf("mapping key %q already points to api=%q stage=%q", mapping.Key, mapping.APIID, mapping.Stage)
+				return false, fmt.Errorf("mapping key %q on %s already points to api %s stage=%q", mapping.Key, desired.Mapping.DomainName, DescribeAPI(ctx, apiClient, mapping.APIID), mapping.Stage)
 			}
 			return false, nil
 		}

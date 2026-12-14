@@ -2,6 +2,7 @@ package plan
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"sort"
 	"strings"
@@ -66,6 +67,10 @@ func CompareHTTP(desired httpapi.Desired, observed httpapi.Observed) (changes []
 	return changes, warnings
 }
 
+// MappingConflictCode is the Code of the warning that says a mapping key is taken by another API or stage. `plan` ends
+// with exit 1 when it has one: a deploy would refuse it before writing anything.
+const MappingConflictCode = "mapping-conflict"
+
 func CompareAPIMapping(desired httpapi.MappingSpec, observed []httpapi.ObservedMapping) (changes []Change, warnings []Warning) {
 	resource := ResourceIdentity{Type: "HTTP mapping", Name: desired.DomainName + "/" + desired.Key}
 	for _, mapping := range observed {
@@ -79,7 +84,11 @@ func CompareAPIMapping(desired httpapi.MappingSpec, observed []httpapi.ObservedM
 			{Field: "apiId", Observed: mapping.APIID, Desired: desired.APIID},
 			{Field: "stage", Observed: mapping.Stage, Desired: desired.Stage},
 		}})
-		warnings = append(warnings, Warning{Resource: &resource, Code: "mapping-conflict", Message: "mapping key exists for another API or stage; it will not be overwritten"})
+		owner := mapping.APIID
+		if mapping.APIName != "" {
+			owner = fmt.Sprintf("%s (%s)", mapping.APIID, mapping.APIName)
+		}
+		warnings = append(warnings, Warning{Resource: &resource, Code: MappingConflictCode, Message: fmt.Sprintf("mapping key %q on %s already points to API %s stage %s; it will not be overwritten", desired.Key, desired.DomainName, owner, mapping.Stage)})
 		return changes, warnings
 	}
 	return []Change{{Resource: resource, Action: Create, Diffs: []Difference{

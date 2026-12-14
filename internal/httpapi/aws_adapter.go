@@ -179,6 +179,15 @@ func (c *AWSClient) ListAPIs(ctx context.Context, token string) (APIPage, error)
 	return page, nil
 }
 
+// GetAPI reads one API by id (read only).
+func (c *AWSClient) GetAPI(ctx context.Context, id string) (API, error) {
+	out, err := c.api.GetApi(ctx, &apigatewayv2.GetApiInput{ApiId: awssdk.String(id)})
+	if err != nil {
+		return API{}, err
+	}
+	return API{ID: awssdk.ToString(out.ApiId), Name: awssdk.ToString(out.Name), ManagedBy: out.Tags["managedBy"]}, nil
+}
+
 func (c *AWSClient) CreateAPI(ctx context.Context, name string) (API, error) {
 	out, err := c.api.CreateApi(ctx, &apigatewayv2.CreateApiInput{
 		Name: awssdk.String(name), ProtocolType: apigatewaytypes.ProtocolTypeHttp,

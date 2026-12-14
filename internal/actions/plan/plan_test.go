@@ -57,3 +57,16 @@ func TestCheckRolloutPrintsEveryProblemOfEveryStage(t *testing.T) {
 		t.Fatalf("a pkl error is one line: n=%d %q", n, out.String())
 	}
 }
+
+func TestMappingConflictEndsThePlanWithExit1(t *testing.T) {
+	conflict := coreplan.Result{Warnings: []coreplan.Warning{{Code: coreplan.MappingConflictCode, Message: `mapping key "orders" on api-origin.dev.example already points to API api-2 (legacy) stage $default; it will not be overwritten`}}}
+	err := mappingConflict(conflict)
+	var exit ExitError
+	if !errors.As(err, &exit) || exit.Code != 1 || !strings.Contains(err.Error(), "api-2 (legacy)") {
+		t.Fatalf("err = %v, want exit 1 naming the owner", err)
+	}
+	other := coreplan.Result{Warnings: []coreplan.Warning{{Code: "cors-unverified", Message: "x"}}}
+	if err := mappingConflict(other); err != nil {
+		t.Fatalf("another warning ended the plan: %v", err)
+	}
+}

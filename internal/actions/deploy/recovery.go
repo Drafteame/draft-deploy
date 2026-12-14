@@ -44,9 +44,10 @@ import (
 // no client and the deploy goes on untouched.
 //
 // Where the hook sits in Exec: after the checks that only read (the role
-// compatibility, the rollout policy, the HTTP API compilation) and BEFORE the first
-// step that changes AWS in the default deploy (the HTTP API preflight, the IAM
-// role, the SSM resolution, the build, the functions). Nothing before it moved.
+// compatibility, the rollout policy, the HTTP API compilation, the HTTP API preflight:
+// a mapping key another API holds refuses the deploy there) and BEFORE the first
+// step that changes AWS in the default deploy (the IAM role, the SSM resolution,
+// the build, the functions). Nothing before it moved.
 type Recovery struct {
 	// Flags are the root persistent flags (--state-table, --package-bucket, --request-id).
 	Flags recovery.Config

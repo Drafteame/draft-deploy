@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -48,6 +49,8 @@ type seamEndpoint struct {
 	hosts  map[string]int
 	ops    []string
 	lambda *fakes.Lambda
+	// apigw answers the API Gateway v2 requests (host apigateway.*); nil refuses them, like any host the seam does not play.
+	apigw func(req *http.Request) (*http.Response, error)
 }
 
 func newSeamEndpoint() *seamEndpoint {
@@ -126,6 +129,8 @@ func (e *seamEndpoint) RoundTrip(req *http.Request) (*http.Response, error) {
 	switch {
 	case strings.HasPrefix(host, "logs."), strings.HasPrefix(host, "events."):
 		return seamResp(200, map[string]any{}), nil
+	case strings.HasPrefix(host, "apigateway.") && e.apigw != nil:
+		return e.apigw(req)
 	case !strings.HasPrefix(host, "lambda."):
 		return nil, fmt.Errorf("seam endpoint: unexpected AWS host %q", host)
 	}
@@ -276,7 +281,14 @@ type seamRun struct {
 // dependencies; mutate wires the Recovery hook.
 func runSeam(t *testing.T, mutate func(*Deps)) seamRun {
 	t.Helper()
+	return runSeamWith(t, nil, mutate)
+}
+
+// runSeamWith is runSeam with an API Gateway played by apigw (nil: the host is refused).
+func runSeamWith(t *testing.T, apigw func(*http.Request) (*http.Response, error), mutate func(*Deps)) seamRun {
+	t.Helper()
 	e := newSeamEndpoint()
+	e.apigw = apigw
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "cmd", "handler"), 0o755); err != nil {
 		t.Fatal(err)
@@ -284,6 +296,14 @@ func runSeam(t *testing.T, mutate func(*Deps)) seamRun {
 	for p, body := range map[string]string{"service.pkl": "", filepath.Join("cmd", "handler", "main.go"): "package main\n\nfunc main() {}\n"} {
 		if err := os.WriteFile(filepath.Join(dir, p), []byte(body), 0o644); err != nil {
 			t.Fatal(err)
+		}
+	}
+	if apigw != nil {
+		// A service with an HTTP API asks git for the revision it deploys.
+		for _, args := range [][]string{{"init", "-q"}, {"-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "seed"}} {
+			if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
 		}
 	}
 	zero := 10

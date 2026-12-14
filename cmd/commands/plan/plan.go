@@ -15,6 +15,12 @@ var opts planaction.Options
 var planCmd = &cobra.Command{
 	Use:   "plan",
 	Short: "Compare PKL configuration with AWS without modifying it",
+	Long: `Compare PKL configuration with AWS without modifying it.
+
+Exit codes: 0 no differences; 2 differences detected; 1 an error, a read error, or an
+HTTP API mapping key that another API (or another stage) already holds: a deploy would
+refuse it before writing anything, and the message names the key, the domain and the
+API that owns it.`,
 	Run: func(cmd *cobra.Command, _ []string) {
 		common.ChDir(cmd)
 		if err := planaction.Exec(cmd.Context(), opts, os.Stdout); err != nil {
