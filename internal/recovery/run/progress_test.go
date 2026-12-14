@@ -47,14 +47,19 @@ func TestProgressLinesOfADirectDeploy(t *testing.T) {
 		"traffic swap: 10/25 aliases", "traffic swap: 20/25 aliases", "traffic swap: 25 aliases at 100%, live at ",
 		"traffic swap: validated in ",
 		"finalize: ",
+		// The sub-steps of prepare, as each ends, the traffic baselines and the strategy that runs.
+		"prepare: verify done in ", "prepare: lease done in ", "prepare: observe done in ", "prepare: plan done in ",
+		"prepare: traffic baselines 10/25 functions", "prepare: traffic baselines 20/25 functions", "prepare: baselines done in ",
+		"Rollout: strategy=direct",
 	} {
 		if !pl.has(want) {
 			t.Errorf("no progress line starting %q in %q", want, pl.lines)
 		}
 	}
-	// About one line per 10 functions: 25 functions make 2 intermediate lines per phase, never 25.
-	if n := len(pl.lines); n != 11 {
-		t.Errorf("%d progress lines, want 11: %q", n, pl.lines)
+	// About one line per 10 functions: 25 functions make 2 intermediate lines per phase, never 25 (19 lines: the 11 of the phases,
+	// 5 sub-steps of prepare, 2 of the baselines and the Rollout line).
+	if n := len(pl.lines); n != 19 {
+		t.Errorf("%d progress lines, want 19: %q", n, pl.lines)
 	}
 	for _, bad := range []string{"prepare: observed 25/25", "publish: 5/25", "publish: 11/25", "traffic swap: 25/25"} {
 		if pl.has(bad) {

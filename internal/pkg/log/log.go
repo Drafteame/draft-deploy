@@ -12,6 +12,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
@@ -155,7 +156,20 @@ func Exit(code int, args ...any) {
 	Terminate(code)
 }
 
+// lastWrite is when the latest line was written (UnixNano); LastWrite exposes it so a heartbeat knows whether the log has been silent.
+var lastWrite atomic.Int64
+
+// LastWrite is the time of the latest line any level wrote (zero: none yet).
+func LastWrite() time.Time {
+	n := lastWrite.Load()
+	if n == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, n)
+}
+
 func out(w io.Writer, level string, levelStyle lipgloss.Style, message string) {
+	lastWrite.Store(time.Now().UnixNano())
 	label := levelStyle.Render("[" + level + "]")
 	if showTime {
 		ts := time.Now().Format(time.RFC3339)

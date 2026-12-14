@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Drafteame/draft-deploy/internal/pkg/heartbeat"
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
@@ -31,6 +32,15 @@ type progress struct {
 	published          int
 	swapTotal, swapped int
 	prepared           bool // prepareDone ran: later observations (the close) write no lines
+
+	// What the heartbeat says (see status): the phase now, when it began, the latest prepare sub-step that ended, and the
+	// observation counters of prepare.
+	phase                     telemetry.SpanName
+	phaseStart, subStart      time.Time
+	lastSub                   string
+	observed, observeTotal    int
+	baselined_, baselineTotal int  // traffic baselines read (one function at a time) of the aliases that need one
+	live_                     bool // the aliases are all at 100%: what remains of the swap is validation
 }
 
 func newProgress(r *runner) *progress {
@@ -42,7 +52,83 @@ func newProgress(r *runner) *progress {
 	if p.began.IsZero() {
 		p.began = now
 	}
+	p.phase, p.phaseStart, p.subStart = telemetry.SpanPrepare, now, now
+	heartbeat.SetStatus(p.status)
 	return p
+}
+
+// status is the heartbeat line: the phase, its counters and how long it has been running. It is "" once the deploy has no phase.
+func (p *progress) status() string {
+	if p == nil {
+		return ""
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.phase == (telemetry.SpanName{}) {
+		return ""
+	}
+	var detail string
+	switch p.phase {
+	case telemetry.SpanPrepare:
+		detail = "starting"
+		if p.lastSub != "" {
+			detail = p.lastSub + " done"
+		}
+		if p.observeTotal > 0 && p.lastSub != "observe" && p.lastSub != "plan" && p.lastSub != "baselines" {
+			detail += fmt.Sprintf(", observed %d/%d functions", p.observed, p.observeTotal)
+		}
+		if p.baselineTotal > 0 && p.lastSub != "baselines" {
+			detail += fmt.Sprintf(", traffic baselines %d/%d", p.baselined_, p.baselineTotal)
+		}
+	case telemetry.SpanPublish:
+		detail = fmt.Sprintf("%d/%d functions", p.published, p.publishTotal)
+	case telemetry.SpanTrafficSwap:
+		detail = fmt.Sprintf("%d/%d aliases", p.swapped, p.swapTotal)
+		if p.live_ {
+			detail = fmt.Sprintf("%d aliases at 100%%, validating", p.swapTotal)
+		}
+	default:
+		detail = "running"
+	}
+	return fmt.Sprintf("%s: %s (%s in this phase, %s since the start)", phaseLabel(p.phase), detail,
+		secs(p.clk.Now().Sub(p.phaseStart)), secs(p.clk.Now().Sub(p.began)))
+}
+
+// baselinesBegin starts the traffic baselines of total aliases.
+func (p *progress) baselinesBegin(total int) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.baselined_, p.baselineTotal = 0, total
+	p.mu.Unlock()
+}
+
+// baselined counts one traffic baseline read.
+func (p *progress) baselined() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.baselined_++
+	n, total := p.baselined_, p.baselineTotal
+	p.mu.Unlock()
+	if total >= 2*ProgressEvery && n%ProgressEvery == 0 && n < total {
+		p.line("%s: traffic baselines %d/%d functions", phaseLabel(telemetry.SpanPrepare), n, total)
+	}
+}
+
+// sub ends a sub-step of prepare (verify, lease, observe, plan, baselines) and says how long it took.
+func (p *progress) sub(name string) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	now := p.clk.Now()
+	took := now.Sub(p.subStart)
+	p.subStart, p.lastSub = now, name
+	p.mu.Unlock()
+	p.line("%s: %s done in %s", phaseLabel(telemetry.SpanPrepare), name, secs(took))
 }
 
 func (p *progress) line(format string, a ...any) {
@@ -61,18 +147,19 @@ func (p *progress) observing(ctx context.Context, total int) context.Context {
 	}
 	p.mu.Lock()
 	done := p.prepared
+	if !done {
+		p.observed, p.observeTotal = 0, total
+	}
 	p.mu.Unlock()
-	if done || total < 2*ProgressEvery {
+	if done {
 		return ctx
 	}
-	var mu sync.Mutex
-	n := 0
 	return observe.WithProgress(ctx, func() {
-		mu.Lock()
-		n++
-		at := n
-		mu.Unlock()
-		if at%ProgressEvery == 0 && at < total {
+		p.mu.Lock()
+		p.observed++
+		at := p.observed
+		p.mu.Unlock()
+		if total >= 2*ProgressEvery && at%ProgressEvery == 0 && at < total {
 			p.line("%s: observed %d/%d functions", phaseLabel(telemetry.SpanPrepare), at, total)
 		}
 	})
@@ -85,6 +172,8 @@ func (p *progress) prepareDone() {
 	}
 	p.mu.Lock()
 	p.prepared = true
+	p.phase = telemetry.SpanPublish
+	p.phaseStart = p.clk.Now()
 	p.mu.Unlock()
 	p.line("%s: lease, verify, observe, plan in %s", phaseLabel(telemetry.SpanPrepare), secs(p.clk.Now().Sub(p.prepareStart)))
 }
@@ -96,6 +185,7 @@ func (p *progress) publishBegin(total int) {
 	}
 	p.mu.Lock()
 	p.publishStart, p.publishTotal = p.clk.Now(), total
+	p.phase, p.phaseStart = telemetry.SpanPublish, p.publishStart
 	p.mu.Unlock()
 }
 
@@ -134,6 +224,7 @@ func (p *progress) swapBegin(total int) {
 	}
 	p.mu.Lock()
 	p.swapStart, p.swapTotal = p.clk.Now(), total
+	p.phase, p.phaseStart = telemetry.SpanTrafficSwap, p.swapStart
 	p.mu.Unlock()
 }
 
@@ -158,6 +249,7 @@ func (p *progress) live(detail string) {
 	}
 	p.mu.Lock()
 	total := p.swapTotal
+	p.live_ = true
 	p.mu.Unlock()
 	if total == 0 {
 		return
@@ -172,6 +264,7 @@ func (p *progress) swapDone() {
 	}
 	p.mu.Lock()
 	total, start := p.swapTotal, p.swapStart
+	p.phase, p.phaseStart = telemetry.SpanFinalize, p.clk.Now()
 	p.mu.Unlock()
 	if total == 0 {
 		return
@@ -189,6 +282,9 @@ func (p *progress) finalizeDone(since time.Time) {
 	if p == nil {
 		return
 	}
+	p.mu.Lock()
+	p.phase = telemetry.SpanName{}
+	p.mu.Unlock()
 	p.line("%s: triggers, deletes, prune, close in %s", phaseLabel(telemetry.SpanFinalize), secs(p.clk.Now().Sub(since)))
 }
 

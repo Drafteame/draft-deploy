@@ -191,6 +191,13 @@ func (x *executor) start() error {
 	if err := x.checkPlan(); err != nil {
 		return err
 	}
+	pending := map[string]bool{}
+	for _, ps := range x.plan.Steps {
+		if _, done := x.baselines[ps.Function]; ps.Spec.Alias != nil && !done {
+			pending[ps.Function] = true
+		}
+	}
+	x.r.prog.baselinesBegin(len(pending))
 	for _, ps := range x.plan.Steps {
 		if ps.Spec.Alias == nil {
 			continue
@@ -208,12 +215,14 @@ func (x *executor) start() error {
 			return err
 		}
 		x.baselines[ps.Function] = b
+		x.r.prog.baselined()
 		telemetry.SetFunctionPrevious(x.ctx, p.Function, b.BlueVersion)
 		if b.TrafficReason == alias.TrafficReasonReadFailed {
 			// The span says it too (validation.traffic_class=unmeasured): the release goes on and keeps its watch.
 			x.warn(fmt.Sprintf("function %s: the traffic of the live version could not be measured (%s): the direct release keeps its watch", ps.Function, b.TrafficReason))
 		}
 	}
+	x.r.prog.sub("baselines")
 	// Persist every Baseline BEFORE the first alias of any function moves, so a crash
 	// after a move leaves what R3 and R4 need (CONTRACTS, contract-11).
 	if err := x.persistBaselines(); err != nil {

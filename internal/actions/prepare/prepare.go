@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
@@ -28,6 +29,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/pkg/aws"
 	"github.com/Drafteame/draft-deploy/internal/pkg/build"
+	"github.com/Drafteame/draft-deploy/internal/pkg/heartbeat"
 	"github.com/Drafteame/draft-deploy/internal/pkg/log"
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
@@ -270,6 +272,14 @@ func Run(ctx context.Context, opts Options, d Deps) (*Result, error) {
 	}
 	out := make([]built, len(keys))
 	errs := make([]error, len(keys))
+	var compiled atomic.Int64
+	listener, uploadStatus := pkgstore.LogProgress(func(l string) { log.Info(l) })
+	heartbeat.SetStatus(func() string {
+		if up := uploadStatus(); up != "" {
+			return "package: " + up
+		}
+		return fmt.Sprintf("package: compiled %d/%d functions", compiled.Load(), len(keys))
+	})
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, buildWorkers(opts, len(keys)))
 	for i, key := range keys {
@@ -296,6 +306,7 @@ func Run(ctx context.Context, opts Options, d Deps) (*Result, error) {
 				if err != nil {
 					return fmt.Errorf("normalizing zip of %s: %w", key, err)
 				}
+				compiled.Add(1)
 				out[i] = built{zip: norm, fn: model.ManifestFunction{
 					Name:      resolved.AWSName,
 					ZipSHA256: pkgstore.SHA256Hex(norm),
@@ -325,7 +336,7 @@ func Run(ctx context.Context, opts Options, d Deps) (*Result, error) {
 		m.Functions[key] = fn
 	}
 
-	store := pkgstore.New(d.S3, opts.Bucket)
+	store := pkgstore.New(d.S3, opts.Bucket).WithProgress(listener)
 	if d.Sleep != nil {
 		store = store.WithSleep(d.Sleep)
 	}

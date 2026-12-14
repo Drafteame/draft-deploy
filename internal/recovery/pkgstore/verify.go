@@ -168,6 +168,9 @@ func (s *Store) Verify(ctx context.Context, service, stage, account, region, has
 		out.Zips[fk] = z
 		info.Bytes += z.Size
 		info.Files++
+		if s.progress != nil {
+			s.progress(Progress{Op: "verify", Done: int(info.Files), Total: len(fks), Bytes: info.Bytes})
+		}
 		mu.Unlock()
 		return nil
 	})

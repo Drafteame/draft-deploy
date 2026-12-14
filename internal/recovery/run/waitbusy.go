@@ -72,6 +72,9 @@ type WaitOptions struct {
 	Sleep     func(ctx context.Context, d time.Duration) error
 	// Notify is called when the wait starts and every minute after, with what to tell the developer.
 	Notify func(f outcome.Facts)
+	// Tick is called at every poll while the service is still BUSY (every Poll, 15 s by default), with how long the wait has
+	// lasted, its cap and the operation that holds the service: the deploy log says what it waits for between two notices.
+	Tick func(waited, cap time.Duration, holderOp string)
 }
 
 func (o WaitOptions) withDefaults() WaitOptions {
@@ -138,6 +141,9 @@ func WaitIdle(ctx context.Context, st StateReader, pk string, opts WaitOptions) 
 		if waited >= o.Cap {
 			err = busy
 			return waited, err
+		}
+		if o.Tick != nil {
+			o.Tick(waited, o.Cap, busy.OpID)
 		}
 		if o.Notify != nil && (lastNotice.IsZero() || now.Sub(lastNotice) >= waitNotifyEvery) {
 			lastNotice = now

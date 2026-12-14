@@ -412,6 +412,7 @@ func (r *runner) proceed(s *Session) error {
 		pkg.Manifest.BaseGeneration = in.PreparedBase
 	}
 	s.Package, s.Manifest = pkg, pkg.Manifest
+	r.prog.sub("verify")
 
 	// 3. Onboard when STATE is missing (before acquiring).
 	state, err := d.Store.GetState(r.ctx, r.pk)
@@ -487,6 +488,7 @@ func (r *runner) proceed(s *Session) error {
 		return err
 	}
 	s.Lease = r.lease
+	r.prog.sub("lease")
 	if stale {
 		if _, err := recover.Reauthorize(r.ctx, d.Store, recover.ReauthorizeInput{
 			PK: r.pk, OpID: r.opID, Actor: in.Reauthorize.Actor, Reason: in.Reauthorize.Reason, Fence: r.lease.Fence(),
@@ -684,6 +686,7 @@ func (r *runner) plan(s *Session, state model.State) error {
 		}
 		telemetry.ObserveRetry(r.ctx, stableWait)
 	}
+	r.prog.sub("observe")
 	s.Observed = observed
 	s.Manifest = keepDeployedReleaseMetadata(s.Manifest, observed)
 	_, s.metadata = releaseMetadata(resolved, observed)
@@ -696,6 +699,7 @@ func (r *runner) plan(s *Session, state model.State) error {
 	if err != nil {
 		return r.block(reason, err)
 	}
+	r.prog.sub("plan")
 	return nil
 }
 

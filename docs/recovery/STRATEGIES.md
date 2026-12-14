@@ -59,12 +59,21 @@ stop a dev deploy; the errors show up in Datadog afterwards.
 ## Deploy log
 
 The deploy log writes one `[INFO]` line when each phase ends, with its time, named like the trace spans (`deploy.package`, `deploy.prepare`, `deploy.publish`,
-`deploy.traffic_swap`, `deploy.finalize`), and, during publish and traffic swap, one progress line about every 10 functions instead of one per function:
+`deploy.traffic_swap`, `deploy.finalize`), and, during upload, publish and traffic swap, one progress line about every 10 functions or zips instead of one per item:
 
 ```
+[INFO] upload: 70 zips, 720 MB
+[INFO] upload: 40/70 zips, 410/720 MB
 [INFO] package: 70 zips uploaded in 3.1s
+[INFO] prepare: verify done in 2.0s
+[INFO] prepare: lease done in 0.4s
 [INFO] prepare: observed 30/70 functions
+[INFO] prepare: observe done in 28.9s
+[INFO] prepare: plan done in 0.2s
+[INFO] prepare: traffic baselines 30/70 functions
+[INFO] prepare: baselines done in 3.1s
 [INFO] prepare: lease, verify, observe, plan in 35.2s
+[INFO] Rollout: strategy=direct (configured gradual: every function is low traffic: judged by the healthcheck only, direct)
 [INFO] publish: 30/70 functions
 [INFO] publish: 70/70 in 68.8s
 [INFO] traffic swap: 70 aliases at 100%, live at 144s
@@ -72,9 +81,21 @@ The deploy log writes one `[INFO]` line when each phase ends, with its time, nam
 [INFO] finalize: triggers, deletes, prune, close in 3.2s
 ```
 
-The observation of a service with 20 functions or more reports every 10 functions read. `live at` counts from the start of the deploy. A watch announces itself (`traffic swap: watching CloudWatch for 1m0s`) so its wait does not look like a hang.
-The lines come from `run.Deps.Progress`; the package line is written by the deploy action, which owns that phase. A gradual rollout writes the phase lines but no
-per-alias progress, and a resumed operation and the sequential executor (`--concurrency 1`) write only the `prepare` line (or none).
+A service with 20 functions or more reports every 10 functions observed or measured (the traffic baselines are read one function at a time). The verify of ZIPs already in S3 reports like the upload (`verify: 40/70 zips, 410 MB`). `live at` counts from the start of the deploy. A watch announces itself (`traffic swap: watching CloudWatch for 1m0s`) so its wait does not look like a hang. The `Rollout:` line shows the strategy that RUNS, written after the traffic check; the configured one is the line before the package.
+
+### The log never goes silent
+
+A heartbeat (`internal/pkg/heartbeat`) writes one line whenever 15 s pass without any other line, with the current phase, its counters and how long it has been running. When something holds the deploy back, the line says what it waits for and why:
+
+```
+[INFO] traffic swap: 22/70 aliases (95.3s in this phase, 4m10.0s since the start), waiting on the Lambda quota: 31 throttles, rate 0.5 req/s (reads 3.3 req/s), 2m41s of calls held
+[INFO] waiting for deploy op-1a2b of this service, 2m10s of 15m
+```
+
+The Lambda quota cause appears when, since the previous line, the rate limiter held a call back or AWS throttled one (`run.QuotaWaits`, from the limiter of the process). The wait for the lease (`--wait-busy`) writes its own line at every poll (15 s). `TestLogNeverGoesSilentWhileThrottled` pins the rule with a Lambda fake that throttles and stalls the alias moves.
+
+The lines come from `run.Deps.Progress`, the upload and the package line are written by the deploy action, which owns that phase. A gradual rollout writes the phase lines but no
+per-alias progress, and a resumed operation and the sequential executor (`--concurrency 1`) write only the `prepare` line (or none); the heartbeat runs in every case.
 
 ## Minimums per stage
 
