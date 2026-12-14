@@ -226,6 +226,7 @@ func TestKillMatrixResume(t *testing.T) {
 			total := len(ref.e.steps(t, rep.OperationID))
 			if strat == "progressive" {
 				// The plan really has 5 stages: a and b (c is unchanged) move at 5, 20, 50, 75 and 100 percent, the new d once.
+				// Every move is validated: the strict default bake (120 s, DEV-1019) adds the validation after the 100%, for a, b and d.
 				moves, stages := 0, 0
 				for _, r := range ref.e.steps(t, rep.OperationID) {
 					switch r.Kind {
@@ -235,8 +236,8 @@ func TestKillMatrixResume(t *testing.T) {
 						stages++
 					}
 				}
-				if moves != 2*5+1 || stages != 2*4 {
-					t.Fatalf("the progressive plan made %d alias moves and %d stage validations, want 11 and 8", moves, stages)
+				if moves != 2*5+1 || stages != 2*5+1 {
+					t.Fatalf("the progressive plan made %d alias moves and %d stage validations, want 11 and 11", moves, stages)
 				}
 			}
 			covered := map[string]bool{}
