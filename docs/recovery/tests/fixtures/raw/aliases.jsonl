@@ -1,0 +1,2 @@
+{"function": "platform-test-dev-tracehttp", "data": {"Aliases": [{"AliasArn": "arn:aws:lambda:us-east-2:776658659836:function:platform-test-dev-tracehttp:live", "Name": "live", "FunctionVersion": "7"}]}}
+{"function": "platform-test-dev-traceconsumer", "data": {"Aliases": [{"AliasArn": "arn:aws:lambda:us-east-2:776658659836:function:platform-test-dev-traceconsumer:live", "Name": "live", "FunctionVersion": "4"}]}}

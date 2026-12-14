@@ -26,7 +26,7 @@ changelog_file = "CHANGELOG.md"
 schema_pattern = "(break|build|ci|docs|feat|fix|perf|refactor|style|test|chore|revert|bump|deps)(\\([^)]+\\))?!?:(\\s.*)"
 
 # Every bumpable type; the MAJOR/MINOR/PATCH mapping lives in bump_map below.
-bump_pattern = "^(break|build|feat|fix|refactor|style|test|revert|deps|chore)(\\([^)]+\\))?!?:"
+bump_pattern = "^(break|build|feat|fix|perf|refactor|style|test|revert|deps|chore)(\\([^)]+\\))?!?:"
 
 # Changelog only lists user-facing types. Noise (chore/style/test/refactor/
 # build/ci/docs) still bumps where bump_pattern says so, but never surfaces.
@@ -37,13 +37,14 @@ change_type_order = ["Breaking Changes", "Features", "Bug Fixes", "Dependencies"
 
 #   break                                        -> MAJOR
 #   build / feat / revert                        -> MINOR
-#   fix / refactor / style / test / deps / chore -> PATCH
+#   fix / perf / refactor / style / test / deps / chore -> PATCH
 [tool.commitizen.customize.bump_map]
 break = "MAJOR"
 build = "MINOR"
 feat = "MINOR"
 revert = "MINOR"
 fix = "PATCH"
+perf = "PATCH"
 refactor = "PATCH"
 style = "PATCH"
 test = "PATCH"
@@ -58,6 +59,7 @@ build = "MINOR"
 feat = "MINOR"
 revert = "MINOR"
 fix = "PATCH"
+perf = "PATCH"
 refactor = "PATCH"
 style = "PATCH"
 test = "PATCH"

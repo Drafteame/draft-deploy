@@ -1,3 +1,154 @@
+## v0.15.0 (2026-12-14)
+
+### Features
+
+- **status**: record who deploys and expose the running release in live (#121)
+- **rollout**: release dev and feature without a watch, with opt-in safe deploy and a deploy log [DEV-1064] (#120)
+
+## v0.14.7 (2026-12-14)
+
+### Bug Fixes
+
+- strict stages never degrade a progressive deploy to direct [DEV-1143] (#117)
+
+## v0.14.6 (2026-12-12)
+
+### Bug Fixes
+
+- retry a throttled VALIDATE_SERVICE ping in place instead of repeating the step [DEV-1062] (#114)
+
+## v0.14.5 (2026-12-12)
+
+## v0.14.4 (2026-12-11)
+
+## v0.14.3 (2026-12-11)
+
+### Bug Fixes
+
+- close the gaps found by the independent review of cancel, IAM removal and log retention [DEV-1059] (#112)
+
+## v0.14.2 (2026-12-10)
+
+## v0.14.1 (2026-12-10)
+
+### Bug Fixes
+
+- cut package reads that stop making progress (#109)
+
+## v0.14.0 (2026-12-09)
+
+### Features
+
+- record the deploy version in the ledger for the rollback outcome [DEV-779] (#108)
+
+## v0.13.2 (2026-12-09)
+
+### Bug Fixes
+
+- **recovery**: say what to run after an interrupted deploy, and open the right trace [DEV-1049] (#106)
+
+## v0.13.1 (2026-12-08)
+
+### Bug Fixes
+
+- report every rollout configuration problem at once, span tree goldens and blocked deploy outcome [DEV-888] [DEV-1020] (#105)
+
+## v0.13.0 (2026-12-08)
+
+### Features
+
+- error catalog, outcome.json, --wait-busy and strict data grace (#104)
+
+## v0.12.2 (2026-12-08)
+
+### Bug Fixes
+
+- **release**: perf commits bump the patch version (#103)
+
+## v0.12.1 (2026-12-04)
+
+### Bug Fixes
+
+- **otel,rollout**: trace shape, deploy metadata, a patient bake and redeploys [DEV-1005] [DEV-1009] [DEV-1010] (#101)
+
+## v0.12.0 (2026-12-03)
+
+### Features
+
+- **otel**: show the previous version on deploy.function and pin the failed publish span [DEV-1005] (#100)
+
+## v0.11.0 (2026-12-03)
+
+### Features
+
+- **otel**: export a deploy as phases and count AWS calls instead of spanning them [DEV-1005] (#99)
+
+## v0.10.0 (2026-12-03)
+
+### Features
+
+- **recovery**: production gates and opt-in OpenTelemetry tracing [DEV-898, DEV-904, DEV-953, DEV-783] (#98)
+
+## v0.9.1 (2026-12-03)
+
+### Bug Fixes
+
+- **planner**: rewrite the code of $LATEST when it is published with other code [DEV-995] (#97)
+
+## v0.9.0 (2026-12-03)
+
+### Features
+
+- **recovery**: add check-owner to fail a deploy made with the wrong tool [DEV-972] (#93)
+
+## v0.8.1 (2026-12-03)
+
+### Bug Fixes
+
+- **triggers**: keep the state of an existing trigger instead of enabling it [DEV-957] (#91)
+
+## v0.8.0 (2026-12-03)
+
+### Features
+
+- **recovery**: migration step that sets Retain on every resource of the stack [DEV-966] (#89)
+
+## v0.7.0 (2026-12-02)
+
+### Features
+
+- **recovery**: exit command, exited service guard and re-onboarding [DEV-964] (#88)
+- **events**: adopt Serverless EventBridge rules through ruleName [DEV-954] (#86)
+- **config**: skip the functions a service disables for the stage [DEV-948] (#84)
+
+### Bug Fixes
+
+- **recovery**: redeploying the live package ends NOOP without a new generation [DEV-963] (#87)
+
+## v0.6.0 (2026-12-02)
+
+### Features
+
+- **recovery**: revert to a previous generation or release SHA [DEV-943] (#82)
+
+## v0.5.0 (2026-12-02)
+
+### Features
+
+- **recovery**: recoverable deploys for Lambda (integration of the reviewed layers) (#81)
+
+## v0.4.0 (2026-10-23)
+
+### Features
+
+- set the log retention of each function's log group on deploy (#22)
+
+## v0.3.0 (2026-10-16)
+
+### Features
+
+- flag healthcheck invocations through the lambda ClientContext (#19)
+
 ## v0.2.3 (2026-10-13)
 
 ### Bug Fixes

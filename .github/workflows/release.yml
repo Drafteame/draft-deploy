@@ -1,9 +1,13 @@
 name: Release
 
 # On every push to main: compute the next version from conventional commits,
-# refresh flake.nix (version + vendorHash) so the tagged commit is buildable
-# by Nix consumers (backend-ci, api devenv), bump + changelog + tag with
-# commitizen, then publish binaries with GoReleaser.
+# bump + changelog + tag with commitizen, publish binaries with GoReleaser,
+# then update flake.nix on main with the new version and the hashes of those
+# published binaries.
+#
+# The flake update has to run after GoReleaser: the hashes pin release assets
+# that do not exist before the release job. It lands as a `ci:` commit on main,
+# which this workflow skips, so the release does not trigger another release.
 #
 # Pushes with no bumpable commit (docs, ci, ...) end early instead of failing.
 
@@ -27,7 +31,10 @@ jobs:
     # already out of the bump_pattern in .cz.toml, this just skips the job up
     # front instead of spending a nix build to reach the same conclusion.
     if: "!startsWith(github.event.head_commit.message, 'bump:') && !startsWith(github.event.head_commit.message, 'ci:')"
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: blacksmith-4vcpu-ubuntu-2204
+    permissions:
+      contents: write
+      actions: write  # required by configure-nix's cache post-step
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -46,85 +53,111 @@ jobs:
           path: _backend-ci
           token: ${{ secrets.ACCESS_TOKEN }}
 
-      - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@main
+      - name: Configure Nix
+        id: nix
+        uses: ./_backend-ci/.github/actions/configure-nix
+
+      - name: Setup Go module cache
+        uses: ./_backend-ci/.github/actions/setup-go-cache
+        with:
+          flake-path: ./_backend-ci
+
+      - name: Warm the devshell
+        run: |
+          mkdir -p "$HOME/.cache/nix-profiles"
+          nix develop ./_backend-ci#ci-deploy \
+            --profile "$HOME/.cache/nix-profiles/ci-deploy" \
+            --command true
 
       - name: Configure git user
         run: |
           git config --local user.name "${{ secrets.GIT_NAME || 'draftea-release-bot' }}"
           git config --local user.email "${{ secrets.GIT_EMAIL || 'infra@draftea.com' }}"
 
-      - name: Compute next version
+      # Compute the version, bump and push in ONE step, in a loop. main can move while this run works (two merges seconds
+      # apart): the bump commit would then be built on a stale main, and a plain `git push origin main --follow-tags` would
+      # push the tag even when main is rejected, leaving the tag on an orphan commit. So every attempt starts from the
+      # current main, the branch and the tag go in one atomic push, and a rejected push drops the local bump and tag and
+      # starts again (the next version can change if the commit that landed is a feat or a fix).
+      - name: Compute next version, bump and push
         id: version
+        env:
+          MAX_ATTEMPTS: "5"
         run: |
           set -euo pipefail
-          # --yes answers cz's "Is this the first tag created?" prompt, which
-          # otherwise blocks on stdin (and crashes) in a non-TTY runner.
-          set +e
-          out="$(nix develop ./_backend-ci#ci-deploy --command cz bump --dry-run --yes --no-verify 2>&1)"
-          status=$?
-          set -e
-          printf '%s\n' "$out"
+          for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+            git pull --rebase origin main
 
-          # cz prints "tag to create: <tag>" before deciding, so that line alone
-          # does not mean there is a release: with nothing to bump it still
-          # prints it and then aborts. Only the exit code says what happened.
-          #   21 NO_INCREMENT (printed as NO_COMMITS_TO_BUMP), 3 NO_COMMITS_FOUND
-          # -> nothing to release. Anything else is a real failure.
-          if [ "$status" -eq 21 ] || [ "$status" -eq 3 ]; then
-            echo "No bumpable commits since the last release; nothing to do."
-            echo "version=" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [ "$status" -ne 0 ]; then
-            echo "cz bump --dry-run failed with status $status" >&2
-            exit "$status"
-          fi
+            # --yes answers cz's "Is this the first tag created?" prompt, which
+            # otherwise blocks on stdin (and crashes) in a non-TTY runner.
+            set +e
+            out="$(nix develop ./_backend-ci#ci-deploy --command cz bump --dry-run --yes --no-verify 2>&1)"
+            status=$?
+            set -e
+            printf '%s\n' "$out"
 
-          # `|| true`: grep exits 1 with no match and pipefail would abort the
-          # script before the diagnostic below.
-          version="$(printf '%s\n' "$out" | grep -oE 'tag to create: v[0-9]+\.[0-9]+\.[0-9]+' | sed 's/tag to create: v//' || true)"
-          if [ -z "$version" ]; then
-            echo "cz bump --dry-run succeeded but no tag could be parsed from its output" >&2
-            exit 1
-          fi
-          echo "Next version: $version"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+            # cz prints "tag to create: <tag>" before deciding, so that line alone
+            # does not mean there is a release: with nothing to bump it still
+            # prints it and then aborts. Only the exit code says what happened.
+            #   21 NO_INCREMENT (printed as NO_COMMITS_TO_BUMP), 3 NO_COMMITS_FOUND
+            # -> nothing to release. Anything else is a real failure.
+            if [ "$status" -eq 21 ] || [ "$status" -eq 3 ]; then
+              echo "No bumpable commits since the last release; nothing to do."
+              echo "version=" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [ "$status" -ne 0 ]; then
+              echo "cz bump --dry-run failed with status $status" >&2
+              exit "$status"
+            fi
 
-      - name: Update flake.nix (version + vendorHash)
-        if: steps.version.outputs.version != ''
-        run: bash update-nix-hashes.sh "${{ steps.version.outputs.version }}"
+            # `|| true`: grep exits 1 with no match and pipefail would abort the
+            # script before the diagnostic below.
+            version="$(printf '%s\n' "$out" | grep -oE 'tag to create: v[0-9]+\.[0-9]+\.[0-9]+' | sed 's/tag to create: v//' || true)"
+            if [ -z "$version" ]; then
+              echo "cz bump --dry-run succeeded but no tag could be parsed from its output" >&2
+              exit 1
+            fi
+            tag="v$version"
+            echo "Attempt $attempt/$MAX_ATTEMPTS: next version $version"
 
-      - name: Commit flake.nix
-        if: steps.version.outputs.version != ''
-        run: |
-          git add flake.nix
-          # Already correct if a previous run got this far; do not fail on it.
-          if git diff --cached --quiet -- flake.nix; then
-            echo "flake.nix already up to date for ${{ steps.version.outputs.version }}; nothing to commit."
-          else
-            git commit -m "chore(ci): update flake version and vendor hash for ${{ steps.version.outputs.version }}"
-          fi
+            nix develop ./_backend-ci#ci-deploy --command cz bump --changelog --yes --no-verify
 
-      - name: Bump, changelog and tag
-        if: steps.version.outputs.version != ''
-        run: nix develop ./_backend-ci#ci-deploy --command cz bump --changelog --yes --no-verify
+            # Branch and tag together: either both land or none does.
+            if git push --atomic origin main "$tag"; then
+              echo "version=$version" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
 
-      - name: Push
-        if: steps.version.outputs.version != ''
-        run: git push origin main --follow-tags
+            echo "Push rejected (main moved while this run worked). Dropping the local bump and tag $tag and starting again from the current main." >&2
+            git tag -d "$tag"
+            git fetch origin main
+            git reset --hard origin/main
+          done
+          echo "Could not push the release after $MAX_ATTEMPTS attempts." >&2
+          exit 1
+
+      - name: Save Nix cache
+        if: always() && steps.nix.outputs.hit-primary-key != 'true'
+        uses: ./_backend-ci/.github/actions/save-nix-cache
+        with:
+          cache-key: ${{ steps.nix.outputs.primary-key }}
 
   release:
     name: Publish release
     needs: bump_version
     if: needs.bump_version.outputs.version != ''
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: blacksmith-4vcpu-ubuntu-2204
+    permissions:
+      contents: write
     steps:
-      - name: Checkout tagged main
+      - name: Checkout the release tag
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          ref: main
+          # The tag, not main: main may have moved on since the tag was pushed, and GoReleaser publishes the commit it
+          # checks out.
+          ref: v${{ needs.bump_version.outputs.version }}
           token: ${{ secrets.ACCESS_TOKEN }}
 
       - name: Setup Go
@@ -133,8 +166,67 @@ jobs:
           go-version-file: go.mod
 
       - name: GoReleaser
-        uses: goreleaser/goreleaser-action@v6
+        uses: goreleaser/goreleaser-action@v7
         with:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  update_flake:
+    name: Update flake.nix
+    needs: [bump_version, release]
+    if: needs.bump_version.outputs.version != ''
+    runs-on: blacksmith-4vcpu-ubuntu-2204
+    permissions:
+      contents: write
+      actions: write # required by configure-nix's cache post-step
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: main
+          token: ${{ secrets.ACCESS_TOKEN }}
+
+      - name: Checkout backend-ci
+        uses: actions/checkout@v7
+        with:
+          repository: Drafteame/backend-ci
+          ref: v0
+          path: _backend-ci
+          token: ${{ secrets.ACCESS_TOKEN }}
+
+      - name: Configure git user
+        run: |
+          git config --local user.name "${{ secrets.GIT_NAME || 'draftea-release-bot' }}"
+          git config --local user.email "${{ secrets.GIT_EMAIL || 'infra@draftea.com' }}"
+
+      - name: Configure Nix
+        uses: ./_backend-ci/.github/actions/configure-nix
+
+      - name: Update flake.nix (version + binary hashes)
+        run: bash update-nix-hashes.sh "${{ needs.bump_version.outputs.version }}"
+
+      - name: Commit flake.nix
+        run: |
+          git add flake.nix
+          # Already correct if a previous run got this far; do not fail on it.
+          if git diff --cached --quiet -- flake.nix; then
+            echo "flake.nix already up to date for ${{ needs.bump_version.outputs.version }}; nothing to commit."
+          else
+            git commit -m "ci: update flake version and binary hashes for ${{ needs.bump_version.outputs.version }}"
+          fi
+
+      - name: Push
+        run: |
+          set -euo pipefail
+          # main can move while the hashes are computed: put the ci: commit on top of it and retry, with a cap.
+          for attempt in 1 2 3 4 5; do
+            if git push origin main; then
+              exit 0
+            fi
+            echo "Push rejected (attempt $attempt/5): rebasing on origin/main." >&2
+            git pull --rebase origin main
+          done
+          echo "Could not push the flake update after 5 attempts." >&2
+          exit 1

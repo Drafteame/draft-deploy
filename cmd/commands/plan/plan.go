@@ -34,6 +34,7 @@ func init() {
 	f.StringVar(&opts.Profile, "profile", "", "AWS profile")
 	f.BoolVar(&opts.JSON, "json", false, "Render the plan as JSON")
 	f.StringVar(&opts.OtelConfigDir, "otel-config", "", "Path to OTel collector config directory (read-only equivalence check)")
+	f.BoolVar(&opts.CheckRollout, "check-rollout", false, "Only validate the rollout block of service.pkl for dev and prod, without AWS; prints <file>:<stage>: <message> per problem and exits 1 on any")
 	planCmd.MarkFlagsOneRequired("service-dir", "service-name")
 	planCmd.MarkFlagsMutuallyExclusive("service-dir", "service-name")
 }

@@ -8,9 +8,13 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/httpapi"
 )
 
-func CompareHTTPPermissions(desired httpapi.Desired, policies map[string][]byte) ([]Change, []Warning) {
+// CompareHTTPPermissions compares the API Gateway invoke permission of each
+// function. It returns the changes, the warnings and the permissions that
+// already allow the API.
+func CompareHTTPPermissions(desired httpapi.Desired, policies map[string][]byte) ([]Change, []Warning, []ResourceIdentity) {
 	seen := map[string]bool{}
 	var changes []Change
+	var unchanged []ResourceIdentity
 	for _, route := range desired.Routes {
 		key := route.FunctionName + ":" + strings.TrimPrefix(route.FunctionARN, "arn:aws:lambda:")
 		if seen[key] {
@@ -25,9 +29,11 @@ func CompareHTTPPermissions(desired httpapi.Desired, policies map[string][]byte)
 		}
 		if !equivalentPermission(policy, route.FunctionARN, desired) {
 			changes = append(changes, Change{Resource: id, Action: Create})
+		} else {
+			unchanged = append(unchanged, id)
 		}
 	}
-	return changes, nil
+	return changes, nil, unchanged
 }
 
 func equivalentPermission(data []byte, functionARN string, desired httpapi.Desired) bool {

@@ -16,6 +16,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 	"github.com/aws/smithy-go"
+
+	"github.com/Drafteame/draft-deploy/internal/pkg/awsclient"
 )
 
 const (
@@ -27,13 +29,26 @@ const (
 // contract. The controller remains testable without credentials or AWS calls.
 type AWSClient struct {
 	api     *apigatewayv2.Client
-	lambda  *lambda.Client
+	lambda  LambdaPermissionAPI
 	region  string
 	account string
 }
 
+// LambdaPermissionAPI is the part of Lambda the adapter uses: the invoke policy of a function.
+type LambdaPermissionAPI interface {
+	GetPolicy(ctx context.Context, in *lambda.GetPolicyInput, opts ...func(*lambda.Options)) (*lambda.GetPolicyOutput, error)
+	AddPermission(ctx context.Context, in *lambda.AddPermissionInput, opts ...func(*lambda.Options)) (*lambda.AddPermissionOutput, error)
+}
+
+// NewAWSClient builds the adapter with the plain SDK Lambda client.
 func NewAWSClient(cfg awssdk.Config, account string) *AWSClient {
-	return &AWSClient{api: apigatewayv2.NewFromConfig(cfg), lambda: lambda.NewFromConfig(cfg), region: cfg.Region, account: account}
+	return NewAWSClientWithLambda(cfg, account, awsclient.LambdaSDK(cfg))
+}
+
+// NewAWSClientWithLambda is NewAWSClient with the Lambda client of the caller (the one behind the process
+// Limiter, for the deploy commands).
+func NewAWSClientWithLambda(cfg awssdk.Config, account string, lam LambdaPermissionAPI) *AWSClient {
+	return &AWSClient{api: awsclient.APIGatewayV2(cfg), lambda: lam, region: cfg.Region, account: account}
 }
 
 type mappingAPI interface {

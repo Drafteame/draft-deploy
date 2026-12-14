@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "id": "reverted",
+  "severity": "notice",
+  "title": "svc was reverted to generation 2",
+  "why": "A person moved the live aliases back to an earlier generation. Not reverted: IAM, triggers, HTTP API, concurrency, tags and data. Aliases moved to their target version: payments.",
+  "action": "Fix forward and deploy again. The Warnings list what the revert did not undo.",
+  "service": "svc",
+  "stage": "prod",
+  "operation": "op-9",
+  "exitCode": 0,
+  "functions": [
+    {
+      "name": "api",
+      "result": "REVERTED"
+    },
+    {
+      "name": "payments",
+      "result": "REVERTED"
+    }
+  ],
+  "warnings": [
+    "the IAM permissions the release added stay"
+  ],
+  "links": {
+    "run": "https://github.com/Drafteame/api/actions/runs/4822",
+    "logs": "https://app.datadoghq.com/logs?query=service%3Asvc+env%3Aprod",
+    "runbook": "https://draftea.mintlify.io/platform-engineering/services/draft-deploy/read-a-result#reverted-to-generation-n"
+  },
+  "impact": "Reverted to generation 2 by a person",
+  "impactKind": "rolled_back",
+  "what": "svc was reverted to generation 2"
+}

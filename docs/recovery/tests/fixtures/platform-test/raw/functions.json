@@ -1,0 +1,74 @@
+[
+  {
+    "FunctionName": "platform-test-dev-valkeyload",
+    "FunctionArn": "arn:aws:lambda:us-east-2:111111111111:function:platform-test-dev-valkeyload",
+    "Role": "arn:aws:iam::111111111111:role/PlatformTestLambdaRole-dev",
+    "Layers": [
+      {
+        "Arn": "arn:aws:lambda:us-east-2:111111111111:layer:platform-test-dev-otel-collector-config:78",
+        "CodeSize": 1
+      }
+    ],
+    "Environment": {
+      "Variables": {
+        "APP_NAME": "platform-test",
+        "DD_API_KEY": "ENVSECRET-do-not-leak-0001",
+        "DB_PASSWORD": "ENVSECRET-do-not-leak-0002"
+      }
+    }
+  },
+  {
+    "FunctionName": "platform-test-dev-eventtracktest",
+    "FunctionArn": "arn:aws:lambda:us-east-2:111111111111:function:platform-test-dev-eventtracktest",
+    "Role": "arn:aws:iam::111111111111:role/PlatformTestLambdaRole-dev",
+    "Layers": [
+      {
+        "Arn": "arn:aws:lambda:us-east-2:111111111111:layer:platform-test-dev-otel-collector-config:78",
+        "CodeSize": 1
+      }
+    ],
+    "Environment": {
+      "Variables": {
+        "APP_NAME": "platform-test",
+        "DD_API_KEY": "ENVSECRET-do-not-leak-0001",
+        "DB_PASSWORD": "ENVSECRET-do-not-leak-0002"
+      }
+    }
+  },
+  {
+    "FunctionName": "platform-test-dev-traceconsumer",
+    "FunctionArn": "arn:aws:lambda:us-east-2:111111111111:function:platform-test-dev-traceconsumer",
+    "Role": "arn:aws:iam::111111111111:role/PlatformTestLambdaRole-dev",
+    "Layers": [
+      {
+        "Arn": "arn:aws:lambda:us-east-2:111111111111:layer:platform-test-dev-otel-collector-config:78",
+        "CodeSize": 1
+      }
+    ],
+    "Environment": {
+      "Variables": {
+        "APP_NAME": "platform-test",
+        "DD_API_KEY": "ENVSECRET-do-not-leak-0001",
+        "DB_PASSWORD": "ENVSECRET-do-not-leak-0002"
+      }
+    }
+  },
+  {
+    "FunctionName": "platform-test-dev-tracehttp",
+    "FunctionArn": "arn:aws:lambda:us-east-2:111111111111:function:platform-test-dev-tracehttp",
+    "Role": "arn:aws:iam::111111111111:role/PlatformTestLambdaRole-dev",
+    "Layers": [
+      {
+        "Arn": "arn:aws:lambda:us-east-2:111111111111:layer:platform-test-dev-otel-collector-config:78",
+        "CodeSize": 1
+      }
+    ],
+    "Environment": {
+      "Variables": {
+        "APP_NAME": "platform-test",
+        "DD_API_KEY": "ENVSECRET-do-not-leak-0001",
+        "DB_PASSWORD": "ENVSECRET-do-not-leak-0002"
+      }
+    }
+  }
+]

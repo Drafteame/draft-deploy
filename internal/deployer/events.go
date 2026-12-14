@@ -13,8 +13,19 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/lambda/types"
 
+	"github.com/Drafteame/draft-deploy/internal/pkg/eventrule"
 	"github.com/Drafteame/draft-deploy/internal/pkg/format"
 )
+
+// eventBridgeAPI is the part of EventBridge the deployer uses (*eventbridge.Client satisfies it).
+type eventBridgeAPI interface {
+	PutRule(ctx context.Context, in *eventbridge.PutRuleInput, opts ...func(*eventbridge.Options)) (*eventbridge.PutRuleOutput, error)
+	DescribeRule(ctx context.Context, in *eventbridge.DescribeRuleInput, opts ...func(*eventbridge.Options)) (*eventbridge.DescribeRuleOutput, error)
+	PutTargets(ctx context.Context, in *eventbridge.PutTargetsInput, opts ...func(*eventbridge.Options)) (*eventbridge.PutTargetsOutput, error)
+	ListTargetsByRule(ctx context.Context, in *eventbridge.ListTargetsByRuleInput, opts ...func(*eventbridge.Options)) (*eventbridge.ListTargetsByRuleOutput, error)
+	RemoveTargets(ctx context.Context, in *eventbridge.RemoveTargetsInput, opts ...func(*eventbridge.Options)) (*eventbridge.RemoveTargetsOutput, error)
+	DeleteRule(ctx context.Context, in *eventbridge.DeleteRuleInput, opts ...func(*eventbridge.Options)) (*eventbridge.DeleteRuleOutput, error)
+}
 
 type sqsEventConfig struct {
 	ARN                   string `json:"arn"`
@@ -33,14 +44,16 @@ type kinesisEventConfig struct {
 
 type eventBridgeEventConfig struct {
 	Name     string         `json:"name"`
+	RuleName string         `json:"ruleName,omitempty"`
 	EventBus string         `json:"eventBus,omitempty"`
 	Pattern  map[string]any `json:"pattern"`
 }
 
 type scheduleEventConfig struct {
-	Name  string         `json:"name"`
-	Rate  string         `json:"rate"`
-	Input map[string]any `json:"input,omitempty"`
+	Name     string         `json:"name"`
+	RuleName string         `json:"ruleName,omitempty"`
+	Rate     string         `json:"rate"`
+	Input    map[string]any `json:"input,omitempty"`
 }
 
 func (d *Deployer) syncEvents(ctx context.Context, logf LogFunc, functionName, alias, functionArn, aliasArn string, events []map[string]any) error {
@@ -66,7 +79,7 @@ func (d *Deployer) syncEvents(ctx context.Context, logf LogFunc, functionName, a
 				logf("  SQS → %s", format.ShortARN(cfg.ARN))
 				desiredARNs[cfg.ARN] = true
 
-				if err := d.syncSQSEvent(ctx, functionName, alias, cfg); err != nil {
+				if err := d.syncSQSEvent(ctx, logf, functionName, alias, cfg); err != nil {
 					return fmt.Errorf("syncing SQS event %d: %w", i, err)
 				}
 
@@ -79,7 +92,7 @@ func (d *Deployer) syncEvents(ctx context.Context, logf LogFunc, functionName, a
 				logf("  Kinesis → %s", format.ShortARN(cfg.ARN))
 				desiredARNs[cfg.ARN] = true
 
-				if err := d.syncKinesisEvent(ctx, functionName, alias, cfg); err != nil {
+				if err := d.syncKinesisEvent(ctx, logf, functionName, alias, cfg); err != nil {
 					return fmt.Errorf("syncing Kinesis event %d: %w", i, err)
 				}
 
@@ -89,11 +102,15 @@ func (d *Deployer) syncEvents(ctx context.Context, logf LogFunc, functionName, a
 					return fmt.Errorf("parsing EventBridge event config: %w", err)
 				}
 
-				ruleName := fmt.Sprintf("%s-eb-%s", functionName, cfg.Name)
+				if err := eventrule.ValidateExplicit(cfg.RuleName); err != nil {
+					return fmt.Errorf("EventBridge event %q: %w", cfg.Name, err)
+				}
+
+				ruleName := eventrule.EventBridgeName(functionName, cfg.Name, cfg.RuleName)
 				logf("  EventBridge → %s", ruleName)
 				desiredRuleNames[ruleName] = true
 
-				if err := d.syncEventBridgeRule(ctx, ruleName, aliasArn, functionName, alias, cfg); err != nil {
+				if err := d.syncEventBridgeRule(ctx, logf, ruleName, aliasArn, functionName, alias, cfg); err != nil {
 					return fmt.Errorf("syncing EventBridge event %q: %w", cfg.Name, err)
 				}
 
@@ -103,11 +120,15 @@ func (d *Deployer) syncEvents(ctx context.Context, logf LogFunc, functionName, a
 					return fmt.Errorf("parsing Schedule event config: %w", err)
 				}
 
-				ruleName := fmt.Sprintf("%s-schedule-%s", functionName, cfg.Name)
-				logf("  Schedule [%s] → %s", cfg.Name, cfg.Rate)
+				if err := eventrule.ValidateExplicit(cfg.RuleName); err != nil {
+					return fmt.Errorf("Schedule event %q: %w", cfg.Name, err)
+				}
+
+				ruleName := eventrule.ScheduleName(functionName, cfg.Name, cfg.RuleName)
+				logf("  Schedule [%s] → %s (%s)", cfg.Name, cfg.Rate, ruleName)
 				desiredRuleNames[ruleName] = true
 
-				if err := d.syncScheduleRule(ctx, ruleName, aliasArn, functionName, alias, cfg); err != nil {
+				if err := d.syncScheduleRule(ctx, logf, ruleName, aliasArn, functionName, alias, cfg); err != nil {
 					return fmt.Errorf("syncing Schedule event %q: %w", cfg.Name, err)
 				}
 
@@ -130,7 +151,7 @@ func (d *Deployer) syncEvents(ctx context.Context, logf LogFunc, functionName, a
 	return nil
 }
 
-func (d *Deployer) syncSQSEvent(ctx context.Context, functionName, alias string, cfg sqsEventConfig) error {
+func (d *Deployer) syncSQSEvent(ctx context.Context, logf LogFunc, functionName, alias string, cfg sqsEventConfig) error {
 	qualifiedName := functionName + ":" + alias
 
 	existing, err := d.lambda.ListEventSourceMappings(ctx, &lambda.ListEventSourceMappingsInput{
@@ -160,6 +181,7 @@ func (d *Deployer) syncSQSEvent(ctx context.Context, functionName, alias string,
 
 	if len(existing.EventSourceMappings) > 0 {
 		esm := existing.EventSourceMappings[0]
+		warnMappingDisabled(logf, cfg.ARN, esm)
 
 		input := &lambda.UpdateEventSourceMappingInput{
 			UUID:                  esm.UUID,
@@ -196,7 +218,7 @@ func (d *Deployer) syncSQSEvent(ctx context.Context, functionName, alias string,
 	return err
 }
 
-func (d *Deployer) syncKinesisEvent(ctx context.Context, functionName, alias string, cfg kinesisEventConfig) error {
+func (d *Deployer) syncKinesisEvent(ctx context.Context, logf LogFunc, functionName, alias string, cfg kinesisEventConfig) error {
 	qualifiedName := functionName + ":" + alias
 
 	existing, err := d.lambda.ListEventSourceMappings(ctx, &lambda.ListEventSourceMappingsInput{
@@ -219,6 +241,7 @@ func (d *Deployer) syncKinesisEvent(ctx context.Context, functionName, alias str
 
 	if len(existing.EventSourceMappings) > 0 {
 		esm := existing.EventSourceMappings[0]
+		warnMappingDisabled(logf, cfg.ARN, esm)
 
 		input := &lambda.UpdateEventSourceMappingInput{
 			UUID:         esm.UUID,
@@ -252,7 +275,46 @@ func (d *Deployer) syncKinesisEvent(ctx context.Context, functionName, alias str
 	return err
 }
 
-func (d *Deployer) syncEventBridgeRule(ctx context.Context, ruleName, aliasArn, functionName, alias string, cfg eventBridgeEventConfig) error {
+// keepLiveRuleState sets the State of put: ENABLED for a rule that does not exist yet, the
+// state it has for one that does. A rule someone disabled stays disabled, with a warning: the
+// state of an existing trigger is not part of the config.
+func (d *Deployer) keepLiveRuleState(ctx context.Context, logf LogFunc, put *eventbridge.PutRuleInput, bus string) error {
+	put.State = ebtypes.RuleStateEnabled
+
+	in := &eventbridge.DescribeRuleInput{Name: put.Name}
+	if bus != "" {
+		in.EventBusName = aws.String(bus)
+	}
+
+	r, err := d.eventbridge.DescribeRule(ctx, in)
+	if err != nil {
+		var nf *ebtypes.ResourceNotFoundException
+		if errors.As(err, &nf) {
+			return nil
+		}
+
+		return fmt.Errorf("describing rule: %w", err)
+	}
+
+	if r.State != "" {
+		put.State = r.State
+	}
+
+	if r.State == ebtypes.RuleStateDisabled {
+		logf("  warning: rule %s is DISABLED in AWS and stays disabled: the deploy does not change the state of an existing trigger", aws.ToString(put.Name))
+	}
+
+	return nil
+}
+
+// warnMappingDisabled: an update never sends Enabled, so a mapping someone disabled stays disabled.
+func warnMappingDisabled(logf LogFunc, arn string, m types.EventSourceMappingConfiguration) {
+	if st := aws.ToString(m.State); st == "Disabled" || st == "Disabling" {
+		logf("  warning: event source mapping %s is %s in AWS and stays so: the deploy does not change the state of an existing trigger", format.ShortARN(arn), strings.ToUpper(st))
+	}
+}
+
+func (d *Deployer) syncEventBridgeRule(ctx context.Context, logf LogFunc, ruleName, aliasArn, functionName, alias string, cfg eventBridgeEventConfig) error {
 	patternJSON, err := json.Marshal(cfg.Pattern)
 	if err != nil {
 		return fmt.Errorf("marshaling event pattern: %w", err)
@@ -261,45 +323,36 @@ func (d *Deployer) syncEventBridgeRule(ctx context.Context, ruleName, aliasArn, 
 	putRuleInput := &eventbridge.PutRuleInput{
 		Name:         aws.String(ruleName),
 		EventPattern: aws.String(string(patternJSON)),
-		State:        ebtypes.RuleStateEnabled,
 	}
 
 	if cfg.EventBus != "" {
 		putRuleInput.EventBusName = aws.String(cfg.EventBus)
 	}
 
+	if err := d.keepLiveRuleState(ctx, logf, putRuleInput, cfg.EventBus); err != nil {
+		return err
+	}
+
 	ruleOutput, err := d.eventbridge.PutRule(ctx, putRuleInput)
 	if err != nil {
 		return fmt.Errorf("putting rule: %w", err)
 	}
 
-	targetID := fmt.Sprintf("%s-target", ruleName)
-
-	putTargetsInput := &eventbridge.PutTargetsInput{
-		Rule: aws.String(ruleName),
-		Targets: []ebtypes.Target{{
-			Id:  aws.String(targetID),
-			Arn: aws.String(aliasArn),
-		}},
-	}
-
-	if cfg.EventBus != "" {
-		putTargetsInput.EventBusName = aws.String(cfg.EventBus)
-	}
-
-	_, err = d.eventbridge.PutTargets(ctx, putTargetsInput)
-	if err != nil {
-		return fmt.Errorf("putting targets: %w", err)
+	if err := d.syncRuleTarget(ctx, ruleName, cfg.EventBus, functionName, alias, aliasArn, nil); err != nil {
+		return err
 	}
 
 	return d.ensureLambdaPermission(ctx, functionName, alias, ruleName, aws.ToString(ruleOutput.RuleArn))
 }
 
-func (d *Deployer) syncScheduleRule(ctx context.Context, ruleName, aliasArn, functionName, alias string, cfg scheduleEventConfig) error {
+func (d *Deployer) syncScheduleRule(ctx context.Context, logf LogFunc, ruleName, aliasArn, functionName, alias string, cfg scheduleEventConfig) error {
 	putRuleInput := &eventbridge.PutRuleInput{
 		Name:               aws.String(ruleName),
 		ScheduleExpression: aws.String(cfg.Rate),
-		State:              ebtypes.RuleStateEnabled,
+	}
+
+	if err := d.keepLiveRuleState(ctx, logf, putRuleInput, ""); err != nil {
+		return err
 	}
 
 	ruleOutput, err := d.eventbridge.PutRule(ctx, putRuleInput)
@@ -307,12 +360,7 @@ func (d *Deployer) syncScheduleRule(ctx context.Context, ruleName, aliasArn, fun
 		return fmt.Errorf("putting rule: %w", err)
 	}
 
-	targetID := fmt.Sprintf("%s-target", ruleName)
-
-	target := ebtypes.Target{
-		Id:  aws.String(targetID),
-		Arn: aws.String(aliasArn),
-	}
+	var input *string
 
 	if cfg.Input != nil {
 		inputJSON, err := json.Marshal(cfg.Input)
@@ -320,24 +368,100 @@ func (d *Deployer) syncScheduleRule(ctx context.Context, ruleName, aliasArn, fun
 			return fmt.Errorf("marshaling schedule input: %w", err)
 		}
 
-		target.Input = aws.String(string(inputJSON))
+		input = aws.String(string(inputJSON))
 	}
 
-	_, err = d.eventbridge.PutTargets(ctx, &eventbridge.PutTargetsInput{
-		Rule:    aws.String(ruleName),
-		Targets: []ebtypes.Target{target},
-	})
-	if err != nil {
-		return fmt.Errorf("putting targets: %w", err)
+	if err := d.syncRuleTarget(ctx, ruleName, "", functionName, alias, aliasArn, input); err != nil {
+		return err
 	}
 
 	return d.ensureLambdaPermission(ctx, functionName, alias, ruleName, aws.ToString(ruleOutput.RuleArn))
 }
 
-func (d *Deployer) ensureLambdaPermission(ctx context.Context, functionName, alias, ruleName, ruleArn string) error {
-	statementID := fmt.Sprintf("eb-%s", ruleName)
+// syncRuleTarget makes the alias the only target of the rule that points at the
+// function. A target that already points at function:alias keeps its id (a rule
+// created by Serverless has its own); only when there is none is
+// "<rule>-target" created. Other targets of the same function (a Serverless
+// target on the unqualified function, a second alias target) are removed AFTER
+// the alias target is in place, so the rule never has no target and never keeps
+// two for the same function. Targets that point elsewhere are left alone.
+func (d *Deployer) syncRuleTarget(ctx context.Context, ruleName, bus, functionName, alias, aliasArn string, input *string) error {
+	var busName *string
+	if bus != "" {
+		busName = aws.String(bus)
+	}
 
-	_, err := d.lambda.AddPermission(ctx, &lambda.AddPermissionInput{
+	var existing []eventrule.Target
+
+	var token *string
+
+	for {
+		page, err := d.eventbridge.ListTargetsByRule(ctx, &eventbridge.ListTargetsByRuleInput{Rule: aws.String(ruleName), EventBusName: busName, NextToken: token})
+		if err != nil {
+			return fmt.Errorf("listing targets: %w", err)
+		}
+
+		for _, t := range page.Targets {
+			existing = append(existing, eventrule.Target{ID: aws.ToString(t.Id), ARN: aws.ToString(t.Arn)})
+		}
+
+		if aws.ToString(page.NextToken) == "" {
+			break
+		}
+
+		token = page.NextToken
+	}
+
+	keepID, remove := eventrule.PlanTargets(existing, ruleName, functionName, alias)
+
+	out, err := d.eventbridge.PutTargets(ctx, &eventbridge.PutTargetsInput{
+		Rule:         aws.String(ruleName),
+		EventBusName: busName,
+		Targets:      []ebtypes.Target{{Id: aws.String(keepID), Arn: aws.String(aliasArn), Input: input}},
+	})
+	if err != nil {
+		return fmt.Errorf("putting targets: %w", err)
+	}
+
+	if out != nil && out.FailedEntryCount > 0 {
+		return fmt.Errorf("putting targets: %d entries failed", out.FailedEntryCount)
+	}
+
+	if len(remove) == 0 {
+		return nil
+	}
+
+	removed, err := d.eventbridge.RemoveTargets(ctx, &eventbridge.RemoveTargetsInput{Rule: aws.String(ruleName), EventBusName: busName, Ids: remove})
+	if err != nil {
+		return fmt.Errorf("removing duplicate targets: %w", err)
+	}
+
+	if removed != nil && removed.FailedEntryCount > 0 {
+		return fmt.Errorf("removing duplicate targets: %d entries failed", removed.FailedEntryCount)
+	}
+
+	return nil
+}
+
+// ensureLambdaPermission lets the rule invoke function:alias. A statement that
+// already allows exactly that (same principal, rule ARN and qualifier) is kept
+// whatever its Sid is, so the permission Serverless created for an adopted rule
+// is not duplicated.
+func (d *Deployer) ensureLambdaPermission(ctx context.Context, functionName, alias, ruleName, ruleArn string) error {
+	statementID := eventrule.StatementPrefix + ruleName
+
+	statements, err := d.aliasPolicy(ctx, functionName, alias)
+	if err != nil {
+		return err
+	}
+
+	for _, stmt := range statements {
+		if stmt.Sid == statementID || stmt.AllowsRule(functionName, alias, ruleArn) {
+			return nil
+		}
+	}
+
+	_, err = d.lambda.AddPermission(ctx, &lambda.AddPermissionInput{
 		FunctionName: aws.String(functionName),
 		Qualifier:    aws.String(alias),
 		StatementId:  aws.String(statementID),
@@ -358,44 +482,55 @@ func (d *Deployer) ensureLambdaPermission(ctx context.Context, functionName, ali
 	return nil
 }
 
-func (d *Deployer) removeStaleEventBridgeRules(ctx context.Context, logf LogFunc, functionName, alias string, desiredRuleNames map[string]bool) error {
-	policyOutput, err := d.lambda.GetPolicy(ctx, &lambda.GetPolicyInput{
-		FunctionName: aws.String(functionName),
-		Qualifier:    aws.String(alias),
-	})
+func (d *Deployer) aliasPolicy(ctx context.Context, functionName, alias string) ([]eventrule.Statement, error) {
+	out, err := d.lambda.GetPolicy(ctx, &lambda.GetPolicyInput{FunctionName: aws.String(functionName), Qualifier: aws.String(alias)})
 	if err != nil {
 		var notFound *types.ResourceNotFoundException
 		if errors.As(err, &notFound) {
-			return nil
+			return nil, nil
 		}
 
-		return fmt.Errorf("getting function policy: %w", err)
+		return nil, fmt.Errorf("getting function policy: %w", err)
 	}
 
-	var policy struct {
-		Statement []struct {
-			Sid       string `json:"Sid"`
-			Condition struct {
-				ArnLike map[string]string `json:"ArnLike"`
-			} `json:"Condition"`
-		} `json:"Statement"`
+	statements, err := eventrule.ParsePolicy(aws.ToString(out.Policy))
+	if err != nil {
+		return nil, fmt.Errorf("parsing function policy: %w", err)
 	}
 
-	if err := json.Unmarshal([]byte(aws.ToString(policyOutput.Policy)), &policy); err != nil {
-		return fmt.Errorf("parsing function policy: %w", err)
+	return statements, nil
+}
+
+// removeStaleEventBridgeRules deletes the rules draft-deploy created for the
+// function that the config no longer declares. A rule is only a candidate when
+// the alias policy has the "eb-<rule>" statement draft-deploy adds AND its name is
+// one draft-deploy builds ("<function>-eb-..." or "<function>-schedule-..."). A
+// declared rule is never stale, whether its name is built or an explicit
+// "ruleName". A rule that was adopted (a Serverless rule, an explicit ruleName) is
+// never deleted by draft-deploy, even when the config stops declaring it.
+func (d *Deployer) removeStaleEventBridgeRules(ctx context.Context, logf LogFunc, functionName, alias string, desiredRuleNames map[string]bool) error {
+	statements, err := d.aliasPolicy(ctx, functionName, alias)
+	if err != nil {
+		return err
 	}
 
-	for _, stmt := range policy.Statement {
-		if !strings.HasPrefix(stmt.Sid, "eb-") {
+	for _, stmt := range statements {
+		if !strings.HasPrefix(stmt.Sid, eventrule.StatementPrefix) {
 			continue
 		}
 
-		ruleName := strings.TrimPrefix(stmt.Sid, "eb-")
+		ruleName := strings.TrimPrefix(stmt.Sid, eventrule.StatementPrefix)
 		if desiredRuleNames[ruleName] {
 			continue
 		}
 
-		sourceArn := stmt.Condition.ArnLike["AWS:SourceArn"]
+		if !eventrule.BuiltByDeploy(functionName, ruleName) {
+			logf("  Keeping rule %s: it was not created by draft-deploy", ruleName)
+
+			continue
+		}
+
+		sourceArn := stmt.SourceARN()
 		eventBusName := eventBusFromRuleArn(sourceArn)
 
 		logf("  Removing stale rule: %s", ruleName)

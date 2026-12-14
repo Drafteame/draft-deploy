@@ -1,0 +1,8 @@
+[
+  {
+    "UUID": "cff2432a-8f77-4480-90dd-1aed685c8fcf",
+    "FunctionArn": "arn:aws:lambda:us-east-2:111111111111:function:platform-test-dev-traceconsumer:live",
+    "EventSourceArn": "arn:aws:sqs:us-east-2:111111111111:platform-test-trace-consumer-dev",
+    "State": "Enabled"
+  }
+]

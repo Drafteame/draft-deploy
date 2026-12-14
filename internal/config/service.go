@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 )
 
 type ServiceConfig struct {
@@ -23,11 +24,18 @@ type ServiceConfig struct {
 	Layers        []string                  `json:"layers"`
 	VPC           *VPCConfig                `json:"vpc"`
 	Tags          map[string]string         `json:"tags"`
+	LogRetention  int                       `json:"logRetentionDays,omitempty"`
 	Alias         string                    `json:"alias"`
 	HTTPAPI       *HTTPAPIConfig            `json:"httpApi"`
 	Secrets       *SecretsConfig            `json:"secrets"`
 	Functions     map[string]FunctionConfig `json:"functions"`
-	Resources     *ResourcesConfig          `json:"resources,omitempty"`
+	// Skipped holds the keys of the functions the PKL disables for Stage
+	// (FunctionConfig.Enabled), sorted. Parse moves them out of Functions, so
+	// nothing downstream builds, publishes or wires them.
+	Skipped   []string         `json:"-"`
+	Resources *ResourcesConfig `json:"resources,omitempty"`
+	// Rollout is read by the recoverable mode only (the classic deploy ignores it with a warning).
+	Rollout *RolloutSettings `json:"rollout,omitempty"`
 }
 
 const ManagedBy = "draft-deploy"
@@ -109,6 +117,15 @@ func (s *ServiceConfig) SecretsName() string {
 	return s.Name
 }
 
+// logRetention returns how many days a function's logs are kept: its own
+// value, else the service's. Zero means the config sets none.
+func (s *ServiceConfig) logRetention(fn FunctionConfig) int {
+	if fn.LogRetention != nil {
+		return *fn.LogRetention
+	}
+	return s.LogRetention
+}
+
 type VPCConfig struct {
 	SecurityGroupIDs []string `json:"securityGroupIds"`
 	SubnetIDs        []string `json:"subnetIds"`
@@ -123,7 +140,17 @@ type FunctionConfig struct {
 	Environment            map[string]string `json:"environment,omitempty"`
 	Destinations           *Destinations     `json:"destinations,omitempty"`
 	AllowUnsafeDeploy      bool              `json:"allowUnsafeDeploy,omitempty"`
+	LogRetention           *int              `json:"logRetentionDays,omitempty"`
 	Events                 []map[string]any  `json:"events,omitempty"`
+	// Enabled switches the function per stage. A missing stage means enabled
+	// and keys of other stages are ignored.
+	Enabled map[string]bool `json:"enabled,omitempty"`
+}
+
+// enabledIn reports whether the function is deployed in stage.
+func (f FunctionConfig) enabledIn(stage string) bool {
+	on, ok := f.Enabled[stage]
+	return !ok || on
 }
 
 type Destinations struct {
@@ -145,6 +172,7 @@ type ResolvedFunction struct {
 	ProvisionedConcurrency *int
 	Destinations           *Destinations
 	AllowUnsafeDeploy      bool
+	LogRetentionDays       int
 	Architecture           string
 	Runtime                string
 	BuildTags              string
@@ -160,8 +188,31 @@ func Parse(data []byte) (*ServiceConfig, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("validating service config: %w", err)
 	}
+	cfg.skipDisabled()
 
 	return &cfg, nil
+}
+
+// skipDisabled moves the functions disabled for the stage from Functions to
+// Skipped.
+func (s *ServiceConfig) skipDisabled() {
+	for key, fn := range s.Functions {
+		if !fn.enabledIn(s.Stage) {
+			s.Skipped = append(s.Skipped, key)
+			delete(s.Functions, key)
+		}
+	}
+	slices.Sort(s.Skipped)
+}
+
+// IsSkipped reports whether the PKL disables funcKey for the stage.
+func (s *ServiceConfig) IsSkipped(funcKey string) bool {
+	return slices.Contains(s.Skipped, funcKey)
+}
+
+// SkippedError is the error of selecting a function the stage disables.
+func (s *ServiceConfig) SkippedError(funcKey string) error {
+	return fmt.Errorf("function %q is disabled for stage %q (enabled.%s is false in the PKL): it is not built, published or wired in this stage", funcKey, s.Stage, s.Stage)
 }
 
 func (s *ServiceConfig) FunctionAWSName(funcKey string) string {
@@ -207,6 +258,7 @@ func (s *ServiceConfig) ResolveFunction(funcKey string) (ResolvedFunction, error
 		BuildTags:         s.BuildTags,
 		VPC:               s.VPC,
 		AllowUnsafeDeploy: fn.AllowUnsafeDeploy,
+		LogRetentionDays:  s.logRetention(fn),
 	}
 
 	env := make(map[string]string, len(s.Environment))

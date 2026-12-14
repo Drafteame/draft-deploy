@@ -192,3 +192,31 @@ func TestPlatformTestFixtureMatchesConfigModel(t *testing.T) {
 		t.Fatalf("unexpected fixture desired state: %+v", desired)
 	}
 }
+
+// The routes of a function the stage disables are not compiled, so the API definition holds none of them.
+func TestCompileOmitsRoutesOfFunctionsDisabledForTheStage(t *testing.T) {
+	raw := `{"stage":"%s","name":"svc","region":"us-east-2","role":"arn:aws:iam::123:role/test","alias":"live","httpApi":{},"functions":{
+		"tracehttp":{"events":[{"httpApi":{"path":"/trace","method":"GET"}}]},
+		"valkeyload":{"enabled":{"dev":true,"prod":false},"events":[{"httpApi":{"path":"/valkey","method":"POST"}}]}}}`
+	routes := func(stage string) []string {
+		svc, err := config.Parse([]byte(strings.ReplaceAll(raw, "%s", stage)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := Compile(svc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var keys []string
+		for _, r := range d.Routes {
+			keys = append(keys, r.Key)
+		}
+		return keys
+	}
+	if got := routes("dev"); len(got) != 2 {
+		t.Fatalf("dev routes = %v", got)
+	}
+	if got := routes("prod"); len(got) != 1 || got[0] != "GET /trace" {
+		t.Fatalf("prod routes = %v", got)
+	}
+}

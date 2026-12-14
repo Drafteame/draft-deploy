@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -19,6 +20,12 @@ func (s *ServiceConfig) Validate() error {
 	}
 	if s.Secrets != nil && s.Secrets.File != "" && !filepath.IsLocal(s.Secrets.File) {
 		return fmt.Errorf("secrets.file %q must be a path inside the service directory", s.Secrets.File)
+	}
+	if err := s.Rollout.Validate(); err != nil {
+		return err
+	}
+	if err := s.validateConcurrency(); err != nil {
+		return err
 	}
 	if s.Resources == nil {
 		return nil
@@ -120,4 +127,27 @@ func (s *ServiceConfig) QueueARN(name string) (string, error) {
 		return "", fmt.Errorf("queue %q must reference an external ARN", name)
 	}
 	return queue.Resource.Ref, nil
+}
+
+// validateConcurrency refuses a reserved concurrency below 1 (DEV-953). In Lambda a reservation of 0 throttles the
+// function: no invocation runs. "No reservation in this stage" is written by leaving concurrency out, and then the
+// deploy removes the reservation the function has. A function that must be stopped on purpose is a decision to make
+// with Lambda directly, not through the PKL.
+func (s *ServiceConfig) validateConcurrency() error {
+	keys := make([]string, 0, len(s.Functions))
+	for key := range s.Functions {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if !s.Functions[key].enabledIn(s.Stage) {
+			continue // not built, published or wired in this stage: its reservation is never sent
+		}
+		if c := s.Functions[key].Concurrency; c != nil && *c < 1 {
+			return fmt.Errorf("function %q has concurrency %d in stage %q: a reserved concurrency below 1 is refused, "+
+				"because 0 throttles the function and no invocation runs. To have no reservation in this stage, leave concurrency out "+
+				"(the deploy removes a reservation the function has)", key, *c, s.Stage)
+		}
+	}
+	return nil
 }

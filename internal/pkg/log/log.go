@@ -11,6 +11,8 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
@@ -112,19 +114,62 @@ func Errorf(format string, args ...any) {
 	out(os.Stderr, "ERROR", lblError, fmt.Sprintf(format, args...))
 }
 
+var (
+	exitMu    sync.Mutex
+	exitHooks []func()
+)
+
+// AtExit registers f to run when the process closes: at RunAtExit, and before os.Exit in Exit, Exitf
+// and Terminate. Each hook runs once.
+func AtExit(f func()) {
+	exitMu.Lock()
+	defer exitMu.Unlock()
+	exitHooks = append(exitHooks, f)
+}
+
+// RunAtExit runs the hooks of AtExit that have not run yet, in registration order.
+func RunAtExit() {
+	exitMu.Lock()
+	hooks := exitHooks
+	exitHooks = nil
+	exitMu.Unlock()
+	for _, f := range hooks {
+		f()
+	}
+}
+
+// Terminate runs the AtExit hooks and exits with the given code.
+func Terminate(code int) {
+	RunAtExit()
+	os.Exit(code)
+}
+
 // Exitf prints a formatted error and exits with the given code.
 func Exitf(code int, msg string, args ...any) {
 	Errorf(msg, args...)
-	os.Exit(code)
+	Terminate(code)
 }
 
 // Exit prints an error and exits with the given code.
 func Exit(code int, args ...any) {
 	Error(args...)
-	os.Exit(code)
+	Terminate(code)
+}
+
+// lastWrite is when the latest line was written (UnixNano); LastWrite exposes it so a heartbeat knows whether the log has been silent.
+var lastWrite atomic.Int64
+
+// LastWrite is the time of the latest line any level wrote (zero: none yet).
+func LastWrite() time.Time {
+	n := lastWrite.Load()
+	if n == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, n)
 }
 
 func out(w io.Writer, level string, levelStyle lipgloss.Style, message string) {
+	lastWrite.Store(time.Now().UnixNano())
 	label := levelStyle.Render("[" + level + "]")
 	if showTime {
 		ts := time.Now().Format(time.RFC3339)

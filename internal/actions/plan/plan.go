@@ -9,9 +9,6 @@ import (
 	"strings"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
-	"github.com/aws/aws-sdk-go-v2/service/lambda"
-	"github.com/aws/aws-sdk-go-v2/service/ssm"
 
 	deployaction "github.com/Drafteame/draft-deploy/internal/actions/deploy"
 	"github.com/Drafteame/draft-deploy/internal/config"
@@ -20,6 +17,9 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/pkg/aws"
 	coreplan "github.com/Drafteame/draft-deploy/internal/plan"
 	"github.com/Drafteame/draft-deploy/internal/resources"
+
+	"github.com/Drafteame/draft-deploy/internal/pkg/awsclient"
+	"github.com/Drafteame/draft-deploy/internal/recovery/lambdaclient"
 )
 
 type Options struct {
@@ -29,6 +29,8 @@ type Options struct {
 	Profile       string
 	JSON          bool
 	OtelConfigDir string
+	// CheckRollout only validates the rollout block of service.pkl for every stage of RolloutStages, without AWS.
+	CheckRollout bool
 }
 
 type ExitError struct {
@@ -40,6 +42,9 @@ func (e ExitError) Error() string { return e.Err.Error() }
 func (e ExitError) Unwrap() error { return e.Err }
 
 func Exec(ctx context.Context, opts Options, out io.Writer) error {
+	if opts.CheckRollout {
+		return CheckRollout(ctx, opts, out)
+	}
 	serviceDir, err := deployaction.ResolveService(opts.ServiceDir, opts.ServiceName)
 	if err != nil {
 		return ExitError{1, err}
@@ -63,7 +68,7 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 	if err != nil {
 		return ExitError{1, fmt.Errorf("compiling HTTP API: %w", err)}
 	}
-	if err := aws.ResolveSSMRefs(ctx, ssm.NewFromConfig(cfg), svc.Environments()...); err != nil {
+	if err := aws.ResolveSSMRefs(ctx, awsclient.SSM(cfg), svc.Environments()...); err != nil {
 		return ExitError{1, fmt.Errorf("resolving SSM refs: %w", err)}
 	}
 	result := coreplan.Result{Schema: coreplan.SchemaVersion, Header: coreplan.Header{Service: svc.Name, Stage: svc.Stage, Account: account, Region: cfg.Region}}
@@ -75,13 +80,14 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 	if resourceErr != nil {
 		return ExitError{1, resourceErr}
 	}
+	result.SkippedFunctions = svc.Skipped
 	result.Changes = append(result.Changes, resourceChanges...)
 	result.Warnings = append(result.Warnings, resourceWarnings...)
 	result.Warnings = append(result.Warnings, coreplan.Warning{Code: "lambda-delete-unverified", Message: "Lambda deletion is not proposed because no ownership inventory is available"})
 	if opts.OtelConfigDir != "" {
 		result.Warnings = append(result.Warnings, coreplan.Warning{Code: "otel-layer-unverified", Message: "generated OTel layer equivalence is not determined without publishing a layer version"})
 	}
-	reader := coreplan.LambdaReader{Client: lambda.NewFromConfig(cfg), EventBridge: eventbridge.NewFromConfig(cfg)}
+	reader := coreplan.LambdaReader{Client: lambdaclient.Lambda(cfg, nil), EventBridge: awsclient.EventBridge(cfg)}
 	for key := range svc.Functions {
 		desired, resolveErr := svc.ResolveFunction(key)
 		if resolveErr != nil {
@@ -131,9 +137,15 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 			if rulesErr != nil {
 				result.Errors = append(result.Errors, coreplan.ReadError{Resource: &resource, Operation: "EventBridge rules", Err: rulesErr})
 			} else {
-				ruleChanges, ruleWarnings := coreplan.CompareEventRules(desired, rules)
-				result.Changes = append(result.Changes, ruleChanges...)
-				result.Warnings = append(result.Warnings, ruleWarnings...)
+				policy, policyErr := reader.ReadAliasPolicy(ctx, desired.AWSName, desired.Alias)
+				if policyErr != nil {
+					result.Errors = append(result.Errors, coreplan.ReadError{Resource: &resource, Operation: "Lambda alias policy", Err: policyErr})
+				} else {
+					comparison := coreplan.CompareEventRules(desired, rules, policy)
+					result.Changes = append(result.Changes, comparison.Changes...)
+					result.Warnings = append(result.Warnings, comparison.Warnings...)
+					result.Unchanged = append(result.Unchanged, comparison.Unchanged...)
+				}
 			}
 		}
 		result.Verifications = append(result.Verifications,
@@ -153,7 +165,7 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 		)
 	}
 	if svc.HTTPAPI != nil {
-		httpClient := httpapi.NewAWSClient(cfg, account)
+		httpClient := httpapi.NewAWSClientWithLambda(cfg, account, lambdaclient.ClassicLambda(cfg, nil))
 		observed, observeErr := httpapi.Observe(ctx, httpClient, httpDesired)
 		if observeErr != nil {
 			changes, handled := plannedHTTPObservation(&httpDesired, observeErr)
@@ -203,9 +215,10 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 			policies[route.FunctionName] = policy
 		}
 		if !policyErrors {
-			permissionChanges, permissionWarnings := coreplan.CompareHTTPPermissions(httpDesired, policies)
+			permissionChanges, permissionWarnings, permissionUnchanged := coreplan.CompareHTTPPermissions(httpDesired, policies)
 			result.Changes = append(result.Changes, permissionChanges...)
 			result.Warnings = append(result.Warnings, permissionWarnings...)
+			result.Unchanged = append(result.Unchanged, permissionUnchanged...)
 		}
 		metricsVerification := coreplan.Verification{Resource: coreplan.ResourceIdentity{Type: "HTTP stage", Name: observed.Stage}, Field: "metrics", Supported: observed.Metrics != nil}
 		if !metricsVerification.Supported {
@@ -273,7 +286,7 @@ func observeResources(ctx context.Context, service *config.ServiceConfig, cfg aw
 		}
 	}
 	if api := service.Resources.HTTPAPI; api != nil && api.Ref == "" {
-		client := httpapi.NewAWSClient(cfg, account)
+		client := httpapi.NewAWSClientWithLambda(cfg, account, lambdaclient.ClassicLambda(cfg, nil))
 		name := service.ResourceName(api.Name)
 		var matches []httpapi.API
 		for token := ""; ; {

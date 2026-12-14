@@ -1,0 +1,4 @@
+{"function": "platform-test-dev-tracehttp", "qualifier": "", "data": {}}
+{"function": "platform-test-dev-tracehttp", "qualifier": "live", "data": {"Policy": "{\"Version\": \"2012-10-17\", \"Id\": \"default\", \"Statement\": [{\"Sid\": \"HttpApiInvoke\", \"Effect\": \"Allow\", \"Principal\": {\"Service\": \"apigateway.amazonaws.com\"}, \"Action\": \"lambda:InvokeFunction\", \"Resource\": \"arn:aws:lambda:us-east-2:776658659836:function:platform-test-dev-tracehttp:live\", \"Condition\": {\"ArnLike\": {\"AWS:SourceArn\": \"arn:aws:execute-api:us-east-2:776658659836:abc123/*/*\"}}}]}"}}
+{"function": "platform-test-dev-traceconsumer", "qualifier": "", "data": {}}
+{"function": "platform-test-dev-traceconsumer", "qualifier": "live", "data": {}}

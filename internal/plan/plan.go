@@ -89,6 +89,13 @@ type Result struct {
 	Warnings      []Warning      `json:"warnings,omitempty"`
 	Errors        []ReadError    `json:"errors,omitempty"`
 	Verifications []Verification `json:"verifications,omitempty"`
+	// Unchanged lists resources the plan read and found as the config asks (rules,
+	// targets and permissions of events and HTTP routes). It is additive and does
+	// not make the plan "have changes".
+	Unchanged []ResourceIdentity `json:"unchanged,omitempty"`
+	// SkippedFunctions are the functions the service config disables for the
+	// stage: not read, compared or planned.
+	SkippedFunctions []string `json:"skippedFunctions,omitempty"`
 }
 
 func (r *Result) Sort() {
@@ -100,6 +107,9 @@ func (r *Result) Sort() {
 			return r.Changes[i].Diffs[a].Field < r.Changes[i].Diffs[b].Field
 		})
 	}
+	sort.Slice(r.Unchanged, func(i, j int) bool {
+		return resourceKey(r.Unchanged[i]) < resourceKey(r.Unchanged[j])
+	})
 	sort.Slice(r.Warnings, func(i, j int) bool {
 		return warningKey(r.Warnings[i]) < warningKey(r.Warnings[j])
 	})

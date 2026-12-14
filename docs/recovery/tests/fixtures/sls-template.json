@@ -1,0 +1,264 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "The AWS CloudFormation template for this Serverless application",
+  "Resources": {
+    "ServerlessDeploymentBucket": {
+      "Type": "AWS::S3::Bucket",
+      "Properties": {
+        "BucketEncryption": {
+          "ServerSideEncryptionConfiguration": [
+            {
+              "ServerSideEncryptionByDefault": {
+                "SSEAlgorithm": "AES256"
+              }
+            }
+          ]
+        }
+      }
+    },
+    "ServerlessDeploymentBucketPolicy": {
+      "Type": "AWS::S3::BucketPolicy",
+      "Properties": {
+        "Bucket": {
+          "Ref": "ServerlessDeploymentBucket"
+        },
+        "PolicyDocument": {
+          "Statement": []
+        }
+      }
+    },
+    "PlatformTestLambdaRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": "PlatformTestLambdaRole-dev",
+        "AssumeRolePolicyDocument": {
+          "Statement": []
+        }
+      }
+    },
+    "OtelCollectorConfigLambdaLayer": {
+      "Type": "AWS::Lambda::LayerVersion",
+      "Properties": {
+        "LayerName": "platform-test-dev-otel-collector-config",
+        "Content": {
+          "S3Bucket": {
+            "Ref": "ServerlessDeploymentBucket"
+          },
+          "S3Key": "x.zip"
+        }
+      }
+    },
+    "TracehttpLambdaFunction": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "FunctionName": "platform-test-dev-tracehttp",
+        "Role": {
+          "Fn::GetAtt": [
+            "PlatformTestLambdaRole",
+            "Arn"
+          ]
+        },
+        "Layers": [
+          {
+            "Ref": "OtelCollectorConfigLambdaLayer"
+          }
+        ],
+        "Code": {
+          "S3Bucket": {
+            "Ref": "ServerlessDeploymentBucket"
+          },
+          "S3Key": "t.zip"
+        }
+      },
+      "DependsOn": [
+        "PlatformTestLambdaRole",
+        "TracehttpLogGroup"
+      ]
+    },
+    "TraceconsumerLambdaFunction": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "FunctionName": "platform-test-dev-traceconsumer",
+        "Role": {
+          "Fn::GetAtt": [
+            "PlatformTestLambdaRole",
+            "Arn"
+          ]
+        },
+        "Code": {
+          "S3Bucket": {
+            "Ref": "ServerlessDeploymentBucket"
+          },
+          "S3Key": "c.zip"
+        }
+      },
+      "DependsOn": "PlatformTestLambdaRole"
+    },
+    "TracehttpLambdaVersionHASH1": {
+      "Type": "AWS::Lambda::Version",
+      "DeletionPolicy": "Retain",
+      "Properties": {
+        "FunctionName": {
+          "Ref": "TracehttpLambdaFunction"
+        },
+        "CodeSha256": "aaa"
+      }
+    },
+    "TraceconsumerLambdaVersionHASH2": {
+      "Type": "AWS::Lambda::Version",
+      "DeletionPolicy": "Retain",
+      "Properties": {
+        "FunctionName": {
+          "Ref": "TraceconsumerLambdaFunction"
+        },
+        "CodeSha256": "bbb"
+      }
+    },
+    "TracehttpLambdaAliasLive": {
+      "Type": "AWS::Lambda::Alias",
+      "Properties": {
+        "FunctionName": {
+          "Ref": "TracehttpLambdaFunction"
+        },
+        "Name": "live",
+        "FunctionVersion": {
+          "Fn::GetAtt": [
+            "TracehttpLambdaVersionHASH1",
+            "Version"
+          ]
+        }
+      }
+    },
+    "TraceconsumerLambdaAliasLive": {
+      "Type": "AWS::Lambda::Alias",
+      "Properties": {
+        "FunctionName": {
+          "Ref": "TraceconsumerLambdaFunction"
+        },
+        "Name": "live",
+        "FunctionVersion": {
+          "Fn::GetAtt": [
+            "TraceconsumerLambdaVersionHASH2",
+            "Version"
+          ]
+        }
+      }
+    },
+    "TraceConsumerQueue": {
+      "Type": "AWS::SQS::Queue",
+      "Properties": {
+        "QueueName": "platform-test-trace-consumer-dev"
+      }
+    },
+    "TraceconsumerEventSourceMappingSQS": {
+      "Type": "AWS::Lambda::EventSourceMapping",
+      "DependsOn": "TraceconsumerLambdaAliasLive",
+      "Properties": {
+        "FunctionName": {
+          "Ref": "TraceconsumerLambdaAliasLive"
+        },
+        "EventSourceArn": {
+          "Fn::GetAtt": [
+            "TraceConsumerQueue",
+            "Arn"
+          ]
+        }
+      }
+    },
+    "HttpApi": {
+      "Type": "AWS::ApiGatewayV2::Api",
+      "Properties": {
+        "Name": "dev-platform-test",
+        "ProtocolType": "HTTP"
+      }
+    },
+    "HttpApiStage": {
+      "Type": "AWS::ApiGatewayV2::Stage",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "StageName": "$default",
+        "AutoDeploy": true
+      }
+    },
+    "HttpApiIntegrationTracehttp": {
+      "Type": "AWS::ApiGatewayV2::Integration",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "IntegrationType": "AWS_PROXY",
+        "IntegrationUri": {
+          "Ref": "TracehttpLambdaAliasLive"
+        }
+      }
+    },
+    "HttpApiRouteGetTrace": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "RouteKey": "GET /trace",
+        "Target": {
+          "Fn::Join": [
+            "/",
+            [
+              "integrations",
+              {
+                "Ref": "HttpApiIntegrationTracehttp"
+              }
+            ]
+          ]
+        }
+      },
+      "DependsOn": "HttpApiIntegrationTracehttp"
+    },
+    "TracehttpLambdaPermissionHttpApi": {
+      "Type": "AWS::Lambda::Permission",
+      "Properties": {
+        "FunctionName": {
+          "Ref": "TracehttpLambdaAliasLive"
+        },
+        "Action": "lambda:InvokeFunction",
+        "Principal": "apigateway.amazonaws.com",
+        "SourceArn": {
+          "Fn::Sub": "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/*"
+        }
+      }
+    },
+    "TracehttpLogGroup": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": "/aws/lambda/platform-test-dev-tracehttp"
+      }
+    }
+  },
+  "Outputs": {
+    "ServerlessDeploymentBucketName": {
+      "Value": {
+        "Ref": "ServerlessDeploymentBucket"
+      }
+    },
+    "TracehttpLambdaFunctionQualifiedArn": {
+      "Value": {
+        "Ref": "TracehttpLambdaVersionHASH1"
+      }
+    },
+    "HttpApiUrl": {
+      "Value": {
+        "Fn::Join": [
+          "",
+          [
+            "https://",
+            {
+              "Ref": "HttpApi"
+            },
+            ".execute-api.us-east-2.amazonaws.com"
+          ]
+        ]
+      }
+    }
+  }
+}

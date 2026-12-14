@@ -4,6 +4,7 @@ package deploy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -14,7 +15,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	awssdk "github.com/aws/aws-sdk-go-v2/aws"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/Drafteame/draft-deploy/internal/config"
 	"github.com/Drafteame/draft-deploy/internal/deployer"
@@ -23,9 +26,18 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/pkg/build"
 	commande "github.com/Drafteame/draft-deploy/internal/pkg/exec"
 	"github.com/Drafteame/draft-deploy/internal/pkg/log"
+	"github.com/Drafteame/draft-deploy/internal/pkg/otel"
 	"github.com/Drafteame/draft-deploy/internal/pkg/pkl"
+	"github.com/Drafteame/draft-deploy/internal/recovery/strategy"
 	"github.com/Drafteame/draft-deploy/internal/resources"
 	"github.com/Drafteame/draft-deploy/internal/secrets"
+
+	"github.com/Drafteame/draft-deploy/internal/pkg/awsclient"
+	"github.com/Drafteame/draft-deploy/internal/recovery"
+	"github.com/Drafteame/draft-deploy/internal/recovery/lambdaclient"
+	"github.com/Drafteame/draft-deploy/internal/recovery/outcome"
+	"github.com/Drafteame/draft-deploy/internal/recovery/run"
+	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
 // Options holds the deploy command inputs. Exactly one of ServiceDir or
@@ -54,10 +66,110 @@ type Options struct {
 	MinInvocationsSet      bool
 	EvaluationSecondsSet   bool
 	MetricsDelaySecondsSet bool
+	// TrafficLookbackSeconds (--rollout-traffic-lookback-seconds) is recoverable mode only, like WatchSeconds.
+	TrafficLookbackSeconds    int
+	TrafficLookbackSecondsSet bool
+	// Concurrency (--concurrency) and WatchSeconds (--rollout-watch-seconds) are recoverable mode only
+	// (refused otherwise): how many functions of the service run at once, and the observation after
+	// 100% of a direct release. The Set fields tell "0" from "not given".
+	Concurrency     int
+	ConcurrencySet  bool
+	WatchSeconds    int
+	WatchSecondsSet bool
+	// SafeDeploy (--safe-deploy, or DRAFT_DEPLOY_SAFE_DEPLOY=true) turns the CloudWatch watch of dev and feature back on for this
+	// deploy (60 s unless --rollout-watch-seconds or service.pkl say otherwise); an error during the watch rolls the release back.
+	// It changes nothing in prod (recoverable mode only).
+	SafeDeploy bool
+	// Reauthorize and ReauthorizeReason (--reauthorize, --reauthorize-reason) deploy a
+	// package that was prepared against an older generation (recoverable mode only).
+	Reauthorize       bool
+	ReauthorizeReason string
+	// Reonboard (--reonboard) lets the deploy of a service that left draft-deploy (`exit`) onboard it
+	// again first (recoverable mode only).
+	Reonboard bool
+	// AdoptDrift and AdoptReason (--adopt-drift, --reason) adopt what AWS holds, when
+	// it differs from the baseline, as the starting point of this deploy: who and why
+	// are recorded (recoverable mode only).
+	AdoptDrift  bool
+	AdoptReason string
+	// AllowIAMRemoval (--allow-iam-removal) makes this deploy the separate one that may
+	// only REMOVE IAM permissions (recoverable mode only). It shares --reason with
+	// --adopt-drift (AdoptReason) and needs it; it cannot be combined with --adopt-drift.
+	AllowIAMRemoval bool
+	// ParallelDeploys (--parallel-deploys) is the size of the CI matrix of the release: how many
+	// deploys share the Lambda API quota of the account, so each process starts at its fair share
+	// of it (recoverable mode only; 0: not given, see Recovery.parallelDeploys).
+	ParallelDeploys int
+	// WaitBusy (--wait-busy, or DRAFT_DEPLOY_WAIT_BUSY) makes a BUSY service wait, up to that long, until the lease is free (recoverable
+	// mode only; 0: off). It also turns on the ordering rule: the newest commit always ends live. AllowOlder (--allow-older) turns that
+	// rule off, for a deliberate deploy of an older commit.
+	WaitBusy   time.Duration
+	AllowOlder bool
+}
+
+// Deps is everything Exec reaches for that lives outside the process: the AWS
+// SDK configuration and the STS account lookup, the PKL evaluations and the Go
+// compilation. Exec runs with DefaultDeps, which is exactly what it did before
+// this seam existed; tests (the REG-1 harness at the Exec level) run ExecWith
+// with fakes. Every client Exec builds (Lambda, IAM, SSM, HTTP API) is derived
+// from the aws.Config LoadAWSConfig returns, so a fake config reaches all of them.
+//
+// This is also where an opt-in extension has to plug in: a new field must leave
+// the default deploy untouched when it is nil/zero (DefaultDeps leaves it unset).
+type Deps struct {
+	// LoadAWSConfig loads the SDK configuration for a profile.
+	LoadAWSConfig func(ctx context.Context, profile string) (awssdk.Config, error)
+	// GetAccountID returns the AWS account of cfg (STS GetCallerIdentity).
+	GetAccountID func(ctx context.Context, cfg awssdk.Config) (string, error)
+	// LoadServiceConfig evaluates service.pkl into the service configuration.
+	LoadServiceConfig func(ctx context.Context, serviceDir, stage, accountID, region string) (*config.ServiceConfig, error)
+	// BuildAppConfig evaluates config/app/app.pkl and writes the app config.
+	BuildAppConfig func(ctx context.Context, serviceDir, stage, accountID string) error
+	// NewBuilder returns what compiles and zips one function.
+	NewBuilder func(sourcePath, buildTags, goarch string) Packager
+	// Recovery is the opt-in of the recoverable deploy (recovery.go). nil, the zero
+	// value, is OFF and DefaultDeps does not define it: whoever wants the mode wires
+	// it, and even then it only runs when a state table and a package bucket are
+	// configured.
+	Recovery *Recovery
+}
+
+// Packager compiles a function and zips it. The zip lives in a directory of
+// its own, which the caller removes.
+type Packager interface {
+	BuildAndPackage(ctx context.Context) (string, error)
+}
+
+// DefaultDeps are the production dependencies of Exec.
+func DefaultDeps() Deps {
+	return Deps{
+		LoadAWSConfig:     aws.LoadConfig,
+		GetAccountID:      aws.GetAccountID,
+		LoadServiceConfig: loadServiceConfig,
+		BuildAppConfig:    build.AppConfig,
+		NewBuilder:        func(sourcePath, buildTags, goarch string) Packager { return build.New(sourcePath, buildTags, goarch) },
+	}
 }
 
 // Exec evaluates the service PKL config and deploys its functions.
-func Exec(ctx context.Context, opts Options) (err error) {
+func Exec(ctx context.Context, opts Options) error {
+	return ExecWith(ctx, opts, DefaultDeps())
+}
+
+// ExecWith is Exec with its dependencies supplied by the caller.
+func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
+	// Root span of the run (a no-op without a provider, see internal/pkg/otel). The recoverable
+	// deploy's spans (deploy and below) and the AWS client spans nest under it.
+	ctx, span := otel.Tracer().Start(ctx, "draft-deploy deploy", trace.WithAttributes(
+		attribute.String("deploy.stage", opts.Stage),
+		attribute.String("deploy.source", opts.Source),
+		attribute.String("deploy.rollout", opts.Rollout),
+		attribute.Bool("deploy.dry_run", opts.DryRun),
+	))
+	defer func() { otel.End(span, err) }()
+	// The deploy span of the recoverable run starts here, not when its state is read: preflight and package are part of it.
+	ctx = telemetry.WithEarly(ctx)
+
 	var roleResult *resources.RoleResult
 	var synced *secretSync
 	defer func() {
@@ -68,17 +180,51 @@ func Exec(ctx context.Context, opts Options) (err error) {
 			synced.reportFailure()
 		}
 	}()
+	// Opt-in of the recoverable mode: a pure read of the flags and the environment (no
+	// client). With no hook, or no state table and package bucket, rec is off.
+	rec, err := deps.Recovery.resolve()
+	if err != nil {
+		return err
+	}
+	// The reauthorization flags only mean something in recoverable mode: refuse them
+	// before any AWS call (evaluated only when one of them is set).
+	if (opts.Reauthorize || opts.ReauthorizeReason != "") && !rec.Enabled() {
+		return fmt.Errorf("--reauthorize needs --state-table and --package-bucket (the recoverable mode)")
+	}
+	// Same for --allow-iam-removal: refused before any AWS call.
+	if opts.AllowIAMRemoval && !rec.Enabled() {
+		return fmt.Errorf("--allow-iam-removal needs --state-table and --package-bucket (the recoverable mode)")
+	}
+	// Same for the strategy flags: the classic deploy has one rollout, the one it always had.
+	if (opts.ConcurrencySet || opts.WatchSecondsSet || opts.TrafficLookbackSecondsSet || opts.TrafficLookbackSeconds != 0) && !rec.Enabled() {
+		return fmt.Errorf("--concurrency, --rollout-watch-seconds and --rollout-traffic-lookback-seconds need --state-table and --package-bucket (the recoverable mode)")
+	}
+	if opts.SafeDeploy && !rec.Enabled() {
+		return fmt.Errorf("--safe-deploy needs --state-table and --package-bucket (the recoverable mode)")
+	}
+	// Same for --parallel-deploys: the classic deploy has no limiter to size.
+	if opts.ParallelDeploys != 0 && !rec.Enabled() {
+		return fmt.Errorf("--parallel-deploys needs --state-table and --package-bucket (the recoverable mode)")
+	}
+	// Same for --wait-busy and --allow-older: there is no lease to wait for in the classic deploy.
+	if (opts.WaitBusy != 0 || opts.AllowOlder) && !rec.Enabled() {
+		return fmt.Errorf("--wait-busy and --allow-older need --state-table and --package-bucket (the recoverable mode)")
+	}
+	// Same for --adopt-drift and its reason: refused before any AWS call.
+	if (opts.AdoptDrift || opts.AdoptReason != "") && !rec.Enabled() {
+		return fmt.Errorf("--adopt-drift needs --state-table and --package-bucket (the recoverable mode)")
+	}
 	serviceDir, err := resolveService(opts.ServiceDir, opts.ServiceName)
 	if err != nil {
 		return err
 	}
 
-	cfg, err := aws.LoadConfig(ctx, opts.Profile)
+	cfg, err := deps.LoadAWSConfig(ctx, opts.Profile)
 	if err != nil {
 		return err
 	}
 
-	accountID, err := aws.GetAccountID(ctx, cfg)
+	accountID, err := deps.GetAccountID(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -86,12 +232,33 @@ func Exec(ctx context.Context, opts Options) (err error) {
 	log.Infof("AWS account: %s, region: %s", accountID, cfg.Region)
 	log.Infof("Evaluating PKL config for stage %s...", opts.Stage)
 
-	svcCfg, err := loadServiceConfig(ctx, serviceDir, opts.Stage, accountID, cfg.Region)
+	svcCfg, err := deps.LoadServiceConfig(ctx, serviceDir, opts.Stage, accountID, cfg.Region)
 	if err != nil {
 		return err
 	}
 
+	// The rollout block of service.pkl only means something in recoverable mode. The classic
+	// deploy IGNORES it (one warning line), so turning the recoverable mode off still works.
+	if svcCfg.Rollout != nil && !rec.Enabled() {
+		log.Warnf("service.pkl declares a rollout block: ignored, the classic deploy does not use it (it needs --state-table and --package-bucket)")
+		svcCfg.Rollout = nil
+	}
+
+	// The EJSON sync belongs to the classic deploy: the recoverable run has no step for it, so a
+	// secrets block there would be skipped without a word.
+	if svcCfg.Secrets != nil && rec.Enabled() {
+		return fmt.Errorf("service.pkl declares a secrets block, which the recoverable deploy does not sync yet: remove --state-table/--package-bucket or the block")
+	}
+
 	log.Infof("Service: %s (%d functions)", svcCfg.Name, len(svcCfg.Functions))
+	span.SetAttributes(
+		attribute.String("deploy.service", svcCfg.Name),
+		attribute.Int("deploy.functions.count", len(svcCfg.Functions)),
+		attribute.String("cloud.region", cfg.Region),
+	)
+	if len(svcCfg.Skipped) > 0 {
+		log.Infof("skipped (disabled for stage %s): %s", svcCfg.Stage, strings.Join(svcCfg.Skipped, ", "))
+	}
 
 	funcs, err := selectFunctions(svcCfg, opts.Function)
 	if err != nil {
@@ -107,32 +274,98 @@ func Exec(ctx context.Context, opts Options) (err error) {
 			return err
 		}
 	}
-	for _, key := range funcs {
-		desired, resolveErr := svcCfg.ResolveFunction(key)
-		if resolveErr != nil {
+	// deferredSplits are the split aliases a resume does not refuse here: the operation it takes over may have split them itself,
+	// and only its ledger can tell (run.CheckSplitAliases, before anything is taken). Any other preflight error returns as always.
+	var deferredSplits []deployer.RoleCompatibilityError
+	// observedState is where the preflight found each alias; firstSplit is the first refusal for an alias that splits traffic.
+	var observedState []outcome.Function
+	var firstSplit error
+	// The preflight reads through the process Limiter, sized for the release before the first call:
+	// 30 processes each reading every function of the service would otherwise start unpaced.
+	if err := sizeLimiter(rec, deps.Recovery, opts, svcCfg); err != nil {
+		return err
+	}
+	preflightStart := time.Now()
+	preflight := deployer.NewWithLambda(cfg, lambdaclient.ClassicLambda(cfg, nil))
+	// The reads go out preflightWorkers at a time through that Limiter; what is done with each answer is done in the
+	// order of funcs, as when they were read one after the other.
+	resolved := make([]config.ResolvedFunction, len(funcs))
+	for i, key := range funcs {
+		var resolveErr error
+		if resolved[i], resolveErr = svcCfg.ResolveFunction(key); resolveErr != nil {
 			return resolveErr
 		}
-		observed, observeErr := deployer.New(cfg).ObserveRole(ctx, desired.AWSName, desired.Alias)
+	}
+	reads := readRoles(ctx, preflight, resolved, preflightWorkers)
+	for i := range funcs {
+		desired := resolved[i]
+		observed, observeErr := reads[i].observed, reads[i].err
 		if observeErr != nil {
+			if firstSplit != nil {
+				break // the split already decides the outcome
+			}
 			return fmt.Errorf("checking execution role compatibility: %w", observeErr)
 		}
+		if observed.AliasExists {
+			from, to, percent := observed.Split()
+			observedState = append(observedState, outcome.Function{Name: desired.AWSName, From: from, To: to, Percent: percent})
+		}
 		if compatibilityErr := deployer.CheckRoleCompatibility(desired, observed); compatibilityErr != nil {
-			return compatibilityErr
+			var split deployer.RoleCompatibilityError
+			if errors.As(compatibilityErr, &split) && split.SplitAlias {
+				if rec.Enabled() && deps.Recovery.DeferSplitAlias {
+					deferredSplits = append(deferredSplits, split)
+					continue
+				}
+				if firstSplit == nil {
+					firstSplit = compatibilityErr // the rest of the functions are still read: the outcome says where each one stands
+				}
+				continue
+			}
+			if firstSplit == nil {
+				return compatibilityErr
+			}
 		}
 	}
-	policy, err := buildRolloutPolicy(opts)
-	if err != nil {
+	telemetry.EarlyPhase(ctx, telemetry.SpanPreflight, preflightStart, time.Now())
+	if firstSplit != nil {
+		// An earlier deploy stopped midway: say what to run, and leave an outcome (the deploy fails before it reserves anything).
+		firstSplit = fmt.Errorf("%w\nAn earlier deploy of %s left the alias split. Run `draft-deploy status --service-name %s --stage %s` to see the open operation, then finish it with `draft-deploy resume --service-name %s --stage %s` or go back with `draft-deploy rollback --service-name %s --stage %s` (neither needs a takeover first)",
+			firstSplit, svcCfg.Name, svcCfg.Name, svcCfg.Stage, svcCfg.Name, svcCfg.Stage, svcCfg.Name, svcCfg.Stage)
+		if rec.Enabled() {
+			deps.Recovery.writeOutcome(firstSplit, run.Report{ExitCode: run.ExitFailed, Observed: observedState}, run.Input{Service: svcCfg.Name, Stage: svcCfg.Stage})
+		}
+		return firstSplit
+	}
+	var policy *deployer.RolloutConfig
+	var rollout strategy.Rollout
+	if rec.Enabled() {
+		// Recoverable mode: flag > service.pkl > default of the stage, with the minimums of the stage.
+		rollout, err = resolveRollout(opts, svcCfg)
+		if err != nil {
+			// Refused before anything is deployed: outcome.json still lists every problem (config_error).
+			deps.Recovery.writeOutcome(err, run.Report{ExitCode: run.ExitFailed}, run.Input{Service: svcCfg.Name, Stage: svcCfg.Stage})
+			return err
+		}
+		p := rollout.Policy()
+		policy = &p
+		log.Infof("Rollout: strategy=%s steps=%v concurrency=%d", rollout.Strategy, rollout.Steps, rollout.Concurrency)
+	} else if policy, err = buildRolloutPolicy(opts); err != nil {
 		return err
 	}
 	httpDesired, err := httpapi.Compile(svcCfg)
 	if err != nil {
 		return fmt.Errorf("compiling HTTP API: %w", err)
 	}
-	if opts.Function != "" && len(httpDesired.Routes) > 0 {
-		return fmt.Errorf("--function cannot be combined with HTTP API routes; deploy the service to reconcile the complete API")
+	if err := checkFunctionScope(opts.Function, httpDesired); err != nil {
+		return err
+	}
+	if rec.Enabled() {
+		// Recoverable deploy: from here on the steps are the ledger's, not this function's.
+		return deps.Recovery.exec(ctx, rec, recoveryRun{opts: opts, rollout: rollout, observed: observedState, cfg: cfg, accountID: accountID, serviceDir: serviceDir, svcCfg: svcCfg, funcs: funcs, policy: policy, httpAPI: httpDesired, deferredSplits: deferredSplits})
 	}
 	if httpDesired.Name != "" {
-		client := httpapi.NewAWSClient(cfg, accountID)
+		client := httpapi.NewAWSClientWithLambda(cfg, accountID, lambdaclient.ClassicLambda(cfg, nil))
 		httpDesired, err = httpapi.Preflight(ctx, client, httpDesired)
 		if err != nil {
 			return fmt.Errorf("preflighting HTTP API: %w", err)
@@ -153,28 +386,28 @@ func Exec(ctx context.Context, opts Options) (err error) {
 
 	log.Info("Resolving SSM references...")
 
-	if err := aws.ResolveSSMRefs(ctx, ssm.NewFromConfig(cfg), svcCfg.Environments(funcs...)...); err != nil {
+	if err := aws.ResolveSSMRefs(ctx, awsclient.SSM(cfg), svcCfg.Environments(funcs...)...); err != nil {
 		return fmt.Errorf("resolving SSM refs: %w", err)
 	}
 
 	log.Info("Building app config...")
 
-	if err := build.AppConfig(ctx, serviceDir, opts.Stage, accountID); err != nil {
+	if err := deps.BuildAppConfig(ctx, serviceDir, opts.Stage, accountID); err != nil {
 		return fmt.Errorf("building app config: %w", err)
 	}
 
 	if opts.Function != "" {
-		if err := checkSecrets(ctx, secrets.NewAWSSecretsManager(cfg), ssm.NewFromConfig(cfg), svcCfg, serviceDir); err != nil {
+		if err := checkSecrets(ctx, secrets.NewAWSSecretsManager(awsclient.SecretsManager(cfg)), awsclient.SSM(cfg), svcCfg, serviceDir); err != nil {
 			return fmt.Errorf("checking secrets: %w", err)
 		}
 	} else {
-		synced, err = syncSecrets(ctx, secrets.NewAWSSecretsManager(cfg), ssm.NewFromConfig(cfg), svcCfg, serviceDir)
+		synced, err = syncSecrets(ctx, secrets.NewAWSSecretsManager(awsclient.SecretsManager(cfg)), awsclient.SSM(cfg), svcCfg, serviceDir)
 		if err != nil {
 			return fmt.Errorf("syncing secrets: %w", err)
 		}
 	}
 
-	d := deployer.New(cfg)
+	d := deployer.NewWithLambda(cfg, lambdaclient.ClassicLambda(cfg, nil))
 
 	start := time.Now()
 	var results []*functionResult
@@ -185,10 +418,10 @@ func Exec(ctx context.Context, opts Options) (err error) {
 		if err != nil {
 			return fmt.Errorf("resolving HTTP API revision: %w", err)
 		}
-		client := httpapi.NewAWSClient(cfg, accountID)
+		client := httpapi.NewAWSClientWithLambda(cfg, accountID, lambdaclient.ClassicLambda(cfg, nil))
 		result, err := httpapi.ReconcileWithLogger(ctx, client, client, httpDesired, revision, func(ctx context.Context, _ httpapi.Desired) error {
 			log.Infof("HTTP API Lambda deployment starting functions=%d", len(funcs))
-			results = deployAll(ctx, d, svcCfg, serviceDir, funcs, opts, policy)
+			results = deployAll(ctx, d, svcCfg, serviceDir, funcs, opts, policy, deps)
 			if failed := countErrors(results); failed > 0 {
 				return fmt.Errorf("%d function(s) failed; HTTP API was not promoted", failed)
 			}
@@ -200,7 +433,7 @@ func Exec(ctx context.Context, opts Options) (err error) {
 		}
 		log.Infof("HTTP API %s: definition reimported=%t, deployment=%s -> %s, promoted=%t", result.APIID, result.DefinitionReimported, result.PreviousDeploymentID, result.NewDeploymentID, result.StagePromoted)
 	} else {
-		results = deployAll(ctx, d, svcCfg, serviceDir, funcs, opts, policy)
+		results = deployAll(ctx, d, svcCfg, serviceDir, funcs, opts, policy, deps)
 	}
 
 	printSummary(results, time.Since(start))
@@ -210,6 +443,16 @@ func Exec(ctx context.Context, opts Options) (err error) {
 	}
 
 	return synced.prune(ctx)
+}
+
+// checkFunctionScope refuses --function when the service declares ANY HTTP API route (the
+// check is service-wide, not per function). Both the default and the recoverable mode pass it
+// before anything is written.
+func checkFunctionScope(function string, desired httpapi.Desired) error {
+	if function != "" && len(desired.Routes) > 0 {
+		return fmt.Errorf("--function cannot be combined with HTTP API routes; deploy the service to reconcile the complete API")
+	}
+	return nil
 }
 
 func selectedPolicies(service *config.ServiceConfig) map[string]config.PolicyConfig {
@@ -360,6 +603,9 @@ func selectFunctions(svcCfg *config.ServiceConfig, only string) ([]string, error
 		return keys, nil
 	}
 
+	if svcCfg.IsSkipped(only) {
+		return nil, svcCfg.SkippedError(only)
+	}
 	if _, ok := svcCfg.Functions[only]; !ok {
 		return nil, fmt.Errorf("function %q not found in service config (available: %v)", only, keys)
 	}
@@ -367,9 +613,9 @@ func selectFunctions(svcCfg *config.ServiceConfig, only string) ([]string, error
 	return []string{only}, nil
 }
 
-func deployAll(ctx context.Context, d *deployer.Deployer, svcCfg *config.ServiceConfig, serviceDir string, funcs []string, opts Options, policy *deployer.RolloutConfig) []*functionResult {
+func deployAll(ctx context.Context, d *deployer.Deployer, svcCfg *config.ServiceConfig, serviceDir string, funcs []string, opts Options, policy *deployer.RolloutConfig, deps Deps) []*functionResult {
 	if len(funcs) == 1 {
-		return []*functionResult{deployFunction(ctx, d, svcCfg, serviceDir, funcs[0], opts, policy)}
+		return []*functionResult{deployFunction(ctx, d, svcCfg, serviceDir, funcs[0], opts, policy, deps)}
 	}
 
 	maxParallel := opts.Parallel
@@ -392,11 +638,54 @@ func deployAll(ctx context.Context, d *deployer.Deployer, svcCfg *config.Service
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			results[i] = deployFunction(ctx, d, svcCfg, serviceDir, key, opts, policy)
+			results[i] = deployFunction(ctx, d, svcCfg, serviceDir, key, opts, policy, deps)
 		}()
 	}
 
 	wg.Wait()
 
 	return results
+}
+
+// preflightWorkers is how many functions the preflight reads at once. The Limiter paces every call, so more workers
+// than the control plane rate allows do not read faster: 4 already reach it for a dev release (see
+// internal/bench/prepbench), and 8 leave room for the latency of a slow answer.
+const preflightWorkers = 8
+
+type roleRead struct {
+	observed deployer.RoleObservation
+	err      error
+}
+
+// readRoles reads the execution role and alias of every function, workers at a time, and returns the answers in
+// the order of fns. It does not stop at the first error: the caller decides what an error means for each function.
+func readRoles(ctx context.Context, d *deployer.Deployer, fns []config.ResolvedFunction, workers int) []roleRead {
+	out := make([]roleRead, len(fns))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, max(workers, 1))
+	for i := range fns {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			out[i].observed, out[i].err = d.ObserveRole(ctx, fns[i].AWSName, fns[i].Alias)
+		}()
+	}
+	wg.Wait()
+	return out
+}
+
+// sizeLimiter gives the process Limiter the share of this release (--parallel-deploys, the
+// environment or service.pkl) before any Lambda call. An invalid value is not reported here: the
+// recoverable mode refuses it with the message it always had, before it creates any client.
+func sizeLimiter(rec recovery.Config, hook *Recovery, opts Options, svcCfg *config.ServiceConfig) error {
+	parallel := 1
+	if rec.Enabled() && hook != nil {
+		if n, err := hook.parallelDeploys(recoveryRun{opts: opts, svcCfg: svcCfg}); err == nil {
+			parallel = n
+		}
+	}
+	_, err := lambdaclient.LimiterFor(parallel)
+	return err
 }

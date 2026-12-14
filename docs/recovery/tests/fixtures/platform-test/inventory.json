@@ -1,0 +1,196 @@
+{
+  "service": "platform-test",
+  "stage": "dev",
+  "region": "us-east-2",
+  "account": "111111111111",
+  "functions": [
+    {
+      "name": "platform-test-dev-valkeyload",
+      "arn": "arn:aws:lambda:us-east-2:111111111111:function:platform-test-dev-valkeyload",
+      "role": "arn:aws:iam::111111111111:role/PlatformTestLambdaRole-dev",
+      "roleName": "PlatformTestLambdaRole-dev",
+      "layers": [
+        "arn:aws:lambda:us-east-2:111111111111:layer:platform-test-dev-otel-collector-config:78"
+      ]
+    },
+    {
+      "name": "platform-test-dev-eventtracktest",
+      "arn": "arn:aws:lambda:us-east-2:111111111111:function:platform-test-dev-eventtracktest",
+      "role": "arn:aws:iam::111111111111:role/PlatformTestLambdaRole-dev",
+      "roleName": "PlatformTestLambdaRole-dev",
+      "layers": [
+        "arn:aws:lambda:us-east-2:111111111111:layer:platform-test-dev-otel-collector-config:78"
+      ]
+    },
+    {
+      "name": "platform-test-dev-traceconsumer",
+      "arn": "arn:aws:lambda:us-east-2:111111111111:function:platform-test-dev-traceconsumer",
+      "role": "arn:aws:iam::111111111111:role/PlatformTestLambdaRole-dev",
+      "roleName": "PlatformTestLambdaRole-dev",
+      "layers": [
+        "arn:aws:lambda:us-east-2:111111111111:layer:platform-test-dev-otel-collector-config:78"
+      ]
+    },
+    {
+      "name": "platform-test-dev-tracehttp",
+      "arn": "arn:aws:lambda:us-east-2:111111111111:function:platform-test-dev-tracehttp",
+      "role": "arn:aws:iam::111111111111:role/PlatformTestLambdaRole-dev",
+      "roleName": "PlatformTestLambdaRole-dev",
+      "layers": [
+        "arn:aws:lambda:us-east-2:111111111111:layer:platform-test-dev-otel-collector-config:78"
+      ]
+    }
+  ],
+  "aliases": [
+    {
+      "function": "platform-test-dev-valkeyload",
+      "name": "live",
+      "arn": "arn:aws:lambda:us-east-2:111111111111:function:platform-test-dev-valkeyload:live",
+      "version": "45"
+    },
+    {
+      "function": "platform-test-dev-eventtracktest",
+      "name": "live",
+      "arn": "arn:aws:lambda:us-east-2:111111111111:function:platform-test-dev-eventtracktest:live",
+      "version": "546"
+    },
+    {
+      "function": "platform-test-dev-traceconsumer",
+      "name": "live",
+      "arn": "arn:aws:lambda:us-east-2:111111111111:function:platform-test-dev-traceconsumer:live",
+      "version": "346"
+    },
+    {
+      "function": "platform-test-dev-tracehttp",
+      "name": "live",
+      "arn": "arn:aws:lambda:us-east-2:111111111111:function:platform-test-dev-tracehttp:live",
+      "version": "377"
+    }
+  ],
+  "permissions": [
+    {
+      "function": "platform-test-dev-valkeyload",
+      "qualifier": "live",
+      "sid": "platform-test-dev-ValkeyloadLambdaPermissionHttpApi-merJo5lSlwSN",
+      "principal": "apigateway.amazonaws.com",
+      "action": "lambda:InvokeFunction",
+      "sourceArn": "arn:aws:execute-api:us-east-2:111111111111:apitest001/*"
+    },
+    {
+      "function": "platform-test-dev-valkeyload",
+      "qualifier": "live",
+      "sid": "draft-deploy-httpapi-apitest001",
+      "principal": "apigateway.amazonaws.com",
+      "action": "lambda:InvokeFunction",
+      "sourceArn": "arn:aws:execute-api:us-east-2:111111111111:apitest001/*/*"
+    },
+    {
+      "function": "platform-test-dev-tracehttp",
+      "qualifier": "live",
+      "sid": "platform-test-dev-TracehttpLambdaPermissionHttpApi-qB5HCNaeMacB",
+      "principal": "apigateway.amazonaws.com",
+      "action": "lambda:InvokeFunction",
+      "sourceArn": "arn:aws:execute-api:us-east-2:111111111111:apitest001/*"
+    },
+    {
+      "function": "platform-test-dev-tracehttp",
+      "qualifier": "live",
+      "sid": "draft-deploy-httpapi-apitest001",
+      "principal": "apigateway.amazonaws.com",
+      "action": "lambda:InvokeFunction",
+      "sourceArn": "arn:aws:execute-api:us-east-2:111111111111:apitest001/*/*"
+    }
+  ],
+  "eventSourceMappings": [
+    {
+      "uuid": "cff2432a-8f77-4480-90dd-1aed685c8fcf",
+      "function": "platform-test-dev-traceconsumer",
+      "qualifier": "live",
+      "eventSourceArn": "arn:aws:sqs:us-east-2:111111111111:platform-test-trace-consumer-dev",
+      "queueName": "platform-test-trace-consumer-dev",
+      "state": "Enabled"
+    }
+  ],
+  "eventInvokeConfigs": [],
+  "roles": [
+    {
+      "name": "PlatformTestLambdaRole-dev"
+    }
+  ],
+  "queues": [
+    {
+      "url": "https://sqs.us-east-2.amazonaws.com/111111111111/platform-test-trace-consumer-dev",
+      "name": "platform-test-trace-consumer-dev"
+    }
+  ],
+  "layers": [
+    {
+      "arn": "arn:aws:lambda:us-east-2:111111111111:layer:platform-test-dev-otel-collector-config:78",
+      "name": "platform-test-dev-otel-collector-config",
+      "version": "78"
+    }
+  ],
+  "api": {
+    "id": "apitest001",
+    "name": "dev-platform-test",
+    "stages": [
+      {
+        "name": "$default"
+      }
+    ],
+    "integrations": [
+      {
+        "id": "28g420v",
+        "uri": "arn:aws:apigateway:us-east-2:lambda:path/2015-03-31/functions/arn:aws:lambda:us-east-2:111111111111:function:platform-test-dev-valkeyload:live/invocations",
+        "function": "platform-test-dev-valkeyload",
+        "qualifier": "live"
+      },
+      {
+        "id": "etprjh0",
+        "uri": "arn:aws:apigateway:us-east-2:lambda:path/2015-03-31/functions/arn:aws:lambda:us-east-2:111111111111:function:platform-test-dev-tracehttp:live/invocations",
+        "function": "platform-test-dev-tracehttp",
+        "qualifier": "live"
+      },
+      {
+        "id": "ff5j3hm",
+        "uri": "arn:aws:apigateway:us-east-2:lambda:path/2015-03-31/functions/arn:aws:lambda:us-east-2:111111111111:function:platform-test-dev-valkeyload:live/invocations",
+        "function": "platform-test-dev-valkeyload",
+        "qualifier": "live"
+      },
+      {
+        "id": "j68sqxb",
+        "uri": "arn:aws:apigateway:us-east-2:lambda:path/2015-03-31/functions/arn:aws:lambda:us-east-2:111111111111:function:platform-test-dev-tracehttp:live/invocations",
+        "function": "platform-test-dev-tracehttp",
+        "qualifier": "live"
+      }
+    ],
+    "routes": [
+      {
+        "id": "9u6lwni",
+        "key": "GET /trace/error/{code}",
+        "target": "integrations/j68sqxb"
+      },
+      {
+        "id": "dxfqxm2",
+        "key": "GET /valkey/load",
+        "target": "integrations/28g420v"
+      },
+      {
+        "id": "um6rrzq",
+        "key": "GET /trace",
+        "target": "integrations/etprjh0"
+      },
+      {
+        "id": "zvyivht",
+        "key": "POST /valkey/load",
+        "target": "integrations/ff5j3hm"
+      }
+    ]
+  },
+  "logGroups": [],
+  "buckets": [
+    {
+      "name": "platform-test-dev-serverlessdeploymentbucket-yroq2cy07uji"
+    }
+  ]
+}

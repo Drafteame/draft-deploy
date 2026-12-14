@@ -1,0 +1,14 @@
+[
+  {
+    "UUID": "uuid-1",
+    "FunctionArn": "arn:aws:lambda:us-east-2:776658659836:function:platform-test-dev-traceconsumer:live",
+    "EventSourceArn": "arn:aws:sqs:us-east-2:776658659836:platform-test-trace-consumer-dev",
+    "State": "Enabled"
+  },
+  {
+    "UUID": "uuid-other",
+    "FunctionArn": "arn:aws:lambda:us-east-2:776658659836:function:other-dev-fn:live",
+    "EventSourceArn": "arn:aws:sqs:us-east-2:776658659836:other",
+    "State": "Enabled"
+  }
+]

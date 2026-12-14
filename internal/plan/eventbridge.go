@@ -2,11 +2,19 @@ package plan
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"sort"
 	"strings"
 
 	"github.com/Drafteame/draft-deploy/internal/config"
+	"github.com/Drafteame/draft-deploy/internal/pkg/eventrule"
+)
+
+const (
+	typeRule       = "EventBridge rule"
+	typeTarget     = "EventBridge target"
+	typePermission = "Lambda permission (EventBridge)"
 )
 
 type EventRule struct {
@@ -18,15 +26,25 @@ type EventRule struct {
 	TargetARN string
 }
 
+// ObservedTarget is one target of an observed rule.
+type ObservedTarget struct {
+	ID  string
+	ARN string
+}
+
 type ObservedEventRule struct {
 	Name      string
+	ARN       string
 	EventBus  string
 	Pattern   any
 	Schedule  string
 	Input     any
 	TargetARN string
+	Targets   []ObservedTarget
 }
 
+// DesiredEventRules is the rule of every eventBridge and schedule event of the
+// function: its explicit ruleName, else the name draft-deploy builds.
 func DesiredEventRules(function config.ResolvedFunction) []EventRule {
 	var result []EventRule
 	for _, raw := range function.Events {
@@ -35,21 +53,23 @@ func DesiredEventRules(function config.ResolvedFunction) []EventRule {
 			if kind == "eventBridge" {
 				var v struct {
 					Name     string `json:"name"`
+					RuleName string `json:"ruleName"`
 					EventBus string `json:"eventBus"`
 					Pattern  any    `json:"pattern"`
 				}
 				if json.Unmarshal(data, &v) == nil {
-					result = append(result, EventRule{Name: function.AWSName + "-eb-" + v.Name, EventBus: v.EventBus, Pattern: v.Pattern, TargetARN: functionAliasARN(function)})
+					result = append(result, EventRule{Name: eventrule.EventBridgeName(function.AWSName, v.Name, v.RuleName), EventBus: v.EventBus, Pattern: v.Pattern, TargetARN: functionAliasARN(function)})
 				}
 			}
 			if kind == "schedule" {
 				var v struct {
-					Name  string `json:"name"`
-					Rate  string `json:"rate"`
-					Input any    `json:"input"`
+					Name     string `json:"name"`
+					RuleName string `json:"ruleName"`
+					Rate     string `json:"rate"`
+					Input    any    `json:"input"`
 				}
 				if json.Unmarshal(data, &v) == nil {
-					result = append(result, EventRule{Name: function.AWSName + "-schedule-" + v.Name, Schedule: v.Rate, Input: v.Input, TargetARN: functionAliasARN(function)})
+					result = append(result, EventRule{Name: eventrule.ScheduleName(function.AWSName, v.Name, v.RuleName), Schedule: v.Rate, Input: v.Input, TargetARN: functionAliasARN(function)})
 				}
 			}
 		}
@@ -57,18 +77,56 @@ func DesiredEventRules(function config.ResolvedFunction) []EventRule {
 	return result
 }
 
-func CompareEventRules(function config.ResolvedFunction, observed []ObservedEventRule) ([]Change, []Warning) {
+// EventRuleComparison is what the plan says about the rules, targets and
+// invoke permissions of one function. Unchanged lists what already is as the
+// config asks, so "no creation and no deletion" can be read in the output.
+type EventRuleComparison struct {
+	Changes   []Change
+	Warnings  []Warning
+	Unchanged []ResourceIdentity
+}
+
+// CompareEventRules compares the rules of the function, their targets and the
+// invoke permissions in policy (the JSON of the alias policy, nil when unread).
+//
+// The same adoption rules as the deploy apply: a declared rule is the one with
+// its explicit ruleName or built name; the target that already points at the
+// alias is kept (a Serverless rule's own id), a second target of the same function
+// is a DELETE; a statement that already lets the rule invoke the alias is kept
+// whatever its Sid. A rule that is observed but not declared is only a DELETE when
+// draft-deploy created it (an "eb-" statement and a built name); any other is
+// reported as a warning and left alone, exactly like the deploy.
+func CompareEventRules(function config.ResolvedFunction, observed []ObservedEventRule, policy []byte) EventRuleComparison {
 	desired := DesiredEventRules(function)
+	alias := function.Alias
+	var statements []eventrule.Statement
+	if len(policy) > 0 {
+		statements, _ = eventrule.ParsePolicy(string(policy))
+	}
 	byName := map[string]ObservedEventRule{}
 	for _, rule := range observed {
 		byName[rule.Name] = rule
 	}
-	var changes []Change
+	var out EventRuleComparison
+	permission := func(rule string) ResourceIdentity {
+		return ResourceIdentity{Type: typePermission, Name: function.AWSName + ":" + alias + " <- " + rule}
+	}
+	hasStatement := func(rule, ruleARN string) bool {
+		for _, st := range statements {
+			if st.Sid == eventrule.StatementPrefix+rule || st.AllowsRule(function.AWSName, alias, ruleARN) {
+				return true
+			}
+		}
+		return false
+	}
+	targetID := func(rule string) ResourceIdentity {
+		return ResourceIdentity{Type: typeTarget, Name: rule + " -> " + function.AWSName + ":" + alias}
+	}
 	for _, want := range desired {
-		id := ResourceIdentity{Type: "EventBridge rule", Name: want.Name}
+		id := ResourceIdentity{Type: typeRule, Name: want.Name}
 		got, ok := byName[want.Name]
 		if !ok {
-			changes = append(changes, Change{Resource: id, Action: Create})
+			out.Changes = append(out.Changes, Change{Resource: id, Action: Create}, Change{Resource: targetID(want.Name), Action: Create}, Change{Resource: permission(want.Name), Action: Create})
 			continue
 		}
 		delete(byName, want.Name)
@@ -78,7 +136,7 @@ func CompareEventRules(function config.ResolvedFunction, observed []ObservedEven
 				diffs = append(diffs, Difference{Field: field, Observed: a, Desired: b})
 			}
 		}
-		add("eventBus", got.EventBus, want.EventBus)
+		add("eventBus", eventrule.BusName(got.EventBus), eventrule.BusName(want.EventBus))
 		add("pattern", normalJSON(got.Pattern), normalJSON(want.Pattern))
 		add("schedule", got.Schedule, want.Schedule)
 		add("input", normalJSON(got.Input), normalJSON(want.Input))
@@ -86,15 +144,77 @@ func CompareEventRules(function config.ResolvedFunction, observed []ObservedEven
 			add("target", got.TargetARN, want.TargetARN)
 		}
 		if len(diffs) > 0 {
-			changes = append(changes, Change{Resource: id, Action: Update, Diffs: diffs})
+			out.Changes = append(out.Changes, Change{Resource: id, Action: Update, Diffs: diffs})
+		} else {
+			out.Unchanged = append(out.Unchanged, id)
+		}
+		keepID, remove := eventrule.PlanTargets(observedTargets(got), want.Name, function.AWSName, alias)
+		hasAlias := false
+		for _, t := range got.Targets {
+			if eventrule.PointsAtAlias(t.ARN, function.AWSName, alias) && t.ID == keepID {
+				hasAlias = true
+			}
+		}
+		if hasAlias {
+			out.Unchanged = append(out.Unchanged, targetID(want.Name))
+		} else {
+			out.Changes = append(out.Changes, Change{Resource: targetID(want.Name), Action: Create})
+		}
+		for _, id := range remove {
+			arn := ""
+			for _, t := range got.Targets {
+				if t.ID == id {
+					arn = t.ARN
+				}
+			}
+			out.Changes = append(out.Changes, Change{Resource: ResourceIdentity{Type: typeTarget, Name: want.Name + " -> " + shortTarget(arn)}, Action: Delete})
+		}
+		if hasStatement(want.Name, got.ARN) {
+			out.Unchanged = append(out.Unchanged, permission(want.Name))
+		} else {
+			out.Changes = append(out.Changes, Change{Resource: permission(want.Name), Action: Create})
 		}
 	}
-	// Remaining rules were read through the service's stable naming and are safe to remove.
-	for name := range byName {
-		changes = append(changes, Change{Resource: ResourceIdentity{Type: "EventBridge rule", Name: name}, Action: Delete})
+	// Observed rules that are not declared. The deploy only deletes the ones it created.
+	for name, got := range byName {
+		owned := false
+		for _, st := range statements {
+			if st.Sid == eventrule.StatementPrefix+name {
+				owned = true
+			}
+		}
+		if owned && eventrule.BuiltByDeploy(function.AWSName, name) {
+			out.Changes = append(out.Changes, Change{Resource: ResourceIdentity{Type: typeRule, Name: name}, Action: Delete})
+			for _, t := range got.Targets {
+				out.Changes = append(out.Changes, Change{Resource: ResourceIdentity{Type: typeTarget, Name: name + " -> " + shortTarget(t.ARN)}, Action: Delete})
+			}
+			out.Changes = append(out.Changes, Change{Resource: permission(name), Action: Delete})
+			continue
+		}
+		rid := ResourceIdentity{Type: typeRule, Name: name}
+		out.Warnings = append(out.Warnings, Warning{Resource: &rid, Code: "event-rule-unmanaged", Message: fmt.Sprintf("rule %s sends events to %s:%s but is not declared and was not created by draft-deploy: it is left in place and keeps delivering", name, function.AWSName, alias)})
 	}
-	sort.Slice(changes, func(i, j int) bool { return resourceKey(changes[i].Resource) < resourceKey(changes[j].Resource) })
-	return changes, nil
+	sort.Slice(out.Changes, func(i, j int) bool {
+		return resourceKey(out.Changes[i].Resource) < resourceKey(out.Changes[j].Resource)
+	})
+	sort.Slice(out.Unchanged, func(i, j int) bool { return resourceKey(out.Unchanged[i]) < resourceKey(out.Unchanged[j]) })
+	return out
+}
+
+func observedTargets(rule ObservedEventRule) []eventrule.Target {
+	out := make([]eventrule.Target, 0, len(rule.Targets))
+	for _, t := range rule.Targets {
+		out = append(out, eventrule.Target{ID: t.ID, ARN: t.ARN})
+	}
+	return out
+}
+
+// shortTarget is the part of a target ARN after ":function:" (or the ARN).
+func shortTarget(arn string) string {
+	if _, rest, ok := strings.Cut(arn, ":function:"); ok {
+		return rest
+	}
+	return arn
 }
 
 func functionAliasARN(function config.ResolvedFunction) string {

@@ -1,0 +1,1 @@
+{"apiId": "abc123", "data": {"Items": [{"RouteId": "rt1", "RouteKey": "GET /trace", "Target": "integrations/int1"}]}}

@@ -3,16 +3,20 @@ package deploy
 import (
 	"context"
 	"fmt"
+	gobuild "go/build"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/Drafteame/draft-deploy/internal/config"
 	"github.com/Drafteame/draft-deploy/internal/deployer"
-	"github.com/Drafteame/draft-deploy/internal/pkg/build"
 	"github.com/Drafteame/draft-deploy/internal/pkg/format"
 	"github.com/Drafteame/draft-deploy/internal/pkg/log"
+	"github.com/Drafteame/draft-deploy/internal/pkg/otel"
 )
 
 type functionResult struct {
@@ -36,15 +40,25 @@ type functionResult struct {
 	skipReason  string
 }
 
-func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.ServiceConfig, serviceDir, funcKey string, opts Options, policy *deployer.RolloutConfig) *functionResult {
+func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.ServiceConfig, serviceDir, funcKey string, opts Options, policy *deployer.RolloutConfig, deps Deps) *functionResult {
 	start := time.Now()
 	result := &functionResult{funcKey: funcKey}
 
+	ctx, span := otel.Tracer().Start(ctx, "function "+funcKey, trace.WithAttributes(
+		attribute.String("faas.name", funcKey),
+	))
 	defer func() {
 		result.duration = time.Since(start)
 		if result.err != nil {
 			log.Errorf("[%s] deploy failed after %s: %v", result.funcKey, format.Duration(result.duration), result.err)
 		}
+		span.SetAttributes(
+			attribute.String("aws.lambda.function_name", result.awsName),
+			attribute.String("aws.lambda.version", result.version),
+			attribute.Int("deploy.code_size_bytes", result.codeSize),
+			attribute.Bool("deploy.created", result.created),
+		)
+		otel.End(span, result.err)
 	}()
 
 	resolved, err := svcCfg.ResolveFunction(funcKey)
@@ -68,8 +82,10 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		result.err = err
 		return result
 	}
-	engineHandler := usesFramev2Engine(sourceDir)
-	healthEnabled := healthSupported(resolved.Events, engineHandler)
+	goarch := deployer.GoArch(resolved.Architecture)
+	imports := handlerImports(sourceDir, goarch, resolved.BuildTags)
+	engineHandler := usesFramev2Engine(imports)
+	healthEnabled := healthSupported(resolved.Events, engineHandler, usesHealthDecorator(imports))
 	strategy := rolloutStrategy(opts.Rollout)
 	source, sourceErr := config.ParseDeploySource(opts.Source)
 	if sourceErr != nil {
@@ -85,13 +101,18 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		logf("WARNING: no healthcheck declared; deployment is unsafe")
 	}
 
-	builder := build.New(sourceDir, resolved.BuildTags, deployer.GoArch(resolved.Architecture))
+	builder := deps.NewBuilder(sourceDir, resolved.BuildTags, goarch)
 
 	logf("Compiling (%s)...", resolved.Architecture)
 
-	zipPath, err := builder.BuildAndPackage(ctx)
+	buildCtx, buildSpan := otel.Tracer().Start(ctx, "build", trace.WithAttributes(
+		attribute.String("deploy.go.arch", goarch),
+		attribute.String("deploy.go.build_tags", resolved.BuildTags),
+	))
+	zipPath, err := builder.BuildAndPackage(buildCtx)
 	if err != nil {
 		result.err = fmt.Errorf("build: %w", err)
+		otel.End(buildSpan, result.err)
 		return result
 	}
 	defer func() { _ = os.RemoveAll(filepath.Dir(zipPath)) }()
@@ -99,10 +120,13 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 	zipData, err := os.ReadFile(zipPath)
 	if err != nil {
 		result.err = fmt.Errorf("reading zip: %w", err)
+		otel.End(buildSpan, result.err)
 		return result
 	}
 
 	result.codeSize = len(zipData)
+	buildSpan.SetAttributes(attribute.Int("deploy.code_size_bytes", len(zipData)))
+	otel.End(buildSpan, nil)
 	logf("Compiled (%s)", format.Size(len(zipData)))
 
 	params := deployer.DeployParams{
@@ -123,6 +147,7 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		Events:                 resolved.Events,
 		Destinations:           resolved.Destinations,
 		Tags:                   svcCfg.Tags,
+		LogRetentionDays:       resolved.LogRetentionDays,
 		KeepVersions:           opts.KeepVersions,
 		Logf:                   logf,
 		HealthEnabled:          healthEnabled,
@@ -133,11 +158,21 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		Source:                 source,
 	}
 
-	deployResult, err := d.Deploy(ctx, params)
+	// The AWS SDK middleware adds one child span per API call under this one
+	// (Lambda.UpdateFunctionCode, Lambda.PublishVersion, Lambda.UpdateAlias…).
+	deployCtx, deploySpan := otel.Tracer().Start(ctx, "lambda.deploy", trace.WithAttributes(
+		attribute.String("aws.lambda.function_name", resolved.AWSName),
+		attribute.String("aws.lambda.alias", resolved.Alias),
+		attribute.String("deploy.rollout", string(strategy)),
+	))
+	deployResult, err := d.Deploy(deployCtx, params)
 	if err != nil {
 		result.err = fmt.Errorf("deploy: %w", err)
+		otel.End(deploySpan, result.err)
 		return result
 	}
+	deploySpan.SetAttributes(attribute.String("aws.lambda.version", deployResult.Version))
+	otel.End(deploySpan, nil)
 
 	result.version = deployResult.Version
 	result.created = deployResult.Created
@@ -153,14 +188,19 @@ func validateHealthPolicy(strategy deployer.RolloutStrategy, healthEnabled, allo
 	return nil
 }
 
-func healthSupported(events []map[string]any, engineHandler bool) bool {
+// healthSupported reports whether a health invocation can skip the handler's
+// real work. framev2 engine handlers and handlers using the health decorator
+// detect the ping through ClientContext on any trigger. Any other handler
+// runs for real, which is only harmless for SQS, where the empty event has no
+// records to process.
+func healthSupported(events []map[string]any, engineHandler, decoratorHandler bool) bool {
 	if hasHTTPEvent(events) {
 		// The deployer invokes the published version with an API Gateway v2
 		// request before publishing its alias, so HTTP handlers have a real
 		// preflight even when the source has no framework marker.
 		return true
 	}
-	if engineHandler {
+	if engineHandler || decoratorHandler {
 		return true
 	}
 	for _, event := range events {
@@ -173,22 +213,58 @@ func healthSupported(events []map[string]any, engineHandler bool) bool {
 	return true
 }
 
-// usesFramev2Engine reports whether the handler source imports the framev2
-// engine, the same marker the backend-ci healthcheck uses to pick a payload.
-func usesFramev2Engine(sourceDir string) bool {
-	found := false
+// usesFramev2Engine reports whether the handler imports the framev2 engine,
+// the same marker the backend-ci healthcheck uses to pick a payload.
+func usesFramev2Engine(imports map[string]bool) bool {
+	return importsPackage(imports, "projects/framev2/engine")
+}
+
+// usesHealthDecorator reports whether the handler imports the lambda
+// decorators, which wrap the handler with the health decorator.
+func usesHealthDecorator(imports map[string]bool) bool {
+	return importsPackage(imports, "pkg/lambda/decorators")
+}
+
+// handlerImports returns the imports of the packages under sourceDir as the
+// Lambda build sees them: only files that match the build target and tags
+// count, so test files, excluded files and comments are ignored.
+func handlerImports(sourceDir, goarch, buildTags string) map[string]bool {
+	bctx := gobuild.Default
+	bctx.GOOS = "linux"
+	bctx.GOARCH = goarch
+	bctx.CgoEnabled = false
+	bctx.BuildTags = strings.FieldsFunc(buildTags, func(r rune) bool { return r == ',' || r == ' ' })
+
+	imports := map[string]bool{}
 	_ = filepath.WalkDir(sourceDir, func(path string, entry os.DirEntry, err error) error {
-		if err != nil || entry.IsDir() || !strings.HasSuffix(path, ".go") {
+		if err != nil || !entry.IsDir() {
 			return nil
 		}
-		data, readErr := os.ReadFile(path)
-		if readErr == nil && strings.Contains(string(data), "projects/framev2/engine") {
-			found = true
-			return filepath.SkipAll
+		// The go tool ignores these directories.
+		if name := entry.Name(); path != sourceDir && (name == "testdata" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")) {
+			return filepath.SkipDir
+		}
+		pkg, importErr := bctx.ImportDir(path, 0)
+		if importErr != nil {
+			return nil
+		}
+		for _, imp := range pkg.Imports {
+			imports[imp] = true
 		}
 		return nil
 	})
-	return found
+	return imports
+}
+
+// importsPackage reports whether imports holds pkgPath or one of its
+// subpackages, under any module path.
+func importsPackage(imports map[string]bool, pkgPath string) bool {
+	for imp := range imports {
+		if strings.HasSuffix(imp, "/"+pkgPath) || strings.Contains(imp, "/"+pkgPath+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func hasHTTPEvent(events []map[string]any) bool {

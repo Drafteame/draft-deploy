@@ -7,6 +7,9 @@
   # its `ci-deploy` shell; `api` can do the same from devenv.yaml.
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs?ref=nixos-unstable";
+    # nixpkgs 26.11 dropped x86_64-darwin; keep the Intel macOS package
+    # available from the last branch that supports it.
+    nixpkgs-darwin.url = "github:nixos/nixpkgs/nixpkgs-26.05-darwin";
     flake-utils.url = "github:numtide/flake-utils";
   };
 
@@ -14,44 +17,85 @@
     {
       self,
       nixpkgs,
+      nixpkgs-darwin,
       flake-utils,
     }:
-    flake-utils.lib.eachDefaultSystem (
-      system:
-      let
-        pkgs = nixpkgs.legacyPackages.${system};
-        # Kept in sync with .cz.toml by update-nix-hashes.sh during release.
-        draftDeployVersion = "0.2.3";
-      in
-      {
-        packages.default = pkgs.buildGoModule {
-          pname = "draft-deploy";
-          version = draftDeployVersion;
+    flake-utils.lib.eachSystem
+      [
+        "aarch64-darwin"
+        "aarch64-linux"
+        "x86_64-darwin"
+        "x86_64-linux"
+      ]
+      (
+        system:
+        let
+          pkgs =
+            if system == "x86_64-darwin" then
+              nixpkgs-darwin.legacyPackages.${system}
+            else
+              nixpkgs.legacyPackages.${system};
+          # Kept in sync with .cz.toml by update-nix-hashes.sh after each release.
+          draftDeployVersion = "0.15.0";
 
-          src = ./.;
-          subPackages = [ "." ];
-
-          ldflags = [
-            "-s"
-            "-w"
-            "-X 'github.com/Drafteame/draft-deploy/cmd/commands.Version=nix-v${draftDeployVersion}'"
-          ];
-
-          env.CGO_ENABLED = false;
-
-          # Recomputed by update-nix-hashes.sh on every release.
-          vendorHash = "sha256-7u1rN6U272EqT4Jb4bbEwLFs6EmH7G6A/Z77ffhj4kQ=";
-
-          meta = {
-            description = "Deploys Draftea Lambda services from their PKL configuration";
-            homepage = "https://github.com/Drafteame/draft-deploy";
-            mainProgram = "draft-deploy";
+          # The release ships these prebuilt binaries; do not compile the CLI from
+          # source. The hashes come from the release's checksums.txt.
+          sources = {
+            "aarch64-darwin" = {
+              suffix = "darwin_arm64";
+              hash = "sha256-HzxZ9dsNVazeHOxKiHt2IMjcpZxkqNtf2c22PUz8L+k=";
+            };
+            "x86_64-darwin" = {
+              suffix = "darwin_amd64";
+              hash = "sha256-LyUb5omV1HtmvNH8KagY0RyGcMcdz6T6SwRM8Xxe0v4=";
+            };
+            "aarch64-linux" = {
+              suffix = "linux_arm64";
+              hash = "sha256-q7dB8mY3rayQnkw4u5Uhhk6xwHkGPPgY+vc6hzdrW98=";
+            };
+            "x86_64-linux" = {
+              suffix = "linux_amd64";
+              hash = "sha256-qPgySRjpupNoVFsvEi5ofDgMmWhSuciMsziIO8D5L64=";
+            };
           };
-        };
 
-        apps.default = flake-utils.lib.mkApp {
-          drv = self.packages.${system}.default;
-        };
-      }
-    );
+          source = sources.${system} or (throw "Unsupported system: ${system}");
+        in
+        {
+          packages.default = pkgs.stdenvNoCC.mkDerivation {
+            pname = "draft-deploy";
+            version = draftDeployVersion;
+
+            src = pkgs.fetchurl {
+              url = "https://github.com/Drafteame/draft-deploy/releases/download/v${draftDeployVersion}/draft-deploy_${source.suffix}_${draftDeployVersion}.tar.gz";
+              inherit (source) hash;
+            };
+
+            # The tarball is flat: CHANGELOG.md and the binary.
+            sourceRoot = ".";
+
+            dontConfigure = true;
+            dontBuild = true;
+
+            installPhase = ''
+              runHook preInstall
+
+              install -Dm755 draft-deploy $out/bin/draft-deploy
+
+              runHook postInstall
+            '';
+
+            meta = with pkgs.lib; {
+              description = "Deploys Draftea Lambda services from their PKL configuration";
+              homepage = "https://github.com/Drafteame/draft-deploy";
+              platforms = builtins.attrNames sources;
+              mainProgram = "draft-deploy";
+            };
+          };
+
+          apps.default = flake-utils.lib.mkApp {
+            drv = self.packages.${system}.default;
+          };
+        }
+      );
 }

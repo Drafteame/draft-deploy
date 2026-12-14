@@ -22,9 +22,9 @@ type secretsManagerAPI interface {
 type AWSSecretsManager struct{ client secretsManagerAPI }
 
 // NewAWSSecretsManager returns a Store backed by the Secrets Manager client
-// built from cfg.
-func NewAWSSecretsManager(cfg awssdk.Config) *AWSSecretsManager {
-	return &AWSSecretsManager{client: secretsmanager.NewFromConfig(cfg)}
+// built by awsclient.SecretsManager.
+func NewAWSSecretsManager(client *secretsmanager.Client) *AWSSecretsManager {
+	return &AWSSecretsManager{client: client}
 }
 
 // Get reads the secret's AWSCURRENT value. It returns ErrNotFound both when

@@ -1,0 +1,1045 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "The AWS CloudFormation template for this Serverless application",
+  "Resources": {
+    "ServerlessDeploymentBucket": {
+      "Type": "AWS::S3::Bucket",
+      "Properties": {
+        "BucketEncryption": {
+          "ServerSideEncryptionConfiguration": [
+            {
+              "ServerSideEncryptionByDefault": {
+                "SSEAlgorithm": "AES256"
+              }
+            }
+          ]
+        }
+      },
+      "DeletionPolicy": "Retain"
+    },
+    "ServerlessDeploymentBucketPolicy": {
+      "Type": "AWS::S3::BucketPolicy",
+      "Properties": {
+        "Bucket": {
+          "Ref": "ServerlessDeploymentBucket"
+        },
+        "PolicyDocument": {
+          "Statement": [
+            {
+              "Action": "s3:*",
+              "Effect": "Deny",
+              "Principal": "*",
+              "Resource": [
+                {
+                  "Fn::Join": [
+                    "",
+                    [
+                      "arn:",
+                      {
+                        "Ref": "AWS::Partition"
+                      },
+                      ":s3:::",
+                      {
+                        "Ref": "ServerlessDeploymentBucket"
+                      },
+                      "/*"
+                    ]
+                  ]
+                },
+                {
+                  "Fn::Join": [
+                    "",
+                    [
+                      "arn:",
+                      {
+                        "Ref": "AWS::Partition"
+                      },
+                      ":s3:::",
+                      {
+                        "Ref": "ServerlessDeploymentBucket"
+                      }
+                    ]
+                  ]
+                }
+              ],
+              "Condition": {
+                "Bool": {
+                  "aws:SecureTransport": false
+                }
+              }
+            }
+          ]
+        }
+      },
+      "DeletionPolicy": "Retain"
+    },
+    "OtelCollectorConfigLambdaLayer": {
+      "Type": "AWS::Lambda::LayerVersion",
+      "Properties": {
+        "Content": {
+          "S3Bucket": {
+            "Ref": "ServerlessDeploymentBucket"
+          },
+          "S3Key": "serverless/platform-test/dev/1796213721450-2026-12-02T12:15:21.450Z/otelCollectorConfig.zip"
+        },
+        "LayerName": "platform-test-dev-otel-collector-config",
+        "CompatibleArchitectures": [
+          "arm64"
+        ]
+      },
+      "DeletionPolicy": "Retain"
+    },
+    "TracehttpLambdaFunction": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "Code": {
+          "S3Bucket": {
+            "Ref": "ServerlessDeploymentBucket"
+          },
+          "S3Key": "serverless/platform-test/dev/code/0000000000000000000000000000000000000000000000000000000000000000.zip"
+        },
+        "Handler": ".bin/tracehttp",
+        "Runtime": "provided.al2023",
+        "FunctionName": "platform-test-dev-tracehttp",
+        "MemorySize": 1024,
+        "Timeout": 30,
+        "Architectures": [
+          "arm64"
+        ],
+        "Environment": {
+          "Variables": {
+            "APP_NAME": "<redacted>",
+            "APP_VERSION": "<redacted>",
+            "STAGE": "<redacted>",
+            "PORT": "<redacted>",
+            "CORS": "<redacted>",
+            "DD_API_KEY": "<redacted>",
+            "DD_SITE": "<redacted>",
+            "DD_SERVERLESS_LOGS_ENABLED": "<redacted>",
+            "OTEL_TRACES_ENABLED": "<redacted>",
+            "OTEL_METRICS_ENABLED": "<redacted>",
+            "TEAM": "<redacted>",
+            "DD_SOURCE": "<redacted>",
+            "AWS_ACCOUNT_ID": "<redacted>",
+            "OTEL_EXPORTER_OTLP_ENDPOINT": "<redacted>",
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": "<redacted>",
+            "DD_OTLP_CONFIG_RECEIVER_PROTOCOLS_HTTP_ENDPOINT": "<redacted>",
+            "OPENTELEMETRY_COLLECTOR_CONFIG_URI": "<redacted>",
+            "DD_APM_FEATURES": "<redacted>",
+            "POSTGRES_DBM_PROPAGATION_MODE": "<redacted>",
+            "DD_GIT_COMMIT_SHA": "<redacted>",
+            "DEBUG": "<redacted>",
+            "OTEL_TRACES_SAMPLE_RATE": "<redacted>"
+          }
+        },
+        "Role": {
+          "Fn::GetAtt": [
+            "PlatformTestLambdaRole",
+            "Arn"
+          ]
+        },
+        "VpcConfig": {
+          "SecurityGroupIds": [
+            "sg-05382e2f3d01d8912"
+          ],
+          "SubnetIds": [
+            "subnet-003cfa62235a9e693",
+            "subnet-0b0a64d3f50df2807",
+            "subnet-044dbbbc1754e5491"
+          ]
+        },
+        "Layers": [
+          {
+            "Ref": "OtelCollectorConfigLambdaLayer"
+          },
+          "arn:aws:lambda:us-east-2:111111111111:layer:draftea-otel-collector-arm64-0_22_0-skipwait:1",
+          "arn:aws:lambda:us-east-2:464622532012:layer:Datadog-Extension-ARM:96"
+        ]
+      },
+      "DependsOn": [
+        "PlatformTestLambdaRole"
+      ],
+      "DeletionPolicy": "Retain"
+    },
+    "ValkeyloadLambdaFunction": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "Code": {
+          "S3Bucket": {
+            "Ref": "ServerlessDeploymentBucket"
+          },
+          "S3Key": "serverless/platform-test/dev/code/0000000000000000000000000000000000000000000000000000000000000000.zip"
+        },
+        "Handler": ".bin/valkeyload",
+        "Runtime": "provided.al2023",
+        "FunctionName": "platform-test-dev-valkeyload",
+        "MemorySize": 1024,
+        "Timeout": 29,
+        "Architectures": [
+          "arm64"
+        ],
+        "Environment": {
+          "Variables": {
+            "APP_NAME": "<redacted>",
+            "APP_VERSION": "<redacted>",
+            "STAGE": "<redacted>",
+            "PORT": "<redacted>",
+            "CORS": "<redacted>",
+            "DD_API_KEY": "<redacted>",
+            "DD_SITE": "<redacted>",
+            "DD_SERVERLESS_LOGS_ENABLED": "<redacted>",
+            "OTEL_TRACES_ENABLED": "<redacted>",
+            "OTEL_METRICS_ENABLED": "<redacted>",
+            "TEAM": "<redacted>",
+            "DD_SOURCE": "<redacted>",
+            "AWS_ACCOUNT_ID": "<redacted>",
+            "OTEL_EXPORTER_OTLP_ENDPOINT": "<redacted>",
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": "<redacted>",
+            "DD_OTLP_CONFIG_RECEIVER_PROTOCOLS_HTTP_ENDPOINT": "<redacted>",
+            "OPENTELEMETRY_COLLECTOR_CONFIG_URI": "<redacted>",
+            "DD_APM_FEATURES": "<redacted>",
+            "POSTGRES_DBM_PROPAGATION_MODE": "<redacted>",
+            "DD_GIT_COMMIT_SHA": "<redacted>",
+            "DEBUG": "<redacted>",
+            "OTEL_TRACES_SAMPLE_RATE": "<redacted>"
+          }
+        },
+        "Role": {
+          "Fn::GetAtt": [
+            "PlatformTestLambdaRole",
+            "Arn"
+          ]
+        },
+        "VpcConfig": {
+          "SecurityGroupIds": [
+            "sg-05382e2f3d01d8912"
+          ],
+          "SubnetIds": [
+            "subnet-003cfa62235a9e693",
+            "subnet-0b0a64d3f50df2807",
+            "subnet-044dbbbc1754e5491"
+          ]
+        },
+        "Layers": [
+          {
+            "Ref": "OtelCollectorConfigLambdaLayer"
+          },
+          "arn:aws:lambda:us-east-2:111111111111:layer:draftea-otel-collector-arm64-0_22_0-skipwait:1",
+          "arn:aws:lambda:us-east-2:464622532012:layer:Datadog-Extension-ARM:96"
+        ]
+      },
+      "DependsOn": [
+        "PlatformTestLambdaRole"
+      ],
+      "DeletionPolicy": "Retain"
+    },
+    "EventtracktestLambdaFunction": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "Code": {
+          "S3Bucket": {
+            "Ref": "ServerlessDeploymentBucket"
+          },
+          "S3Key": "serverless/platform-test/dev/code/0000000000000000000000000000000000000000000000000000000000000000.zip"
+        },
+        "Handler": ".bin/eventtracktest",
+        "Runtime": "provided.al2023",
+        "FunctionName": "platform-test-dev-eventtracktest",
+        "MemorySize": 1024,
+        "Timeout": 30,
+        "Architectures": [
+          "arm64"
+        ],
+        "Environment": {
+          "Variables": {
+            "APP_NAME": "<redacted>",
+            "APP_VERSION": "<redacted>",
+            "STAGE": "<redacted>",
+            "PORT": "<redacted>",
+            "CORS": "<redacted>",
+            "DD_API_KEY": "<redacted>",
+            "DD_SITE": "<redacted>",
+            "DD_SERVERLESS_LOGS_ENABLED": "<redacted>",
+            "OTEL_TRACES_ENABLED": "<redacted>",
+            "OTEL_METRICS_ENABLED": "<redacted>",
+            "TEAM": "<redacted>",
+            "DD_SOURCE": "<redacted>",
+            "AWS_ACCOUNT_ID": "<redacted>",
+            "OTEL_EXPORTER_OTLP_ENDPOINT": "<redacted>",
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": "<redacted>",
+            "DD_OTLP_CONFIG_RECEIVER_PROTOCOLS_HTTP_ENDPOINT": "<redacted>",
+            "OPENTELEMETRY_COLLECTOR_CONFIG_URI": "<redacted>",
+            "DD_APM_FEATURES": "<redacted>",
+            "POSTGRES_DBM_PROPAGATION_MODE": "<redacted>",
+            "DD_GIT_COMMIT_SHA": "<redacted>",
+            "DEBUG": "<redacted>",
+            "OTEL_TRACES_SAMPLE_RATE": "<redacted>"
+          }
+        },
+        "Role": {
+          "Fn::GetAtt": [
+            "PlatformTestLambdaRole",
+            "Arn"
+          ]
+        },
+        "VpcConfig": {
+          "SecurityGroupIds": [
+            "sg-05382e2f3d01d8912"
+          ],
+          "SubnetIds": [
+            "subnet-003cfa62235a9e693",
+            "subnet-0b0a64d3f50df2807",
+            "subnet-044dbbbc1754e5491"
+          ]
+        },
+        "Layers": [
+          {
+            "Ref": "OtelCollectorConfigLambdaLayer"
+          },
+          "arn:aws:lambda:us-east-2:111111111111:layer:draftea-otel-collector-arm64-0_22_0-skipwait:1",
+          "arn:aws:lambda:us-east-2:464622532012:layer:Datadog-Extension-ARM:96"
+        ]
+      },
+      "DependsOn": [
+        "PlatformTestLambdaRole"
+      ],
+      "DeletionPolicy": "Retain"
+    },
+    "TraceconsumerLambdaFunction": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "Code": {
+          "S3Bucket": {
+            "Ref": "ServerlessDeploymentBucket"
+          },
+          "S3Key": "serverless/platform-test/dev/code/0000000000000000000000000000000000000000000000000000000000000000.zip"
+        },
+        "Handler": ".bin/traceconsumer",
+        "Runtime": "provided.al2023",
+        "FunctionName": "platform-test-dev-traceconsumer",
+        "MemorySize": 1024,
+        "Timeout": 30,
+        "Architectures": [
+          "arm64"
+        ],
+        "Environment": {
+          "Variables": {
+            "APP_NAME": "<redacted>",
+            "APP_VERSION": "<redacted>",
+            "STAGE": "<redacted>",
+            "PORT": "<redacted>",
+            "CORS": "<redacted>",
+            "DD_API_KEY": "<redacted>",
+            "DD_SITE": "<redacted>",
+            "DD_SERVERLESS_LOGS_ENABLED": "<redacted>",
+            "OTEL_TRACES_ENABLED": "<redacted>",
+            "OTEL_METRICS_ENABLED": "<redacted>",
+            "TEAM": "<redacted>",
+            "DD_SOURCE": "<redacted>",
+            "AWS_ACCOUNT_ID": "<redacted>",
+            "OTEL_EXPORTER_OTLP_ENDPOINT": "<redacted>",
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": "<redacted>",
+            "DD_OTLP_CONFIG_RECEIVER_PROTOCOLS_HTTP_ENDPOINT": "<redacted>",
+            "OPENTELEMETRY_COLLECTOR_CONFIG_URI": "<redacted>",
+            "DD_APM_FEATURES": "<redacted>",
+            "POSTGRES_DBM_PROPAGATION_MODE": "<redacted>",
+            "DD_GIT_COMMIT_SHA": "<redacted>",
+            "DEBUG": "<redacted>",
+            "OTEL_TRACES_SAMPLE_RATE": "<redacted>"
+          }
+        },
+        "Role": {
+          "Fn::GetAtt": [
+            "PlatformTestLambdaRole",
+            "Arn"
+          ]
+        },
+        "VpcConfig": {
+          "SecurityGroupIds": [
+            "sg-05382e2f3d01d8912"
+          ],
+          "SubnetIds": [
+            "subnet-003cfa62235a9e693",
+            "subnet-0b0a64d3f50df2807",
+            "subnet-044dbbbc1754e5491"
+          ]
+        },
+        "Layers": [
+          {
+            "Ref": "OtelCollectorConfigLambdaLayer"
+          },
+          "arn:aws:lambda:us-east-2:111111111111:layer:draftea-otel-collector-arm64-0_22_0-skipwait:1",
+          "arn:aws:lambda:us-east-2:464622532012:layer:Datadog-Extension-ARM:96"
+        ]
+      },
+      "DependsOn": [
+        "PlatformTestLambdaRole"
+      ],
+      "DeletionPolicy": "Retain"
+    },
+    "TraceconsumerLambdaVersionRG7BypmggNnti5nzXZe4XMgCrZ90lJ7CIHuEMedg": {
+      "Type": "AWS::Lambda::Version",
+      "DeletionPolicy": "Retain",
+      "Properties": {
+        "FunctionName": {
+          "Ref": "TraceconsumerLambdaFunction"
+        },
+        "CodeSha256": "0eFEtE3JUOP8nNZYTuGOGwPLcBIEvy+6VgoP8frvMiE="
+      }
+    },
+    "EventtracktestLambdaVersionp3kMkkUfWjQQsFLrjRKgvCG0jiexR2NtbKjQa7DIQ0": {
+      "Type": "AWS::Lambda::Version",
+      "DeletionPolicy": "Retain",
+      "Properties": {
+        "FunctionName": {
+          "Ref": "EventtracktestLambdaFunction"
+        },
+        "CodeSha256": "f5Q/Kk+2qXjK/tfY18UOxbiO+Oh2V3QRleH1ZrM41CI="
+      }
+    },
+    "TracehttpLambdaVersionVXYO8WTgFIVfWiR3uYxs4VPMnFmJ1HuM7jtFuC5JyZc": {
+      "Type": "AWS::Lambda::Version",
+      "DeletionPolicy": "Retain",
+      "Properties": {
+        "FunctionName": {
+          "Ref": "TracehttpLambdaFunction"
+        },
+        "CodeSha256": "kV9zFAHIF951Jl+Gj0S3AODT59Kza0qYYTD0OLELlSg="
+      }
+    },
+    "ValkeyloadLambdaVersionWLFtrr1LCLs11Ttge6zRj24iYL8eIK0EV4arEJQhEF8": {
+      "Type": "AWS::Lambda::Version",
+      "DeletionPolicy": "Retain",
+      "Properties": {
+        "FunctionName": {
+          "Ref": "ValkeyloadLambdaFunction"
+        },
+        "CodeSha256": "/klsJ4GoIKNlM1h+oupuj1D4rDXnw2zKkWKFqXic+GA="
+      }
+    },
+    "TraceconsumerEventSourceMappingSQSTraceConsumerQueue": {
+      "Type": "AWS::Lambda::EventSourceMapping",
+      "DependsOn": [
+        "PlatformTestLambdaRole"
+      ],
+      "Properties": {
+        "BatchSize": 1,
+        "EventSourceArn": {
+          "Fn::GetAtt": [
+            "TraceConsumerQueue",
+            "Arn"
+          ]
+        },
+        "FunctionName": {
+          "Ref": "TraceconsumerLambdaFunctionAliaslive"
+        },
+        "Enabled": true,
+        "FunctionResponseTypes": [
+          "ReportBatchItemFailures"
+        ]
+      },
+      "DeletionPolicy": "Retain"
+    },
+    "HttpApi": {
+      "Type": "AWS::ApiGatewayV2::Api",
+      "Properties": {
+        "Name": "dev-platform-test",
+        "ProtocolType": "HTTP",
+        "CorsConfiguration": {
+          "AllowHeaders": [
+            "Content-Type",
+            "X-Amz-Date",
+            "Authorization",
+            "X-Api-Key",
+            "X-Amz-Security-Token",
+            "X-Amz-User-Agent",
+            "X-Amzn-Trace-Id"
+          ],
+          "AllowMethods": [
+            "GET",
+            "OPTIONS"
+          ],
+          "AllowOrigins": [
+            "*"
+          ]
+        },
+        "Tags": {
+          "STAGE": "dev"
+        }
+      },
+      "DeletionPolicy": "Retain"
+    },
+    "HttpApiStage": {
+      "Type": "AWS::ApiGatewayV2::Stage",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "StageName": "$default",
+        "AutoDeploy": true,
+        "DefaultRouteSettings": {
+          "DetailedMetricsEnabled": true
+        },
+        "Tags": {
+          "STAGE": "dev"
+        }
+      },
+      "DeletionPolicy": "Retain"
+    },
+    "TracehttpLambdaPermissionHttpApi": {
+      "Type": "AWS::Lambda::Permission",
+      "Properties": {
+        "FunctionName": {
+          "Ref": "TracehttpLambdaFunctionAliaslive"
+        },
+        "Action": "lambda:InvokeFunction",
+        "Principal": "apigateway.amazonaws.com",
+        "SourceArn": {
+          "Fn::Join": [
+            "",
+            [
+              "arn:",
+              {
+                "Ref": "AWS::Partition"
+              },
+              ":execute-api:",
+              {
+                "Ref": "AWS::Region"
+              },
+              ":",
+              {
+                "Ref": "AWS::AccountId"
+              },
+              ":",
+              {
+                "Ref": "HttpApi"
+              },
+              "/*"
+            ]
+          ]
+        }
+      },
+      "DeletionPolicy": "Retain"
+    },
+    "HttpApiIntegrationTracehttp": {
+      "Type": "AWS::ApiGatewayV2::Integration",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "IntegrationType": "AWS_PROXY",
+        "IntegrationUri": {
+          "Fn::Join": [
+            "",
+            [
+              "arn:",
+              {
+                "Ref": "AWS::Partition"
+              },
+              ":apigateway:",
+              {
+                "Ref": "AWS::Region"
+              },
+              ":lambda:path/2015-03-31/functions/",
+              {
+                "Ref": "TracehttpLambdaFunctionAliaslive"
+              },
+              "/invocations"
+            ]
+          ]
+        },
+        "PayloadFormatVersion": "2.0",
+        "TimeoutInMillis": 30000
+      },
+      "DeletionPolicy": "Retain"
+    },
+    "HttpApiRouteGetTrace": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "RouteKey": "GET /trace",
+        "Target": {
+          "Fn::Join": [
+            "/",
+            [
+              "integrations",
+              {
+                "Ref": "HttpApiIntegrationTracehttp"
+              }
+            ]
+          ]
+        }
+      },
+      "DependsOn": "HttpApiIntegrationTracehttp",
+      "DeletionPolicy": "Retain"
+    },
+    "HttpApiRouteGetTraceErrorCodeVar": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "RouteKey": "GET /trace/error/{code}",
+        "Target": {
+          "Fn::Join": [
+            "/",
+            [
+              "integrations",
+              {
+                "Ref": "HttpApiIntegrationTracehttp"
+              }
+            ]
+          ]
+        }
+      },
+      "DependsOn": "HttpApiIntegrationTracehttp",
+      "DeletionPolicy": "Retain"
+    },
+    "ValkeyloadLambdaPermissionHttpApi": {
+      "Type": "AWS::Lambda::Permission",
+      "Properties": {
+        "FunctionName": {
+          "Ref": "ValkeyloadLambdaFunctionAliaslive"
+        },
+        "Action": "lambda:InvokeFunction",
+        "Principal": "apigateway.amazonaws.com",
+        "SourceArn": {
+          "Fn::Join": [
+            "",
+            [
+              "arn:",
+              {
+                "Ref": "AWS::Partition"
+              },
+              ":execute-api:",
+              {
+                "Ref": "AWS::Region"
+              },
+              ":",
+              {
+                "Ref": "AWS::AccountId"
+              },
+              ":",
+              {
+                "Ref": "HttpApi"
+              },
+              "/*"
+            ]
+          ]
+        }
+      },
+      "DeletionPolicy": "Retain"
+    },
+    "HttpApiIntegrationValkeyload": {
+      "Type": "AWS::ApiGatewayV2::Integration",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "IntegrationType": "AWS_PROXY",
+        "IntegrationUri": {
+          "Fn::Join": [
+            "",
+            [
+              "arn:",
+              {
+                "Ref": "AWS::Partition"
+              },
+              ":apigateway:",
+              {
+                "Ref": "AWS::Region"
+              },
+              ":lambda:path/2015-03-31/functions/",
+              {
+                "Ref": "ValkeyloadLambdaFunctionAliaslive"
+              },
+              "/invocations"
+            ]
+          ]
+        },
+        "PayloadFormatVersion": "2.0",
+        "TimeoutInMillis": 30000
+      },
+      "DeletionPolicy": "Retain"
+    },
+    "HttpApiRouteGetValkeyLoad": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "RouteKey": "GET /valkey/load",
+        "Target": {
+          "Fn::Join": [
+            "/",
+            [
+              "integrations",
+              {
+                "Ref": "HttpApiIntegrationValkeyload"
+              }
+            ]
+          ]
+        }
+      },
+      "DependsOn": "HttpApiIntegrationValkeyload",
+      "DeletionPolicy": "Retain"
+    },
+    "HttpApiRoutePostValkeyLoad": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "Properties": {
+        "ApiId": {
+          "Ref": "HttpApi"
+        },
+        "RouteKey": "POST /valkey/load",
+        "Target": {
+          "Fn::Join": [
+            "/",
+            [
+              "integrations",
+              {
+                "Ref": "HttpApiIntegrationValkeyload"
+              }
+            ]
+          ]
+        }
+      },
+      "DependsOn": "HttpApiIntegrationValkeyload",
+      "DeletionPolicy": "Retain"
+    },
+    "PlatformTestLambdaRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": "PlatformTestLambdaRole-dev",
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "lambda.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "ManagedPolicyArns": [
+          "arn:aws:iam::aws:policy/AWSXrayWriteOnlyAccess",
+          "arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
+        ],
+        "Policies": [
+          {
+            "PolicyName": "PlatformTestLambdaPolicy-dev",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "lambda:InvokeFunction",
+                    "logs:*"
+                  ],
+                  "Resource": "*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "sqs:*",
+                  "Resource": "*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "events:PutRule",
+                    "events:PutEvents"
+                  ],
+                  "Resource": "*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "secretsmanager:*",
+                  "Resource": "*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "appconfig:*",
+                  "Resource": "*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "ssm:GetParameter",
+                  "Resource": "*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "s3:*",
+                  "Resource": "*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "sns:*",
+                  "Resource": "*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "scheduler:CreateSchedule",
+                    "scheduler:DeleteSchedule"
+                  ],
+                  "Resource": "*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "iam:PassRole",
+                  "Resource": "arn:aws:iam::*:role/SchedulerToSQSRole-dev",
+                  "Condition": {
+                    "StringEquals": {
+                      "iam:PassedToService": "scheduler.amazonaws.com"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "rds-db:connect",
+                  "Resource": "*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "dynamodb:*",
+                  "Resource": "*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "cognito-idp:AdminUserGlobalSignOut",
+                    "cognito-idp:AdminGetUser"
+                  ],
+                  "Resource": "*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "aoss:APIAccessAll"
+                  ],
+                  "Resource": "*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "sts:AssumeRole",
+                  "Resource": [
+                    "arn:aws:iam::111111111111:role/opensearch-cross-account-load-test",
+                    "arn:aws:iam::111111111111:role/dev-shared-dynamo-access"
+                  ]
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "kinesis:GetRecords",
+                    "kinesis:GetShardIterator",
+                    "kinesis:DescribeStream",
+                    "kinesis:DescribeStreamSummary",
+                    "kinesis:ListShards",
+                    "kinesis:ListStreams"
+                  ],
+                  "Resource": [
+                    "arn:aws:kinesis:*:*:stream/igaming-*-dev"
+                  ]
+                },
+                {
+                  "Effect": "Deny",
+                  "Action": [
+                    "logs:CreateLogGroup",
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents"
+                  ],
+                  "Resource": [
+                    "arn:aws:logs:*:*:log-group:/aws/lambda/platform-test-dev-*"
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "DeletionPolicy": "Retain"
+    },
+    "TraceConsumerQueue": {
+      "Type": "AWS::SQS::Queue",
+      "Properties": {
+        "QueueName": "platform-test-trace-consumer-dev",
+        "MessageRetentionPeriod": 86400
+      },
+      "DeletionPolicy": "Retain"
+    },
+    "TracehttpLambdaFunctionAliaslive": {
+      "Type": "AWS::Lambda::Alias",
+      "Properties": {
+        "FunctionVersion": {
+          "Fn::GetAtt": [
+            "TracehttpLambdaVersionVXYO8WTgFIVfWiR3uYxs4VPMnFmJ1HuM7jtFuC5JyZc",
+            "Version"
+          ]
+        },
+        "FunctionName": {
+          "Ref": "TracehttpLambdaFunction"
+        },
+        "Name": "live"
+      },
+      "DeletionPolicy": "Retain"
+    },
+    "ValkeyloadLambdaFunctionAliaslive": {
+      "Type": "AWS::Lambda::Alias",
+      "Properties": {
+        "FunctionVersion": {
+          "Fn::GetAtt": [
+            "ValkeyloadLambdaVersionWLFtrr1LCLs11Ttge6zRj24iYL8eIK0EV4arEJQhEF8",
+            "Version"
+          ]
+        },
+        "FunctionName": {
+          "Ref": "ValkeyloadLambdaFunction"
+        },
+        "Name": "live"
+      },
+      "DeletionPolicy": "Retain"
+    },
+    "EventtracktestLambdaFunctionAliaslive": {
+      "Type": "AWS::Lambda::Alias",
+      "Properties": {
+        "FunctionVersion": {
+          "Fn::GetAtt": [
+            "EventtracktestLambdaVersionp3kMkkUfWjQQsFLrjRKgvCG0jiexR2NtbKjQa7DIQ0",
+            "Version"
+          ]
+        },
+        "FunctionName": {
+          "Ref": "EventtracktestLambdaFunction"
+        },
+        "Name": "live"
+      },
+      "DeletionPolicy": "Retain"
+    },
+    "TraceconsumerLambdaFunctionAliaslive": {
+      "Type": "AWS::Lambda::Alias",
+      "Properties": {
+        "FunctionVersion": {
+          "Fn::GetAtt": [
+            "TraceconsumerLambdaVersionRG7BypmggNnti5nzXZe4XMgCrZ90lJ7CIHuEMedg",
+            "Version"
+          ]
+        },
+        "FunctionName": {
+          "Ref": "TraceconsumerLambdaFunction"
+        },
+        "Name": "live"
+      },
+      "DeletionPolicy": "Retain"
+    }
+  },
+  "Outputs": {
+    "ServerlessDeploymentBucketName": {
+      "Value": {
+        "Ref": "ServerlessDeploymentBucket"
+      },
+      "Export": {
+        "Name": "sls-platform-test-dev-ServerlessDeploymentBucketName"
+      }
+    },
+    "OtelCollectorConfigLambdaLayerQualifiedArn": {
+      "Description": "Current Lambda layer version",
+      "Value": {
+        "Ref": "OtelCollectorConfigLambdaLayer"
+      },
+      "Export": {
+        "Name": "sls-platform-test-dev-OtelCollectorConfigLambdaLayerQualifiedArn"
+      }
+    },
+    "OtelCollectorConfigLambdaLayerHash": {
+      "Description": "Current Lambda layer hash",
+      "Value": "00000000000000000000000000000000afd8a970",
+      "Export": {
+        "Name": "sls-platform-test-dev-OtelCollectorConfigLambdaLayerHash"
+      }
+    },
+    "OtelCollectorConfigLambdaLayerS3Key": {
+      "Description": "Current Lambda layer S3Key",
+      "Value": "serverless/platform-test/dev/1796213721450-2026-12-02T12:15:21.450Z/otelCollectorConfig.zip",
+      "Export": {
+        "Name": "sls-platform-test-dev-OtelCollectorConfigLambdaLayerS3Key"
+      }
+    },
+    "TraceconsumerLambdaFunctionQualifiedArn": {
+      "Description": "Current Lambda function version",
+      "Value": {
+        "Ref": "TraceconsumerLambdaVersionRG7BypmggNnti5nzXZe4XMgCrZ90lJ7CIHuEMedg"
+      },
+      "Export": {
+        "Name": "sls-platform-test-dev-TraceconsumerLambdaFunctionQualifiedArn"
+      }
+    },
+    "EventtracktestLambdaFunctionQualifiedArn": {
+      "Description": "Current Lambda function version",
+      "Value": {
+        "Ref": "EventtracktestLambdaVersionp3kMkkUfWjQQsFLrjRKgvCG0jiexR2NtbKjQa7DIQ0"
+      },
+      "Export": {
+        "Name": "sls-platform-test-dev-EventtracktestLambdaFunctionQualifiedArn"
+      }
+    },
+    "TracehttpLambdaFunctionQualifiedArn": {
+      "Description": "Current Lambda function version",
+      "Value": {
+        "Ref": "TracehttpLambdaVersionVXYO8WTgFIVfWiR3uYxs4VPMnFmJ1HuM7jtFuC5JyZc"
+      },
+      "Export": {
+        "Name": "sls-platform-test-dev-TracehttpLambdaFunctionQualifiedArn"
+      }
+    },
+    "ValkeyloadLambdaFunctionQualifiedArn": {
+      "Description": "Current Lambda function version",
+      "Value": {
+        "Ref": "ValkeyloadLambdaVersionWLFtrr1LCLs11Ttge6zRj24iYL8eIK0EV4arEJQhEF8"
+      },
+      "Export": {
+        "Name": "sls-platform-test-dev-ValkeyloadLambdaFunctionQualifiedArn"
+      }
+    },
+    "HttpApiId": {
+      "Description": "Id of the HTTP API",
+      "Value": {
+        "Ref": "HttpApi"
+      },
+      "Export": {
+        "Name": "sls-platform-test-dev-HttpApiId"
+      }
+    },
+    "HttpApiUrl": {
+      "Description": "URL of the HTTP API",
+      "Value": {
+        "Fn::Join": [
+          "",
+          [
+            "https://",
+            {
+              "Ref": "HttpApi"
+            },
+            ".execute-api.",
+            {
+              "Ref": "AWS::Region"
+            },
+            ".",
+            {
+              "Ref": "AWS::URLSuffix"
+            }
+          ]
+        ]
+      },
+      "Export": {
+        "Name": "sls-platform-test-dev-HttpApiUrl"
+      }
+    },
+    "ReleaseTag": {
+      "Value": "sls-package-check"
+    }
+  }
+}

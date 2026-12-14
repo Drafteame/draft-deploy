@@ -96,27 +96,95 @@ func TestHasHTTPEvent(t *testing.T) {
 	}
 }
 
-func TestHealthSupportedForHTTPEvents(t *testing.T) {
-	if !healthSupported([]map[string]any{{"httpApi": map[string]any{"path": "/health", "method": "GET"}}}, false) {
-		t.Fatal("expected HTTP API events to use the Lambda preflight")
+func TestHealthSupported(t *testing.T) {
+	httpAPI := []map[string]any{{"httpApi": map[string]any{"path": "/health", "method": "GET"}}}
+	sqs := []map[string]any{{"sqs": map[string]any{}}}
+	schedule := []map[string]any{{"schedule": map[string]any{}}}
+
+	tests := []struct {
+		name             string
+		events           []map[string]any
+		engineHandler    bool
+		decoratorHandler bool
+		want             bool
+	}{
+		{name: "HTTP API without framework marker", events: httpAPI, want: true},
+		{name: "engine schedule handler", events: schedule, engineHandler: true, want: true},
+		{name: "decorators schedule handler", events: schedule, decoratorHandler: true, want: true},
+		{name: "plain SQS handler", events: sqs, want: true},
+		{name: "plain handler without events", want: true},
+		{name: "plain schedule handler", events: schedule, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := healthSupported(tt.events, tt.engineHandler, tt.decoratorHandler); got != tt.want {
+				t.Fatalf("healthSupported() = %t, want %t", got, tt.want)
+			}
+		})
 	}
 }
 
-func TestUsesFramev2Engine(t *testing.T) {
-	engine := t.TempDir()
-	if err := os.WriteFile(filepath.Join(engine, "bootstrap.go"), []byte(`import "github.com/Drafteame/api/projects/framev2/engine/lambda"`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if !usesFramev2Engine(engine) {
-		t.Fatal("expected framev2 engine import to be detected")
+func TestHandlerFrameworkDetection(t *testing.T) {
+	const (
+		engine     = `"github.com/Drafteame/api/projects/framev2/engine/lambda"`
+		decorators = `"github.com/Drafteame/api/pkg/lambda/decorators"`
+		health     = `"github.com/Drafteame/api/pkg/lambda/decorators/health"`
+		plain      = `"github.com/aws/aws-lambda-go/lambda"`
+	)
+	main := "package main\n\nimport " + plain + "\n"
+	handler := func(header, imp string) string {
+		return header + "package handler\n\nimport _ " + imp + "\n"
 	}
 
-	decorators := t.TempDir()
-	if err := os.WriteFile(filepath.Join(decorators, "bootstrap.go"), []byte(`import "github.com/Drafteame/api/pkg/lambda/decorators"`), 0o644); err != nil {
-		t.Fatal(err)
+	tests := []struct {
+		name          string
+		files         map[string]string
+		buildTags     string
+		wantEngine    bool
+		wantDecorator bool
+	}{
+		{name: "framev2 engine", files: map[string]string{"handler/bootstrap.go": handler("", engine)}, wantEngine: true},
+		{name: "decorators", files: map[string]string{"handler/bootstrap.go": handler("", decorators)}, wantDecorator: true},
+		{name: "health decorator", files: map[string]string{"handler/bootstrap.go": handler("", health)}, wantDecorator: true},
+		{name: "no framework", files: map[string]string{"handler/bootstrap.go": handler("", plain)}},
+		{name: "import only in a comment", files: map[string]string{"handler/bootstrap.go": "package handler\n\n// uses " + decorators + "\nimport _ " + plain + "\n"}},
+		{name: "import only in a test file", files: map[string]string{
+			"handler/bootstrap.go":      handler("", plain),
+			"handler/bootstrap_test.go": handler("", health),
+		}},
+		{name: "import in a file excluded by build tags", buildTags: "lambda.norpc", files: map[string]string{
+			"handler/bootstrap.go":      handler("", plain),
+			"handler/bootstrap_otel.go": handler("//go:build otel\n\n", decorators),
+		}},
+		{name: "import in a file included by build tags", buildTags: "lambda.norpc,otel", files: map[string]string{
+			"handler/bootstrap.go":      handler("//go:build !otel\n\n", plain),
+			"handler/bootstrap_otel.go": handler("//go:build otel\n\n", decorators),
+		}, wantDecorator: true},
+		{name: "import only in testdata", files: map[string]string{"handler/testdata/fixture.go": handler("", decorators)}},
+		{name: "similarly named package", files: map[string]string{"handler/bootstrap.go": handler("", `"github.com/acme/pkg/lambda/decoratorsx"`)}},
 	}
-	if usesFramev2Engine(decorators) {
-		t.Fatal("expected decorators handler not to be detected as framev2 engine")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			tt.files["main.go"] = main
+			for name, content := range tt.files {
+				path := filepath.Join(dir, name)
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			imports := handlerImports(dir, "arm64", tt.buildTags)
+			if got := usesFramev2Engine(imports); got != tt.wantEngine {
+				t.Fatalf("usesFramev2Engine() = %t, want %t (imports %v)", got, tt.wantEngine, imports)
+			}
+			if got := usesHealthDecorator(imports); got != tt.wantDecorator {
+				t.Fatalf("usesHealthDecorator() = %t, want %t (imports %v)", got, tt.wantDecorator, imports)
+			}
+		})
 	}
 }
 

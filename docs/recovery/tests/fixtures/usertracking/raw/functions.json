@@ -1,0 +1,36 @@
+[
+  {
+    "FunctionName": "usertracking-dev-track-event",
+    "FunctionArn": "arn:aws:lambda:us-east-2:111111111111:function:usertracking-dev-track-event",
+    "Role": "arn:aws:iam::111111111111:role/UserTrackingLambdaRole-dev",
+    "Layers": [
+      {
+        "Arn": "arn:aws:lambda:us-east-2:111111111111:layer:usertracking-dev-otel-collector-config:59",
+        "CodeSize": 1
+      }
+    ],
+    "Environment": {
+      "Variables": {
+        "APP_NAME": "<redacted>",
+        "STAGE": "<redacted>"
+      }
+    }
+  },
+  {
+    "FunctionName": "usertracking-dev-dlq-processor",
+    "FunctionArn": "arn:aws:lambda:us-east-2:111111111111:function:usertracking-dev-dlq-processor",
+    "Role": "arn:aws:iam::111111111111:role/UserTrackingLambdaRole-dev",
+    "Layers": [
+      {
+        "Arn": "arn:aws:lambda:us-east-2:111111111111:layer:usertracking-dev-otel-collector-config:59",
+        "CodeSize": 1
+      }
+    ],
+    "Environment": {
+      "Variables": {
+        "APP_NAME": "<redacted>",
+        "STAGE": "<redacted>"
+      }
+    }
+  }
+]

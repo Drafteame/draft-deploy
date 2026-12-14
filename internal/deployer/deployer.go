@@ -12,11 +12,11 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
-	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/lambda/types"
 
 	"github.com/Drafteame/draft-deploy/internal/config"
+	"github.com/Drafteame/draft-deploy/internal/pkg/awsclient"
 	"github.com/Drafteame/draft-deploy/internal/pkg/format"
 	"github.com/Drafteame/draft-deploy/internal/pkg/log"
 )
@@ -42,6 +42,7 @@ type DeployParams struct {
 	Events                 []map[string]any
 	Destinations           *config.Destinations
 	Tags                   map[string]string
+	LogRetentionDays       int
 	KeepVersions           int
 	Logf                   LogFunc
 	HealthPayload          []byte
@@ -63,17 +64,24 @@ type DeployResult struct {
 }
 
 type Deployer struct {
-	lambda      *lambda.Client
-	eventbridge *eventbridge.Client
+	lambda      awsclient.LambdaAPI
+	eventbridge eventBridgeAPI
 	cloudwatch  *cloudwatch.Client
+	logs        logGroupClient
 }
 
-// New builds a Deployer on top of an already-loaded AWS config.
-func New(cfg aws.Config) *Deployer {
+// New builds a Deployer on top of an already-loaded AWS config, with the plain SDK Lambda client. The
+// deploy command hands it a client behind the process Limiter instead (NewWithLambda): this package cannot
+// depend on the recovery packages that build it.
+func New(cfg aws.Config) *Deployer { return NewWithLambda(cfg, awsclient.LambdaSDK(cfg)) }
+
+// NewWithLambda is New with the Lambda client of the caller.
+func NewWithLambda(cfg aws.Config, lam awsclient.LambdaAPI) *Deployer {
 	return &Deployer{
-		lambda:      lambda.NewFromConfig(cfg),
-		eventbridge: eventbridge.NewFromConfig(cfg),
-		cloudwatch:  cloudwatch.NewFromConfig(cfg),
+		lambda:      lam,
+		eventbridge: awsclient.EventBridge(cfg),
+		cloudwatch:  awsclient.CloudWatch(cfg),
+		logs:        awsclient.Logs(cfg),
 	}
 }
 
@@ -122,6 +130,10 @@ func (d *Deployer) Deploy(ctx context.Context, params DeployParams) (*DeployResu
 	result, err := d.deployBlueGreen(ctx, params, created, functionArn, policy)
 	if err != nil {
 		return result, err
+	}
+
+	if params.LogRetentionDays > 0 {
+		d.applyLogRetention(ctx, params)
 	}
 
 	if params.KeepVersions > 0 {

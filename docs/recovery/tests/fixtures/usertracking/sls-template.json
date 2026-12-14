@@ -1,0 +1,255 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "The AWS CloudFormation template for this Serverless application",
+  "Resources": {
+    "ServerlessDeploymentBucket": {
+      "Type": "AWS::S3::Bucket",
+      "Properties": {}
+    },
+    "ServerlessDeploymentBucketPolicy": {
+      "Type": "AWS::S3::BucketPolicy",
+      "Properties": {
+        "Bucket": {
+          "Ref": "ServerlessDeploymentBucket"
+        },
+        "PolicyDocument": {
+          "Statement": []
+        }
+      }
+    },
+    "UserTrackingLambdaRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": "UserTrackingLambdaRole-dev",
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "lambda.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        }
+      }
+    },
+    "OtelCollectorConfigLambdaLayer": {
+      "Type": "AWS::Lambda::LayerVersion",
+      "Properties": {
+        "Content": {
+          "S3Bucket": {
+            "Ref": "ServerlessDeploymentBucket"
+          },
+          "S3Key": "serverless/usertracking/dev/otelCollectorConfig.zip"
+        },
+        "LayerName": "usertracking-dev-otel-collector-config"
+      }
+    },
+    "TrackDasheventLambdaFunction": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "Code": {
+          "S3Bucket": {
+            "Ref": "ServerlessDeploymentBucket"
+          },
+          "S3Key": "serverless/usertracking/dev/code/0000.zip"
+        },
+        "Handler": ".bin/track-event",
+        "Runtime": "provided.al2023",
+        "FunctionName": "usertracking-dev-track-event",
+        "Environment": {
+          "Variables": {
+            "APP_NAME": "<redacted>",
+            "STAGE": "<redacted>"
+          }
+        },
+        "Role": {
+          "Fn::GetAtt": [
+            "UserTrackingLambdaRole",
+            "Arn"
+          ]
+        },
+        "Layers": [
+          {
+            "Ref": "OtelCollectorConfigLambdaLayer"
+          }
+        ]
+      },
+      "DependsOn": [
+        "UserTrackingLambdaRole"
+      ]
+    },
+    "TrackDasheventLambdaVersionAAAA": {
+      "Type": "AWS::Lambda::Version",
+      "DeletionPolicy": "Retain",
+      "Properties": {
+        "FunctionName": {
+          "Ref": "TrackDasheventLambdaFunction"
+        }
+      }
+    },
+    "TrackDasheventLambdaFunctionAliaslive": {
+      "Type": "AWS::Lambda::Alias",
+      "Properties": {
+        "FunctionVersion": {
+          "Fn::GetAtt": [
+            "TrackDasheventLambdaVersionAAAA",
+            "Version"
+          ]
+        },
+        "FunctionName": {
+          "Ref": "TrackDasheventLambdaFunction"
+        },
+        "Name": "live"
+      }
+    },
+    "DlqDashprocessorLambdaFunction": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "Code": {
+          "S3Bucket": {
+            "Ref": "ServerlessDeploymentBucket"
+          },
+          "S3Key": "serverless/usertracking/dev/code/0000.zip"
+        },
+        "Handler": ".bin/dlq-processor",
+        "Runtime": "provided.al2023",
+        "FunctionName": "usertracking-dev-dlq-processor",
+        "Environment": {
+          "Variables": {
+            "APP_NAME": "<redacted>",
+            "STAGE": "<redacted>"
+          }
+        },
+        "Role": {
+          "Fn::GetAtt": [
+            "UserTrackingLambdaRole",
+            "Arn"
+          ]
+        },
+        "Layers": [
+          {
+            "Ref": "OtelCollectorConfigLambdaLayer"
+          }
+        ]
+      },
+      "DependsOn": [
+        "UserTrackingLambdaRole"
+      ]
+    },
+    "DlqDashprocessorLambdaVersionBBBB": {
+      "Type": "AWS::Lambda::Version",
+      "DeletionPolicy": "Retain",
+      "Properties": {
+        "FunctionName": {
+          "Ref": "DlqDashprocessorLambdaFunction"
+        }
+      }
+    },
+    "DlqDashprocessorLambdaFunctionAliaslive": {
+      "Type": "AWS::Lambda::Alias",
+      "Properties": {
+        "FunctionVersion": {
+          "Fn::GetAtt": [
+            "DlqDashprocessorLambdaVersionBBBB",
+            "Version"
+          ]
+        },
+        "FunctionName": {
+          "Ref": "DlqDashprocessorLambdaFunction"
+        },
+        "Name": "live"
+      }
+    },
+    "Usertrackingdevtrackeventrule1EventBridgeRule": {
+      "Type": "AWS::Events::Rule",
+      "Properties": {
+        "EventBusName": "arn:aws:events:us-east-2:111111111111:event-bus/user-tracking-dev",
+        "EventPattern": {
+          "source": [
+            "user.tracking"
+          ]
+        },
+        "Name": "usertracking-dev-track-event-rule-1",
+        "State": "ENABLED",
+        "Targets": [
+          {
+            "Id": "usertracking-dev-track-event-rule-1-target",
+            "Arn": {
+              "Ref": "TrackDasheventLambdaFunctionAliaslive"
+            }
+          }
+        ]
+      }
+    },
+    "TrackDasheventEventBridgeLambdaPermission1": {
+      "Type": "AWS::Lambda::Permission",
+      "Properties": {
+        "FunctionName": {
+          "Ref": "TrackDasheventLambdaFunctionAliaslive"
+        },
+        "Action": "lambda:InvokeFunction",
+        "Principal": "events.amazonaws.com",
+        "SourceArn": {
+          "Fn::Join": [
+            ":",
+            [
+              "arn",
+              {
+                "Ref": "AWS::Partition"
+              },
+              "events",
+              {
+                "Ref": "AWS::Region"
+              },
+              {
+                "Ref": "AWS::AccountId"
+              },
+              "rule/user-tracking-dev/usertracking-dev-track-event-rule-1"
+            ]
+          ]
+        }
+      }
+    },
+    "TrackDasheventLambdaEvConf": {
+      "Type": "AWS::Lambda::EventInvokeConfig",
+      "DependsOn": [
+        "TrackDasheventLambdaFunctionAliaslive"
+      ],
+      "Properties": {
+        "FunctionName": {
+          "Ref": "TrackDasheventLambdaFunction"
+        },
+        "Qualifier": "live",
+        "DestinationConfig": {
+          "OnFailure": {
+            "Destination": "arn:aws:sqs:us-east-2:111111111111:UserTrackingDead-dev"
+          }
+        }
+      }
+    },
+    "DlqDashprocessorEventSourceMappingSQSUserTrackingDeaddev": {
+      "Type": "AWS::Lambda::EventSourceMapping",
+      "DependsOn": [
+        "UserTrackingLambdaRole"
+      ],
+      "Properties": {
+        "BatchSize": 1,
+        "EventSourceArn": "arn:aws:sqs:us-east-2:111111111111:UserTrackingDead-dev",
+        "FunctionName": {
+          "Ref": "DlqDashprocessorLambdaFunctionAliaslive"
+        },
+        "Enabled": true
+      }
+    }
+  },
+  "Outputs": {
+    "ServerlessDeploymentBucketName": {
+      "Value": {
+        "Ref": "ServerlessDeploymentBucket"
+      }
+    }
+  }
+}

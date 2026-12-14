@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "id": "rolled_back.unhealthy",
+  "severity": "warning",
+  "title": "svc was rolled back, but the previous version is not healthy",
+  "why": "The aliases are back, and the healthcheck of the restored version failed. Aliases moved to their target version: payments. Failed the healthcheck: payments: function error Unhandled.",
+  "action": "Open the logs of the restored version now. If it keeps failing, call platform.",
+  "service": "svc",
+  "stage": "prod",
+  "operation": "op-9",
+  "exitCode": 6,
+  "functions": [
+    {
+      "name": "api",
+      "result": "REVERTED"
+    },
+    {
+      "name": "payments",
+      "result": "REVERTED"
+    }
+  ],
+  "warnings": [
+    "the IAM permissions the release added stay"
+  ],
+  "links": {
+    "run": "https://github.com/Drafteame/api/actions/runs/4822",
+    "trace": "https://app.datadoghq.com/ci/pipeline-executions?query=@ci.pipeline.id:4822-1",
+    "logs": "https://app.datadoghq.com/logs?query=service%3Asvc+env%3Aprod",
+    "runbook": "https://draftea.mintlify.io/platform-engineering/services/draft-deploy/read-a-result#rolled-back-but-the-previous-version-is-not-healthy"
+  },
+  "impact": "Rolled back, but the restored version failed its healthcheck",
+  "impactKind": "rolled_back",
+  "what": "svc was rolled back, but the previous version is not healthy"
+}

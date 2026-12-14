@@ -14,17 +14,30 @@ import (
 	"github.com/aws/smithy-go"
 
 	awsutil "github.com/Drafteame/draft-deploy/internal/pkg/aws"
+
+	"github.com/Drafteame/draft-deploy/internal/pkg/awsclient"
 )
 
 // AWSIAM is the production adapter for the small IAM contract used by the
 // resource reconciler. Policies are inline so draft-deploy only touches the
 // policy names declared by the service.
-type AWSIAM struct{ client *iam.Client }
+type AWSIAM struct {
+	client *iam.Client
+	// readOpts are the options of every READ: with the retryer off for the writes they put back the
+	// retrying one, because a read repeats safely.
+	readOpts []func(*iam.Options)
+}
 
-func NewAWSIAM(cfg awssdk.Config) *AWSIAM { return &AWSIAM{client: iam.NewFromConfig(cfg)} }
+func NewAWSIAM(cfg awssdk.Config) *AWSIAM { return &AWSIAM{client: awsclient.IAM(cfg)} }
+
+// NewAWSIAMSingleAttempt is NewAWSIAM with the SDK retryer off: the IAM client of the ENSURE_IAM step,
+// whose retries belong to the engine.
+func NewAWSIAMSingleAttempt(cfg awssdk.Config) *AWSIAM {
+	return &AWSIAM{client: awsclient.IAMSingleAttempt(cfg), readOpts: []func(*iam.Options){func(o *iam.Options) { o.Retryer = awsclient.ReadRetryer() }}}
+}
 
 func (c *AWSIAM) GetRole(ctx context.Context, name string) (Role, error) {
-	out, err := c.client.GetRole(ctx, &iam.GetRoleInput{RoleName: awssdk.String(name)})
+	out, err := c.client.GetRole(ctx, &iam.GetRoleInput{RoleName: awssdk.String(name)}, c.readOpts...)
 	if err != nil {
 		if isIAMNotFound(err) {
 			return Role{}, ErrNotFound
@@ -37,12 +50,12 @@ func (c *AWSIAM) GetRole(ctx context.Context, name string) (Role, error) {
 	if err := json.Unmarshal([]byte(document), &trust); err == nil {
 		role.Trust = services(trust)
 	}
-	list, err := c.client.ListRolePolicies(ctx, &iam.ListRolePoliciesInput{RoleName: awssdk.String(name)})
+	list, err := c.client.ListRolePolicies(ctx, &iam.ListRolePoliciesInput{RoleName: awssdk.String(name)}, c.readOpts...)
 	if err != nil {
 		return Role{}, err
 	}
 	for _, policy := range list.PolicyNames {
-		p, err := c.client.GetRolePolicy(ctx, &iam.GetRolePolicyInput{RoleName: awssdk.String(name), PolicyName: awssdk.String(policy)})
+		p, err := c.client.GetRolePolicy(ctx, &iam.GetRolePolicyInput{RoleName: awssdk.String(name), PolicyName: awssdk.String(policy)}, c.readOpts...)
 		if err != nil {
 			return Role{}, err
 		}
