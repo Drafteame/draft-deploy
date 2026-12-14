@@ -79,9 +79,11 @@ func init() {
 	f.StringVar(&opts.ReauthorizeReason, "reauthorize-reason", "", "Reason recorded by --reauthorize")
 
 	f.BoolVar(&opts.AdoptDrift, "adopt-drift", false, "Recoverable mode: if AWS differs from the baseline (drift) and the service is free, adopt what AWS holds as the starting point and deploy on top of it (needs --reason)")
-	f.StringVar(&opts.AdoptReason, "reason", "", "Reason recorded by --adopt-drift or --allow-iam-removal (who acts is the CI actor, GITHUB_ACTOR)")
+	f.StringVar(&opts.AdoptReason, "reason", "", "Reason recorded by --adopt-drift, --allow-iam-removal or --allow-route-removal (who acts is the CI actor, GITHUB_ACTOR)")
 
 	f.BoolVar(&opts.AllowIAMRemoval, "allow-iam-removal", false, "Recoverable mode: a separate deploy that may only REMOVE IAM permissions (no code or configuration change; needs --reason)")
+
+	f.BoolVar(&opts.AllowRouteRemoval, "allow-route-removal", false, "HTTP API referenced by apiId: let the reimport REMOVE the live routes service.pkl does not declare (they are listed in the log; needs --reason). Authorizers and routes with authorization still block")
 
 	f.DurationVar(&opts.WaitBusy, "wait-busy", 0, "Recoverable mode: when another deploy holds the service, wait for its lease up to this long (15m without a value, or DRAFT_DEPLOY_WAIT_BUSY) and then deploy; also makes the newest commit always end live (a deploy of a commit that is already live or older does nothing)")
 	f.Lookup("wait-busy").NoOptDefVal = runpkg.DefaultWaitBusy.String()

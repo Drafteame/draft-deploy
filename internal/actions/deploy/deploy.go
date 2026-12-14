@@ -96,6 +96,10 @@ type Options struct {
 	// only REMOVE IAM permissions (recoverable mode only). It shares --reason with
 	// --adopt-drift (AdoptReason) and needs it; it cannot be combined with --adopt-drift.
 	AllowIAMRemoval bool
+	// AllowRouteRemoval (--allow-route-removal) lets the HTTP API reimport drop the live routes of an
+	// API referenced by apiId that the PKL does not declare. It shares --reason with --adopt-drift and
+	// needs it. Authorizers and routes with authorization still block.
+	AllowRouteRemoval bool
 	// ParallelDeploys (--parallel-deploys) is the size of the CI matrix of the release: how many
 	// deploys share the Lambda API quota of the account, so each process starts at its fair share
 	// of it (recoverable mode only; 0: not given, see Recovery.parallelDeploys).
@@ -360,6 +364,10 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 	if err := checkFunctionScope(opts.Function, httpDesired); err != nil {
 		return err
 	}
+	routeReason := ""
+	if httpDesired, routeReason, err = applyRouteRemoval(opts, httpDesired); err != nil {
+		return err
+	}
 	if rec.Enabled() {
 		// Recoverable deploy: from here on the steps are the ledger's, not this function's.
 		return deps.Recovery.exec(ctx, rec, recoveryRun{opts: opts, rollout: rollout, observed: observedState, cfg: cfg, accountID: accountID, serviceDir: serviceDir, svcCfg: svcCfg, funcs: funcs, policy: policy, httpAPI: httpDesired, deferredSplits: deferredSplits})
@@ -369,6 +377,9 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 		httpDesired, err = httpapi.Preflight(ctx, client, httpDesired)
 		if err != nil {
 			return fmt.Errorf("preflighting HTTP API: %w", err)
+		}
+		if len(httpDesired.RoutesToRemove) > 0 {
+			log.Info(routeRemovalLogLine(classicActor(), routeReason, httpDesired.RoutesToRemove))
 		}
 	}
 	if svcCfg.Resources != nil && svcCfg.Resources.Role != nil {

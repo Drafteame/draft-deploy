@@ -46,6 +46,7 @@ func Preflight(ctx context.Context, client APIGatewayV2, desired Desired) (Desir
 		if err := CheckReimport(ctx, client, observed, desired); err != nil {
 			return desired, err
 		}
+		desired.RoutesToRemove = RoutesToRemove(observed, desired)
 	}
 	if desired.Mapping != nil {
 		if desired.Mapping.APIID == "" {
@@ -108,6 +109,9 @@ func reconcile(ctx context.Context, apiClient APIGatewayV2, permissions LambdaPe
 	logfCall(logf, "HTTP API observed api=%s stage=%s deployment=%s routes=%d autoDeploy=%t", observed.APIID, observed.Stage, observed.ActiveDeployment, len(observed.Routes), observed.AutoDeploy)
 	if err := CheckReimport(ctx, apiClient, observed, desired); err != nil {
 		return result, err
+	}
+	if removed := RoutesToRemove(observed, desired); len(removed) > 0 {
+		logfCall(logf, "HTTP API %s: --allow-route-removal: the reimport removes %d live route(s) the PKL does not declare: %s", observed.APIID, len(removed), strings.Join(removed, ", "))
 	}
 	desired.APIID = observed.APIID
 	result.APIID = observed.APIID

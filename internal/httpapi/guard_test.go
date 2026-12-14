@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -213,5 +214,86 @@ func TestRouteDiff(t *testing.T) {
 	unchanged, created, lost := RouteDiff(Desired{Routes: routes("GET /a", "GET /new")}, Observed{Routes: live(nil, "GET /a", "GET /old")})
 	if !reflect.DeepEqual(unchanged, []string{"GET /a"}) || !reflect.DeepEqual(created, []string{"GET /new"}) || !reflect.DeepEqual(lost, []string{"GET /old"}) {
 		t.Fatalf("unchanged=%v created=%v lost=%v", unchanged, created, lost)
+	}
+}
+
+func withRouteRemoval(d Desired) Desired {
+	d.AllowRouteRemoval = true
+	return d
+}
+
+// --allow-route-removal lets the undeclared live routes go, and only them.
+func TestAllowRouteRemovalPassesUndeclaredRoutesOnly(t *testing.T) {
+	desired := withRouteRemoval(adoptedDesired("GET /a"))
+	t.Run("undeclared routes are listed and pass", func(t *testing.T) {
+		fake := newGuardFake(live(nil, "GET /a", "GET /old", "GET /older"))
+		got, err := Preflight(context.Background(), fake, desired)
+		if err != nil {
+			t.Fatalf("err = %v, want proceed", err)
+		}
+		if want := []string{"GET /old", "GET /older"}; !reflect.DeepEqual(got.RoutesToRemove, want) {
+			t.Fatalf("RoutesToRemove = %v, want %v", got.RoutesToRemove, want)
+		}
+	})
+	t.Run("an authorizer still blocks", func(t *testing.T) {
+		fake := newGuardFake(live(nil, "GET /a", "GET /old"), ObservedAuthorizer{Name: "jwt", Type: "JWT"})
+		_, err := Preflight(context.Background(), fake, desired)
+		var blocked *ReimportBlockedError
+		if !errors.As(err, &blocked) || !reflect.DeepEqual(blocked.Authorizers, []string{"jwt (JWT)"}) || len(blocked.UndeclaredRoutes) != 0 {
+			t.Fatalf("err = %v, want only the authorizer", err)
+		}
+	})
+	t.Run("a route with authorization still blocks, even the one being removed", func(t *testing.T) {
+		fake := newGuardFake(live(map[string]string{"GET /old": "AWS_IAM", "GET /a": "JWT"}, "GET /a", "GET /old"))
+		_, err := Preflight(context.Background(), fake, desired)
+		var blocked *ReimportBlockedError
+		if !errors.As(err, &blocked) || !reflect.DeepEqual(blocked.AuthorizedRoutes, []string{"GET /a (JWT)", "GET /old (AWS_IAM)"}) || len(blocked.UndeclaredRoutes) != 0 {
+			t.Fatalf("err = %v, want the authorized routes only", err)
+		}
+	})
+	t.Run("without the flag the undeclared route blocks", func(t *testing.T) {
+		fake := newGuardFake(live(nil, "GET /a", "GET /old"))
+		_, err := Preflight(context.Background(), fake, adoptedDesired("GET /a"))
+		var blocked *ReimportBlockedError
+		if !errors.As(err, &blocked) || !reflect.DeepEqual(blocked.UndeclaredRoutes, []string{"GET /old"}) {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("an API draft-deploy owns ignores the flag", func(t *testing.T) {
+		d := Desired{APIID: "api-1", Name: "svc", AllowRouteRemoval: true, Routes: routes("GET /a")}
+		if got := RoutesToRemove(Observed{Routes: live(nil, "GET /a", "GET /old")}, d); got != nil {
+			t.Fatalf("RoutesToRemove = %v, want none for an owned API", got)
+		}
+	})
+}
+
+func TestReconcileWithRouteRemovalReimportsAndLogsTheRoutes(t *testing.T) {
+	fake := newGuardFake(live(nil, "GET /a", "GET /old"))
+	var logs []string
+	result, err := reconcile(context.Background(), fake, fake, withRouteRemoval(adoptedDesired("GET /a")), "rev-1", func(context.Context, Desired) error { return nil },
+		func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) })
+	if err != nil || !result.DefinitionReimported {
+		t.Fatalf("result = %+v err = %v", result, err)
+	}
+	if !strings.Contains(strings.Join(logs, "\n"), "removes 1 live route(s) the PKL does not declare: GET /old") {
+		t.Fatalf("logs = %q, want the removed route listed", logs)
+	}
+}
+
+func TestReconcileWithRouteRemovalStillRefusesAnAuthorizerBeforeAnyWrite(t *testing.T) {
+	fake := newGuardFake(live(nil, "GET /a", "GET /old"), ObservedAuthorizer{Name: "jwt", Type: "JWT"})
+	_, err := Reconcile(context.Background(), fake, fake, withRouteRemoval(adoptedDesired("GET /a")), "rev-1", func(context.Context, Desired) error {
+		fake.order = append(fake.order, "complete-lambdas")
+		return nil
+	})
+	var blocked *ReimportBlockedError
+	if !errors.As(err, &blocked) {
+		t.Fatalf("err = %v, want ReimportBlockedError", err)
+	}
+	for _, step := range fake.order {
+		switch step {
+		case "complete-lambdas", "disable-autodeploy", "add-permission", "reimport", "create-deployment", "promote":
+			t.Fatalf("a write ran before the guard refused: %v", fake.order)
+		}
 	}
 }

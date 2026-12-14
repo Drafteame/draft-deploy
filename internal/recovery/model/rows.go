@@ -79,7 +79,11 @@ type Op struct {
 	// email), written in the same transaction that closes the operation.
 	IAMRemovalActor  string `dynamodbav:"iamRemovalActor,omitempty"`
 	IAMRemovalReason string `dynamodbav:"iamRemovalReason,omitempty"`
-	ObservedRef      string `dynamodbav:"observedRef,omitempty"` // ONBOARD: s3://.../observed-<op>.json
+	// Route removal audit (`deploy --allow-route-removal --reason`): same rule as the IAM one, written in the write that moves
+	// the operation to RUNNING, only when the HTTP API reimport removes routes.
+	RouteRemovalActor  string `dynamodbav:"routeRemovalActor,omitempty"`
+	RouteRemovalReason string `dynamodbav:"routeRemovalReason,omitempty"`
+	ObservedRef        string `dynamodbav:"observedRef,omitempty"` // ONBOARD: s3://.../observed-<op>.json
 	// EXIT (DEV-964): who ran it, when (epoch milliseconds, UTC) and the CloudFormation stack that owns the
 	// service again; BaseGeneration is the generation it left at. A re-onboarding ONBOARD op links the EXIT op.
 	Actor    string `dynamodbav:"actor,omitempty"`

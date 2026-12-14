@@ -61,7 +61,9 @@ func RouteDiff(desired Desired, observed Observed) (unchanged, created, lost []s
 
 // CheckReimportSafe is the single decision used by plan and deploy. It applies
 // only to an adopted API (desired.Adopted): one draft-deploy created itself
-// carries only what the PKL declares.
+// carries only what the PKL declares. Live routes the PKL does not declare block
+// unless desired.AllowRouteRemoval is set; authorizers and routes with
+// authorization block always.
 func CheckReimportSafe(observed Observed, authorizers []ObservedAuthorizer, desired Desired) error {
 	if !desired.Adopted {
 		return nil
@@ -83,7 +85,9 @@ func CheckReimportSafe(observed Observed, authorizers []ObservedAuthorizer, desi
 			blocked.AuthorizedRoutes = append(blocked.AuthorizedRoutes, fmt.Sprintf("%s (%s)", route.RouteKey, kind))
 		}
 	}
-	_, _, blocked.UndeclaredRoutes = RouteDiff(desired, observed)
+	if _, _, lost := RouteDiff(desired, observed); !desired.AllowRouteRemoval {
+		blocked.UndeclaredRoutes = lost
+	}
 	sort.Strings(blocked.Authorizers)
 	sort.Strings(blocked.AuthorizedRoutes)
 	if len(blocked.Authorizers)+len(blocked.AuthorizedRoutes)+len(blocked.UndeclaredRoutes) == 0 {
@@ -116,4 +120,15 @@ func CheckReimport(ctx context.Context, client APIGatewayV2, observed Observed, 
 		token = page.Next
 	}
 	return CheckReimportSafe(observed, authorizers, desired)
+}
+
+// RoutesToRemove lists the live routes of an adopted API that the reimport drops
+// because desired.AllowRouteRemoval says so. Empty when the flag is off: then
+// CheckReimportSafe blocks on them instead.
+func RoutesToRemove(observed Observed, desired Desired) []string {
+	if !desired.Adopted || !desired.AllowRouteRemoval {
+		return nil
+	}
+	_, _, lost := RouteDiff(desired, observed)
+	return lost
 }

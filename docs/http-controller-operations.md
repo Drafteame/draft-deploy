@@ -60,6 +60,27 @@ refusing to reimport HTTP API v4jvarg8xg: authorizers: jwt (JWT); routes with au
 
 To proceed, declare the missing routes in the PKL, or remove the authorizers and the route authorization first.
 
+### Dropping routes on purpose: `--allow-route-removal`
+
+An adopted API stays guarded for good, so a service that was migrated could never take a route out of its PKL. `deploy --allow-route-removal --reason "<why>"` lets the reimport drop the live routes the PKL does not declare:
+
+```bash
+draft-deploy deploy --service-dir services/<service> --stage dev \
+  --allow-route-removal --reason "GET /old replaced by GET /v2/old"
+```
+
+- It follows the pattern of `--allow-iam-removal`: it needs `--reason` (one plain line, the same rule as an adopt reason), shares it with `--adopt-drift` and `--allow-iam-removal` (so it cannot be combined with either), and is refused for a service whose HTTP API is not referenced by `apiId`.
+- The routes that will be dropped are listed in the log before anything is written, with the actor (a hash or a role, never the login) and the reason: `--allow-route-removal: the HTTP API reimport removes N live route(s) the PKL does not declare ...`. The reconcile step logs them again when it reimports.
+- Authorizers and routes with an `authorizationType` other than `NONE` block always, with or without the flag, even for a route that is being removed.
+- In the recoverable mode the reason and the actor are written to the operation (`routeRemovalReason`, `routeRemovalActor`) in the write that moves it to RUNNING, only when there are routes to remove; a resumed operation reads the authorization from there. A flag with nothing to remove leaves no trace.
+- `plan` has no flag: it keeps reporting the undeclared routes as `DELETE HTTP route <key>` and, for an adopted API, as the guard error. The flag belongs to `deploy`.
+
+### When the guard runs
+
+- Recoverable mode: first, before the state or the operation is written, drift is adopted, the package is prepared or any alias moves (`Recovery.exec`). The `RECONCILE_HTTP_API` step runs the guard again right before it writes, because the API may have changed in between.
+- Classic mode: `Preflight`, before any function is deployed.
+- A resume does not run the first check (its operation may already have moved aliases); the step check still applies with the authorization stored in the operation.
+
 The guard needs `apigateway:GET` on `/apis/{id}`, `/apis/{id}/routes`, `/apis/{id}/authorizers` and `/apis/{id}/integrations/*`.
 
 ## Pilot commands

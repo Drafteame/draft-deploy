@@ -63,8 +63,9 @@ func TestDeployWithoutStateTableIsUnchanged(t *testing.T) {
 	// is the starting point of THIS deploy. All of them are refused before any AWS call
 	// unless the recoverable mode is on (internal/actions/deploy tests). So is
 	// --wait-busy and --allow-older (DEV-1019: the lease wait and the ordering of commits), --allow-iam-removal (it shares --reason), --parallel-deploys (it sizes the limiter), and --concurrency / --rollout-watch-seconds / --rollout-traffic-lookback-seconds, and --safe-deploy (it turns the dev and feature watch back on).
+	// --allow-route-removal is the exception: it shares --reason too but works in both modes, because the HTTP API guard runs in both; only its OP audit is recoverable-only.
 	wantDeployFlags := []string{
-		"reauthorize", "reauthorize-reason", "reonboard", "adopt-drift", "reason", "allow-iam-removal", "parallel-deploys", "wait-busy", "allow-older", "concurrency", "safe-deploy", "rollout-watch-seconds", "rollout-traffic-lookback-seconds",
+		"reauthorize", "reauthorize-reason", "reonboard", "adopt-drift", "reason", "allow-iam-removal", "allow-route-removal", "parallel-deploys", "wait-busy", "allow-older", "concurrency", "safe-deploy", "rollout-watch-seconds", "rollout-traffic-lookback-seconds",
 		"dry-run", "function", "keep-versions", "parallel", "profile",
 		"rollout", "rollout-bake-seconds", "rollout-error-threshold",
 		"rollout-evaluation-seconds", "rollout-metrics-delay-seconds",

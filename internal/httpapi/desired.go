@@ -22,14 +22,21 @@ type Desired struct {
 	// Adopted is true when the config names an existing API by id (httpApi.apiId
 	// or a resource ref) that draft-deploy does not own. Its live routes and
 	// authorizers are not draft-deploy's, so the reimport guard applies.
-	Adopted    bool
-	AutoDeploy bool
-	Metrics    bool
-	Routes     []Route
-	CORS       map[string]any
-	OpenAPI    []byte
-	Hash       string
-	Mapping    *MappingSpec
+	Adopted bool
+	// AllowRouteRemoval (deploy --allow-route-removal --reason) lets the reimport
+	// drop the live routes the PKL does not declare. Authorizers and routes with an
+	// authorizationType other than NONE still block, always.
+	AllowRouteRemoval bool
+	// RoutesToRemove is what Preflight found that the reimport will drop, when
+	// AllowRouteRemoval is set (for the log and the audit; not an input).
+	RoutesToRemove []string
+	AutoDeploy     bool
+	Metrics        bool
+	Routes         []Route
+	CORS           map[string]any
+	OpenAPI        []byte
+	Hash           string
+	Mapping        *MappingSpec
 }
 
 // MappingSpec identifies an API Gateway API mapping. DomainName is an

@@ -1082,7 +1082,7 @@ by `go get` as a consequence). No GitHub client library was added: the `GitHub` 
   `recover.ValidateAdoptReason` (one plain line, at most 512 bytes: it is logged); the flag cannot be combined with
   `--adopt-drift` (they share `--reason`); and the service needs a managed role (no role, or a role by ARN, is refused because the
   IAM rule would not run and the deploy would not be restricted to removals). `--reason` alone is still refused
-  (`--reason needs --adopt-drift or --allow-iam-removal`).
+  (`--reason needs --adopt-drift, --allow-iam-removal or --allow-route-removal`).
 - Where the reason is kept: in the OP (`iamRemovalReason`, `iamRemovalActor`), written in the update that moves the OP to RUNNING,
   before the first step, and only when the rule found something to remove. A `resume` has no flag: it reads the authorization from
   those fields, so a process that died before or after the ENSURE_IAM step can be finished. The action also logs
