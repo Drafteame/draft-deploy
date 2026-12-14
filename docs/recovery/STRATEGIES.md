@@ -8,7 +8,7 @@ recoverable mode off keeps working for a service that declares its strategy.
 
 | Strategy | What runs | Default |
 |---|---|---|
-| `direct` | preflight, alias 100%, final pings (3, `pingSpacingSeconds` apart: 1 s in dev and feature, 3 s elsewhere), then a WATCH: dev and feature default 60 s with a healthcheck of the new version every 20 s (`pingIntervalSeconds`, default 20 s there). The watch only runs when some function has traffic (or was not measured): the baseline classifies the blue version over the last 300 s, and when every function has none the final pings were the whole judgment and the watch is skipped. `--rollout-watch-seconds 0` turns it off. Refused in prod and every strict stage whatever its origin (`--rollout direct` or `rollout.strategy = "direct"` in service.pkl), before anything is deployed (see "Progressive plan"). | dev, feature |
+| `direct` | preflight, alias 100%, final pings (3, `pingSpacingSeconds` apart: 7 s in dev and feature, 3 s elsewhere). Dev and feature have NO watch by default (`watchSeconds` 0): they get almost no traffic, so the only invocations CloudWatch could count are the pings, whose answer is already known; the deploy ends about 14 s after the code is live. A service can still ask for one (`watchSeconds` in `service.pkl`, or `--rollout-watch-seconds`) and a safe deploy turns it on (see "Safe deploy"). The watch is a healthcheck of the new version every `pingIntervalSeconds` (20 s in dev and feature); it runs only when some function has traffic or was not measured (the baseline classifies the blue version over the last 300 s; a safe deploy runs it whatever the class), and `--rollout-watch-seconds 0` turns it off. Refused in prod and every strict stage whatever its origin (`--rollout direct` or `rollout.strategy = "direct"` in service.pkl), before anything is deployed (see "Progressive plan"). | dev, feature |
 | `gradual` | the PROGRESSIVE plan: preflight, steps `[5, 20, 50, 75]` then 100%, a 45 s hold per stage, healthcheck and cumulative judgment (see "Progressive plan"). Strict stages bake 120 s at 100% by default. Dev default when explicit: steps `[10, 50]`, step 45 s. | prod and every other stage |
 
 An unknown strategy (flag or pkl) is an ERROR (it used to run `gradual` silently).
@@ -27,7 +27,7 @@ The classic path (no recoverable mode) does not use these rules and still accept
 
 ## Configuration and precedence
 
-`flag > service.pkl rollout block > default of the stage`. The defaults of the stage are: dev and feature, `direct` with a 60 s watch and a healthcheck every 20 s; every other stage (prod), `gradual` with steps 5, 20, 50, 75 (then 100) and a 45 s hold per stage.
+`flag > service.pkl rollout block > default of the stage`. The defaults of the stage are: dev and feature, `direct` with no watch and the final pings 7 s apart; every other stage (prod), `gradual` with steps 5, 20, 50, 75 (then 100) and a 45 s hold per stage.
 
 | `service.pkl` `rollout.` | Flag | Notes |
 |---|---|---|
@@ -35,9 +35,9 @@ The classic path (no recoverable mode) does not use these rules and still accept
 | `steps` | `--rollout-steps` | a trailing 100 is implicit; gradual needs at least one step below 100 (one step is a valid plan) |
 | `stepSeconds` | `--rollout-step-seconds` | dwell of each step (gradual in a strict stage: at least 30 s) |
 | `bakeSeconds` | `--rollout-bake-seconds` | gradual only. Default: 0 in dev (the 100% step is the end of the plan); in a strict stage 120 s (`StrictDefaultBake`, or delay + window when that is longer), and only when a function of the plan had traffic (a plan with none is direct). `0` turns it off |
-| `watchSeconds` | `--rollout-watch-seconds` | direct only (`direct + watch`; default 60 s in dev and feature, 0 elsewhere) |
+| `watchSeconds` | `--rollout-watch-seconds` | direct only (`direct + watch`; default 0 everywhere: no watch in dev and feature, 60 s with a safe deploy) |
 | `evaluationSeconds`, `metricsDelaySeconds` | `--rollout-evaluation-seconds`, `--rollout-metrics-delay-seconds` | |
-| `pingIntervalSeconds`, `pingSpacingSeconds` | | hold/watch pings (20 s in dev and feature, 30 s in strict stages); direct final pings (1 s in dev and feature, 3 s in strict stages) |
+| `pingIntervalSeconds`, `pingSpacingSeconds` | | hold/watch pings (20 s in dev and feature, 30 s in strict stages); direct final pings (7 s in dev and feature, 3 s in strict stages) |
 | `trafficLookbackSeconds` | `--rollout-traffic-lookback-seconds` | gradual only: lookback of the baseline traffic classification (default 300 s, minimum 180 s); a read, not a wait, so the dev limits of the waits do not count it. Recoverable mode only (F15) |
 | `pollSeconds` | | gradual: how often a stage hold reads CloudWatch (default 15 s, >= 1 s) |
 | `errorThreshold`, `minInvocations` | `--rollout-error-threshold`, `--rollout-min-invocations` | |
@@ -45,6 +45,36 @@ The classic path (no recoverable mode) does not use these rules and still accept
 | `parallelDeploys` | `--parallel-deploys` | rate limiter, see RATE-LIMIT.md |
 
 A setting that does not apply to the strategy (steps with `direct`, bake with `direct`) is an error. A pkl value meant for another strategy is ignored when `--rollout` overrides the pkl strategy.
+
+### Safe deploy (dev and feature)
+
+`--safe-deploy` (or `DRAFT_DEPLOY_SAFE_DEPLOY=true`; the flag wins, the variable is read when the flag is absent) turns the 60 s watch back on for that one
+deploy in dev and feature, so a developer who releases something to try can test it during the watch. Every function is judged by its CloudWatch
+errors during the watch, whatever its traffic class: with low traffic any error of the new version fails the judgment, so an error from the developer's own
+tests rolls the release back like any other failed validation (aliases restored, exit 3). It only fills in a watch that is not set: an explicit
+`--rollout-watch-seconds` or `watchSeconds` in `service.pkl` keeps its value (`--rollout-watch-seconds 0` is no watch at all). It has no effect in prod or any
+strict stage, which always roll out progressively. Recoverable mode only (F15). Without it a function that returns errors while its healthcheck passes does not
+stop a dev deploy; the errors show up in Datadog afterwards.
+
+## Deploy log
+
+The deploy log writes one `[INFO]` line when each phase ends, with its time, named like the trace spans (`deploy.package`, `deploy.prepare`, `deploy.publish`,
+`deploy.traffic_swap`, `deploy.finalize`), and, during publish and traffic swap, one progress line about every 10 functions instead of one per function:
+
+```
+[INFO] package: 70 zips uploaded in 3.1s
+[INFO] prepare: observed 30/70 functions
+[INFO] prepare: lease, verify, observe, plan in 35.2s
+[INFO] publish: 30/70 functions
+[INFO] publish: 70/70 in 68.8s
+[INFO] traffic swap: 70 aliases at 100%, live at 144s
+[INFO] traffic swap: validated in 14.0s
+[INFO] finalize: triggers, deletes, prune, close in 3.2s
+```
+
+The observation of a service with 20 functions or more reports every 10 functions read. `live at` counts from the start of the deploy. A watch announces itself (`traffic swap: watching CloudWatch for 1m0s`) so its wait does not look like a hang.
+The lines come from `run.Deps.Progress`; the package line is written by the deploy action, which owns that phase. A gradual rollout writes the phase lines but no
+per-alias progress, and a resumed operation and the sequential executor (`--concurrency 1`) write only the `prepare` line (or none).
 
 ## Minimums per stage
 
@@ -55,7 +85,7 @@ credentials and prints `<file>:<stage>: <message>` per problem (exit 1 on any), 
 
 - prod (and any stage that is not `dev` or `feature`), strict: `direct` is refused, from the flag AND from the pkl `strategy` (the check runs on the resolved strategy); evaluation window >= 60 s, metrics delay >= 60 s; a `gradual` plan needs at least one step below 100 and a hold of at least 30 s (and one poll interval); bake zero or >= delay + window. The direct watch has no such rule: any value >= 0 is accepted (0 disables it) in every stage; where `direct` exists (dev and feature) the relaxed limits below still apply, so a watch above 60 s is rejected there by the "no wait above 60 s" rule.
 - There is no `hold >= delay + window` rule (it only applied to the retired `canary`). A `gradual` stage is judged from polled, cumulative reads, not from a window of its own, so its hold only has to cover a poll (and the 30 s floor in strict stages); the delay and the window belong to the bake. This is what lets the 45 s hold exist.
-- dev and feature, relaxed: window >= 1 s, no single wait above 60 s and at most 240 s of checks in total (steps x hold + bake + watch; the 5-stage plan of prod, 4 x 45 s, fits). The default `direct` + 60 s watch fits (60 s). Dev defaults: gradual steps `[10, 50]`, step 45 s, delay 20 s, window 20 s.
+- dev and feature, relaxed: window >= 1 s, no single wait above 60 s and at most 240 s of checks in total (steps x hold + bake + watch; the 5-stage plan of prod, 4 x 45 s, fits). The default `direct` (no watch) fits them; a safe deploy adds a 60 s watch, which fits too. Dev defaults: gradual steps `[10, 50]`, step 45 s, delay 20 s, window 20 s.
 
 ## Progressive plan (`gradual`, the prod default)
 
@@ -134,7 +164,7 @@ A function with no recorded class (new alias) counts as low. `strategy.Build(rol
 - gradual and EVERY function low (or none), in dev and feature: the plan is `direct`, no window (`Degraded`, with a reason).
 - gradual and EVERY function low (or none), in a strict stage (prod, `Rollout.Strict`): the plan NEVER degrades to direct. It runs the full stages (5, 20, 50 and 75%, `stepSeconds` each, then 100%); every function is judged by the healthcheck and ANY error of the new version (`JudgeHealthcheck`). Each stage reads CloudWatch like any other (the same batched `GetMetricData` every `pollSeconds`, `Stage.Window` and `MetricsWindow` true) and any error rolls the release back; only the comparison of the error rate with the old version does not apply. The bake does not run (`Bake` 0): it only runs when some function has traffic. If CloudWatch cannot be read by the end of a strict stage, the stage fails closed, as in any strict plan.
 - at least one function with traffic: stages hold once for the service with a window; low functions are judged by the healthcheck only.
-- direct with watch: the window exists only if some function has traffic.
+- direct with watch: the window exists only if some function has traffic; a safe deploy reads it for every function.
 
 The executor consumes `strategy.Resolver` (`Default{}`) with `Input{Config, Traffic}`.
 
