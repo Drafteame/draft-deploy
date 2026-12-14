@@ -116,7 +116,7 @@ func (m *matrix) names() map[string]string {
 	return n
 }
 
-func (m *matrix) outcome(t *testing.T, opID string) outcome {
+func (m *matrix) outcome(t *testing.T, opID string) cutOutcome {
 	t.Helper()
 	var targets []observe.Target
 	for k, n := range m.names() {
@@ -127,7 +127,7 @@ func (m *matrix) outcome(t *testing.T, opID string) outcome {
 		t.Fatal(err)
 	}
 	st := m.e.state(t)
-	out := outcome{Functions: map[string]fnOutcome{}, Baseline: map[string]fnOutcome{}, Generation: st.Generation, Status: m.e.op(t, opID).Status}
+	out := cutOutcome{Functions: map[string]fnOutcome{}, Baseline: map[string]fnOutcome{}, Generation: st.Generation, Status: m.e.op(t, opID).Status}
 	for k, fs := range snap.Functions {
 		out.Functions[k] = fnOf(fs)
 	}

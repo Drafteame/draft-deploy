@@ -184,14 +184,14 @@ func forgeCut(t *testing.T, c cutPlan) (e *env, h, opID string, open int) {
 	return e, h, opID, open
 }
 
-func (e *env) lanesOutcome(t *testing.T, opID string) outcome {
+func (e *env) lanesOutcome(t *testing.T, opID string) cutOutcome {
 	t.Helper()
 	snap, err := observe.Observe(t.Context(), e.lam, "live", e.targets())
 	if err != nil {
 		t.Fatal(err)
 	}
 	st := e.state(t)
-	out := outcome{Functions: map[string]fnOutcome{}, Baseline: map[string]fnOutcome{}, Generation: st.Generation, Status: e.op(t, opID).Status}
+	out := cutOutcome{Functions: map[string]fnOutcome{}, Baseline: map[string]fnOutcome{}, Generation: st.Generation, Status: e.op(t, opID).Status}
 	for k, fs := range snap.Functions {
 		out.Functions[k] = fnOf(fs)
 	}
