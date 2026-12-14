@@ -380,8 +380,8 @@ func TestDirectWatchPingsEvery20Seconds(t *testing.T) {
 	}
 }
 
-// A direct release in dev has no watch by default, whatever the traffic: the final pings, 7 s apart, are the only waits, so
-// the rollout waits 14 s after the code is live.
+// A direct release in dev has no watch by default, whatever the traffic: the final pings, 1 s apart, are the only waits, so
+// the rollout waits 2 s after the code is live.
 func TestDirectWithoutTrafficHasNoWatchAndWaitsUnderAMinute(t *testing.T) {
 	e, in, _, d := parService(t, 3, 3)
 	d.Clients.Metrics = &cwBatch{traffic: func(string) bool { return false }, green: func(string) float64 { return 0 }}
@@ -401,11 +401,11 @@ func TestDirectWithoutTrafficHasNoWatchAndWaitsUnderAMinute(t *testing.T) {
 	if n := countSleeps(e, 20*time.Second); n != 0 {
 		t.Fatalf("%d sleeps of 20 s: a direct release without traffic has no watch", n)
 	}
-	if n := countSleeps(e, 7*time.Second); n != strategy.FinalPings-1 {
-		t.Fatalf("%d gaps of 7 s between the final pings, want %d", n, strategy.FinalPings-1)
+	if n := countSleeps(e, 1*time.Second); n != strategy.FinalPings-1 {
+		t.Fatalf("%d gaps of 1 s between the final pings, want %d", n, strategy.FinalPings-1)
 	}
 	if total >= 20*time.Second {
-		t.Fatalf("the release slept %s in all, want the two gaps of the final pings (14 s)", total)
+		t.Fatalf("the release slept %s in all, want the two gaps of the final pings (2 s)", total)
 	}
 }
 

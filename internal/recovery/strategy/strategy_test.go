@@ -29,9 +29,9 @@ func TestResolveDefaults(t *testing.T) {
 		pingSpac time.Duration
 		watch    time.Duration
 	}{
-		// dev and feature: direct to 100%, no watch, final pings 7 s apart. prod and every other stage: the progressive plan.
-		{"dev", config.StrategyDirect, nil, 0, 0, false, sec(30), sec(30), 10, sec(7), 0},
-		{"feature", config.StrategyDirect, nil, 0, 0, false, sec(30), sec(30), 10, sec(7), 0},
+		// dev and feature: direct to 100%, no watch, final pings 1 s apart. prod and every other stage: the progressive plan.
+		{"dev", config.StrategyDirect, nil, 0, 0, false, sec(30), sec(30), 10, sec(1), 0},
+		{"feature", config.StrategyDirect, nil, 0, 0, false, sec(30), sec(30), 10, sec(1), 0},
 		{"prod", config.StrategyGradual, []int{5, 20, 50, 75}, sec(45), sec(120), true, sec(60), sec(60), 10, sec(3), 0},
 		{"staging", config.StrategyGradual, []int{5, 20, 50, 75}, sec(45), sec(120), true, sec(60), sec(60), 10, sec(3), 0},
 	}

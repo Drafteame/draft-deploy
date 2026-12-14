@@ -17,7 +17,7 @@ import (
 
 // TestBenchFastDev70 runs a whole direct dev deploy of 70 changed functions against fakes with 80 ms of latency on every
 // Lambda call, the real limiter of a dev release and REAL waits, and prints when the code went live and when the deploy
-// ended, with the old defaults (60 s watch, pings 1 s apart) and the new ones (no watch, pings 7 s apart). It takes a few
+// ended, with the old defaults (60 s watch, pings 1 s apart) and the new ones (no watch, pings 1 s apart). It takes a few
 // minutes: BENCH_FAST_DEV=1 enables it.
 func TestBenchFastDev70(t *testing.T) {
 	if os.Getenv("BENCH_FAST_DEV") == "" {
@@ -26,7 +26,7 @@ func TestBenchFastDev70(t *testing.T) {
 	for _, sc := range []struct {
 		name string
 		old  bool
-	}{{"before (60 s watch, pings 1 s apart)", true}, {"after (no watch, pings 7 s apart)", false}} {
+	}{{"before (60 s watch, pings 1 s apart)", true}, {"after (no watch, pings 1 s apart)", false}} {
 		t.Run(sc.name, func(t *testing.T) {
 			e := newEnv(t)
 			e.realSHA = true

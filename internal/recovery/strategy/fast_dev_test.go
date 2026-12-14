@@ -8,21 +8,21 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 )
 
-// Dev and feature release directly with no watch and three pings 7 s apart; prod does not change.
+// Dev and feature release directly with no watch and three pings 1 s apart; prod does not change.
 func TestFastDevDefaults(t *testing.T) {
 	for _, stage := range []string{"dev", "feature"} {
 		r, err := Resolve(stage, nil, Flags{})
 		if err != nil {
 			t.Fatalf("%s: %v", stage, err)
 		}
-		if r.Strategy != config.StrategyDirect || r.Watch != 0 || r.PingSpacing != sec(7) || r.Safe {
-			t.Errorf("%s: strategy %s watch %s spacing %s safe %v, want direct, no watch, 7 s pings", stage, r.Strategy, r.Watch, r.PingSpacing, r.Safe)
+		if r.Strategy != config.StrategyDirect || r.Watch != 0 || r.PingSpacing != sec(1) || r.Safe {
+			t.Errorf("%s: strategy %s watch %s spacing %s safe %v, want direct, no watch, 1 s pings", stage, r.Strategy, r.Watch, r.PingSpacing, r.Safe)
 		}
 		p, err := Build(r, map[string]model.TrafficClass{"a": model.TrafficWithTraffic, "b": ""})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if p.Watch != 0 || p.MetricsWindow || p.FinalPings != 3 || p.PingSpacing != sec(7) {
+		if p.Watch != 0 || p.MetricsWindow || p.FinalPings != 3 || p.PingSpacing != sec(1) {
 			t.Errorf("%s plan: watch %s window %v pings %d spacing %s", stage, p.Watch, p.MetricsWindow, p.FinalPings, p.PingSpacing)
 		}
 	}

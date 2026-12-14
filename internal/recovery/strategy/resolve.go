@@ -116,10 +116,9 @@ var (
 	DefaultRelaxedWatch = time.Duration(0)
 	// SafeDeployWatch is the observation a safe deploy turns on in dev and feature.
 	SafeDeployWatch = 60 * time.Second
-	// DefaultRelaxedPingSpacing spaces the final pings of a direct release in dev and feature: with FinalPings pings the
-	// release ends about two spacings after the code is live, and a function with reserved concurrency 1 is never pinged
-	// while its previous ping still runs.
-	DefaultRelaxedPingSpacing = 7 * time.Second
+	// DefaultRelaxedPingSpacing spaces the final pings of a direct release in dev and feature. A round waits for its pings to
+	// finish before the gap (settle), so a function with reserved concurrency 1 is never pinged while the previous ping runs.
+	DefaultRelaxedPingSpacing = 1 * time.Second
 	// DefaultRelaxedPingInterval spaces the healthchecks of a watch (and of the holds) in dev and feature.
 	DefaultRelaxedPingInterval = 20 * time.Second
 )

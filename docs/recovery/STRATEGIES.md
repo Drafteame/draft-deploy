@@ -8,7 +8,7 @@ recoverable mode off keeps working for a service that declares its strategy.
 
 | Strategy | What runs | Default |
 |---|---|---|
-| `direct` | preflight, alias 100%, final pings (3, `pingSpacingSeconds` apart: 7 s in dev and feature, 3 s elsewhere). Dev and feature have NO watch by default (`watchSeconds` 0): they get almost no traffic, so the only invocations CloudWatch could count are the pings, whose answer is already known; the deploy ends about 14 s after the code is live. A service can still ask for one (`watchSeconds` in `service.pkl`, or `--rollout-watch-seconds`) and a safe deploy turns it on (see "Safe deploy"). The watch is a healthcheck of the new version every `pingIntervalSeconds` (20 s in dev and feature); it runs only when some function has traffic or was not measured (the baseline classifies the blue version over the last 300 s; a safe deploy runs it whatever the class), and `--rollout-watch-seconds 0` turns it off. Refused in prod and every strict stage whatever its origin (`--rollout direct` or `rollout.strategy = "direct"` in service.pkl), before anything is deployed (see "Progressive plan"). | dev, feature |
+| `direct` | preflight, alias 100%, final pings (3, `pingSpacingSeconds` apart: 1 s in dev and feature, 3 s elsewhere). Dev and feature have NO watch by default (`watchSeconds` 0): they get almost no traffic, so the only invocations CloudWatch could count are the pings, whose answer is already known; the deploy ends about 2 s after the code is live. A service can still ask for one (`watchSeconds` in `service.pkl`, or `--rollout-watch-seconds`) and a safe deploy turns it on (see "Safe deploy"). The watch is a healthcheck of the new version every `pingIntervalSeconds` (20 s in dev and feature); it runs only when some function has traffic or was not measured (the baseline classifies the blue version over the last 300 s; a safe deploy runs it whatever the class), and `--rollout-watch-seconds 0` turns it off. Refused in prod and every strict stage whatever its origin (`--rollout direct` or `rollout.strategy = "direct"` in service.pkl), before anything is deployed (see "Progressive plan"). | dev, feature |
 | `gradual` | the PROGRESSIVE plan: preflight, steps `[5, 20, 50, 75]` then 100%, a 45 s hold per stage, healthcheck and cumulative judgment (see "Progressive plan"). Strict stages bake 120 s at 100% by default. Dev default when explicit: steps `[10, 50]`, step 45 s. | prod and every other stage |
 
 An unknown strategy (flag or pkl) is an ERROR (it used to run `gradual` silently).
@@ -27,7 +27,7 @@ The classic path (no recoverable mode) does not use these rules and still accept
 
 ## Configuration and precedence
 
-`flag > service.pkl rollout block > default of the stage`. The defaults of the stage are: dev and feature, `direct` with no watch and the final pings 7 s apart; every other stage (prod), `gradual` with steps 5, 20, 50, 75 (then 100) and a 45 s hold per stage.
+`flag > service.pkl rollout block > default of the stage`. The defaults of the stage are: dev and feature, `direct` with no watch and the final pings 1 s apart; every other stage (prod), `gradual` with steps 5, 20, 50, 75 (then 100) and a 45 s hold per stage.
 
 | `service.pkl` `rollout.` | Flag | Notes |
 |---|---|---|
@@ -37,7 +37,7 @@ The classic path (no recoverable mode) does not use these rules and still accept
 | `bakeSeconds` | `--rollout-bake-seconds` | gradual only. Default: 0 in dev (the 100% step is the end of the plan); in a strict stage 120 s (`StrictDefaultBake`, or delay + window when that is longer), and only when a function of the plan had traffic (a plan with none is direct). `0` turns it off |
 | `watchSeconds` | `--rollout-watch-seconds` | direct only (`direct + watch`; default 0 everywhere: no watch in dev and feature, 60 s with a safe deploy) |
 | `evaluationSeconds`, `metricsDelaySeconds` | `--rollout-evaluation-seconds`, `--rollout-metrics-delay-seconds` | |
-| `pingIntervalSeconds`, `pingSpacingSeconds` | | hold/watch pings (20 s in dev and feature, 30 s in strict stages); direct final pings (7 s in dev and feature, 3 s in strict stages) |
+| `pingIntervalSeconds`, `pingSpacingSeconds` | | hold/watch pings (20 s in dev and feature, 30 s in strict stages); direct final pings (1 s in dev and feature, 3 s in strict stages) |
 | `trafficLookbackSeconds` | `--rollout-traffic-lookback-seconds` | gradual only: lookback of the baseline traffic classification (default 300 s, minimum 180 s); a read, not a wait, so the dev limits of the waits do not count it. Recoverable mode only (F15) |
 | `pollSeconds` | | gradual: how often a stage hold reads CloudWatch (default 15 s, >= 1 s) |
 | `errorThreshold`, `minInvocations` | `--rollout-error-threshold`, `--rollout-min-invocations` | |

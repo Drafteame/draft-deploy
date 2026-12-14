@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Drafteame/draft-deploy/internal/config"
 	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/strategy"
@@ -22,7 +23,7 @@ func fastDevInput(t *testing.T, stage string, in Input, f strategy.Flags) Input 
 	return in
 }
 
-// Dev and feature: a direct release with no watch waits only for the final pings, 7 s apart, whatever the traffic of the
+// Dev and feature: a direct release with no watch waits only for the final pings, 1 s apart, whatever the traffic of the
 // functions (a function with traffic included: the watch is off, not skipped).
 func TestFastDevDirectReleaseHasNoWatch(t *testing.T) {
 	for _, stage := range []string{"dev", "feature"} {
@@ -36,8 +37,8 @@ func TestFastDevDirectReleaseHasNoWatch(t *testing.T) {
 			if n := countSleeps(e, 20*time.Second); n != 0 {
 				t.Fatalf("%d sleeps of 20 s: no watch in %s", n, stage)
 			}
-			if n := countSleeps(e, 7*time.Second); n != strategy.FinalPings-1 {
-				t.Fatalf("%d gaps of 7 s, want %d", n, strategy.FinalPings-1)
+			if n := countSleeps(e, 1*time.Second); n != strategy.FinalPings-1 {
+				t.Fatalf("%d gaps of 1 s, want %d", n, strategy.FinalPings-1)
 			}
 		})
 	}
@@ -107,4 +108,25 @@ func TestSafeDeployErrorDuringTheWatchRollsBack(t *testing.T) {
 		t.Fatalf("plain dev: %v %+v, want SUCCEEDED", err, rep)
 	}
 	e2.requireAliasesOn(t, 2, "2")
+}
+
+// The warning of a function whose traffic could not be measured says what its plan does, not that a watch exists.
+func TestUnmeasuredConsequenceFollowsThePlan(t *testing.T) {
+	direct := func(watch time.Duration) *strategy.Rollout {
+		return &strategy.Rollout{Strategy: config.StrategyDirect, Watch: watch}
+	}
+	for _, tc := range []struct {
+		name string
+		r    *strategy.Rollout
+		want string
+	}{
+		{"dev default: no watch", direct(0), "no watch"},
+		{"safe deploy: watch", direct(60 * time.Second), "keeps its 1m0s watch"},
+		{"gradual", &strategy.Rollout{Strategy: config.StrategyGradual}, "healthcheck and the errors of each stage"},
+		{"no resolved rollout", nil, "goes on"},
+	} {
+		if got := unmeasuredConsequence(tc.r); !strings.Contains(got, tc.want) {
+			t.Errorf("%s: %q lacks %q", tc.name, got, tc.want)
+		}
+	}
 }
