@@ -377,19 +377,31 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 		}
 		return err
 	}
+	if httpDesired.Name != "" {
+		// Read only, and before the first write of either mode: a mapping key that another API holds (or that is taken while
+		// the API does not exist yet) refuses the deploy here, not in the middle of it, after the role and the functions
+		// were written. The recoverable mode runs the same check again inside its RECONCILE_HTTP_API step (the world can
+		// change in between) but only this one comes before ENSURE_IAM and the functions.
+		client := httpapi.NewAWSClientWithLambda(cfg, accountID, lambdaclient.ClassicLambda(cfg, nil))
+		preflighted, preflightErr := httpapi.Preflight(ctx, client, httpDesired)
+		if preflightErr != nil {
+			err := fmt.Errorf("preflighting HTTP API: %w", preflightErr)
+			if rec.Enabled() {
+				deps.Recovery.writeOutcome(err, run.Report{ExitCode: run.ExitFailed}, run.Input{Service: svcCfg.Name, Stage: svcCfg.Stage})
+			}
+			return err
+		}
+		if !rec.Enabled() {
+			// The recoverable steps resolve the API themselves from the desired state they were planned with.
+			httpDesired = preflighted
+			if len(httpDesired.RoutesToRemove) > 0 {
+				log.Info(routeRemovalLogLine(classicActor(), routeReason, httpDesired.RoutesToRemove))
+			}
+		}
+	}
 	if rec.Enabled() {
 		// Recoverable deploy: from here on the steps are the ledger's, not this function's.
 		return deps.Recovery.exec(ctx, rec, recoveryRun{opts: opts, rollout: rollout, observed: observedState, cfg: cfg, accountID: accountID, serviceDir: serviceDir, svcCfg: svcCfg, funcs: funcs, policy: policy, httpAPI: httpDesired, deferredSplits: deferredSplits})
-	}
-	if httpDesired.Name != "" {
-		client := httpapi.NewAWSClientWithLambda(cfg, accountID, lambdaclient.ClassicLambda(cfg, nil))
-		httpDesired, err = httpapi.Preflight(ctx, client, httpDesired)
-		if err != nil {
-			return fmt.Errorf("preflighting HTTP API: %w", err)
-		}
-		if len(httpDesired.RoutesToRemove) > 0 {
-			log.Info(routeRemovalLogLine(classicActor(), routeReason, httpDesired.RoutesToRemove))
-		}
 	}
 	if svcCfg.Resources != nil && svcCfg.Resources.Role != nil {
 		role := svcCfg.Resources.Role

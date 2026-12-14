@@ -204,3 +204,80 @@ func TestReconcileReportsMappingCreationFailureAfterPromotion(t *testing.T) {
 		t.Fatalf("result=%+v err=%v", result, err)
 	}
 }
+
+// apiNamesFake adds GetAPI to the Preflight fake: the owner of a taken mapping key is named in the error.
+type apiNamesFake struct {
+	*firstDeployFake
+	names   map[string]string
+	getErr  error
+	lookups []string
+}
+
+func (f *apiNamesFake) GetAPI(_ context.Context, id string) (API, error) {
+	f.lookups = append(f.lookups, id)
+	if f.getErr != nil {
+		return API{}, f.getErr
+	}
+	return API{ID: id, Name: f.names[id]}, nil
+}
+
+func takenKeyDesired() Desired {
+	return Desired{Owned: true, Name: "orders-dev-http", Stage: string(DefaultStage), Mapping: &MappingSpec{DomainName: "api-origin.dev.example", Key: "orders", Stage: string(DefaultStage)}}
+}
+
+// A key held by another API refuses the deploy in the read only preflight, with the key, the domain and the owner by id and name,
+// and nothing but reads reached the API (no create, no mapping, no reimport).
+func TestPreflightMappingConflictNamesTheKeyAndTheOwningAPI(t *testing.T) {
+	for name, tc := range map[string]struct {
+		fake *apiNamesFake
+		want string
+	}{
+		"name resolved":   {&apiNamesFake{firstDeployFake: &firstDeployFake{reconcileFake: reconcileFake{mappings: []ObservedMapping{{Key: "orders", APIID: "api-other", Stage: "$default"}}}}, names: map[string]string{"api-other": "dev-orders-legacy"}}, `api api-other (dev-orders-legacy)`},
+		"name unreadable": {&apiNamesFake{firstDeployFake: &firstDeployFake{reconcileFake: reconcileFake{mappings: []ObservedMapping{{Key: "orders", APIID: "api-other", Stage: "$default"}}}}, getErr: context.DeadlineExceeded}, `api api-other stage=`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := Preflight(context.Background(), tc.fake, takenKeyDesired())
+			if err == nil {
+				t.Fatal("a taken mapping key must refuse the deploy")
+			}
+			for _, part := range []string{`mapping key "orders"`, "api-origin.dev.example", tc.want} {
+				if !strings.Contains(err.Error(), part) {
+					t.Errorf("error %q lacks %q", err, part)
+				}
+			}
+			for _, op := range tc.fake.order {
+				if op == "create-mapping" || op == "reimport" || op == "create-deployment" || op == "promote" {
+					t.Errorf("preflight wrote: %v", tc.fake.order)
+				}
+			}
+			if tc.fake.createdAPI {
+				t.Error("the owned API was created before the conflict was found")
+			}
+		})
+	}
+}
+
+// The same key already pointing at this very API is not a conflict.
+func TestPreflightKeyOfTheSameAPIIsNotAConflict(t *testing.T) {
+	fake := &apiNamesFake{firstDeployFake: &firstDeployFake{reconcileFake: reconcileFake{mappings: []ObservedMapping{{Key: "orders", APIID: "api-new", Stage: "$default"}}}, createdAPI: true}}
+	if _, err := Preflight(context.Background(), fake, takenKeyDesired()); err != nil {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestDescribeAPIIsBestEffort(t *testing.T) {
+	ctx := context.Background()
+	named := &apiNamesFake{firstDeployFake: &firstDeployFake{}, names: map[string]string{"api-1": "dev-orders"}}
+	if got := DescribeAPI(ctx, named, "api-1"); got != "api-1 (dev-orders)" {
+		t.Errorf("named = %q", got)
+	}
+	if got := DescribeAPI(ctx, &apiNamesFake{firstDeployFake: &firstDeployFake{}, getErr: context.Canceled}, "api-1"); got != "api-1" {
+		t.Errorf("read error = %q, want the id alone", got)
+	}
+	if got := DescribeAPI(ctx, &reconcileFake{}, "api-1"); got != "api-1" {
+		t.Errorf("client without GetAPI = %q, want the id alone", got)
+	}
+	if got := DescribeAPI(ctx, named, ""); got != "" {
+		t.Errorf("empty id = %q", got)
+	}
+}
