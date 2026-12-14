@@ -90,7 +90,8 @@ func (Default) Resolve(in Input) (Plan, error) { return Build(in.Config, in.Traf
 //     (a metrics window only if some function has traffic).
 //   - gradual: if EVERY function is low traffic (or there are none) the plan is direct, with
 //     no window (Degraded), except in a strict stage (Rollout.Strict, prod), which never degrades: it runs the full
-//     stages, every function judged by the healthcheck, no window and no bake. Otherwise the stages hold once per step for the whole service, with a
+//     stages, every function judged by the healthcheck and any error of the new version (each stage reads CloudWatch; only the rate
+//     comparison with the old version does not apply), and no bake. Otherwise the stages hold once per step for the whole service, with a
 //     window, and low functions ride along judged by the healthcheck.
 func Build(cfg Rollout, traffic map[string]model.TrafficClass) (Plan, error) {
 	if cfg.Strategy == "" {
@@ -139,13 +140,14 @@ func Build(cfg Rollout, traffic map[string]model.TrafficClass) (Plan, error) {
 		p.MetricsWindow = p.Watch > 0 && withTraffic > 0
 	default:
 		for _, pct := range cfg.Steps {
-			p.Stages = append(p.Stages, Stage{Percent: pct, Hold: cfg.Step, Window: withTraffic > 0})
+			p.Stages = append(p.Stages, Stage{Percent: pct, Hold: cfg.Step, Window: true})
 		}
-		// No function with traffic (strict stage only): nothing to read in CloudWatch, so no window and no bake.
+		// The stages always read CloudWatch (the same batched read every poll): a function judged by the healthcheck fails on any
+		// error of the new version, with no rate comparison against the old one. The bake only runs when some function has traffic.
 		if withTraffic > 0 {
 			p.Bake = cfg.Bake
-			p.MetricsWindow = true
 		}
+		p.MetricsWindow = true
 	}
 	return p, nil
 }

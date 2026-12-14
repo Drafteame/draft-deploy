@@ -132,7 +132,7 @@ A function is LOW when its baseline has no datapoints or fewer invocations than 
 A function with no recorded class (new alias) counts as low. `strategy.Build(rollout, traffic)` returns the `Plan`:
 
 - gradual and EVERY function low (or none), in dev and feature: the plan is `direct`, no window (`Degraded`, with a reason).
-- gradual and EVERY function low (or none), in a strict stage (prod, `Rollout.Strict`): the plan NEVER degrades to direct. It runs the full stages (5, 20, 50 and 75%, `stepSeconds` each, then 100%); every function is judged by the healthcheck and any error (`JudgeHealthcheck`); the stages read no CloudWatch window (`Stage.Window` false, `MetricsWindow` false) and the bake does not run (`Bake` 0), because the bake only runs when some function has traffic.
+- gradual and EVERY function low (or none), in a strict stage (prod, `Rollout.Strict`): the plan NEVER degrades to direct. It runs the full stages (5, 20, 50 and 75%, `stepSeconds` each, then 100%); every function is judged by the healthcheck and ANY error of the new version (`JudgeHealthcheck`). Each stage reads CloudWatch like any other (the same batched `GetMetricData` every `pollSeconds`, `Stage.Window` and `MetricsWindow` true) and any error rolls the release back; only the comparison of the error rate with the old version does not apply. The bake does not run (`Bake` 0): it only runs when some function has traffic. If CloudWatch cannot be read by the end of a strict stage, the stage fails closed, as in any strict plan.
 - at least one function with traffic: stages hold once for the service with a window; low functions are judged by the healthcheck only.
 - direct with watch: the window exists only if some function has traffic.
 

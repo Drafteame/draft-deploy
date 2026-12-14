@@ -218,15 +218,15 @@ func TestBuildPlan(t *testing.T) {
 		{"prod default", prod, map[string]model.TrafficClass{"a": hi, "b": lo}, config.StrategyGradual, false, 4, true, []string{"b"}, sec(120)},
 		{"one-step gradual with traffic", oneStep, map[string]model.TrafficClass{"a": hi, "b": lo}, config.StrategyGradual, false, 1, true, []string{"b"}, sec(120)},
 		// A strict stage (prod) never degrades: no function with traffic runs the full stages, judged by the healthcheck, with no
-		// metrics window and no bake. Dev and feature still degrade to direct.
-		{"prod one-step all low", oneStep, map[string]model.TrafficClass{"a": lo, "b": ""}, config.StrategyGradual, false, 1, false, []string{"a", "b"}, 0},
-		{"prod one-step none", oneStep, nil, config.StrategyGradual, false, 1, false, nil, 0},
+		// bake; every stage still reads CloudWatch (any error of the new version fails it). Dev and feature still degrade to direct.
+		{"prod one-step all low", oneStep, map[string]model.TrafficClass{"a": lo, "b": ""}, config.StrategyGradual, false, 1, true, []string{"a", "b"}, 0},
+		{"prod one-step none", oneStep, nil, config.StrategyGradual, false, 1, true, nil, 0},
 		{"dev one-step all low", devOneStep, map[string]model.TrafficClass{"a": lo, "b": ""}, config.StrategyDirect, true, 0, false, []string{"a", "b"}, 0},
 		{"dev one-step none", devOneStep, nil, config.StrategyDirect, true, 0, false, nil, 0},
-		{"prod default all low", prod, map[string]model.TrafficClass{"a": lo}, config.StrategyGradual, false, 4, false, []string{"a"}, 0},
+		{"prod default all low", prod, map[string]model.TrafficClass{"a": lo}, config.StrategyGradual, false, 4, true, []string{"a"}, 0},
 		{"dev gradual all low", devGradual, map[string]model.TrafficClass{"a": lo}, config.StrategyDirect, true, 0, false, []string{"a"}, 0},
 		{"gradual", gradual, map[string]model.TrafficClass{"a": hi}, config.StrategyGradual, false, 4, true, nil, sec(180)},
-		{"gradual all low", gradual, map[string]model.TrafficClass{"a": lo}, config.StrategyGradual, false, 4, false, []string{"a"}, 0},
+		{"gradual all low", gradual, map[string]model.TrafficClass{"a": lo}, config.StrategyGradual, false, 4, true, []string{"a"}, 0},
 		{"direct watch traffic", watch, map[string]model.TrafficClass{"a": hi}, config.StrategyDirect, false, 0, true, nil, 0},
 		{"direct watch low", watch, map[string]model.TrafficClass{"a": lo}, config.StrategyDirect, false, 0, false, []string{"a"}, 0},
 		{"direct watch mixed", watch, map[string]model.TrafficClass{"a": hi, "b": lo}, config.StrategyDirect, false, 0, true, []string{"b"}, 0},
@@ -347,8 +347,8 @@ func TestTrafficLookback(t *testing.T) {
 // Regression of the old gap: the classification used to ask the blue version for only minInvocations over the lookback
 // (50 in 300 s is 0.17 rps), while the reference stage of a strict plan (10 percent, 120 s cap) needs about 11.1 rps (rps_95) for the NEW
 // version to reach minInvocations. Every blue rate between those was classified with traffic, entered the rollout and failed closed.
-// Now it is low traffic (healthcheck only) and the plan keeps its stages (a strict stage never degrades to direct), with no
-// metrics window and no bake.
+// Now it is low traffic (healthcheck only) and the plan keeps its stages (a strict stage never degrades to direct), with every
+// stage reading CloudWatch and no bake.
 func TestClassificationRequiresARateThatCanBeFeasible(t *testing.T) {
 	r, err := Resolve("prod", nil, Flags{Strategy: "gradual", Steps: []int{10}})
 	if err != nil {
@@ -366,8 +366,8 @@ func TestClassificationRequiresARateThatCanBeFeasible(t *testing.T) {
 			t.Errorf("%.2f rps (%.0f invocations): classified %s, want low", rps, inv, got)
 		}
 		p, _ := Build(r, map[string]model.TrafficClass{"a": got})
-		if p.Degraded || p.Strategy != config.StrategyGradual || len(p.Stages) == 0 || p.MetricsWindow || p.Bake != 0 || p.Judge["a"] != JudgeHealthcheck {
-			t.Errorf("%.2f rps: plan %+v, want the full stages (strict stage never degrades) judged by the healthcheck only", rps, p)
+		if p.Degraded || p.Strategy != config.StrategyGradual || len(p.Stages) == 0 || !p.MetricsWindow || p.Bake != 0 || p.Judge["a"] != JudgeHealthcheck {
+			t.Errorf("%.2f rps: plan %+v, want the full stages (strict stage never degrades), reading CloudWatch, judged by the healthcheck", rps, p)
 		}
 	}
 	// 5 rps in particular.

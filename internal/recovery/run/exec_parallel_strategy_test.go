@@ -320,21 +320,21 @@ func TestParallelDirectFinalPingsComeFromThePlan(t *testing.T) {
 
 // A blue version with 100 invocations in the lookback (above minInvocations, 0.33 rps) enters the rollout on dev and feature
 // (the rps_95 rule applies to strict stages only) and is low traffic on prod, where the reference stage (10 percent, 120 s cap) needs
-// 3331 (about 11.1 rps). Low traffic on prod keeps the staged plan, judged by the healthcheck only, with no CloudWatch window
-// (a strict stage never degrades to direct); on dev it degrades to direct. On prod 6000 (20 rps) enters the rollout with a window.
+// 3331 (about 11.1 rps). Low traffic on prod keeps the staged plan (a strict stage never degrades to direct), judged by the healthcheck and any
+// error read from CloudWatch, so its stages read metrics but it has no bake; on dev it degrades to direct. On prod 6000 (20 rps) enters the rollout with a window.
 func TestClassificationRuleByStage(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		stage    string
 		baseline float64
-		staged   bool // enters the rollout with a metrics window
+		staged   bool // the stages read CloudWatch
 		degraded bool // degrades to direct (dev and feature only)
 	}{
 		{"dev 100", "dev", 100, true, false},
 		{"feature 100", "feature", 100, true, false},
 		{"dev 10", "dev", 10, false, true},
-		{"prod 100", "prod", 100, false, false},
-		{"prod 3.3 rps", "prod", 1000, false, false},
+		{"prod 100", "prod", 100, true, false},
+		{"prod 3.3 rps", "prod", 1000, true, false},
 		{"prod 20 rps", "prod", 6000, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -359,5 +359,45 @@ func TestClassificationRuleByStage(t *testing.T) {
 				t.Fatalf("degraded=%v metric reads=%d warnings=%v, want degraded %v staged %v", degraded, cw.dataCalls, rep.Warnings, tc.degraded, tc.staged)
 			}
 		})
+	}
+}
+
+// Prod never degrades to direct: with every function low traffic the full plan (5, 20, 50, 75) runs, every stage reads the
+// errors of the new version (the same batched GetMetricData, every poll) and ANY error of a function judged by the healthcheck
+// rolls the release back, with no comparison against the old version's rate. One error in 1000 invocations, first seen in the
+// 20 percent stage, restores every alias.
+func TestStrictStageLowTrafficAnyErrorInAStageRollsBack(t *testing.T) {
+	cw := &cwBatch{traffic: func(string) bool { return false }}
+	e, in, _, d := parService(t, 3, 3)
+	d.Clients.Metrics = cw
+	r, err := strategy.Resolve("prod", nil, strategy.Flags{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.Resolved, in.Strategy, in.Rollout = &r, deployer.RolloutStrategyGradual, r.Policy()
+	bad := e.names["f01"]
+	polls := int(r.Step / r.PollInterval) // polls of one stage hold: the 20 percent stage starts at the next one
+	cw.green = func(fn string) float64 {
+		cw.mu.Lock()
+		n := cw.dataCalls
+		cw.mu.Unlock()
+		if fn == bad && n > polls {
+			return 1
+		}
+		return 0
+	}
+	before := e.cbvState(t)
+	rep, err := Deploy(t.Context(), d, in)
+	if err == nil || rep.Result != string(model.OpRolledBack) {
+		t.Fatalf("Deploy: %v %+v", err, rep)
+	}
+	if strings.Contains(strings.Join(rep.Warnings, "|"), "degraded to direct") {
+		t.Fatalf("a strict stage degraded to direct: %v", rep.Warnings)
+	}
+	e.requireAliasesOn(t, 3, "1")
+	requireQuiet(t, e.steps(t, rep.OperationID))
+	requireFree(t, e.cbvState(t), before.generation+1)
+	if cw.dataCalls != polls+1 {
+		t.Fatalf("%d GetMetricData calls, want %d: every poll of the 5 percent stage read the errors, and the first poll of the 20 percent stage saw the error and ended the hold", cw.dataCalls, polls+1)
 	}
 }
