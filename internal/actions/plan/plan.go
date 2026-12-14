@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
@@ -42,6 +43,12 @@ func (e ExitError) Error() string { return e.Err.Error() }
 func (e ExitError) Unwrap() error { return e.Err }
 
 func Exec(ctx context.Context, opts Options, out io.Writer) error {
+	return ExecWith(ctx, opts, out, deployaction.DefaultDeps())
+}
+
+// ExecWith is Exec with the AWS configuration, the account lookup and the PKL evaluation supplied by the
+// caller (the same seam as deploy.ExecWith); Exec runs it with deployaction.DefaultDeps.
+func ExecWith(ctx context.Context, opts Options, out io.Writer, deps deployaction.Deps) error {
 	if opts.CheckRollout {
 		return CheckRollout(ctx, opts, out)
 	}
@@ -49,15 +56,15 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 	if err != nil {
 		return ExitError{1, err}
 	}
-	cfg, err := aws.LoadConfig(ctx, opts.Profile)
+	cfg, err := deps.LoadAWSConfig(ctx, opts.Profile)
 	if err != nil {
 		return ExitError{1, err}
 	}
-	account, err := aws.GetAccountID(ctx, cfg)
+	account, err := deps.GetAccountID(ctx, cfg)
 	if err != nil {
 		return ExitError{1, err}
 	}
-	svc, err := deployaction.LoadServiceConfig(ctx, serviceDir, opts.Stage, account, cfg.Region)
+	svc, err := deps.LoadServiceConfig(ctx, serviceDir, opts.Stage, account, cfg.Region)
 	if err != nil {
 		return ExitError{1, err}
 	}
@@ -88,6 +95,16 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 		result.Warnings = append(result.Warnings, coreplan.Warning{Code: "otel-layer-unverified", Message: "generated OTel layer equivalence is not determined without publishing a layer version"})
 	}
 	reader := coreplan.LambdaReader{Client: lambdaclient.Lambda(cfg, nil), EventBridge: awsclient.EventBridge(cfg)}
+	functionKeys := make([]string, 0, len(svc.Functions))
+	for key := range svc.Functions {
+		functionKeys = append(functionKeys, key)
+	}
+	sort.Strings(functionKeys)
+	// The same check as the deploy: a live Serverless schedule rule that no event declares with its ruleName
+	// would run next to the one draft-deploy creates.
+	if guardErr := coreplan.CheckServerlessSchedules(ctx, reader.EventBridge, svc, functionKeys); guardErr != nil {
+		result.Errors = append(result.Errors, coreplan.ReadError{Resource: &coreplan.ResourceIdentity{Type: "EventBridge rule", Name: svc.Name + "-" + svc.Stage}, Operation: "Serverless schedule rules", Err: guardErr})
+	}
 	for key := range svc.Functions {
 		desired, resolveErr := svc.ResolveFunction(key)
 		if resolveErr != nil {

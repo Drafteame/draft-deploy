@@ -33,6 +33,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/secrets"
 
 	"github.com/Drafteame/draft-deploy/internal/pkg/awsclient"
+	coreplan "github.com/Drafteame/draft-deploy/internal/plan"
 	"github.com/Drafteame/draft-deploy/internal/recovery"
 	"github.com/Drafteame/draft-deploy/internal/recovery/lambdaclient"
 	"github.com/Drafteame/draft-deploy/internal/recovery/outcome"
@@ -366,6 +367,14 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 	}
 	routeReason := ""
 	if httpDesired, routeReason, err = applyRouteRemoval(opts, httpDesired); err != nil {
+		return err
+	}
+	// Same check as `plan`, before anything is written: a live Serverless schedule rule that no event declares
+	// with its ruleName would run next to the one this deploy creates.
+	if err := coreplan.CheckServerlessSchedules(ctx, awsclient.EventBridge(cfg), svcCfg, funcs); err != nil {
+		if rec.Enabled() {
+			deps.Recovery.writeOutcome(err, run.Report{ExitCode: run.ExitFailed, Observed: observedState}, run.Input{Service: svcCfg.Name, Stage: svcCfg.Stage})
+		}
 		return err
 	}
 	if rec.Enabled() {
