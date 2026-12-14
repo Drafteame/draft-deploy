@@ -43,6 +43,12 @@ func (e ExitError) Error() string { return e.Err.Error() }
 func (e ExitError) Unwrap() error { return e.Err }
 
 func Exec(ctx context.Context, opts Options, out io.Writer) error {
+	return ExecWith(ctx, opts, out, deployaction.DefaultDeps())
+}
+
+// ExecWith is Exec with the AWS configuration, the account lookup and the PKL evaluation supplied by the
+// caller (the same seam as deploy.ExecWith); Exec runs it with deployaction.DefaultDeps.
+func ExecWith(ctx context.Context, opts Options, out io.Writer, deps deployaction.Deps) error {
 	if opts.CheckRollout {
 		return CheckRollout(ctx, opts, out)
 	}
@@ -50,15 +56,15 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 	if err != nil {
 		return ExitError{1, err}
 	}
-	cfg, err := aws.LoadConfig(ctx, opts.Profile)
+	cfg, err := deps.LoadAWSConfig(ctx, opts.Profile)
 	if err != nil {
 		return ExitError{1, err}
 	}
-	account, err := aws.GetAccountID(ctx, cfg)
+	account, err := deps.GetAccountID(ctx, cfg)
 	if err != nil {
 		return ExitError{1, err}
 	}
-	svc, err := deployaction.LoadServiceConfig(ctx, serviceDir, opts.Stage, account, cfg.Region)
+	svc, err := deps.LoadServiceConfig(ctx, serviceDir, opts.Stage, account, cfg.Region)
 	if err != nil {
 		return ExitError{1, err}
 	}
