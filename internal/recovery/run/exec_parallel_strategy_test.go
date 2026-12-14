@@ -320,20 +320,22 @@ func TestParallelDirectFinalPingsComeFromThePlan(t *testing.T) {
 
 // A blue version with 100 invocations in the lookback (above minInvocations, 0.33 rps) enters the rollout on dev and feature
 // (the rps_95 rule applies to strict stages only) and is low traffic on prod, where the reference stage (10 percent, 120 s cap) needs
-// 3331 (about 11.1 rps): the plan degrades to direct, judged by the healthcheck only, with no CloudWatch window. On prod
-// 6000 (20 rps) enters the rollout.
+// 3331 (about 11.1 rps). Low traffic on prod keeps the staged plan, judged by the healthcheck only, with no CloudWatch window
+// (a strict stage never degrades to direct); on dev it degrades to direct. On prod 6000 (20 rps) enters the rollout with a window.
 func TestClassificationRuleByStage(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		stage    string
 		baseline float64
-		staged   bool
+		staged   bool // enters the rollout with a metrics window
+		degraded bool // degrades to direct (dev and feature only)
 	}{
-		{"dev 100", "dev", 100, true},
-		{"feature 100", "feature", 100, true},
-		{"prod 100", "prod", 100, false},
-		{"prod 3.3 rps", "prod", 1000, false},
-		{"prod 20 rps", "prod", 6000, true},
+		{"dev 100", "dev", 100, true, false},
+		{"feature 100", "feature", 100, true, false},
+		{"dev 10", "dev", 10, false, true},
+		{"prod 100", "prod", 100, false, false},
+		{"prod 3.3 rps", "prod", 1000, false, false},
+		{"prod 20 rps", "prod", 6000, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cw := &cwBatch{traffic: func(string) bool { return true }, green: func(string) float64 { return 0 }, baseline: tc.baseline}
@@ -353,8 +355,8 @@ func TestClassificationRuleByStage(t *testing.T) {
 			for _, w := range rep.Warnings {
 				degraded = degraded || strings.Contains(w, "degraded to direct")
 			}
-			if degraded == tc.staged || (cw.dataCalls > 0) != tc.staged {
-				t.Fatalf("degraded=%v metric reads=%d warnings=%v, staged want %v", degraded, cw.dataCalls, rep.Warnings, tc.staged)
+			if degraded != tc.degraded || (cw.dataCalls > 0) != tc.staged {
+				t.Fatalf("degraded=%v metric reads=%d warnings=%v, want degraded %v staged %v", degraded, cw.dataCalls, rep.Warnings, tc.degraded, tc.staged)
 			}
 		})
 	}

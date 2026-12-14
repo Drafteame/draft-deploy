@@ -88,7 +88,7 @@ and judges as described in "Progressive plan". The dev and feature limits (each 
 
       required = max(minInvocations, ceil(rps_95 * lookbackSeconds))
 
-  invocations; otherwise the function is classified low traffic (healthcheck only, the behavior of any low-traffic function; if every function is low the plan degrades to direct). `rps_95` is the mean total rate (blue invocations per second, before the split) at which the new version reaches `minInvocations` within the cap of the reference stage (above, not the plan that runs) with 95% probability under Poisson arrivals: the smallest `lambda` such that
+  invocations; otherwise the function is classified low traffic (healthcheck only, the behavior of any low-traffic function; if every function is low the plan degrades to direct in dev and feature; a strict stage never degrades, see "Low traffic"). `rps_95` is the mean total rate (blue invocations per second, before the split) at which the new version reaches `minInvocations` within the cap of the reference stage (above, not the plan that runs) with 95% probability under Poisson arrivals: the smallest `lambda` such that
 
       P( Poisson(lambda * stagePct/100 * (cap - 64 s)) >= ceil(minInvocations) ) >= 0.95
 
@@ -131,7 +131,8 @@ A function is LOW when its baseline has no datapoints or fewer invocations than 
 (`strategy.ClassifyTraffic`, the rule `alias.Controller.Baseline` persists in `FunctionRow.TrafficClass`).
 A function with no recorded class (new alias) counts as low. `strategy.Build(rollout, traffic)` returns the `Plan`:
 
-- gradual and EVERY function low (or none): the plan is `direct`, no window (`Degraded`, with a reason).
+- gradual and EVERY function low (or none), in dev and feature: the plan is `direct`, no window (`Degraded`, with a reason).
+- gradual and EVERY function low (or none), in a strict stage (prod, `Rollout.Strict`): the plan NEVER degrades to direct. It runs the full stages (5, 20, 50 and 75%, `stepSeconds` each, then 100%); every function is judged by the healthcheck and any error (`JudgeHealthcheck`); the stages read no CloudWatch window (`Stage.Window` false, `MetricsWindow` false) and the bake does not run (`Bake` 0), because the bake only runs when some function has traffic.
 - at least one function with traffic: stages hold once for the service with a window; low functions are judged by the healthcheck only.
 - direct with watch: the window exists only if some function has traffic.
 
@@ -146,10 +147,10 @@ The executor (`run.executeParallel`, `Input.Concurrency > 1`) builds the `strate
 |---|---|
 | `direct` | every alias to 100% in the pool, then `FinalPings` rounds spaced `PingSpacing` that ping the NEW version by qualifier, then, if `Watch` is set, one shared hold (pings every `PingInterval`) and, when the plan has a metrics window, one evaluation. |
 | `gradual` | barrier B2: every function with an alias moves to the stage percentage together (functions with provisioned concurrency or a new alias flip at 100%); ONE hold for the whole service that dwells its hold and judges cumulatively (see "Progressive plan"), pinging the new versions by qualifier every `PingInterval` (a non-mutating wait that gives way to the stop; the renewer keeps running and `GuardCall` runs before each ping); every `PollInterval` ONE batched `GetMetricData` (4 queries per function, the blue ones included, up to 125 functions per call; more are split) for every function of the stage; one VALIDATE_STAGE row per function per stage (functions judged by `healthcheck` only need their pings); then the next percentage, 100%, and the bake (one more shared window when `Bake > 0`). |
-| degraded (`Plan.Degraded`) | runs as `direct` (no stage, no window); the warning `rollout gradual degraded to direct: <reason>` is in the result. |
+| degraded (`Plan.Degraded`, dev and feature only) | runs as `direct` (no stage, no window); the warning `rollout gradual degraded to direct: <reason>` is in the result. A strict stage never reaches this row. |
 
 Any function failing its ping or its judgment, or a window that cannot be read, takes the atomic path: stop, restore every moved alias,
 close by the six rules of CONTRACTS.md. B2 is not a ledger step: a cut in the hold leaves no open step and every alias at the stage
-percentage. `resume` of a gradual operation re-derives the stage from AWS (aliases at the stage percentage; the highest stage any alias is at, `100` meaning every stage was passed), moves the stragglers to it in the pool (a move already done is not repeated), runs the SAME `stageHold` again (dwell, cumulative polling, pings by qualifier) and continues to 100% and the tail as the uncut run. A plan degraded to direct, and direct, resume as before (sequential).
+percentage. `resume` of a gradual operation re-derives the stage from AWS (aliases at the stage percentage; the highest stage any alias is at, `100` meaning every stage was passed), moves the stragglers to it in the pool (a move already done is not repeated), runs the SAME `stageHold` again (dwell, cumulative polling, pings by qualifier) and continues to 100% and the tail as the uncut run. A plan degraded to direct (dev and feature), and direct, resume as before (sequential).
 A `Metrics` client that is not a `BatchMetrics` (no `GetMetricData`) is read function by function.
 The baseline classification still reads one function at a time at the start (not batched yet).
