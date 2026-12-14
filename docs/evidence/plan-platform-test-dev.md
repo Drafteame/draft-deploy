@@ -1,7 +1,7 @@
 # `platform-test` dev plan evidence
 
 - Date: 2026-12-14
-- draft-deploy: branch `rd/httpapi-reimport-guard`, commit `158669f` (binary built from that commit)
+- draft-deploy: branch `rd/httpapi-reimport-guard`, commit `40f6edf` (the same code as the binary that produced the output, before the rebase onto `origin/main`)
 - Service config: `services/platform-test/service.pkl` of Drafteame/api at `origin/main` (`ca54c81be4`)
 - Command: `draft-deploy plan --service-dir services/platform-test --stage dev --profile draftea-dev`
 - Profile: `draftea-dev`
