@@ -9,6 +9,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	"github.com/aws/aws-sdk-go-v2/service/lambda/types"
 )
 
 // scripted answers PublishVersion, GetAlias and UpdateAlias from queues; any other method panics.
@@ -35,6 +36,14 @@ func (s *scripted) PublishVersion(context.Context, *lambda.PublishVersionInput, 
 
 func (s *scripted) UpdateAlias(context.Context, *lambda.UpdateAliasInput, ...func(*lambda.Options)) (*lambda.UpdateAliasOutput, error) {
 	return &lambda.UpdateAliasOutput{}, s.next("UpdateAlias")
+}
+
+func (s *scripted) CreateFunction(context.Context, *lambda.CreateFunctionInput, ...func(*lambda.Options)) (*lambda.CreateFunctionOutput, error) {
+	return &lambda.CreateFunctionOutput{}, s.next("CreateFunction")
+}
+
+func (s *scripted) UpdateFunctionConfiguration(context.Context, *lambda.UpdateFunctionConfigurationInput, ...func(*lambda.Options)) (*lambda.UpdateFunctionConfigurationOutput, error) {
+	return &lambda.UpdateFunctionConfigurationOutput{}, s.next("UpdateFunctionConfiguration")
 }
 
 func (s *scripted) GetAlias(context.Context, *lambda.GetAliasInput, ...func(*lambda.Options)) (*lambda.GetAliasOutput, error) {
@@ -142,5 +151,53 @@ func TestAPersistentReadThrottleEndsWithinTheWaitCap(t *testing.T) {
 	}
 	if in.calls["GetAlias"] >= 50 {
 		t.Fatalf("%d attempts: the budget did not stop the retries", in.calls["GetAlias"])
+	}
+}
+
+func roleError(msg string) error {
+	return &types.InvalidParameterValueException{Message: aws.String(msg)}
+}
+
+const roleNotAssumable = "The role defined for the function cannot be assumed by Lambda."
+
+// IAM propagation: the repeat has its own bounded policy (6 attempts, about 30 s at most) and is not tied to
+// WithWriteRetry, so the engine's client gets it too.
+func TestRolePropagationRetryIsBoundedAndNarrow(t *testing.T) {
+	l, clk := newLimiter(t, nil)
+	rolePolicy := RolePropagationPolicy
+	rolePolicy.Clock = clk
+	withClock := WithRolePropagationRetry(rolePolicy)
+	in := newScripted()
+	in.errs["CreateFunction"] = []error{roleError(roleNotAssumable), roleError(roleNotAssumable)}
+	c := Wrap(l, in, withClock)
+	if _, err := c.CreateFunction(t.Context(), &lambda.CreateFunctionInput{}); err != nil || in.calls["CreateFunction"] != 3 {
+		t.Fatalf("err %v calls %d, want success on the 3rd attempt with no WithWriteRetry", err, in.calls["CreateFunction"])
+	}
+
+	in = newScripted()
+	for range 10 {
+		in.errs["UpdateFunctionConfiguration"] = append(in.errs["UpdateFunctionConfiguration"], roleError(roleNotAssumable))
+	}
+	clk.slept = 0
+	c = Wrap(l, in, withClock)
+	_, err := c.UpdateFunctionConfiguration(t.Context(), &lambda.UpdateFunctionConfigurationInput{})
+	if !IsRolePropagation(err) || in.calls["UpdateFunctionConfiguration"] != 6 {
+		t.Fatalf("err %v calls %d, want the role error after 6 attempts", err, in.calls["UpdateFunctionConfiguration"])
+	}
+	if clk.slept > 30*time.Second || clk.slept < 5*time.Second {
+		t.Fatalf("waited %v in all, want between 5 s and 30 s", clk.slept)
+	}
+
+	in = newScripted()
+	in.errs["CreateFunction"] = []error{roleError("Handler is too long.")}
+	if _, err := Wrap(l, in, withClock).CreateFunction(t.Context(), &lambda.CreateFunctionInput{}); err == nil || in.calls["CreateFunction"] != 1 {
+		t.Fatalf("another invalid parameter must not be retried: err %v calls %d", err, in.calls["CreateFunction"])
+	}
+
+	// The same message on another operation is not a propagation problem of a function.
+	in = newScripted()
+	in.errs["UpdateAlias"] = []error{roleError(roleNotAssumable)}
+	if _, err := Wrap(l, in, withClock).UpdateAlias(t.Context(), &lambda.UpdateAliasInput{}); err == nil || in.calls["UpdateAlias"] != 1 {
+		t.Fatalf("UpdateAlias must not be retried for the role: err %v calls %d", err, in.calls["UpdateAlias"])
 	}
 }

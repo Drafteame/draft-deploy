@@ -91,13 +91,13 @@ func Lambda(cfg awssdk.Config, l *ratelimit.Limiter, opts ...ratelimit.Option) *
 // (what the classic deploy always had: the config of Tune unless the caller chose one), because nothing
 // else repeats a throttled write there. A write the SDK repeats is invisible to the Limiter after its first
 // attempt; that is the price of keeping the semantics of the classic path.
-func ClassicLambda(cfg awssdk.Config, l *ratelimit.Limiter) *ratelimit.Client {
+func ClassicLambda(cfg awssdk.Config, l *ratelimit.Limiter, opts ...ratelimit.Option) *ratelimit.Client {
 	if l == nil {
 		l = ProcessLimiter()
 	}
 	reads := awsclient.LambdaSingleAttempt(cfg)
 	writes := awsclient.LambdaSDK(cfg)
-	return ratelimit.Wrap(l, classicLambda{reads: reads, writes: writes, invoke: awsclient.LambdaSDKDefault(cfg)})
+	return ratelimit.Wrap(l, classicLambda{reads: reads, writes: writes, invoke: awsclient.LambdaSDKDefault(cfg)}, opts...)
 }
 
 // classicLambda sends the reads to the client without retries (the decorator retries them) and the

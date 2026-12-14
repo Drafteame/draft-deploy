@@ -2,6 +2,7 @@ package ratelimit
 
 import (
 	"context"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 
@@ -54,6 +55,17 @@ func WithWriteRetry(p ReadPolicy) Option {
 	return func(w *wrapper) { w.write = &p }
 }
 
+// RolePropagationPolicy is the default for a function call that AWS refuses because the role it names has
+// not propagated yet: 6 attempts, waits between 1 s and 8 s that add up to about 30 s at most.
+var RolePropagationPolicy = ReadPolicy{Attempts: 6, Base: 2 * time.Second, Max: 8 * time.Second}
+
+// WithRolePropagationRetry sets how CreateFunction and UpdateFunctionConfiguration are sent again when
+// the role cannot be assumed yet (default: RolePropagationPolicy). Unlike WithWriteRetry it applies to every
+// caller, the engine's included: AWS refused the call before running it, so the repeat is not a duplicate.
+func WithRolePropagationRetry(p ReadPolicy) Option {
+	return func(w *wrapper) { w.role = &p }
+}
+
 // Wrap puts l in front of every call of inner. Every READ that AWS throttles is sent again (12
 // attempts, equal jitter, Retry-After honoured, each attempt through the Limiter); a write gets one
 // attempt unless WithWriteRetry: the engine, not the transport, decides about a mutation.
@@ -68,18 +80,18 @@ func Wrap(l *Limiter, inner Full, opts ...Option) *Client {
 // wrapper is what every decorator shares: the Limiter and the retry policies. A nil policy means a
 // single attempt.
 type wrapper struct {
-	l           *Limiter
-	read, write *ReadPolicy
+	l                 *Limiter
+	read, write, role *ReadPolicy
 }
 
 func newWrapper(l *Limiter, opts []Option) *wrapper {
 	w := &wrapper{l: l}
-	rp := ReadPolicy{}
-	w.read = &rp
+	rp, rolePolicy := ReadPolicy{}, RolePropagationPolicy
+	w.read, w.role = &rp, &rolePolicy
 	for _, o := range opts {
 		o(w)
 	}
-	for _, p := range []*ReadPolicy{w.read, w.write} {
+	for _, p := range []*ReadPolicy{w.read, w.write, w.role} {
 		if p != nil && p.Clock == nil {
 			p.Clock = RealClock{}
 		}
@@ -93,6 +105,10 @@ var readOps = map[string]bool{
 	"GetProvisionedConcurrencyConfig": true, "GetFunctionEventInvokeConfig": true, "ListTags": true,
 	"ListAliases": true, "ListEventSourceMappings": true, "GetPolicy": true,
 }
+
+// rolePropagationOps are the calls that name the role of a function: the ones that fail while IAM
+// has not propagated it.
+var rolePropagationOps = map[string]bool{"CreateFunction": true, "UpdateFunctionConfiguration": true}
 
 func (w *wrapper) policy(op string) *ReadPolicy {
 	switch {
@@ -122,14 +138,20 @@ func do[T any](ctx context.Context, w *wrapper, op string, f func() (*T, error))
 			cnt.throttled.Add(1)
 		}
 		w.l.Report(op, sent, err)
-		if !throttled || pol == nil || attempt >= pol.attempts() {
+		retry := pol
+		if !throttled && rolePropagationOps[op] && IsRolePropagation(err) {
+			retry = w.role
+		} else if !throttled {
+			retry = nil
+		}
+		if retry == nil || attempt >= retry.attempts() {
 			return out, err
 		}
-		d := pol.delay(attempt, err)
+		d := retry.delay(attempt, err)
 		if !BudgetFrom(ctx).Take(d) {
 			return out, err // the waiting budget of the whole call chain is spent: the retries ran out
 		}
-		if serr := pol.Clock.Sleep(ctx, d); serr != nil {
+		if serr := retry.Clock.Sleep(ctx, d); serr != nil {
 			return nil, serr
 		}
 		cnt.retries.Add(1)
