@@ -1,3 +1,10 @@
+## v0.16.0 (2026-12-14)
+
+### Features
+
+- sync EJSON secrets to Secrets Manager before deploying (#20)
+- **config**: resolve a function's source from sourceDir when set [DEV-950] (#122)
+
 ## v0.15.0 (2026-12-14)
 
 ### Features
