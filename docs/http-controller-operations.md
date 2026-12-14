@@ -29,6 +29,26 @@ Result: partial failure
 
 The error must preserve the original promotion failure and include any error encountered while rereading the stage for diagnosis. If Lambda completion succeeded before the API failed, the result must say so explicitly because the Lambda aliases may already reference the new versions.
 
+## Reimport guard for an adopted API
+
+An API named by `httpApi.apiId` (or a resource ref) was not created by draft-deploy, so what it serves today is not only what the PKL declares. The reimport overwrites the API with the PKL definition: live routes the PKL does not declare disappear, and the generated definition carries no authorizers. Before any function is deployed, `deploy` reads the API and refuses to continue when it has:
+
+- authorizers;
+- a route whose `authorizationType` is not `NONE`, or that names an authorizer;
+- live routes the PKL does not declare.
+
+The error lists every offender at once and nothing has been written when it is returned:
+
+```text
+refusing to reimport HTTP API v4jvarg8xg: authorizers: jwt (JWT); routes with authorization: GET /me (JWT); live routes not declared in service.pkl: GET /old
+```
+
+`plan` applies the same check through the same function and prints the same message as a read error (exit 1). It also prints the route diff instead of a warning: `UNCHANGED HTTP route <key>` for the live routes the PKL declares, `CREATE HTTP route <key>` for the new ones and `DELETE HTTP route <key>` for the ones the reimport would drop. If a read fails (authorizers, routes, integrations) the check fails: it never assumes there are none. An API draft-deploy created itself is not guarded, because it only carries what the PKL declares.
+
+To proceed, declare the missing routes in the PKL, or remove the authorizers and the route authorization first.
+
+The guard needs `apigateway:GET` on `/apis/{id}`, `/apis/{id}/routes`, `/apis/{id}/authorizers` and `/apis/{id}/integrations/*`.
+
 ## Pilot commands
 
 Use the normal deploy command with an explicit source and the service and stage selected by the pilot. Keep the captured previous deployment ID available for a deliberate restore command. Do not run the pilot concurrently with another deploy.

@@ -60,10 +60,19 @@ func CompareHTTP(desired httpapi.Desired, observed httpapi.Observed) (changes []
 		id := ResourceIdentity{Type: "HTTP stage", Name: observed.Stage}
 		changes = append(changes, Change{Resource: id, Action: Update, Diffs: []Difference{{Field: "metrics", Observed: *observed.Metrics, Desired: desired.Metrics}}})
 	}
-	id := ResourceIdentity{Type: "HTTP stage", Name: observed.Stage}
-	warnings = append(warnings, Warning{Resource: &id, Code: "active-deployment-unverified", Message: "the active deployment ID is observed, but its functional route definition cannot be verified by the current adapter"})
 	sort.Slice(changes, func(i, j int) bool { return resourceKey(changes[i].Resource) < resourceKey(changes[j].Resource) })
 	return changes, warnings
+}
+
+// HTTPRoutesUnchanged lists the live routes the PKL declares as they are. The
+// routes that are new or lost are the Create and Delete changes of CompareHTTP.
+func HTTPRoutesUnchanged(desired httpapi.Desired, observed httpapi.Observed) []ResourceIdentity {
+	unchanged, _, _ := httpapi.RouteDiff(desired, observed)
+	var out []ResourceIdentity
+	for _, key := range unchanged {
+		out = append(out, ResourceIdentity{Type: "HTTP route", Name: key})
+	}
+	return out
 }
 
 func CompareAPIMapping(desired httpapi.MappingSpec, observed []httpapi.ObservedMapping) (changes []Change, warnings []Warning) {

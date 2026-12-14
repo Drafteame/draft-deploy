@@ -27,6 +27,29 @@ type ObservedRoute struct {
 	RouteKey    string
 	Target      string
 	Integration string
+	// AuthorizationType is the live route authorization (NONE, AWS_IAM, JWT,
+	// CUSTOM). Empty is read as NONE. AuthorizerID is set when an authorizer
+	// guards the route.
+	AuthorizationType string
+	AuthorizerID      string
+}
+
+// ObservedAuthorizer is one live authorizer of an HTTP API.
+type ObservedAuthorizer struct {
+	ID   string
+	Name string
+	Type string
+}
+
+type AuthorizerPage struct {
+	Items []ObservedAuthorizer
+	Next  string
+}
+
+// AuthorizerReader lists the authorizers of an API. The reimport guard needs it
+// for every adopted API and fails closed when the client cannot read them.
+type AuthorizerReader interface {
+	ListAuthorizers(context.Context, string, string) (AuthorizerPage, error)
 }
 
 type ObservedIntegration struct {

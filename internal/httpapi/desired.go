@@ -13,12 +13,16 @@ import (
 
 type Route struct{ Key, Method, Path, FunctionName, FunctionARN string }
 type Desired struct {
-	APIID      string
-	AccountID  string
-	Region     string
-	Name       string
-	Stage      string
-	Owned      bool
+	APIID     string
+	AccountID string
+	Region    string
+	Name      string
+	Stage     string
+	Owned     bool
+	// Adopted is true when the config names an existing API by id (httpApi.apiId
+	// or a resource ref) that draft-deploy does not own. Its live routes and
+	// authorizers are not draft-deploy's, so the reimport guard applies.
+	Adopted    bool
 	AutoDeploy bool
 	Metrics    bool
 	Routes     []Route
@@ -72,7 +76,7 @@ func Compile(service *config.ServiceConfig) (Desired, error) {
 	if apiStage != string(DefaultStage) {
 		return Desired{}, fmt.Errorf("httpApi.stage %q is unsupported; only $default is supported", apiStage)
 	}
-	d := Desired{APIID: apiID, AccountID: account, Region: service.Region, Name: apiName, Stage: apiStage, Owned: owned, Metrics: service.HTTPAPI.Metrics, CORS: service.HTTPAPI.CORS}
+	d := Desired{APIID: apiID, AccountID: account, Region: service.Region, Name: apiName, Stage: apiStage, Owned: owned, Adopted: apiID != "" && !owned, Metrics: service.HTTPAPI.Metrics, CORS: service.HTTPAPI.CORS}
 	if service.HTTPAPI.DomainName != "" {
 		key := service.HTTPAPI.EffectiveMappingKey()
 		if service.HTTPAPI.MappingKey != "" && service.HTTPAPI.BasePath != "" && service.HTTPAPI.MappingKey != service.HTTPAPI.BasePath {

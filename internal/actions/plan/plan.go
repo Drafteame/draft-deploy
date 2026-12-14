@@ -182,6 +182,10 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 			changes, warnings := coreplan.CompareHTTP(httpDesired, observed)
 			result.Changes = append(result.Changes, changes...)
 			result.Warnings = append(result.Warnings, warnings...)
+			result.Unchanged = append(result.Unchanged, coreplan.HTTPRoutesUnchanged(httpDesired, observed)...)
+			if guardErr := httpapi.CheckReimport(ctx, httpClient, observed, httpDesired); guardErr != nil {
+				result.Errors = append(result.Errors, coreplan.ReadError{Resource: &coreplan.ResourceIdentity{Type: "HTTP API", Name: httpDesired.Name}, Operation: "HTTP API reimport guard", Err: guardErr})
+			}
 		}
 		if httpDesired.Mapping != nil {
 			mappings, mappingErr := httpClient.ReadDomainMappings(ctx, httpDesired.Mapping.DomainName)

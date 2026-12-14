@@ -38,6 +38,17 @@ func Preflight(ctx context.Context, client APIGatewayV2, desired Desired) (Desir
 			desired.APIID = api.ID
 		}
 	}
+	if desired.Adopted && desired.APIID != "" {
+		// An adopted API is checked before any function is deployed: the reimport
+		// would drop what the PKL does not declare.
+		observed, err := Observe(ctx, client, desired)
+		if err != nil {
+			return desired, fmt.Errorf("reading adopted HTTP API %s: %w", desired.APIID, err)
+		}
+		if err := CheckReimport(ctx, client, observed, desired); err != nil {
+			return desired, err
+		}
+	}
 	if desired.Mapping != nil {
 		if desired.Mapping.APIID == "" {
 			desired.Mapping.APIID = desired.APIID
@@ -97,6 +108,9 @@ func reconcile(ctx context.Context, apiClient APIGatewayV2, permissions LambdaPe
 		return result, fmt.Errorf("observing HTTP API: %w", err)
 	}
 	logfCall(logf, "HTTP API observed api=%s stage=%s deployment=%s routes=%d autoDeploy=%t", observed.APIID, observed.Stage, observed.ActiveDeployment, len(observed.Routes), observed.AutoDeploy)
+	if err := CheckReimport(ctx, apiClient, observed, desired); err != nil {
+		return result, err
+	}
 	desired.APIID = observed.APIID
 	result.APIID = observed.APIID
 	result.PreviousDeploymentID = observed.ActiveDeployment
