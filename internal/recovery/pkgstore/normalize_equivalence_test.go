@@ -153,8 +153,15 @@ func goldenPayload() []byte {
 }
 
 // The golden was produced by pkgstore.Normalize at c7570a6 (inflate and deflate) with Go 1.27.0, over the ZIP that
-// buildZip writes for goldenPayload. If this fails after a Go upgrade, compress/flate changed its output and every
-// package hash changes with it: check that it is on purpose before regenerating.
+// buildZip writes for goldenPayload. It only holds with the Go version that generated it: compress/flate does not promise
+// the same bytes across releases, and Go 1.26.4 (the one in devenv) and 1.26.7 give other bytes (642627 instead of 645489 with 1.26.4).
+// The ZIPs that `prepare` writes, and so every package hash, come from the Go version that built the draft-deploy binary.
+//
+// If this fails:
+//   - Check `go version` first: run the suite with Go 1.27.0 (GOTOOLCHAIN=go1.27.0) and it passes again.
+//   - If the failure is under the Go version the release is built with, compress/flate changed its output and every package
+//     hash changes with it: check that it is on purpose, then regenerate wantLen and wantSHA below with that Go version and
+//     update the version named in this comment.
 func TestNormalizeGolden(t *testing.T) {
 	t.Parallel()
 	const (
