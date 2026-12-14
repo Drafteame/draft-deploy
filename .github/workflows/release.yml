@@ -74,50 +74,68 @@ jobs:
           git config --local user.name "${{ secrets.GIT_NAME || 'draftea-release-bot' }}"
           git config --local user.email "${{ secrets.GIT_EMAIL || 'infra@draftea.com' }}"
 
-      - name: Compute next version
+      # Compute the version, bump and push in ONE step, in a loop. main can move while this run works (two merges seconds
+      # apart): the bump commit would then be built on a stale main, and a plain `git push origin main --follow-tags` would
+      # push the tag even when main is rejected, leaving the tag on an orphan commit. So every attempt starts from the
+      # current main, the branch and the tag go in one atomic push, and a rejected push drops the local bump and tag and
+      # starts again (the next version can change if the commit that landed is a feat or a fix).
+      - name: Compute next version, bump and push
         id: version
+        env:
+          MAX_ATTEMPTS: "5"
         run: |
           set -euo pipefail
-          # --yes answers cz's "Is this the first tag created?" prompt, which
-          # otherwise blocks on stdin (and crashes) in a non-TTY runner.
-          set +e
-          out="$(nix develop ./_backend-ci#ci-deploy --command cz bump --dry-run --yes --no-verify 2>&1)"
-          status=$?
-          set -e
-          printf '%s\n' "$out"
+          for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+            git pull --rebase origin main
 
-          # cz prints "tag to create: <tag>" before deciding, so that line alone
-          # does not mean there is a release: with nothing to bump it still
-          # prints it and then aborts. Only the exit code says what happened.
-          #   21 NO_INCREMENT (printed as NO_COMMITS_TO_BUMP), 3 NO_COMMITS_FOUND
-          # -> nothing to release. Anything else is a real failure.
-          if [ "$status" -eq 21 ] || [ "$status" -eq 3 ]; then
-            echo "No bumpable commits since the last release; nothing to do."
-            echo "version=" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [ "$status" -ne 0 ]; then
-            echo "cz bump --dry-run failed with status $status" >&2
-            exit "$status"
-          fi
+            # --yes answers cz's "Is this the first tag created?" prompt, which
+            # otherwise blocks on stdin (and crashes) in a non-TTY runner.
+            set +e
+            out="$(nix develop ./_backend-ci#ci-deploy --command cz bump --dry-run --yes --no-verify 2>&1)"
+            status=$?
+            set -e
+            printf '%s\n' "$out"
 
-          # `|| true`: grep exits 1 with no match and pipefail would abort the
-          # script before the diagnostic below.
-          version="$(printf '%s\n' "$out" | grep -oE 'tag to create: v[0-9]+\.[0-9]+\.[0-9]+' | sed 's/tag to create: v//' || true)"
-          if [ -z "$version" ]; then
-            echo "cz bump --dry-run succeeded but no tag could be parsed from its output" >&2
-            exit 1
-          fi
-          echo "Next version: $version"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+            # cz prints "tag to create: <tag>" before deciding, so that line alone
+            # does not mean there is a release: with nothing to bump it still
+            # prints it and then aborts. Only the exit code says what happened.
+            #   21 NO_INCREMENT (printed as NO_COMMITS_TO_BUMP), 3 NO_COMMITS_FOUND
+            # -> nothing to release. Anything else is a real failure.
+            if [ "$status" -eq 21 ] || [ "$status" -eq 3 ]; then
+              echo "No bumpable commits since the last release; nothing to do."
+              echo "version=" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [ "$status" -ne 0 ]; then
+              echo "cz bump --dry-run failed with status $status" >&2
+              exit "$status"
+            fi
 
-      - name: Bump, changelog and tag
-        if: steps.version.outputs.version != ''
-        run: nix develop ./_backend-ci#ci-deploy --command cz bump --changelog --yes --no-verify
+            # `|| true`: grep exits 1 with no match and pipefail would abort the
+            # script before the diagnostic below.
+            version="$(printf '%s\n' "$out" | grep -oE 'tag to create: v[0-9]+\.[0-9]+\.[0-9]+' | sed 's/tag to create: v//' || true)"
+            if [ -z "$version" ]; then
+              echo "cz bump --dry-run succeeded but no tag could be parsed from its output" >&2
+              exit 1
+            fi
+            tag="v$version"
+            echo "Attempt $attempt/$MAX_ATTEMPTS: next version $version"
 
-      - name: Push
-        if: steps.version.outputs.version != ''
-        run: git push origin main --follow-tags
+            nix develop ./_backend-ci#ci-deploy --command cz bump --changelog --yes --no-verify
+
+            # Branch and tag together: either both land or none does.
+            if git push --atomic origin main "$tag"; then
+              echo "version=$version" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            echo "Push rejected (main moved while this run worked). Dropping the local bump and tag $tag and starting again from the current main." >&2
+            git tag -d "$tag"
+            git fetch origin main
+            git reset --hard origin/main
+          done
+          echo "Could not push the release after $MAX_ATTEMPTS attempts." >&2
+          exit 1
 
       - name: Save Nix cache
         if: always() && steps.nix.outputs.hit-primary-key != 'true'
@@ -133,11 +151,13 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Checkout tagged main
+      - name: Checkout the release tag
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          ref: main
+          # The tag, not main: main may have moved on since the tag was pushed, and GoReleaser publishes the commit it
+          # checks out.
+          ref: v${{ needs.bump_version.outputs.version }}
           token: ${{ secrets.ACCESS_TOKEN }}
 
       - name: Setup Go
@@ -198,4 +218,15 @@ jobs:
           fi
 
       - name: Push
-        run: git push origin main
+        run: |
+          set -euo pipefail
+          # main can move while the hashes are computed: put the ci: commit on top of it and retry, with a cap.
+          for attempt in 1 2 3 4 5; do
+            if git push origin main; then
+              exit 0
+            fi
+            echo "Push rejected (attempt $attempt/5): rebasing on origin/main." >&2
+            git pull --rebase origin main
+          done
+          echo "Could not push the flake update after 5 attempts." >&2
+          exit 1
