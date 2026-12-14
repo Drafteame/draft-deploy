@@ -30,6 +30,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 	"github.com/Drafteame/draft-deploy/internal/recovery/strategy"
 	"github.com/Drafteame/draft-deploy/internal/resources"
+	"github.com/Drafteame/draft-deploy/internal/secrets"
 
 	"github.com/Drafteame/draft-deploy/internal/pkg/awsclient"
 	"github.com/Drafteame/draft-deploy/internal/recovery/lambdaclient"
@@ -44,9 +45,10 @@ import (
 // no client and the deploy goes on untouched.
 //
 // Where the hook sits in Exec: after the checks that only read (the role
-// compatibility, the rollout policy, the HTTP API compilation) and BEFORE the first
-// step that changes AWS in the default deploy (the HTTP API preflight, the IAM
-// role, the SSM resolution, the build, the functions). Nothing before it moved.
+// compatibility, the rollout policy, the HTTP API compilation, the HTTP API preflight:
+// a mapping key another API holds refuses the deploy there) and BEFORE the first
+// step that changes AWS in the default deploy (the IAM role, the SSM resolution,
+// the build, the functions). Nothing before it moved.
 type Recovery struct {
 	// Flags are the root persistent flags (--state-table, --package-bucket, --request-id).
 	Flags recovery.Config
@@ -63,6 +65,8 @@ type Recovery struct {
 	Package func(ctx context.Context, opts Options, req PackageRequest) (string, error)
 	// Deploy runs the recoverable deploy (run.Deploy); tests replace it.
 	Deploy func(ctx context.Context, d run.Deps, in run.Input) (run.Report, error)
+	// HTTPClient builds the read client of the HTTP API guard (nil: the AWS client); tests replace it.
+	HTTPClient func(cfg awssdk.Config, account string) httpapi.APIGatewayV2
 	// DeferSplitAlias is set by resume: an alias that splits traffic does not stop it in the preflight when the operation it takes
 	// over split it itself (a gradual stage the dead process left). run.CheckSplitAliases decides with the ledger, and
 	// refuses any other split with the same error the preflight gives.
@@ -72,10 +76,12 @@ type Recovery struct {
 	AdoptDrift func(ctx context.Context, d recover.AdoptDeps, req recover.AdoptDriftRequest) (recover.AdoptDriftResult, error)
 	// Git answers the ordering of commits (--wait-busy); nil runs `git merge-base --is-ancestor` in the checkout. WaitSleep and
 	// WaitNow replace the clock of the wait, and Out the place the notice annotations go (stdout); tests inject them.
-	Git       run.Git
-	WaitSleep func(ctx context.Context, d time.Duration) error
-	WaitNow   func() time.Time
-	Out       io.Writer
+	// SecretsStore builds the Secrets Manager store of the secrets sync; nil is the production client. Tests inject a fake.
+	SecretsStore func(cfg awssdk.Config) secrets.Store
+	Git          run.Git
+	WaitSleep    func(ctx context.Context, d time.Duration) error
+	WaitNow      func() time.Time
+	Out          io.Writer
 }
 
 // EnvStackName optionally names the CloudFormation stack of the service that Serverless
@@ -174,15 +180,40 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 	if _, err = r.releaseSHA(); err != nil {
 		return err
 	}
+	// The HTTP API guard (read only) runs here, before the first step that writes: STATE and OP, adopted drift, the package,
+	// and the aliases of the functions. A resume skips it: the operation it takes over may already have moved aliases, and
+	// the guard of the RECONCILE_HTTP_API step still applies with the authorization the OP holds.
+	if !r.DeferSplitAlias && rr.httpAPI.Adopted {
+		if rr.httpAPI, err = r.checkHTTPAPI(ctx, rr); err != nil {
+			r.writeOutcome(err, run.Report{ExitCode: run.ExitFailed}, run.Input{Service: rr.svcCfg.Name, Stage: rr.svcCfg.Stage})
+			return err
+		}
+	}
 	requestID := recovery.ResolveRequestID(r.Flags, r.env)
 	in, err := r.input(ctx, rr, owner, attempt, requestID)
 	if err != nil {
 		return err
 	}
+	// Read only, before anything is reserved or any client is made: a failure here leaves no STATE or OP. With --function the
+	// secret is only compared (as the classic deploy does): the other functions may still read keys the file no longer has.
+	switch {
+	case rr.svcCfg.Secrets == nil:
+	case rr.opts.Function != "":
+		if err := checkSecrets(ctx, r.secretsStore(rr.cfg), awsclient.SSM(rr.cfg), rr.svcCfg, rr.serviceDir); err != nil {
+			return fmt.Errorf("checking secrets: %w", err)
+		}
+	default:
+		if in.Secrets, err = secretsPreflight(ctx, r.secretsStore(rr.cfg), awsclient.SSM(rr.cfg), rr.svcCfg, rr.serviceDir); err != nil {
+			return err
+		}
+	}
 	if in.AllowIAMRemoval {
 		// The reason and the actor go into the OP before the first step when something is removed (iamRemovalReason,
 		// iamRemovalActor). The log carries the same actor that is stored: the hash, never the login.
 		log.Info(iamRemovalLogLine(in.IAMActor, in.IAMReason))
+	}
+	if len(rr.httpAPI.RoutesToRemove) > 0 {
+		log.Info(routeRemovalLogLine(in.RouteRemovalActor, in.RouteRemovalReason, rr.httpAPI.RoutesToRemove))
 	}
 	if r.Package == nil {
 		return fmt.Errorf("the recoverable mode needs the package of `prepare`, and none was wired")
@@ -260,6 +291,9 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 		ResolveEnv: func(ctx context.Context, env map[string]string) error {
 			return aws.ResolveSSMRefs(ctx, awsclient.SSM(rr.cfg), env)
 		},
+	}
+	if in.Secrets != nil {
+		deps.Clients.Secrets = r.secretsStore(rr.cfg)
 	}
 	if err := run.CheckSplitAliases(ctx, deps, in, rr.deferredSplits); err != nil {
 		return err
@@ -372,6 +406,12 @@ func (r *Recovery) input(ctx context.Context, rr recoveryRun, owner store.Owner,
 	} else if strings.TrimSpace(rr.opts.ReauthorizeReason) != "" {
 		return run.Input{}, fmt.Errorf("--reauthorize-reason needs --reauthorize")
 	}
+	if rr.opts.AllowRouteRemoval {
+		// applyRouteRemoval validated the flags in Exec; the reason and the actor go into the OP before the first step when the
+		// reimport removes routes (routeRemovalAudit).
+		in.RouteRemovalReason = strings.TrimSpace(rr.opts.AdoptReason)
+		in.RouteRemovalActor = recover.CancelActorFromEnv(r.env)
+	}
 	if rr.opts.AllowIAMRemoval {
 		reason, err := iamRemovalReason(rr.opts)
 		if err != nil {
@@ -419,6 +459,21 @@ func (r *Recovery) input(ctx context.Context, rr recoveryRun, owner store.Owner,
 		in.HTTPAPI = &httpapisteps.ReconcileInput{Desired: rr.httpAPI, Revision: revision}
 	}
 	return in, nil
+}
+
+// checkHTTPAPI is the read-only preflight of an adopted HTTP API (httpapi.Preflight: Observe and the reimport guard).
+func (r *Recovery) checkHTTPAPI(ctx context.Context, rr recoveryRun) (httpapi.Desired, error) {
+	var client httpapi.APIGatewayV2
+	if r.HTTPClient != nil {
+		client = r.HTTPClient(rr.cfg, rr.accountID)
+	} else {
+		client = httpapi.NewAWSClientWithLambda(rr.cfg, rr.accountID, lambdaclient.ClassicLambda(rr.cfg, nil))
+	}
+	desired, err := httpapi.Preflight(ctx, client, rr.httpAPI)
+	if err != nil {
+		return rr.httpAPI, fmt.Errorf("preflighting HTTP API: %w", err)
+	}
+	return desired, nil
 }
 
 // functionHealth is the healthcheck of one function, computed exactly as the

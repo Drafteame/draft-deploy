@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/Drafteame/draft-deploy/internal/config"
 	"github.com/aws/smithy-go"
 )
 
@@ -42,7 +43,7 @@ func (*observerFake) CreateDeployment(context.Context, string, string) (string, 
 func (*observerFake) PromoteStage(context.Context, string, string, string) error { return nil }
 
 func TestObserveReadsPaginatedAPIsAndRoutes(t *testing.T) {
-	fake := &observerFake{apis: []APIPage{{Items: []API{{ID: "api-1", Name: "dev-platform"}}, Next: "next"}, {Items: []API{{ID: "other", Name: "other"}}}}, routes: []RoutePage{{Items: []ObservedRoute{{ID: "r1", RouteKey: "GET /trace", Target: "integrations/i1"}}}}, integrations: map[string]ObservedIntegration{"i1": {ID: "i1", FunctionARN: "arn:lambda"}}, stage: Observed{Stage: "$default", ActiveDeployment: "d1"}}
+	fake := &observerFake{apis: []APIPage{{Items: []API{{ID: "api-1", Name: "dev-platform", ManagedBy: config.ManagedBy}}, Next: "next"}, {Items: []API{{ID: "other", Name: "other"}}}}, routes: []RoutePage{{Items: []ObservedRoute{{ID: "r1", RouteKey: "GET /trace", Target: "integrations/i1"}}}}, integrations: map[string]ObservedIntegration{"i1": {ID: "i1", FunctionARN: "arn:lambda"}}, stage: Observed{Stage: "$default", ActiveDeployment: "d1"}}
 	got, err := Observe(context.Background(), fake, Desired{Name: "dev-platform"})
 	if err != nil {
 		t.Fatal(err)

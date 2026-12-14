@@ -28,8 +28,8 @@ type adoptDriftArgs struct{ actor, reason string }
 func (r *Recovery) adoptDriftArgs(opts Options) (*adoptDriftArgs, error) {
 	reason := strings.TrimSpace(opts.AdoptReason)
 	if !opts.AdoptDrift {
-		if reason != "" && !opts.AllowIAMRemoval {
-			return nil, fmt.Errorf("--reason needs --adopt-drift or --allow-iam-removal")
+		if reason != "" && !opts.AllowIAMRemoval && !opts.AllowRouteRemoval {
+			return nil, fmt.Errorf("--reason needs --adopt-drift, --allow-iam-removal or --allow-route-removal")
 		}
 		return nil, nil
 	}

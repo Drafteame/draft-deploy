@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-
-	"github.com/Drafteame/draft-deploy/internal/config"
 )
 
 // LambdaCompletion finishes the aliases that the compiled HTTP definition
@@ -30,13 +28,25 @@ func ReconcileWithLogger(ctx context.Context, apiClient APIGatewayV2, permission
 // writes. Missing owned APIs are allowed; Reconcile creates them later.
 func Preflight(ctx context.Context, client APIGatewayV2, desired Desired) (Desired, error) {
 	if desired.APIID == "" {
-		api, found, err := findAPIByName(ctx, client, desired.Name)
+		api, found, err := ResolveByName(ctx, client, desired.Name)
 		if err != nil {
 			return desired, err
 		}
 		if found {
 			desired.APIID = api.ID
 		}
+	}
+	if desired.Adopted && desired.APIID != "" {
+		// An adopted API is checked before any function is deployed: the reimport
+		// would drop what the PKL does not declare.
+		observed, err := Observe(ctx, client, desired)
+		if err != nil {
+			return desired, fmt.Errorf("reading adopted HTTP API %s: %w", desired.APIID, err)
+		}
+		if err := CheckReimport(ctx, client, observed, desired); err != nil {
+			return desired, err
+		}
+		desired.RoutesToRemove = RoutesToRemove(observed, desired)
 	}
 	if desired.Mapping != nil {
 		if desired.Mapping.APIID == "" {
@@ -56,7 +66,7 @@ func Preflight(ctx context.Context, client APIGatewayV2, desired Desired) (Desir
 			}
 			for _, mapping := range page.Items {
 				if mapping.Key == desired.Mapping.Key && (desired.Mapping.APIID == "" || CompareMapping(*desired.Mapping, &mapping) == MappingConflict) {
-					return desired, fmt.Errorf("mapping key %q already points to api=%q stage=%q", mapping.Key, mapping.APIID, mapping.Stage)
+					return desired, fmt.Errorf("mapping key %q on %s already points to api %s stage=%q", mapping.Key, desired.Mapping.DomainName, DescribeAPI(ctx, client, mapping.APIID), mapping.Stage)
 				}
 			}
 			if page.Next == "" {
@@ -97,6 +107,12 @@ func reconcile(ctx context.Context, apiClient APIGatewayV2, permissions LambdaPe
 		return result, fmt.Errorf("observing HTTP API: %w", err)
 	}
 	logfCall(logf, "HTTP API observed api=%s stage=%s deployment=%s routes=%d autoDeploy=%t", observed.APIID, observed.Stage, observed.ActiveDeployment, len(observed.Routes), observed.AutoDeploy)
+	if err := CheckReimport(ctx, apiClient, observed, desired); err != nil {
+		return result, err
+	}
+	if removed := RoutesToRemove(observed, desired); len(removed) > 0 {
+		logfCall(logf, "HTTP API %s: --allow-route-removal: the reimport removes %d live route(s) the PKL does not declare: %s", observed.APIID, len(removed), strings.Join(removed, ", "))
+	}
 	desired.APIID = observed.APIID
 	result.APIID = observed.APIID
 	result.PreviousDeploymentID = observed.ActiveDeployment
@@ -178,7 +194,7 @@ func reconcile(ctx context.Context, apiClient APIGatewayV2, permissions LambdaPe
 }
 
 func ensureAPI(ctx context.Context, client APIGatewayV2, desired Desired) (string, error) {
-	api, found, err := findAPIByName(ctx, client, desired.Name)
+	api, found, err := ResolveByName(ctx, client, desired.Name)
 	if err != nil {
 		return "", err
 	}
@@ -197,35 +213,6 @@ func ensureAPI(ctx context.Context, client APIGatewayV2, desired Desired) (strin
 		return "", fmt.Errorf("created HTTP API %q without an ID", desired.Name)
 	}
 	return api.ID, nil
-}
-
-func findAPIByName(ctx context.Context, client APIGatewayV2, name string) (API, bool, error) {
-	var matches []API
-	for token := ""; ; {
-		page, err := client.ListAPIs(ctx, token)
-		if err != nil {
-			return API{}, false, err
-		}
-		for _, api := range page.Items {
-			if api.Name == name {
-				matches = append(matches, api)
-			}
-		}
-		if page.Next == "" {
-			break
-		}
-		token = page.Next
-	}
-	if len(matches) > 1 {
-		return API{}, false, fmt.Errorf("ambiguous HTTP API %q: candidates=%v", name, matches)
-	}
-	if len(matches) == 0 {
-		return API{}, false, nil
-	}
-	if matches[0].ManagedBy != config.ManagedBy {
-		return API{}, false, fmt.Errorf("HTTP API %q exists but is not managed by %s", name, config.ManagedBy)
-	}
-	return matches[0], true, nil
 }
 
 func validateMapping(ctx context.Context, apiClient APIGatewayV2, desired Desired) (bool, error) {
@@ -252,7 +239,7 @@ func validateMapping(ctx context.Context, apiClient APIGatewayV2, desired Desire
 				continue
 			}
 			if CompareMapping(*desired.Mapping, &mapping) == MappingConflict {
-				return false, fmt.Errorf("mapping key %q already points to api=%q stage=%q", mapping.Key, mapping.APIID, mapping.Stage)
+				return false, fmt.Errorf("mapping key %q on %s already points to api %s stage=%q", mapping.Key, desired.Mapping.DomainName, DescribeAPI(ctx, apiClient, mapping.APIID), mapping.Stage)
 			}
 			return false, nil
 		}

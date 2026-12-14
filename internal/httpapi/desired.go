@@ -13,19 +13,30 @@ import (
 
 type Route struct{ Key, Method, Path, FunctionName, FunctionARN string }
 type Desired struct {
-	APIID      string
-	AccountID  string
-	Region     string
-	Name       string
-	Stage      string
-	Owned      bool
-	AutoDeploy bool
-	Metrics    bool
-	Routes     []Route
-	CORS       map[string]any
-	OpenAPI    []byte
-	Hash       string
-	Mapping    *MappingSpec
+	APIID     string
+	AccountID string
+	Region    string
+	Name      string
+	Stage     string
+	Owned     bool
+	// Adopted is true when the config names an existing API by id (httpApi.apiId
+	// or a resource ref) that draft-deploy does not own. Its live routes and
+	// authorizers are not draft-deploy's, so the reimport guard applies.
+	Adopted bool
+	// AllowRouteRemoval (deploy --allow-route-removal --reason) lets the reimport
+	// drop the live routes the PKL does not declare. Authorizers and routes with an
+	// authorizationType other than NONE still block, always.
+	AllowRouteRemoval bool
+	// RoutesToRemove is what Preflight found that the reimport will drop, when
+	// AllowRouteRemoval is set (for the log and the audit; not an input).
+	RoutesToRemove []string
+	AutoDeploy     bool
+	Metrics        bool
+	Routes         []Route
+	CORS           map[string]any
+	OpenAPI        []byte
+	Hash           string
+	Mapping        *MappingSpec
 }
 
 // MappingSpec identifies an API Gateway API mapping. DomainName is an
@@ -72,7 +83,7 @@ func Compile(service *config.ServiceConfig) (Desired, error) {
 	if apiStage != string(DefaultStage) {
 		return Desired{}, fmt.Errorf("httpApi.stage %q is unsupported; only $default is supported", apiStage)
 	}
-	d := Desired{APIID: apiID, AccountID: account, Region: service.Region, Name: apiName, Stage: apiStage, Owned: owned, Metrics: service.HTTPAPI.Metrics, CORS: service.HTTPAPI.CORS}
+	d := Desired{APIID: apiID, AccountID: account, Region: service.Region, Name: apiName, Stage: apiStage, Owned: owned, Adopted: apiID != "" && !owned, Metrics: service.HTTPAPI.Metrics, CORS: service.HTTPAPI.CORS}
 	if service.HTTPAPI.DomainName != "" {
 		key := service.HTTPAPI.EffectiveMappingKey()
 		if service.HTTPAPI.MappingKey != "" && service.HTTPAPI.BasePath != "" && service.HTTPAPI.MappingKey != service.HTTPAPI.BasePath {
@@ -177,13 +188,26 @@ func accountFromRole(role string) (string, error) {
 	}
 	return parts[4], nil
 }
+
+// anyMethodExtension is how an OpenAPI document declares the catch-all route
+// `ANY /path` of an HTTP API. `any` is not an OpenAPI operation, so the
+// document must carry the extension instead of a lowercase operation name.
+const anyMethodExtension = "x-amazon-apigateway-any-method"
+
+func operationName(method string) string {
+	if method == "ANY" {
+		return anyMethodExtension
+	}
+	return strings.ToLower(method)
+}
+
 func openAPI(d Desired, cors map[string]any, region string) []byte {
 	paths := map[string]map[string]any{}
 	for _, r := range d.Routes {
 		if paths[r.Path] == nil {
 			paths[r.Path] = map[string]any{}
 		}
-		paths[r.Path][strings.ToLower(r.Method)] = map[string]any{
+		paths[r.Path][operationName(r.Method)] = map[string]any{
 			"responses": map[string]any{
 				"default": map[string]any{
 					"description": fmt.Sprintf("Default response for %s", r.Key),

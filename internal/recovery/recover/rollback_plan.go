@@ -243,9 +243,9 @@ func resolvableKind(k model.StepKind) bool {
 // (an exception to "a pending step is closed only from a verify", CONTRACTS.md): they do not change
 // the traffic and rollback does not revert them. UPDATE_PUBLISHED_CONFIG only touches $LATEST, which
 // serves nothing (the baseline of the close is a NEW observation, so whatever stayed is recorded);
-// ENSURE_IAM is additive and what it added stays. The row says so (supersededResult) and the report warns.
+// ENSURE_IAM is additive and what it added stays; SYNC_SECRETS may have written the secret, which rollback never touches. The row says so (supersededResult) and the report warns.
 func supersededKind(k model.StepKind) bool {
-	return k == model.StepUpdatePublishedConfig || k == model.StepEnsureIAM
+	return k == model.StepUpdatePublishedConfig || k == model.StepEnsureIAM || k == model.StepSyncSecrets
 }
 
 // supersededResult marks a step closed by supersededKind.

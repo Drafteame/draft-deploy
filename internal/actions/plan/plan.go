@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
@@ -17,6 +18,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/pkg/aws"
 	coreplan "github.com/Drafteame/draft-deploy/internal/plan"
 	"github.com/Drafteame/draft-deploy/internal/resources"
+	"github.com/Drafteame/draft-deploy/internal/secrets"
 
 	"github.com/Drafteame/draft-deploy/internal/pkg/awsclient"
 	"github.com/Drafteame/draft-deploy/internal/recovery/lambdaclient"
@@ -42,6 +44,12 @@ func (e ExitError) Error() string { return e.Err.Error() }
 func (e ExitError) Unwrap() error { return e.Err }
 
 func Exec(ctx context.Context, opts Options, out io.Writer) error {
+	return ExecWith(ctx, opts, out, deployaction.DefaultDeps())
+}
+
+// ExecWith is Exec with the AWS configuration, the account lookup and the PKL evaluation supplied by the
+// caller (the same seam as deploy.ExecWith); Exec runs it with deployaction.DefaultDeps.
+func ExecWith(ctx context.Context, opts Options, out io.Writer, deps deployaction.Deps) error {
 	if opts.CheckRollout {
 		return CheckRollout(ctx, opts, out)
 	}
@@ -49,15 +57,15 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 	if err != nil {
 		return ExitError{1, err}
 	}
-	cfg, err := aws.LoadConfig(ctx, opts.Profile)
+	cfg, err := deps.LoadAWSConfig(ctx, opts.Profile)
 	if err != nil {
 		return ExitError{1, err}
 	}
-	account, err := aws.GetAccountID(ctx, cfg)
+	account, err := deps.GetAccountID(ctx, cfg)
 	if err != nil {
 		return ExitError{1, err}
 	}
-	svc, err := deployaction.LoadServiceConfig(ctx, serviceDir, opts.Stage, account, cfg.Region)
+	svc, err := deps.LoadServiceConfig(ctx, serviceDir, opts.Stage, account, cfg.Region)
 	if err != nil {
 		return ExitError{1, err}
 	}
@@ -88,6 +96,16 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 		result.Warnings = append(result.Warnings, coreplan.Warning{Code: "otel-layer-unverified", Message: "generated OTel layer equivalence is not determined without publishing a layer version"})
 	}
 	reader := coreplan.LambdaReader{Client: lambdaclient.Lambda(cfg, nil), EventBridge: awsclient.EventBridge(cfg)}
+	functionKeys := make([]string, 0, len(svc.Functions))
+	for key := range svc.Functions {
+		functionKeys = append(functionKeys, key)
+	}
+	sort.Strings(functionKeys)
+	// The same check as the deploy: a live Serverless schedule rule that no event declares with its ruleName
+	// would run next to the one draft-deploy creates.
+	if guardErr := coreplan.CheckServerlessSchedules(ctx, reader.EventBridge, svc, functionKeys); guardErr != nil {
+		result.Errors = append(result.Errors, coreplan.ReadError{Resource: &coreplan.ResourceIdentity{Type: "EventBridge rule", Name: svc.Name + "-" + svc.Stage}, Operation: "Serverless schedule rules", Err: guardErr})
+	}
 	for key := range svc.Functions {
 		desired, resolveErr := svc.ResolveFunction(key)
 		if resolveErr != nil {
@@ -182,6 +200,10 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 			changes, warnings := coreplan.CompareHTTP(httpDesired, observed)
 			result.Changes = append(result.Changes, changes...)
 			result.Warnings = append(result.Warnings, warnings...)
+			result.Unchanged = append(result.Unchanged, coreplan.HTTPRoutesUnchanged(httpDesired, observed)...)
+			if guardErr := httpapi.CheckReimport(ctx, httpClient, observed, httpDesired); guardErr != nil {
+				result.Errors = append(result.Errors, coreplan.ReadError{Resource: &coreplan.ResourceIdentity{Type: "HTTP API", Name: httpDesired.Name}, Operation: "HTTP API reimport guard", Err: guardErr})
+			}
 		}
 		if httpDesired.Mapping != nil {
 			mappings, mappingErr := httpClient.ReadDomainMappings(ctx, httpDesired.Mapping.DomainName)
@@ -189,6 +211,12 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 			if mappingErr != nil {
 				result.Errors = append(result.Errors, coreplan.ReadError{Resource: &mappingResource, Operation: "API Gateway domain mappings", Err: mappingErr})
 			} else {
+				for i := range mappings {
+					// Name the API that owns a taken key (best effort: the id alone is still reported).
+					if mappings[i].Key == httpDesired.Mapping.Key && mappings[i].APIID != httpDesired.Mapping.APIID {
+						mappings[i].APIName = httpapiAPIName(ctx, httpClient, mappings[i].APIID)
+					}
+				}
 				mappingChanges, mappingWarnings := coreplan.CompareAPIMapping(*httpDesired.Mapping, mappings)
 				result.Changes = append(result.Changes, mappingChanges...)
 				result.Warnings = append(result.Warnings, mappingWarnings...)
@@ -226,6 +254,7 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 		}
 		result.Verifications = append(result.Verifications, metricsVerification)
 	}
+	planSecrets(ctx, cfg, nil, svc, serviceDir, &result)
 	result.Sort()
 	if opts.JSON {
 		err = coreplan.WriteJSON(out, result)
@@ -237,6 +266,11 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 	}
 	if len(result.Errors) > 0 {
 		return ExitError{1, errors.New("plan failed with read errors")}
+	}
+	// A taken mapping key is not a difference to apply: a deploy refuses it before it writes anything, so the plan
+	// fails the same way instead of reporting it as one more change.
+	if err := mappingConflict(result); err != nil {
+		return err
 	}
 	if result.HasChanges() {
 		return ExitError{2, errors.New("differences detected")}
@@ -288,28 +322,83 @@ func observeResources(ctx context.Context, service *config.ServiceConfig, cfg aw
 	if api := service.Resources.HTTPAPI; api != nil && api.Ref == "" {
 		client := httpapi.NewAWSClientWithLambda(cfg, account, lambdaclient.ClassicLambda(cfg, nil))
 		name := service.ResourceName(api.Name)
-		var matches []httpapi.API
-		for token := ""; ; {
-			page, err := client.ListAPIs(ctx, token)
-			if err != nil {
-				return nil, fmt.Errorf("reading HTTP APIs: %w", err)
-			}
-			for _, item := range page.Items {
-				if item.Name == name {
-					matches = append(matches, item)
-				}
-			}
-			if page.Next == "" {
-				break
-			}
-			token = page.Next
+		observation, found, err := observeHTTPAPIResource(ctx, client, name)
+		if err != nil {
+			return nil, err
 		}
-		if len(matches) > 1 {
-			return nil, fmt.Errorf("HTTP API %q is ambiguous: found %d candidates", name, len(matches))
-		}
-		if len(matches) == 1 {
-			observed[name] = coreplan.ResourceObservation{Exists: true, ManagedBy: matches[0].ManagedBy, Name: matches[0].Name}
+		if found {
+			observed[name] = observation
 		}
 	}
 	return observed, nil
+}
+
+// observeHTTPAPIResource reads resources.httpApi with the rule deploy uses to
+// find an API by name (httpapi.ResolveByName): no API with the name is not
+// found, one managed by draft-deploy is observed, and an untagged one or
+// several are the same typed errors and text as in deploy.
+func observeHTTPAPIResource(ctx context.Context, client httpapi.APIGatewayV2, name string) (coreplan.ResourceObservation, bool, error) {
+	api, found, err := httpapi.ResolveByName(ctx, client, name)
+	if err != nil {
+		return coreplan.ResourceObservation{}, false, err
+	}
+	if !found {
+		return coreplan.ResourceObservation{}, false, nil
+	}
+	return coreplan.ResourceObservation{Exists: true, ManagedBy: api.ManagedBy, Name: api.Name}, true, nil
+}
+
+// httpapiAPIName is the name of the API with that id, or "" when it cannot be read.
+func httpapiAPIName(ctx context.Context, client *httpapi.AWSClient, id string) string {
+	api, err := client.GetAPI(ctx, id)
+	if err != nil {
+		return ""
+	}
+	return api.Name
+}
+
+// mappingConflict is the failure of a plan whose mapping key is taken by another API or stage (exit 1): the message names
+// the key, the domain and the API that owns it, as the warning does. nil when there is no such warning.
+func mappingConflict(result coreplan.Result) error {
+	for _, w := range result.Warnings {
+		if w.Code == coreplan.MappingConflictCode {
+			return ExitError{1, errors.New(w.Message)}
+		}
+	}
+	return nil
+}
+
+// planSecrets reports what the recoverable deploy would sync to the Secrets Manager secret of the service: key names only,
+// never values. A decryption, read or refusal error is a read error, the same the deploy stops with. It never writes.
+func planSecrets(ctx context.Context, cfg awssdk.Config, store secrets.Store, svc *config.ServiceConfig, serviceDir string, result *coreplan.Result) {
+	if svc.Secrets == nil {
+		return
+	}
+	resource := coreplan.ResourceIdentity{Type: "Secret", Name: svc.SecretsName()}
+	desired, err := deployaction.PlanSecrets(ctx, cfg, store, svc, serviceDir)
+	if err != nil {
+		result.Errors = append(result.Errors, coreplan.ReadError{Resource: &resource, Operation: "secrets", Err: err})
+		return
+	}
+	ch := desired.Changes
+	if ch.Empty() {
+		return
+	}
+	action := coreplan.Update
+	if ch.Created {
+		action = coreplan.Create
+	}
+	change := coreplan.Change{Resource: resource, Action: action}
+	for _, k := range []struct {
+		field string
+		keys  []string
+	}{{"keys.added", ch.Added}, {"keys.modified", ch.Modified}, {"keys.deleted", ch.Deleted}} {
+		if len(k.keys) > 0 {
+			change.Diffs = append(change.Diffs, coreplan.Difference{Field: k.field, Observed: nil, Desired: k.keys})
+		}
+	}
+	result.Changes = append(result.Changes, change)
+	if len(ch.Deleted) > 0 {
+		result.Warnings = append(result.Warnings, coreplan.Warning{Resource: &resource, Code: "secret-keys-deleted-after-deploy", Message: "keys removed from the EJSON file are deleted once the deploy completes"})
+	}
 }

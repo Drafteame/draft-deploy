@@ -21,6 +21,15 @@ func IsThrottle(err error) bool {
 	return err != nil && telemetry.ClassifyError(err) == telemetry.ClassThrottle
 }
 
+// IsRolePropagation says whether err is Lambda refusing a function because IAM has not propagated its
+// role yet: InvalidParameterValueException "The role defined for the function cannot be assumed by
+// Lambda.", the answer right after the role was created or its trust policy changed. AWS rejects the call
+// before doing anything, so sending it again cannot duplicate an effect.
+func IsRolePropagation(err error) bool {
+	var ip *types.InvalidParameterValueException
+	return errors.As(err, &ip) && strings.Contains(ip.ErrorMessage(), "cannot be assumed")
+}
+
 // RetryAfter returns the pause AWS asked for: TooManyRequestsException's
 // RetryAfterSeconds, or the Retry-After header of the HTTP response (seconds or
 // an HTTP date). ok is false when there is none.

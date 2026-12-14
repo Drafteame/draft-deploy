@@ -122,6 +122,7 @@ func (x *executor) executeResume() (*Result, error) {
 	}
 	x.applyLogRetention()
 	x.prune()
+	x.pruneSecrets()
 	return x.closeResume()
 }
 

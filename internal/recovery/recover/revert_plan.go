@@ -120,6 +120,9 @@ func (v *reverter) addLedgerNotes() {
 		if names := createdNames(view); len(names) > 0 && v.function == "" {
 			v.warn("%s created function(s) %s: they did not exist at generation %d and are not touched (they keep running the broken release's code)", who, strings.Join(names, ", "), target)
 		}
+		for _, note := range secretsNotes(op, steps) {
+			v.warn("%s: %s", who, note)
+		}
 		if len(view.deleted) > 0 {
 			v.warn("%s deleted function(s) %s: a deleted function cannot come back", who, strings.Join(view.deleted, ", "))
 		}

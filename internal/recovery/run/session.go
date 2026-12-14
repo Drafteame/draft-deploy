@@ -78,6 +78,13 @@ type Input struct {
 	IAMReason       string
 	// IAMActor signs the reason in the OP (a hash or a role, never a name or an email): recover.CancelActorFromEnv.
 	IAMActor telemetry.Actor
+	// RouteRemovalReason and RouteRemovalActor are --allow-route-removal --reason and who ran it (a hash or a role). They go
+	// into the OP, in the write that moves it to RUNNING, when the reimport removes routes (HTTPAPI.Desired.RoutesToRemove).
+	RouteRemovalReason string
+	RouteRemovalActor  telemetry.Actor
+	// Secrets is the `secrets` block of the service, read and decrypted by the caller before anything is written; nil
+	// when the service declares none. It makes the SYNC_SECRETS step and the deletion of the keys that left the file.
+	Secrets *SecretsDesired
 	// HTTPAPI is the compiled HTTP API of the service; nil when it has none (the
 	// RECONCILE_HTTP_API step is then left out of the plan).
 	HTTPAPI *httpapisteps.ReconcileInput

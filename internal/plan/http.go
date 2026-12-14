@@ -2,6 +2,7 @@ package plan
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"sort"
 	"strings"
@@ -60,11 +61,24 @@ func CompareHTTP(desired httpapi.Desired, observed httpapi.Observed) (changes []
 		id := ResourceIdentity{Type: "HTTP stage", Name: observed.Stage}
 		changes = append(changes, Change{Resource: id, Action: Update, Diffs: []Difference{{Field: "metrics", Observed: *observed.Metrics, Desired: desired.Metrics}}})
 	}
-	id := ResourceIdentity{Type: "HTTP stage", Name: observed.Stage}
-	warnings = append(warnings, Warning{Resource: &id, Code: "active-deployment-unverified", Message: "the active deployment ID is observed, but its functional route definition cannot be verified by the current adapter"})
 	sort.Slice(changes, func(i, j int) bool { return resourceKey(changes[i].Resource) < resourceKey(changes[j].Resource) })
 	return changes, warnings
 }
+
+// HTTPRoutesUnchanged lists the live routes the PKL declares as they are. The
+// routes that are new or lost are the Create and Delete changes of CompareHTTP.
+func HTTPRoutesUnchanged(desired httpapi.Desired, observed httpapi.Observed) []ResourceIdentity {
+	unchanged, _, _ := httpapi.RouteDiff(desired, observed)
+	var out []ResourceIdentity
+	for _, key := range unchanged {
+		out = append(out, ResourceIdentity{Type: "HTTP route", Name: key})
+	}
+	return out
+}
+
+// MappingConflictCode is the Code of the warning that says a mapping key is taken by another API or stage. `plan` ends
+// with exit 1 when it has one: a deploy would refuse it before writing anything.
+const MappingConflictCode = "mapping-conflict"
 
 func CompareAPIMapping(desired httpapi.MappingSpec, observed []httpapi.ObservedMapping) (changes []Change, warnings []Warning) {
 	resource := ResourceIdentity{Type: "HTTP mapping", Name: desired.DomainName + "/" + desired.Key}
@@ -79,7 +93,11 @@ func CompareAPIMapping(desired httpapi.MappingSpec, observed []httpapi.ObservedM
 			{Field: "apiId", Observed: mapping.APIID, Desired: desired.APIID},
 			{Field: "stage", Observed: mapping.Stage, Desired: desired.Stage},
 		}})
-		warnings = append(warnings, Warning{Resource: &resource, Code: "mapping-conflict", Message: "mapping key exists for another API or stage; it will not be overwritten"})
+		owner := mapping.APIID
+		if mapping.APIName != "" {
+			owner = fmt.Sprintf("%s (%s)", mapping.APIID, mapping.APIName)
+		}
+		warnings = append(warnings, Warning{Resource: &resource, Code: MappingConflictCode, Message: fmt.Sprintf("mapping key %q on %s already points to API %s stage %s; it will not be overwritten", desired.Key, desired.DomainName, owner, mapping.Stage)})
 		return changes, warnings
 	}
 	return []Change{{Resource: resource, Action: Create, Diffs: []Difference{

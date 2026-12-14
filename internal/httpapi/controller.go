@@ -1,6 +1,9 @@
 package httpapi
 
-import "context"
+import (
+	"context"
+	"fmt"
+)
 
 // Observed is the controller's snapshot of one existing HTTP API and its
 // default stage. It is deliberately independent from the AWS SDK.
@@ -27,6 +30,29 @@ type ObservedRoute struct {
 	RouteKey    string
 	Target      string
 	Integration string
+	// AuthorizationType is the live route authorization (NONE, AWS_IAM, JWT,
+	// CUSTOM). Empty is read as NONE. AuthorizerID is set when an authorizer
+	// guards the route.
+	AuthorizationType string
+	AuthorizerID      string
+}
+
+// ObservedAuthorizer is one live authorizer of an HTTP API.
+type ObservedAuthorizer struct {
+	ID   string
+	Name string
+	Type string
+}
+
+type AuthorizerPage struct {
+	Items []ObservedAuthorizer
+	Next  string
+}
+
+// AuthorizerReader lists the authorizers of an API. The reimport guard needs it
+// for every adopted API and fails closed when the client cannot read them.
+type AuthorizerReader interface {
+	ListAuthorizers(context.Context, string, string) (AuthorizerPage, error)
 }
 
 type ObservedIntegration struct {
@@ -57,6 +83,9 @@ type ObservedMapping struct {
 	Key        string
 	APIID      string
 	Stage      string
+	// APIName is the name of the API the mapping points to, when something that reports a conflict has looked it up
+	// (DescribeAPI); empty otherwise.
+	APIName string
 }
 
 type MappingPage struct {
@@ -103,6 +132,25 @@ type API struct {
 	ID        string
 	Name      string
 	ManagedBy string
+}
+
+// APIGetter reads one API by id. A client may offer it so a message can name an API (DescribeAPI).
+type APIGetter interface {
+	GetAPI(context.Context, string) (API, error)
+}
+
+// DescribeAPI names an API for a message: "<id> (<name>)", or only the id when the client cannot read it or the read
+// fails. It is best effort and read only: the name never decides anything.
+func DescribeAPI(ctx context.Context, client any, id string) string {
+	getter, ok := client.(APIGetter)
+	if !ok || id == "" {
+		return id
+	}
+	api, err := getter.GetAPI(ctx, id)
+	if err != nil || api.Name == "" {
+		return id
+	}
+	return fmt.Sprintf("%s (%s)", id, api.Name)
 }
 
 type APICreator interface {

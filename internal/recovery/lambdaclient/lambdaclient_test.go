@@ -17,6 +17,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	"github.com/aws/aws-sdk-go-v2/service/lambda/types"
 	"github.com/aws/smithy-go/middleware"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/ratelimit"
@@ -44,6 +45,10 @@ func opOf(r *http.Request) string {
 		return "UpdateAlias"
 	case strings.HasSuffix(p, "/versions") && r.Method == http.MethodPost:
 		return "PublishVersion"
+	case strings.HasSuffix(p, "/configuration") && r.Method == http.MethodPut:
+		return "UpdateFunctionConfiguration"
+	case strings.HasSuffix(p, "/functions") && r.Method == http.MethodPost:
+		return "CreateFunction"
 	case strings.HasSuffix(p, "/invocations"):
 		return "Invoke"
 	}
@@ -380,5 +385,83 @@ func TestClassicInvokeKeepsTheSDKDefaultOfThreeAttempts(t *testing.T) {
 		if n := srv.count("Invoke"); n != 3 {
 			t.Errorf("%s: Invoke reached AWS %d times, want 3 (SDK default)", name, n)
 		}
+	}
+}
+
+func roleNotAssumable() (*http.Response, error) {
+	return reply(400, "InvalidParameterValueException", `{"Message":"The role defined for the function cannot be assumed by Lambda.","Type":"User"}`), nil
+}
+
+func badParameter() (*http.Response, error) {
+	return reply(400, "InvalidParameterValueException", `{"Message":"Handler is too long.","Type":"User"}`), nil
+}
+
+// instantRole makes the role propagation wait free.
+func instantRole() ratelimit.Option {
+	p := ratelimit.RolePropagationPolicy
+	p.Clock = &instant{now: time.Unix(1_000_000, 0)}
+	return ratelimit.WithRolePropagationRetry(p)
+}
+
+// Right after the role is created or changed Lambda refuses the function until IAM propagates: both clients,
+// the engine's and the classic deployer's, send CreateFunction and UpdateFunctionConfiguration again, and only
+// for that message.
+func TestRolePropagationIsRetriedByBothClients(t *testing.T) {
+	create := &lambda.CreateFunctionInput{FunctionName: awssdk.String("f"), Role: awssdk.String("arn:aws:iam::1:role/r"), Code: &types.FunctionCode{ZipFile: []byte("z")}}
+	update := &lambda.UpdateFunctionConfigurationInput{FunctionName: awssdk.String("f")}
+
+	clients := map[string]func(srv *lambdaServer) interface {
+		CreateFunction(context.Context, *lambda.CreateFunctionInput, ...func(*lambda.Options)) (*lambda.CreateFunctionOutput, error)
+		UpdateFunctionConfiguration(context.Context, *lambda.UpdateFunctionConfigurationInput, ...func(*lambda.Options)) (*lambda.UpdateFunctionConfigurationOutput, error)
+	}{
+		"recoverable": func(srv *lambdaServer) interface {
+			CreateFunction(context.Context, *lambda.CreateFunctionInput, ...func(*lambda.Options)) (*lambda.CreateFunctionOutput, error)
+			UpdateFunctionConfiguration(context.Context, *lambda.UpdateFunctionConfigurationInput, ...func(*lambda.Options)) (*lambda.UpdateFunctionConfigurationOutput, error)
+		} {
+			return Lambda(config(srv), limiter(t), instantRole())
+		},
+		"classic": func(srv *lambdaServer) interface {
+			CreateFunction(context.Context, *lambda.CreateFunctionInput, ...func(*lambda.Options)) (*lambda.CreateFunctionOutput, error)
+			UpdateFunctionConfiguration(context.Context, *lambda.UpdateFunctionConfigurationInput, ...func(*lambda.Options)) (*lambda.UpdateFunctionConfigurationOutput, error)
+		} {
+			return ClassicLambda(config(srv), limiter(t), instantRole())
+		},
+	}
+
+	for name, build := range clients {
+		t.Run(name, func(t *testing.T) {
+			srv := newServer()
+			srv.script["CreateFunction"] = []func() (*http.Response, error){roleNotAssumable, roleNotAssumable, roleNotAssumable}
+			srv.script["UpdateFunctionConfiguration"] = []func() (*http.Response, error){roleNotAssumable, roleNotAssumable}
+			c := build(srv)
+
+			if _, err := c.CreateFunction(t.Context(), create); err != nil {
+				t.Fatalf("CreateFunction: %v", err)
+			}
+			if n := srv.count("CreateFunction"); n != 4 {
+				t.Fatalf("CreateFunction reached AWS %d times, want 4 (3 refusals, then success)", n)
+			}
+			if _, err := c.UpdateFunctionConfiguration(t.Context(), update); err != nil {
+				t.Fatalf("UpdateFunctionConfiguration: %v", err)
+			}
+			if n := srv.count("UpdateFunctionConfiguration"); n != 3 {
+				t.Fatalf("UpdateFunctionConfiguration reached AWS %d times, want 3", n)
+			}
+
+			// Any other invalid parameter is the caller's mistake: one attempt.
+			srv.script["CreateFunction"] = []func() (*http.Response, error){badParameter}
+			before := srv.count("CreateFunction")
+			if _, err := c.CreateFunction(t.Context(), create); err == nil || srv.count("CreateFunction") != before+1 {
+				t.Fatalf("another InvalidParameterValueException must not be retried: err %v, %d calls", err, srv.count("CreateFunction")-before)
+			}
+
+			// The retry is bounded: a role that never propagates fails after 6 attempts, with the AWS error.
+			srv.script["CreateFunction"] = []func() (*http.Response, error){roleNotAssumable, roleNotAssumable, roleNotAssumable, roleNotAssumable, roleNotAssumable, roleNotAssumable, roleNotAssumable, roleNotAssumable}
+			before = srv.count("CreateFunction")
+			_, err := c.CreateFunction(t.Context(), create)
+			if !ratelimit.IsRolePropagation(err) || srv.count("CreateFunction")-before != 6 {
+				t.Fatalf("want the role error after 6 attempts, got err %v after %d", err, srv.count("CreateFunction")-before)
+			}
+		})
 	}
 }

@@ -19,7 +19,7 @@ import (
 // The parallel executor (contract-15, design 5.1 and 3.6). The plan keeps its order; this file derives the phases
 // from it:
 //
-//	P0  global steps before the functions (ENSURE_IAM)
+//	P0  global steps before the functions (ENSURE_IAM, SYNC_SECRETS)
 //	P1  build: per function, in the pool, every lane step up to PREFLIGHT (CREATE_FUNCTION, UPDATE_CODE,
 //	    UPDATE_PUBLISHED_CONFIG, fields, PUBLISH_VERSION, PREFLIGHT); a function with no UPDATE_ALIAS runs all of it here
 //	B1  join: everything built and preflighted, nobody moved traffic (not a ledger step: derived from rows + AWS)
@@ -48,7 +48,7 @@ func (x *executor) splitPlan() (pre []PlanStep, lanes []*laneSteps, tail []PlanS
 	moved := map[string]bool{}
 	for _, ps := range x.plan.Steps {
 		switch ps.Kind {
-		case model.StepEnsureIAM:
+		case model.StepEnsureIAM, model.StepSyncSecrets:
 			pre = append(pre, ps)
 		case model.StepReconcileHTTPAPI, model.StepSyncTriggers, model.StepValidateService, model.StepDeleteFunction:
 			tail = append(tail, ps)
@@ -370,6 +370,7 @@ func (x *executor) settle(lanes []*laneSteps, rp *strategy.Plan) []laneFailure {
 // contract: a lost lease is BLOCKED (failStep), a lane row left open is BLOCKED AWS_RESULT_UNKNOWN at the lowest open
 // step, and otherwise failStep's own rules (FAILED, ROLLED_BACK, BLOCKED) with the pooled restore.
 func (x *executor) failParallel(fails []laneFailure) (*Result, error) {
+	x.warnSecretsStay()
 	best := 0
 	seqs := make([]int64, len(fails))
 	for i, f := range fails {

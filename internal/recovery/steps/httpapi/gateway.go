@@ -18,9 +18,10 @@ type gateway struct {
 }
 
 var (
-	errNoMappingReader = errors.New("mapping reader is unavailable")
-	errNoMappingWriter = errors.New("mapping writer is unavailable")
-	errNoCreator       = errors.New("client cannot create APIs")
+	errNoMappingReader    = errors.New("mapping reader is unavailable")
+	errNoMappingWriter    = errors.New("mapping writer is unavailable")
+	errNoCreator          = errors.New("client cannot create APIs")
+	errNoAuthorizerReader = errors.New("authorizer reader is unavailable")
 )
 
 // Reads.
@@ -35,6 +36,13 @@ func (g gateway) GetStage(ctx context.Context, apiID, stage string) (apiv2.Obser
 
 func (g gateway) ListRoutes(ctx context.Context, apiID, token string) (apiv2.RoutePage, error) {
 	return g.c.ListRoutes(ctx, apiID, token)
+}
+
+func (g gateway) ListAuthorizers(ctx context.Context, apiID, token string) (apiv2.AuthorizerPage, error) {
+	if r, ok := g.c.(apiv2.AuthorizerReader); ok {
+		return r.ListAuthorizers(ctx, apiID, token)
+	}
+	return apiv2.AuthorizerPage{}, errNoAuthorizerReader
 }
 
 func (g gateway) GetIntegration(ctx context.Context, apiID, id string) (apiv2.ObservedIntegration, error) {
