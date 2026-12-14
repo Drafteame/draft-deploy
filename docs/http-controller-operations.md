@@ -29,6 +29,19 @@ Result: partial failure
 
 The error must preserve the original promotion failure and include any error encountered while rereading the stage for diagnosis. If Lambda completion succeeded before the API failed, the result must say so explicitly because the Lambda aliases may already reference the new versions.
 
+## Finding the API
+
+With `httpApi.apiId` set, the API is that id and no ownership check applies. Without it the API is found by name (`<stage>-<service>`, or the name of `resources.httpApi`), and `plan` and `deploy` use the same rule (`httpapi.ResolveByName`):
+
+| APIs with the name | `plan` | `deploy` |
+|---|---|---|
+| none | `CREATE HTTP API` | creates it, tagged `managedBy=draft-deploy` |
+| one tagged `managedBy=draft-deploy` | reads it | reuses it |
+| one without the tag | read error `HTTP API "<name>" exists but is not managed by draft-deploy` (exit 1) | same error |
+| several | read error `ambiguous HTTP API "<name>": candidates=[...]` (exit 1) | same error |
+
+An existing API that Serverless created has no tag, so it is never reused by name: name it with `httpApi.apiId`. Adopting an untagged API by name is deliberately not done.
+
 ## Reimport guard for an adopted API
 
 An API named by `httpApi.apiId` (or a resource ref) was not created by draft-deploy, so what it serves today is not only what the PKL declares. The reimport overwrites the API with the PKL definition: live routes the PKL does not declare disappear, and the generated definition carries no authorizers. Before any function is deployed, `deploy` reads the API and refuses to continue when it has:

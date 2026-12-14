@@ -82,28 +82,31 @@ func Observe(ctx context.Context, client APIGatewayV2, desired Desired) (Observe
 }
 
 func resolveAPI(ctx context.Context, client APIGatewayV2, desired Desired) (API, error) {
-	var matches []API
-	var token string
-	for {
-		page, err := client.ListAPIs(ctx, token)
+	if desired.APIID == "" {
+		// Same criterion as deploy: one API with the name, managed by draft-deploy.
+		api, found, err := ResolveByName(ctx, client, desired.Name)
 		if err != nil {
-			return API{}, fmt.Errorf("listing HTTP APIs: %w", err)
+			return API{}, err
 		}
-		for _, api := range page.Items {
-			if desired.APIID != "" && api.ID == desired.APIID || desired.APIID == "" && api.Name == desired.Name {
-				matches = append(matches, api)
-			}
+		if !found {
+			return API{}, fmt.Errorf("%w (id=%q name=%q)", ErrAPINotFound, desired.APIID, desired.Name)
 		}
-		if page.Next == "" {
-			break
+		return api, nil
+	}
+	var matches []API
+	err := listAPIs(ctx, client, func(api API) {
+		if api.ID == desired.APIID {
+			matches = append(matches, api)
 		}
-		token = page.Next
+	})
+	if err != nil {
+		return API{}, err
 	}
 	if len(matches) == 0 {
 		return API{}, fmt.Errorf("%w (id=%q name=%q)", ErrAPINotFound, desired.APIID, desired.Name)
 	}
 	if len(matches) > 1 {
-		return API{}, fmt.Errorf("ambiguous HTTP API %q: candidates=%v", desired.Name, matches)
+		return API{}, &AmbiguousAPIError{Name: desired.Name, Candidates: matches}
 	}
 	return matches[0], nil
 }

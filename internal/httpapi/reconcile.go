@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-
-	"github.com/Drafteame/draft-deploy/internal/config"
 )
 
 // LambdaCompletion finishes the aliases that the compiled HTTP definition
@@ -30,7 +28,7 @@ func ReconcileWithLogger(ctx context.Context, apiClient APIGatewayV2, permission
 // writes. Missing owned APIs are allowed; Reconcile creates them later.
 func Preflight(ctx context.Context, client APIGatewayV2, desired Desired) (Desired, error) {
 	if desired.APIID == "" {
-		api, found, err := findAPIByName(ctx, client, desired.Name)
+		api, found, err := ResolveByName(ctx, client, desired.Name)
 		if err != nil {
 			return desired, err
 		}
@@ -192,7 +190,7 @@ func reconcile(ctx context.Context, apiClient APIGatewayV2, permissions LambdaPe
 }
 
 func ensureAPI(ctx context.Context, client APIGatewayV2, desired Desired) (string, error) {
-	api, found, err := findAPIByName(ctx, client, desired.Name)
+	api, found, err := ResolveByName(ctx, client, desired.Name)
 	if err != nil {
 		return "", err
 	}
@@ -211,35 +209,6 @@ func ensureAPI(ctx context.Context, client APIGatewayV2, desired Desired) (strin
 		return "", fmt.Errorf("created HTTP API %q without an ID", desired.Name)
 	}
 	return api.ID, nil
-}
-
-func findAPIByName(ctx context.Context, client APIGatewayV2, name string) (API, bool, error) {
-	var matches []API
-	for token := ""; ; {
-		page, err := client.ListAPIs(ctx, token)
-		if err != nil {
-			return API{}, false, err
-		}
-		for _, api := range page.Items {
-			if api.Name == name {
-				matches = append(matches, api)
-			}
-		}
-		if page.Next == "" {
-			break
-		}
-		token = page.Next
-	}
-	if len(matches) > 1 {
-		return API{}, false, fmt.Errorf("ambiguous HTTP API %q: candidates=%v", name, matches)
-	}
-	if len(matches) == 0 {
-		return API{}, false, nil
-	}
-	if matches[0].ManagedBy != config.ManagedBy {
-		return API{}, false, fmt.Errorf("HTTP API %q exists but is not managed by %s", name, config.ManagedBy)
-	}
-	return matches[0], true, nil
 }
 
 func validateMapping(ctx context.Context, apiClient APIGatewayV2, desired Desired) (bool, error) {
