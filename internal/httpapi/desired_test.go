@@ -220,3 +220,96 @@ func TestCompileOmitsRoutesOfFunctionsDisabledForTheStage(t *testing.T) {
 		t.Fatalf("prod routes = %v", got)
 	}
 }
+
+func anyMethodService(events ...map[string]any) *config.ServiceConfig {
+	return &config.ServiceConfig{
+		Name: "any-probe", Stage: "dev", Region: "us-east-2", Role: "arn:aws:iam::776658659836:role/test",
+		HTTPAPI: &config.HTTPAPIConfig{},
+		Functions: map[string]config.FunctionConfig{
+			"catchall": {Events: events},
+		},
+	}
+}
+
+func compiledPaths(t *testing.T, service *config.ServiceConfig) (Desired, map[string]map[string]any) {
+	t.Helper()
+	desired, err := Compile(service)
+	if err != nil {
+		t.Fatalf("Compile() error = %v", err)
+	}
+	var doc struct {
+		Paths map[string]map[string]any `json:"paths"`
+	}
+	if err := json.Unmarshal(desired.OpenAPI, &doc); err != nil {
+		t.Fatalf("unmarshal OpenAPI: %v", err)
+	}
+	return desired, doc.Paths
+}
+
+// An ANY route is declared with the x-amazon-apigateway-any-method extension;
+// `any` is not an OpenAPI operation and must never be emitted.
+func TestCompileEmitsAnyRouteAsAmazonAnyMethodExtension(t *testing.T) {
+	_, paths := compiledPaths(t, anyMethodService(map[string]any{"httpApi": map[string]any{"path": "/x", "method": "ANY"}}))
+	item := paths["/x"]
+	if _, bad := item["any"]; bad {
+		t.Fatalf("path item must not contain an `any` operation: %v", item)
+	}
+	if len(item) != 1 {
+		t.Fatalf("path item = %v, want only the any-method extension", item)
+	}
+	operation, ok := item["x-amazon-apigateway-any-method"].(map[string]any)
+	if !ok {
+		t.Fatalf("path item = %v, want x-amazon-apigateway-any-method", item)
+	}
+	integration := operation["x-amazon-apigateway-integration"].(map[string]any)
+	if integration["type"] != "aws_proxy" || integration["payloadFormatVersion"] != "2.0" {
+		t.Errorf("integration = %v", integration)
+	}
+	if got := operation["responses"].(map[string]any)["default"].(map[string]any)["description"]; got != "Default response for ANY /x" {
+		t.Errorf("default response description = %#v", got)
+	}
+}
+
+// ANY next to a specific method on the same path: both are declared. API
+// Gateway routes a request to the most specific route, so GET /x keeps going to
+// its own integration and every other method falls to ANY /x.
+func TestCompileDeclaresAnyNextToSpecificMethodOnTheSamePath(t *testing.T) {
+	_, paths := compiledPaths(t, anyMethodService(
+		map[string]any{"httpApi": map[string]any{"path": "/x", "method": "ANY"}},
+		map[string]any{"httpApi": map[string]any{"path": "/x", "method": "GET"}},
+	))
+	item := paths["/x"]
+	if _, ok := item["get"]; !ok {
+		t.Errorf("path item = %v, want get", item)
+	}
+	if _, ok := item["x-amazon-apigateway-any-method"]; !ok {
+		t.Errorf("path item = %v, want x-amazon-apigateway-any-method", item)
+	}
+	if len(item) != 2 {
+		t.Errorf("path item = %v, want exactly get and the extension", item)
+	}
+}
+
+// Documents of services without ANY routes are byte for byte what they were
+// before ANY was supported: the lowercase operation name is unchanged.
+func TestCompileKeepsLowercaseOperationsForOtherMethods(t *testing.T) {
+	service := anyMethodService()
+	service.Functions = map[string]config.FunctionConfig{}
+	for i, method := range []string{"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"} {
+		service.Functions["fn"+method] = config.FunctionConfig{Events: []map[string]any{{"httpApi": map[string]any{"path": "/m" + string(rune('a'+i)), "method": method}}}}
+	}
+	desired, paths := compiledPaths(t, service)
+	for i, method := range []string{"get", "post", "put", "patch", "delete", "head", "options"} {
+		path := "/m" + string(rune('a'+i))
+		if _, ok := paths[path][method]; !ok || len(paths[path]) != 1 {
+			t.Errorf("%s = %v, want only %q", path, paths[path], method)
+		}
+	}
+	if strings.Contains(string(desired.OpenAPI), "x-amazon-apigateway-any-method") {
+		t.Error("document without ANY routes must not carry the any-method extension")
+	}
+	want := `"/ma":{"get":{"responses":{"default":{"description":"Default response for GET /ma"}},"x-amazon-apigateway-integration":{`
+	if !strings.Contains(string(desired.OpenAPI), want) {
+		t.Errorf("GET operation serialization changed:\n%s", desired.OpenAPI)
+	}
+}
