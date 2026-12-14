@@ -22,6 +22,7 @@ import (
 	lambdasteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/lambda"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/lifecycle"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/runtime"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/secretsync"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/triggers"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 	"github.com/Drafteame/draft-deploy/internal/resources"
@@ -89,6 +90,8 @@ type StepSpec struct {
 	ValidateService []alias.Params
 	// ENSURE_IAM: Kit.IAM.EnsureIAM.
 	IAM *iam.EnsureInput
+	// SYNC_SECRETS: Kit.Secrets.Sync. It holds decrypted values in memory (see Plan).
+	Secrets *secretsync.SyncInput
 	// RECONCILE_HTTP_API: Kit.HTTPAPI.Reconcile.
 	HTTPAPI *httpapisteps.ReconcileInput
 	// SYNC_TRIGGERS: Kit.Triggers.Sync, or Kit.Triggers.RemoveStale when
@@ -156,11 +159,17 @@ func buildPlan(pi planInput) ([]PlanStep, error) {
 		name := f.Name
 		switch cs.Kind {
 		case model.StepEnsureIAM:
-			if pi.in.IAM == nil || pi.in.IAM.Role.Ref != "" {
-				continue // external role or none: no step
+			// External role or none: no IAM step.
+			if pi.in.IAM != nil && pi.in.IAM.Role.Ref == "" {
+				ei := pi.in.IAM.ensureInput(pi.in, pi.class)
+				add(cs.Kind, "", "", StepSpec{IAM: &ei})
 			}
-			ei := pi.in.IAM.ensureInput(pi.in, pi.class)
-			add(cs.Kind, "", "", StepSpec{IAM: &ei})
+			// SYNC_SECRETS goes right after ENSURE_IAM (a new role may need to read the secret) and before the first
+			// function step (the functions read the secret when their environment starts).
+			if pi.in.Secrets.needsStep() {
+				si := pi.in.Secrets.syncInput()
+				add(model.StepSyncSecrets, "", "", StepSpec{Secrets: &si})
+			}
 		case model.StepCreateFunction:
 			z, ok := pi.pkg.Zips[cs.Function]
 			if !ok {
@@ -293,6 +302,11 @@ func requireClients(steps []PlanStep, in Input, c Clients) error {
 		}
 		return nil
 	}
+	if in.Secrets != nil && (in.Secrets.needsStep() || len(in.Secrets.Changes.Deleted) > 0) {
+		if err := need(model.StepSyncSecrets, c.Secrets != nil, "Secrets Manager"); err != nil {
+			return err
+		}
+	}
 	if in.HTTPAPI != nil {
 		if err := need(model.StepReconcileHTTPAPI, c.API != nil, "HTTP API"); err != nil {
 			return err
@@ -324,6 +338,8 @@ func requireClients(steps []PlanStep, in Input, c Clients) error {
 			}
 		case model.StepEnsureIAM:
 			err = need(s.Kind, c.IAM != nil, "IAM")
+		case model.StepSyncSecrets:
+			err = need(s.Kind, c.Secrets != nil, "Secrets Manager")
 		}
 		if err != nil {
 			return err

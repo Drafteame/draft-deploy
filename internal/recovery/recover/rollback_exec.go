@@ -120,7 +120,7 @@ func (r *rollbacker) resolveLane(p model.Step) error {
 	switch p.Kind {
 	case model.StepSyncTriggers:
 		return syncPendingError(p, r.state.ActiveOperationID) // prepare refused it before the lease
-	case model.StepUpdatePublishedConfig, model.StepEnsureIAM, model.StepPreflight, model.StepValidateStage, model.StepValidateService:
+	case model.StepUpdatePublishedConfig, model.StepEnsureIAM, model.StepSyncSecrets, model.StepPreflight, model.StepValidateStage, model.StepValidateService:
 		verify = func(context.Context) (bool, string, error) { return false, "", nil }
 	case model.StepUpdateAlias:
 		verify, err = r.verifyAlias(p)
@@ -178,8 +178,11 @@ func (r *rollbacker) markSuperseded(p model.Step) error {
 }
 
 func supersededNote(k model.StepKind) string {
-	if k == model.StepEnsureIAM {
+	switch k {
+	case model.StepEnsureIAM:
 		return ": the IAM permissions it may have added stay"
+	case model.StepSyncSecrets:
+		return ": the secret keeps whatever the sync wrote (rollback does not change secrets)"
 	}
 	return ": $LATEST may have the configuration it applied"
 }
@@ -623,6 +626,9 @@ func (r *rollbacker) addWarnings() {
 			r.warn("the IAM permissions the deploy added stay (the previous code does not use them); a later deploy removes them")
 			break
 		}
+	}
+	for _, note := range secretsNotes(r.op, r.view.steps) {
+		r.warn("%s", note)
 	}
 	if r.view.latestTouched {
 		r.warn("$LATEST may keep the code or configuration of the failed deploy; it does not receive traffic and the next deploy corrects it before publishing")

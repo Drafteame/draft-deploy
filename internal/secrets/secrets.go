@@ -172,9 +172,18 @@ func Check(ctx context.Context, store Store, name string, desired map[string]str
 // excluded ones. It runs once every function deployed, so no deployed version
 // reads them anymore.
 func Prune(ctx context.Context, store Store, name string, desired map[string]string) ([]string, error) {
+	changes, err := PruneChanges(ctx, store, name, desired)
+	return changes.Deleted, err
+}
+
+// PruneChanges is Prune that also returns the versions around the write:
+// PreviousVersion is the one the keys were deleted from and Version the one that
+// no longer has them, which is what a restore of the deleted keys needs. Both are
+// empty when nothing was deleted.
+func PruneChanges(ctx context.Context, store Store, name string, desired map[string]string) (Changes, error) {
 	current, err := store.Get(ctx, name)
 	if err != nil {
-		return nil, fmt.Errorf("reading secret %s: %w", name, err)
+		return Changes{}, fmt.Errorf("reading secret %s: %w", name, err)
 	}
 	var deleted []string
 	kept := make(map[string]any, len(current.Values))
@@ -186,13 +195,14 @@ func Prune(ctx context.Context, store Store, name string, desired map[string]str
 		kept[key] = value
 	}
 	if len(deleted) == 0 {
-		return nil, nil
+		return Changes{}, nil
 	}
-	if _, err := store.Put(ctx, name, kept); err != nil {
-		return nil, fmt.Errorf("updating secret %s: %w", name, err)
+	version, err := store.Put(ctx, name, kept)
+	if err != nil {
+		return Changes{}, fmt.Errorf("updating secret %s: %w", name, err)
 	}
 	slices.Sort(deleted)
-	return deleted, nil
+	return Changes{Deleted: deleted, PreviousVersion: current.Version, Version: version}, nil
 }
 
 // diff compares the secret's current values with the desired ones and returns

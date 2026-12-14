@@ -63,6 +63,7 @@ func (x *executor) resumeStaged(pre []PlanStep, lanes []*laneSteps, tail []PlanS
 	}
 	x.applyLogRetention()
 	x.prune()
+	x.pruneSecrets()
 	return x.closeResume()
 }
 

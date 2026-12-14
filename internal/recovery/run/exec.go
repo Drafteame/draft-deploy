@@ -25,6 +25,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
 	lambdasteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/lambda"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/lifecycle"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/secretsync"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 	"github.com/Drafteame/draft-deploy/internal/recovery/strategy"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
@@ -160,6 +161,10 @@ type executor struct {
 	validatedPassed bool
 	warnings        []string
 	measurements    []string
+	// secretsResult is what this run's SYNC_SECRETS step wrote (names and versions), for the warning of a run that
+	// does not complete; secretsWarned says it was reported.
+	secretsResult *secretsync.Result
+	secretsWarned bool
 }
 
 func (x *executor) execute() (*Result, error) {
@@ -231,7 +236,7 @@ func (x *executor) start() error {
 	}
 	// The reason and the actor of an IAM removal go into the OP now, in the write that moves it to RUNNING and
 	// before the first step: a crash or a resume then finds the authorization in the OP (resume has no flag).
-	return x.writeOpWith(model.OpRunning, x.firstPhase(), model.DirectionForward, append(x.iamRemovalAudit(), x.routeRemovalAudit()...))
+	return x.writeOpWith(model.OpRunning, x.firstPhase(), model.DirectionForward, append(append(x.iamRemovalAudit(), x.routeRemovalAudit()...), x.secretsAudit()...))
 }
 
 // iamRemovalAudit is the iamRemovalReason and iamRemovalActor of the OP (DEV-904): only when the deploy carries
@@ -415,6 +420,15 @@ func (x *executor) step(ps PlanStep) error {
 			return &MissingClientError{Kind: ps.Kind, Client: "IAM"}
 		}
 		_, err := k.IAM.EnsureIAM(x.ctx, *sp.IAM)
+		return err
+	case model.StepSyncSecrets:
+		if k.Secrets == nil {
+			return &MissingClientError{Kind: ps.Kind, Client: "Secrets Manager"}
+		}
+		res, err := k.Secrets.Sync(x.ctx, *sp.Secrets)
+		if err == nil {
+			x.noteSecretsSynced(res.Result)
+		}
 		return err
 	case model.StepCreateFunction:
 		if _, err := k.Lifecycle.CreateFunction(x.ctx, *sp.Create); err != nil {
@@ -1130,6 +1144,7 @@ func definiteRejection(err error) bool {
 // move that was verified not applied or rejected is not restored (moveNeverApplied), so only a function
 // that really moved (and was restored here) makes the run ROLLED_BACK.
 func (x *executor) failStep(err error) (*Result, error) {
+	x.warnSecretsStay()
 	x.noteFailed()
 	x.recordLaneCauses(err)
 	// A restoration made inside the step (the failing function's own) that was left
@@ -1629,5 +1644,19 @@ func unmeasuredConsequence(r *strategy.Rollout) string {
 		return fmt.Sprintf("the direct release keeps its %s watch", r.Watch)
 	default:
 		return "the direct release has no watch: only the final healthcheck pings judge it"
+	}
+}
+
+// noteSecretsSynced keeps what the SYNC_SECRETS step wrote, to warn that it stays if the run does not complete. A repeat
+// that found nothing to change (a resume) does not replace the versions of the run that wrote.
+func (x *executor) noteSecretsSynced(raw string) {
+	res, ok := secretsync.ParseResult(raw)
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.secretsResult == nil || ok {
+		x.secretsResult = &secretsync.Result{}
+		if ok {
+			*x.secretsResult = res
+		}
 	}
 }

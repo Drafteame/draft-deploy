@@ -27,6 +27,10 @@ with the plugin.
 
 ## What a deploy does
 
+This is the default (classic) deploy. The recoverable deploy (`--state-table`
+and `--package-bucket`) does the same as a recorded step: see
+[the recoverable deploy](#the-recoverable-deploy).
+
 1. After the app config build, the file is decrypted in memory with the
    `Shopify/ejson` Go package; no `ejson` binary is needed.
 2. Keys added to the file and values modified in it are written to the secret,
@@ -58,6 +62,36 @@ Other rules:
   and leaves the secret in AWS as it is. Delete it by hand once no function
   version reads it.
 
+## The recoverable deploy
+
+With the recoverable mode on, the `secrets` block is synced too:
+
+1. **Before anything is reserved**, the file is decrypted in memory and compared
+   with the secret. It only reads. A file that cannot be decrypted, a secret that
+   cannot be read, or an empty file against a secret that has keys stops the
+   deploy with nothing written (no STATE, no operation, no package).
+   `draft-deploy plan` runs the same checks and lists the key names the deploy
+   would add, modify and delete, never a value.
+2. When there are keys to add or modify, or the secret does not exist, the plan
+   has a `SYNC_SECRETS` step, after `ENSURE_IAM` and before the first function
+   step. If the process dies around it, `resume` reads the secret, confirms the
+   step when the keys are already there and never writes them twice.
+3. Once every function deployed, the keys removed from the file are deleted from
+   the secret. This is not a step: it runs with the lease held, a failure is a
+   warning (the next deploy that completes deletes them) and it never runs when
+   the deploy does not complete. The operation records the names of the keys
+   deleted, never their values.
+
+The operation, its steps, the log, the report and the traces carry the names of
+the keys and the versions of the secret, never a value.
+
+`rollback` and `revert` do not change the secret. They warn that the deploy
+created or updated it, with the command that moves `AWSCURRENT` back to the
+previous version, and name the keys the deploy deleted with the command that
+restores them. The lease keeps two recoverable deploys of one service from
+overlapping; it does not protect against a classic deploy running at the same
+time.
+
 ## Single function deploys
 
 `deploy --function` does not sync secrets: the other functions of the service
@@ -67,7 +101,7 @@ the file and warns when they differ. Deploy the whole service to sync it.
 
 ## Failed deploys
 
-Nothing is rolled back. The functions that deployed already run with the new
+Nothing is rolled back (in the recoverable deploy `rollback` says so too, see above). The functions that deployed already run with the new
 values, so restoring the previous secret would break them. When the deploy
 fails after updating the secret, the log shows how to restore the previous
 version if needed:

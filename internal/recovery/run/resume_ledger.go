@@ -187,6 +187,15 @@ func (r *runner) verifierFor(s *Session, p model.Step) (engine.VerifyFunc, strin
 	case model.StepPreflight, model.StepValidateStage, model.StepValidateService,
 		model.StepEnsureIAM, model.StepReconcileHTTPAPI, model.StepSyncTriggers:
 		return supersede, p.Function, nil
+	case model.StepSyncSecrets:
+		// The plan has the step (SecretsDesired.ForceStep puts it there for an operation that synced): its Verify reads
+		// the secret and confirms a step whose write landed before the cut. Without it nothing can be said.
+		for _, ps := range s.Plan.Steps {
+			if ps.Kind == model.StepSyncSecrets && ps.Spec.Secrets != nil && s.Kit.Secrets != nil {
+				return s.Kit.Secrets.Verify(*ps.Spec.Secrets), p.Function, nil
+			}
+		}
+		return nil, "", fmt.Errorf("resume: the pending SYNC_SECRETS is not in the plan (the service declares no secrets, or the operation has no secretsSyncName), so it cannot be verified")
 	case model.StepCreateFunction:
 		for _, ps := range s.Plan.Steps {
 			if ps.Kind == model.StepCreateFunction && ps.Spec.Create != nil && ps.Spec.Create.Name == p.Function {

@@ -18,6 +18,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/pkg/aws"
 	coreplan "github.com/Drafteame/draft-deploy/internal/plan"
 	"github.com/Drafteame/draft-deploy/internal/resources"
+	"github.com/Drafteame/draft-deploy/internal/secrets"
 
 	"github.com/Drafteame/draft-deploy/internal/pkg/awsclient"
 	"github.com/Drafteame/draft-deploy/internal/recovery/lambdaclient"
@@ -253,6 +254,7 @@ func ExecWith(ctx context.Context, opts Options, out io.Writer, deps deployactio
 		}
 		result.Verifications = append(result.Verifications, metricsVerification)
 	}
+	planSecrets(ctx, cfg, nil, svc, serviceDir, &result)
 	result.Sort()
 	if opts.JSON {
 		err = coreplan.WriteJSON(out, result)
@@ -364,4 +366,39 @@ func mappingConflict(result coreplan.Result) error {
 		}
 	}
 	return nil
+}
+
+// planSecrets reports what the recoverable deploy would sync to the Secrets Manager secret of the service: key names only,
+// never values. A decryption, read or refusal error is a read error, the same the deploy stops with. It never writes.
+func planSecrets(ctx context.Context, cfg awssdk.Config, store secrets.Store, svc *config.ServiceConfig, serviceDir string, result *coreplan.Result) {
+	if svc.Secrets == nil {
+		return
+	}
+	resource := coreplan.ResourceIdentity{Type: "Secret", Name: svc.SecretsName()}
+	desired, err := deployaction.PlanSecrets(ctx, cfg, store, svc, serviceDir)
+	if err != nil {
+		result.Errors = append(result.Errors, coreplan.ReadError{Resource: &resource, Operation: "secrets", Err: err})
+		return
+	}
+	ch := desired.Changes
+	if ch.Empty() {
+		return
+	}
+	action := coreplan.Update
+	if ch.Created {
+		action = coreplan.Create
+	}
+	change := coreplan.Change{Resource: resource, Action: action}
+	for _, k := range []struct {
+		field string
+		keys  []string
+	}{{"keys.added", ch.Added}, {"keys.modified", ch.Modified}, {"keys.deleted", ch.Deleted}} {
+		if len(k.keys) > 0 {
+			change.Diffs = append(change.Diffs, coreplan.Difference{Field: k.field, Observed: nil, Desired: k.keys})
+		}
+	}
+	result.Changes = append(result.Changes, change)
+	if len(ch.Deleted) > 0 {
+		result.Warnings = append(result.Warnings, coreplan.Warning{Resource: &resource, Code: "secret-keys-deleted-after-deploy", Message: "keys removed from the EJSON file are deleted once the deploy completes"})
+	}
 }

@@ -249,12 +249,6 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 		svcCfg.Rollout = nil
 	}
 
-	// The EJSON sync belongs to the classic deploy: the recoverable run has no step for it, so a
-	// secrets block there would be skipped without a word.
-	if svcCfg.Secrets != nil && rec.Enabled() {
-		return fmt.Errorf("service.pkl declares a secrets block, which the recoverable deploy does not sync yet: remove --state-table/--package-bucket or the block")
-	}
-
 	log.Infof("Service: %s (%d functions)", svcCfg.Name, len(svcCfg.Functions))
 	span.SetAttributes(
 		attribute.String("deploy.service", svcCfg.Name),

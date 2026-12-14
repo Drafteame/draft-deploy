@@ -27,6 +27,7 @@ func (x *executor) finish() (*Result, error) {
 	}
 	x.applyLogRetention()
 	x.prune()
+	x.pruneSecrets()
 	return x.closeWith(model.DirectionForward, nil)
 }
 

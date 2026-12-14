@@ -234,6 +234,13 @@ func resumeOp(ctx context.Context, d Deps, in ResumeInput, state model.State, op
 	}
 	// Same for --allow-route-removal: the OP holds the authorization when the deploy found routes to remove.
 	r.in = withRecordedRouteRemoval(r.in, op)
+	// The same for the secrets sync: the OP says the operation synced the secret, so the plan keeps the SYNC_SECRETS step
+	// even when the write already landed and the preflight of this process finds nothing to change.
+	if op.SecretsSyncName != "" && r.in.Secrets != nil && r.in.Secrets.Name == op.SecretsSyncName {
+		sd := *r.in.Secrets
+		sd.ForceStep = true
+		r.in.Secrets = &sd
+	}
 	executed := false
 	defer func() {
 		if err != nil && !executed {
