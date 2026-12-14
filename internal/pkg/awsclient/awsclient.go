@@ -30,6 +30,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 )
@@ -133,6 +134,11 @@ func STS(cfg awssdk.Config) *sts.Client { return sts.NewFromConfig(Tune(cfg)) }
 
 // SSM builds the SSM client.
 func SSM(cfg awssdk.Config) *ssm.Client { return ssm.NewFromConfig(Tune(cfg)) }
+
+// SecretsManager builds the Secrets Manager client.
+func SecretsManager(cfg awssdk.Config) *secretsmanager.Client {
+	return secretsmanager.NewFromConfig(Tune(cfg))
+}
 
 // IAM builds the IAM client.
 func IAM(cfg awssdk.Config) *iam.Client { return iam.NewFromConfig(Tune(cfg)) }

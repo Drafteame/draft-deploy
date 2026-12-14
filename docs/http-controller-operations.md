@@ -33,4 +33,4 @@ The error must preserve the original promotion failure and include any error enc
 
 Use the normal deploy command with an explicit source and the service and stage selected by the pilot. Keep the captured previous deployment ID available for a deliberate restore command. Do not run the pilot concurrently with another deploy.
 
-The pilot prerequisites are permissions to read and update API Gateway v2 stages, APIs, routes, integrations, and deployments, plus permission to read and update Lambda alias resource policies. Route health, latency, custom domains, and new API creation are not part of this output yet.
+The pilot prerequisites are permissions to read and update API Gateway v2 stages, APIs, routes, integrations, and deployments, plus permission to read and update Lambda alias resource policies. A service that declares `secrets` also needs the permissions in [secrets](secrets.md#permissions). Route health, latency, custom domains, and new API creation are not part of this output yet.

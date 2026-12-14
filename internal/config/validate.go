@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -16,6 +17,9 @@ func (s *ServiceConfig) Validate() error {
 	}
 	if !stablePart.MatchString(s.Name) || !stablePart.MatchString(s.Stage) {
 		return fmt.Errorf("service name and stage must be non-empty stable identifiers")
+	}
+	if s.Secrets != nil && s.Secrets.File != "" && !filepath.IsLocal(s.Secrets.File) {
+		return fmt.Errorf("secrets.file %q must be a path inside the service directory", s.Secrets.File)
 	}
 	if err := s.Rollout.Validate(); err != nil {
 		return err

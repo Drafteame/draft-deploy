@@ -30,6 +30,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/pkg/pkl"
 	"github.com/Drafteame/draft-deploy/internal/recovery/strategy"
 	"github.com/Drafteame/draft-deploy/internal/resources"
+	"github.com/Drafteame/draft-deploy/internal/secrets"
 
 	"github.com/Drafteame/draft-deploy/internal/pkg/awsclient"
 	"github.com/Drafteame/draft-deploy/internal/recovery"
@@ -170,9 +171,13 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 	ctx = telemetry.WithEarly(ctx)
 
 	var roleResult *resources.RoleResult
+	var synced *secretSync
 	defer func() {
 		if roleResult != nil && err != nil {
 			log.Infof("partial deploy: IAM role %s remained created=%t updated=%t after failure", roleResult.Role.Name, roleResult.Created, roleResult.Updated)
+		}
+		if err != nil {
+			synced.reportFailure()
 		}
 	}()
 	// Opt-in of the recoverable mode: a pure read of the flags and the environment (no
@@ -239,6 +244,12 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 		svcCfg.Rollout = nil
 	}
 
+	// The EJSON sync belongs to the classic deploy: the recoverable run has no step for it, so a
+	// secrets block there would be skipped without a word.
+	if svcCfg.Secrets != nil && rec.Enabled() {
+		return fmt.Errorf("service.pkl declares a secrets block, which the recoverable deploy does not sync yet: remove --state-table/--package-bucket or the block")
+	}
+
 	log.Infof("Service: %s (%d functions)", svcCfg.Name, len(svcCfg.Functions))
 	span.SetAttributes(
 		attribute.String("deploy.service", svcCfg.Name),
@@ -255,7 +266,7 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 	}
 
 	if opts.DryRun {
-		return printDryRun(svcCfg, funcs)
+		return printDryRun(svcCfg, funcs, opts.Function)
 	}
 	if svcCfg.Role == "" {
 		svcCfg.Role, err = svcCfg.EffectiveRole(accountID)
@@ -385,6 +396,17 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 		return fmt.Errorf("building app config: %w", err)
 	}
 
+	if opts.Function != "" {
+		if err := checkSecrets(ctx, secrets.NewAWSSecretsManager(awsclient.SecretsManager(cfg)), awsclient.SSM(cfg), svcCfg, serviceDir); err != nil {
+			return fmt.Errorf("checking secrets: %w", err)
+		}
+	} else {
+		synced, err = syncSecrets(ctx, secrets.NewAWSSecretsManager(awsclient.SecretsManager(cfg)), awsclient.SSM(cfg), svcCfg, serviceDir)
+		if err != nil {
+			return fmt.Errorf("syncing secrets: %w", err)
+		}
+	}
+
 	d := deployer.NewWithLambda(cfg, lambdaclient.ClassicLambda(cfg, nil))
 
 	start := time.Now()
@@ -420,7 +442,7 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 		return fmt.Errorf("%d function(s) failed to deploy", failed)
 	}
 
-	return nil
+	return synced.prune(ctx)
 }
 
 // checkFunctionScope refuses --function when the service declares ANY HTTP API route (the

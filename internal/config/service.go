@@ -27,6 +27,7 @@ type ServiceConfig struct {
 	LogRetention  int                       `json:"logRetentionDays,omitempty"`
 	Alias         string                    `json:"alias"`
 	HTTPAPI       *HTTPAPIConfig            `json:"httpApi"`
+	Secrets       *SecretsConfig            `json:"secrets"`
 	Functions     map[string]FunctionConfig `json:"functions"`
 	// Skipped holds the keys of the functions the PKL disables for Stage
 	// (FunctionConfig.Enabled), sorted. Parse moves them out of Functions, so
@@ -88,6 +89,32 @@ func (h *HTTPAPIConfig) EffectiveMappingKey() string {
 		return h.MappingKey
 	}
 	return h.BasePath
+}
+
+// SecretsConfig points to the EJSON file synced to Secrets Manager before the
+// functions deploy.
+type SecretsConfig struct {
+	File       string `json:"file,omitempty"`
+	Name       string `json:"name,omitempty"`
+	PrivateKey string `json:"privateKey,omitempty"`
+}
+
+// SecretsFile returns the EJSON file relative to the service directory,
+// secrets/<stage>.ejson unless the service sets one.
+func (s *ServiceConfig) SecretsFile() string {
+	if s.Secrets.File != "" {
+		return s.Secrets.File
+	}
+	return filepath.Join("secrets", s.Stage+".ejson")
+}
+
+// SecretsName returns the Secrets Manager secret, the service name unless the
+// service sets one.
+func (s *ServiceConfig) SecretsName() string {
+	if s.Secrets.Name != "" {
+		return s.Secrets.Name
+	}
+	return s.Name
 }
 
 // logRetention returns how many days a function's logs are kept: its own
