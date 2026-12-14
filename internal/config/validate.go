@@ -23,6 +23,9 @@ func (s *ServiceConfig) Validate() error {
 	if err := s.validateConcurrency(); err != nil {
 		return err
 	}
+	if err := s.validateSourceDirs(); err != nil {
+		return err
+	}
 	if s.Resources == nil {
 		return nil
 	}

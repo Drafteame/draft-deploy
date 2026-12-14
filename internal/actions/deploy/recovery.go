@@ -424,7 +424,7 @@ func (r *Recovery) input(ctx context.Context, rr recoveryRun, owner store.Owner,
 // functionHealth is the healthcheck of one function, computed exactly as the
 // default deploy does (deployFunction): from the handler's imports and events.
 func functionHealth(serviceDir, key string, resolved config.ResolvedFunction, strategy deployer.RolloutStrategy) (alias.Health, error) {
-	sourceDir, err := config.FindSourceDir(serviceDir, key)
+	sourceDir, err := config.ResolveSourceDir(serviceDir, key, resolved.SourceDir)
 	if err != nil {
 		return alias.Health{}, err
 	}
