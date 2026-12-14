@@ -253,6 +253,7 @@ func run(cmd *cobra.Command, o *options) error {
 	res, err := rollbackFn(cmd.Context(), d.RollbackDeps, recoverpkg.RollbackInput{
 		Service: o.Service, Stage: o.Stage, Account: d.Account, Region: d.Region, Repo: o.Repo, Owner: owner, Alias: o.Alias,
 		FunctionHealth: health, SkipHealthcheck: o.SkipHealthcheck, AcceptIrreversible: o.AcceptIrreversible,
+		Actor: runpkg.DeployActor(os.Getenv),
 	})
 	report(cmd.OutOrStdout(), o, res)
 	writeOutcome(o, res, err)

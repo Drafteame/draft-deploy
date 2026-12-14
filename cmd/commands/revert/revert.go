@@ -251,6 +251,7 @@ func run(cmd *cobra.Command, o *options) error {
 	res, err := revertFn(cmd.Context(), d.RevertDeps, recoverpkg.RevertInput{
 		Service: o.Service, Stage: o.Stage, Account: d.Account, Region: d.Region, Repo: o.Repo, Owner: owner, Alias: o.Alias,
 		Function: o.Function, ToGeneration: o.ToGeneration, ToSHA: o.ToSHA, FunctionHealth: health, SkipHealthcheck: o.SkipHealthcheck,
+		Actor: runpkg.DeployActor(os.Getenv),
 	})
 	report(cmd.OutOrStdout(), o, res)
 	rep := reportOf(res, err)

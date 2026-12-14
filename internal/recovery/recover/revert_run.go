@@ -693,6 +693,9 @@ func (v *reverter) closeOp() error {
 		PK: v.pk, OpID: v.opID, OpRevision: op.Revision, Fence: v.lease.Fence(), BaseGeneration: op.BaseGeneration,
 		Baseline: ref, Direction: model.DirectionForward, ClosedAt: time.Now(),
 	}
+	if actor := strings.TrimSpace(v.in.Actor); actor != "" {
+		cin.OpChanges = append(cin.OpChanges, store.Set("rolledBackBy", actor))
+	}
 	for range maxResultUnknownRetries {
 		if err = v.d.Store.Close(v.work, cin); !errors.Is(err, store.ErrResultUnknown) {
 			break

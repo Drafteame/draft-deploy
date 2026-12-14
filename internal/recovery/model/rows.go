@@ -102,6 +102,10 @@ type Op struct {
 	// or by a run that had none, has them empty and every reader must accept that.
 	Branch  string `dynamodbav:"branch,omitempty"`
 	Trigger string `dynamodbav:"trigger,omitempty"`
+	// RolledBackBy is who ran the `rollback` or `revert` command that closed the operation (GITHUB_TRIGGERING_ACTOR, else
+	// GITHUB_ACTOR), written in the close transaction. It is not Actor, which stays who started the deploy. Absent when the
+	// operation was rolled back by the deploy itself, when the CI exported no actor and in an op from before the field.
+	RolledBackBy string `dynamodbav:"rolledBackBy,omitempty"`
 	// ClosedAt is when the operation closed into ClosedGeneration (epoch milliseconds, UTC), set by the close transaction.
 	// Absent on operations closed before the field existed and on those that close without raising the generation.
 	ClosedAt int64 `dynamodbav:"closedAt,omitempty"`

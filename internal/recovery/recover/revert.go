@@ -133,6 +133,8 @@ type RevertInput struct {
 	FunctionHealth  map[string]alias.Health
 	SkipHealthcheck bool
 	Concurrency     int
+	// Actor is who runs the revert (run.DeployActor); it is recorded as the rolledBackBy of the REVERT operation. Optional.
+	Actor string
 }
 
 func (in RevertInput) validate() error {
