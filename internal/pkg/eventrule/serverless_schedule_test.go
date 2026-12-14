@@ -167,6 +167,38 @@ func TestCheckUndeclaredServerlessSchedulesNoFunctionsReadsNothing(t *testing.T)
 	}
 }
 
+func TestCheckUndeclaredServerlessSchedulesPagesThroughListRules(t *testing.T) {
+	fn := ServerlessScheduleFunction{Key: "fn", AWSName: "svc-dev-fn", Declared: map[string]bool{}}
+	late := "svc-dev-FnEventsRuleSchedule9-ZZZZZZZZZZZZ" // sorts last: it is on page 2 with pageSize 2
+	rules := map[string][]string{
+		"svc-dev-AEventsRuleSchedule1-AAAAAAAAAAAA": {arn("svc-dev-a")},
+		"svc-dev-BEventsRuleSchedule1-BBBBBBBBBBBB": {arn("svc-dev-b")},
+		late: {arn("svc-dev-fn")},
+	}
+	api := &fakeRules{rules: rules, pageSize: 2}
+	err := CheckUndeclaredServerlessSchedules(context.Background(), api, "svc", "dev", []ServerlessScheduleFunction{fn})
+	if err == nil || !strings.Contains(err.Error(), late) {
+		t.Fatalf("a rule on page 2 of ListRules must be found, got %v", err)
+	}
+	if api.listCalls != 2 {
+		t.Fatalf("ListRules calls = %d, want 2 pages", api.listCalls)
+	}
+}
+
+func TestCheckUndeclaredServerlessSchedulesPagesThroughListTargetsByRule(t *testing.T) {
+	fn := ServerlessScheduleFunction{Key: "fn", AWSName: "svc-dev-fn", Declared: map[string]bool{}}
+	rule := "svc-dev-FnEventsRuleSchedule1-ABCDEFGHIJKL"
+	// The function is the third target: with pageSize 2 it is on page 2 of ListTargetsByRule.
+	api := &fakeRules{rules: map[string][]string{rule: {arn("svc-dev-x"), arn("svc-dev-y"), arn("svc-dev-fn")}}, pageSize: 2}
+	err := CheckUndeclaredServerlessSchedules(context.Background(), api, "svc", "dev", []ServerlessScheduleFunction{fn})
+	if err == nil || !strings.Contains(err.Error(), rule) {
+		t.Fatalf("a target on page 2 of ListTargetsByRule must be found, got %v", err)
+	}
+	if api.tgtCalls != 2 {
+		t.Fatalf("ListTargetsByRule calls = %d, want 2 pages", api.tgtCalls)
+	}
+}
+
 func TestCheckUndeclaredServerlessSchedulesNamesTheMissingPermission(t *testing.T) {
 	rule := "svc-dev-FnEventsRuleSchedule1-ABCDEFGHIJKL"
 	fn := ServerlessScheduleFunction{Key: "fn", AWSName: "svc-dev-fn", Declared: map[string]bool{}}
