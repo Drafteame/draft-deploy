@@ -19,7 +19,9 @@ import (
 func TestCutMidwayAndResumeLeavesTheSameRoleAsAnUncutDeploy(t *testing.T) {
 	in := input(map[string]map[string]any{"a": policy("*", "s3:GetObject", "s3:PutObject"), "b": policy("*", "sqs:SendMessage")})
 	seed := func(e *env) {
-		e.iam.seed(roleName, []string{"old.amazonaws.com"}, config.ManagedBy, map[string]map[string]any{"a": policy("*", "s3:GetObject")})
+		// The role has no trust yet, so adding the service is an addition the IAM rule lets through; a role that
+		// trusted another service would make the deploy a removal that needs --allow-iam-removal.
+		e.iam.seed(roleName, nil, config.ManagedBy, map[string]map[string]any{"a": policy("*", "s3:GetObject")})
 	}
 
 	ref := newEnv(t)
