@@ -1,3 +1,9 @@
+## v0.16.1 (2026-12-14)
+
+### Bug Fixes
+
+- **recovery**: rename the test outcome type that collides with the outcome package under faultinject (#130)
+
 ## v0.16.0 (2026-12-14)
 
 ### Features
