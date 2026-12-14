@@ -8,7 +8,9 @@ import (
 	"math/rand/v2"
 	"os"
 	"os/exec"
+	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -152,18 +154,25 @@ func goldenPayload() []byte {
 	return b.Bytes()
 }
 
+// goldenGoMinor is the Go release line that generated the golden below. compress/flate does not promise the same bytes across
+// releases: Go 1.26.4 (the one of devenv) gives 642627 bytes instead of 645489, while 1.27.0 and 1.27.3 (the one of the CI
+// devshell, backend-ci `ci-deploy`) give the golden. Under another line the test skips instead of failing, so the suite does
+// not go red for whoever works with a different toolchain; the CI runs it.
+const goldenGoMinor = "go1.27"
+
 // The golden was produced by pkgstore.Normalize at c7570a6 (inflate and deflate) with Go 1.27.0, over the ZIP that
-// buildZip writes for goldenPayload. It only holds with the Go version that generated it: compress/flate does not promise
-// the same bytes across releases, and Go 1.26.4 (the one in devenv) and 1.26.7 give other bytes (642627 instead of 645489 with 1.26.4).
-// The ZIPs that `prepare` writes, and so every package hash, come from the Go version that built the draft-deploy binary.
+// buildZip writes for goldenPayload. The ZIPs that `prepare` writes, and so every package hash, come from the Go version that
+// built the draft-deploy binary.
 //
-// If this fails:
-//   - Check `go version` first: run the suite with Go 1.27.0 (GOTOOLCHAIN=go1.27.0) and it passes again.
-//   - If the failure is under the Go version the release is built with, compress/flate changed its output and every package
-//     hash changes with it: check that it is on purpose, then regenerate wantLen and wantSHA below with that Go version and
-//     update the version named in this comment.
+// If it fails under Go 1.27.x, compress/flate changed its output inside the line and every package hash changes with it:
+// check that it is on purpose, then regenerate wantLen and wantSHA with that Go version. When the CI moves to another Go line
+// (check `go version` in the ci-deploy devshell of backend-ci), regenerate the golden with it and change goldenGoMinor. To run
+// the test under devenv: GOTOOLCHAIN=go1.27.3 go test ./internal/recovery/pkgstore -run TestNormalizeGolden.
 func TestNormalizeGolden(t *testing.T) {
 	t.Parallel()
+	if v := runtime.Version(); !strings.HasPrefix(v, goldenGoMinor+".") && v != goldenGoMinor {
+		t.Skipf("the golden was generated with %s and compress/flate writes other bytes under %s: run with GOTOOLCHAIN=go1.27.3 to check it", goldenGoMinor, v)
+	}
 	const (
 		wantLen = 645489
 		wantSHA = "2d8c91c81fff44308988d186d035ba7117cc16aef2adb9f506ac37eadfa7a6bf"
