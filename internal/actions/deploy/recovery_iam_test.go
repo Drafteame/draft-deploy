@@ -66,7 +66,7 @@ func TestInputRefusesAnIncompleteIAMRemoval(t *testing.T) {
 // --reason on its own still means nothing (and --allow-iam-removal gives it a meaning).
 func TestReasonAloneIsStillRefused(t *testing.T) {
 	_, err := (&Recovery{Getenv: adoptEnv(nil)}).adoptDriftArgs(Options{AdoptReason: "x"})
-	if err == nil || !strings.Contains(err.Error(), "--adopt-drift or --allow-iam-removal") {
+	if err == nil || !strings.Contains(err.Error(), "--adopt-drift, --allow-iam-removal or --allow-route-removal") {
 		t.Fatalf("err = %v", err)
 	}
 	if got, err := (&Recovery{Getenv: adoptEnv(nil)}).adoptDriftArgs(Options{AllowIAMRemoval: true, AdoptReason: "x"}); err != nil || got != nil {

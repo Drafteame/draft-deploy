@@ -220,3 +220,24 @@ func TestCompileOmitsRoutesOfFunctionsDisabledForTheStage(t *testing.T) {
 		t.Fatalf("prod routes = %v", got)
 	}
 }
+
+func TestCompileMarksAnAPIGivenByIDAsAdopted(t *testing.T) {
+	base := func(api *config.HTTPAPIConfig, resources *config.ResourcesConfig) *config.ServiceConfig {
+		return &config.ServiceConfig{Name: "orders", Stage: "dev", Region: "us-east-2", Role: "arn:aws:iam::123:role/test", HTTPAPI: api, Resources: resources}
+	}
+	tests := []struct {
+		name    string
+		service *config.ServiceConfig
+		want    bool
+	}{
+		{"apiId in the config", base(&config.HTTPAPIConfig{APIID: "abc123"}, nil), true},
+		{"name only", base(&config.HTTPAPIConfig{}, nil), false},
+		{"API owned by draft-deploy", base(&config.HTTPAPIConfig{}, &config.ResourcesConfig{HTTPAPI: &config.ResourceSpec{ManagedBy: config.ManagedBy, Name: "http"}}), false},
+	}
+	for _, tt := range tests {
+		desired, err := Compile(tt.service)
+		if err != nil || desired.Adopted != tt.want {
+			t.Fatalf("%s: adopted=%v err=%v, want %v", tt.name, desired.Adopted, err, tt.want)
+		}
+	}
+}

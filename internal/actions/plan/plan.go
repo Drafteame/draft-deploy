@@ -182,6 +182,10 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 			changes, warnings := coreplan.CompareHTTP(httpDesired, observed)
 			result.Changes = append(result.Changes, changes...)
 			result.Warnings = append(result.Warnings, warnings...)
+			result.Unchanged = append(result.Unchanged, coreplan.HTTPRoutesUnchanged(httpDesired, observed)...)
+			if guardErr := httpapi.CheckReimport(ctx, httpClient, observed, httpDesired); guardErr != nil {
+				result.Errors = append(result.Errors, coreplan.ReadError{Resource: &coreplan.ResourceIdentity{Type: "HTTP API", Name: httpDesired.Name}, Operation: "HTTP API reimport guard", Err: guardErr})
+			}
 		}
 		if httpDesired.Mapping != nil {
 			mappings, mappingErr := httpClient.ReadDomainMappings(ctx, httpDesired.Mapping.DomainName)
@@ -288,28 +292,28 @@ func observeResources(ctx context.Context, service *config.ServiceConfig, cfg aw
 	if api := service.Resources.HTTPAPI; api != nil && api.Ref == "" {
 		client := httpapi.NewAWSClientWithLambda(cfg, account, lambdaclient.ClassicLambda(cfg, nil))
 		name := service.ResourceName(api.Name)
-		var matches []httpapi.API
-		for token := ""; ; {
-			page, err := client.ListAPIs(ctx, token)
-			if err != nil {
-				return nil, fmt.Errorf("reading HTTP APIs: %w", err)
-			}
-			for _, item := range page.Items {
-				if item.Name == name {
-					matches = append(matches, item)
-				}
-			}
-			if page.Next == "" {
-				break
-			}
-			token = page.Next
+		observation, found, err := observeHTTPAPIResource(ctx, client, name)
+		if err != nil {
+			return nil, err
 		}
-		if len(matches) > 1 {
-			return nil, fmt.Errorf("HTTP API %q is ambiguous: found %d candidates", name, len(matches))
-		}
-		if len(matches) == 1 {
-			observed[name] = coreplan.ResourceObservation{Exists: true, ManagedBy: matches[0].ManagedBy, Name: matches[0].Name}
+		if found {
+			observed[name] = observation
 		}
 	}
 	return observed, nil
+}
+
+// observeHTTPAPIResource reads resources.httpApi with the rule deploy uses to
+// find an API by name (httpapi.ResolveByName): no API with the name is not
+// found, one managed by draft-deploy is observed, and an untagged one or
+// several are the same typed errors and text as in deploy.
+func observeHTTPAPIResource(ctx context.Context, client httpapi.APIGatewayV2, name string) (coreplan.ResourceObservation, bool, error) {
+	api, found, err := httpapi.ResolveByName(ctx, client, name)
+	if err != nil {
+		return coreplan.ResourceObservation{}, false, err
+	}
+	if !found {
+		return coreplan.ResourceObservation{}, false, nil
+	}
+	return coreplan.ResourceObservation{Exists: true, ManagedBy: api.ManagedBy, Name: api.Name}, true, nil
 }

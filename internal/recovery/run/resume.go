@@ -232,6 +232,8 @@ func resumeOp(ctx context.Context, d Deps, in ResumeInput, state model.State, op
 	if op.IAMRemovalReason != "" {
 		r.in.AllowIAMRemoval, r.in.IAMReason = true, op.IAMRemovalReason
 	}
+	// Same for --allow-route-removal: the OP holds the authorization when the deploy found routes to remove.
+	r.in = withRecordedRouteRemoval(r.in, op)
 	executed := false
 	defer func() {
 		if err != nil && !executed {
@@ -341,4 +343,17 @@ func (r *runner) blockAt(reason model.BlockReason, step int64, cause error) erro
 	}
 	telemetry.Event(r.rctx, telemetry.EventBlocked)
 	return &BlockedError{OpID: r.opID, Reason: reason, Cause: cause}
+}
+
+// withRecordedRouteRemoval gives a resumed deploy the --allow-route-removal authorization the OP holds (the deploy wrote it
+// before its first step when the reimport had routes to remove), so the guard of RECONCILE_HTTP_API does not refuse them.
+func withRecordedRouteRemoval(in Input, op model.Op) Input {
+	if op.RouteRemovalReason == "" || in.HTTPAPI == nil {
+		return in
+	}
+	withRemoval := *in.HTTPAPI
+	withRemoval.Desired.AllowRouteRemoval = true
+	in.HTTPAPI = &withRemoval
+	in.RouteRemovalReason = op.RouteRemovalReason
+	return in
 }

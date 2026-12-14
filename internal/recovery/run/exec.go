@@ -231,7 +231,7 @@ func (x *executor) start() error {
 	}
 	// The reason and the actor of an IAM removal go into the OP now, in the write that moves it to RUNNING and
 	// before the first step: a crash or a resume then finds the authorization in the OP (resume has no flag).
-	return x.writeOpWith(model.OpRunning, x.firstPhase(), model.DirectionForward, x.iamRemovalAudit())
+	return x.writeOpWith(model.OpRunning, x.firstPhase(), model.DirectionForward, append(x.iamRemovalAudit(), x.routeRemovalAudit()...))
 }
 
 // iamRemovalAudit is the iamRemovalReason and iamRemovalActor of the OP (DEV-904): only when the deploy carries
@@ -243,6 +243,16 @@ func (x *executor) iamRemovalAudit() []store.Change {
 		return nil
 	}
 	return []store.Change{store.Set("iamRemovalReason", in.IAMReason), store.Set("iamRemovalActor", iamActor(in.IAMActor))}
+}
+
+// routeRemovalAudit is the routeRemovalReason and routeRemovalActor of the OP: only when the deploy carries
+// --allow-route-removal and the reimport removes routes (a flag with nothing to remove leaves no trace), and only once.
+func (x *executor) routeRemovalAudit() []store.Change {
+	in := x.r.in
+	if in.HTTPAPI == nil || !in.HTTPAPI.Desired.AllowRouteRemoval || len(in.HTTPAPI.Desired.RoutesToRemove) == 0 || in.RouteRemovalReason == "" || x.s.Op.RouteRemovalReason != "" {
+		return nil
+	}
+	return []store.Change{store.Set("routeRemovalReason", in.RouteRemovalReason), store.Set("routeRemovalActor", iamActor(in.RouteRemovalActor))}
 }
 
 // observedAlias is the alias of the function as the observation of the plan (this process,

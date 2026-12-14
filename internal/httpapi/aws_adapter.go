@@ -256,7 +256,21 @@ func (c *AWSClient) ListRoutes(ctx context.Context, apiID, token string) (RouteP
 	}
 	page := RoutePage{Next: awssdk.ToString(out.NextToken)}
 	for _, item := range out.Items {
-		page.Items = append(page.Items, ObservedRoute{ID: awssdk.ToString(item.RouteId), RouteKey: awssdk.ToString(item.RouteKey), Target: awssdk.ToString(item.Target)})
+		page.Items = append(page.Items, ObservedRoute{ID: awssdk.ToString(item.RouteId), RouteKey: awssdk.ToString(item.RouteKey), Target: awssdk.ToString(item.Target), AuthorizationType: string(item.AuthorizationType), AuthorizerID: awssdk.ToString(item.AuthorizerId)})
+	}
+	return page, nil
+}
+
+// ListAuthorizers reads one page of the API's authorizers (apigateway:GET on
+// /apis/{id}/authorizers).
+func (c *AWSClient) ListAuthorizers(ctx context.Context, apiID, token string) (AuthorizerPage, error) {
+	out, err := c.api.GetAuthorizers(ctx, &apigatewayv2.GetAuthorizersInput{ApiId: awssdk.String(apiID), NextToken: optionalString(token)})
+	if err != nil {
+		return AuthorizerPage{}, err
+	}
+	page := AuthorizerPage{Next: awssdk.ToString(out.NextToken)}
+	for _, item := range out.Items {
+		page.Items = append(page.Items, ObservedAuthorizer{ID: awssdk.ToString(item.AuthorizerId), Name: awssdk.ToString(item.Name), Type: string(item.AuthorizerType)})
 	}
 	return page, nil
 }

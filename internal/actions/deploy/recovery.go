@@ -63,6 +63,8 @@ type Recovery struct {
 	Package func(ctx context.Context, opts Options, req PackageRequest) (string, error)
 	// Deploy runs the recoverable deploy (run.Deploy); tests replace it.
 	Deploy func(ctx context.Context, d run.Deps, in run.Input) (run.Report, error)
+	// HTTPClient builds the read client of the HTTP API guard (nil: the AWS client); tests replace it.
+	HTTPClient func(cfg awssdk.Config, account string) httpapi.APIGatewayV2
 	// DeferSplitAlias is set by resume: an alias that splits traffic does not stop it in the preflight when the operation it takes
 	// over split it itself (a gradual stage the dead process left). run.CheckSplitAliases decides with the ledger, and
 	// refuses any other split with the same error the preflight gives.
@@ -174,6 +176,15 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 	if _, err = r.releaseSHA(); err != nil {
 		return err
 	}
+	// The HTTP API guard (read only) runs here, before the first step that writes: STATE and OP, adopted drift, the package,
+	// and the aliases of the functions. A resume skips it: the operation it takes over may already have moved aliases, and
+	// the guard of the RECONCILE_HTTP_API step still applies with the authorization the OP holds.
+	if !r.DeferSplitAlias && rr.httpAPI.Adopted {
+		if rr.httpAPI, err = r.checkHTTPAPI(ctx, rr); err != nil {
+			r.writeOutcome(err, run.Report{ExitCode: run.ExitFailed}, run.Input{Service: rr.svcCfg.Name, Stage: rr.svcCfg.Stage})
+			return err
+		}
+	}
 	requestID := recovery.ResolveRequestID(r.Flags, r.env)
 	in, err := r.input(ctx, rr, owner, attempt, requestID)
 	if err != nil {
@@ -183,6 +194,9 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 		// The reason and the actor go into the OP before the first step when something is removed (iamRemovalReason,
 		// iamRemovalActor). The log carries the same actor that is stored: the hash, never the login.
 		log.Info(iamRemovalLogLine(in.IAMActor, in.IAMReason))
+	}
+	if len(rr.httpAPI.RoutesToRemove) > 0 {
+		log.Info(routeRemovalLogLine(in.RouteRemovalActor, in.RouteRemovalReason, rr.httpAPI.RoutesToRemove))
 	}
 	if r.Package == nil {
 		return fmt.Errorf("the recoverable mode needs the package of `prepare`, and none was wired")
@@ -372,6 +386,12 @@ func (r *Recovery) input(ctx context.Context, rr recoveryRun, owner store.Owner,
 	} else if strings.TrimSpace(rr.opts.ReauthorizeReason) != "" {
 		return run.Input{}, fmt.Errorf("--reauthorize-reason needs --reauthorize")
 	}
+	if rr.opts.AllowRouteRemoval {
+		// applyRouteRemoval validated the flags in Exec; the reason and the actor go into the OP before the first step when the
+		// reimport removes routes (routeRemovalAudit).
+		in.RouteRemovalReason = strings.TrimSpace(rr.opts.AdoptReason)
+		in.RouteRemovalActor = recover.CancelActorFromEnv(r.env)
+	}
 	if rr.opts.AllowIAMRemoval {
 		reason, err := iamRemovalReason(rr.opts)
 		if err != nil {
@@ -419,6 +439,21 @@ func (r *Recovery) input(ctx context.Context, rr recoveryRun, owner store.Owner,
 		in.HTTPAPI = &httpapisteps.ReconcileInput{Desired: rr.httpAPI, Revision: revision}
 	}
 	return in, nil
+}
+
+// checkHTTPAPI is the read-only preflight of an adopted HTTP API (httpapi.Preflight: Observe and the reimport guard).
+func (r *Recovery) checkHTTPAPI(ctx context.Context, rr recoveryRun) (httpapi.Desired, error) {
+	var client httpapi.APIGatewayV2
+	if r.HTTPClient != nil {
+		client = r.HTTPClient(rr.cfg, rr.accountID)
+	} else {
+		client = httpapi.NewAWSClientWithLambda(rr.cfg, rr.accountID, lambdaclient.ClassicLambda(rr.cfg, nil))
+	}
+	desired, err := httpapi.Preflight(ctx, client, rr.httpAPI)
+	if err != nil {
+		return rr.httpAPI, fmt.Errorf("preflighting HTTP API: %w", err)
+	}
+	return desired, nil
 }
 
 // functionHealth is the healthcheck of one function, computed exactly as the
