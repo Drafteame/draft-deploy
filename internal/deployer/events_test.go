@@ -386,3 +386,47 @@ func TestInvalidExplicitRuleNameIsRefusedBeforeAnyWrite(t *testing.T) {
 		}
 	}
 }
+
+// A schedule rule declared with ruleName is never stale, and one adopted earlier is never
+// deleted, even when the alias policy has the "eb-<rule>" statement draft-deploy adds and the
+// name has the shape draft-deploy builds.
+func TestScheduleRuleDeclaredWithRuleNameIsNeverDeleted(t *testing.T) {
+	const serverlessRule = "players-v2-dev-TriggersyncteamplayersEventsRuleSche-YBgZwsOWJRE4"
+	builtShape := testFn + "-schedule-adopted"
+	tests := []struct {
+		name     string
+		ruleName string // the explicit ruleName of the schedule that stays declared
+		adopted  string // a rule that exists, has the eb- statement and is no longer declared ("" = none)
+		keep     []string
+	}{
+		{name: "declared Serverless name", ruleName: serverlessRule, keep: []string{serverlessRule}},
+		{name: "declared name with the built shape", ruleName: builtShape, keep: []string{builtShape}},
+		{name: "adopted rule no longer declared keeps living", ruleName: testFn + "-schedule-other", adopted: serverlessRule, keep: []string{serverlessRule, testFn + "-schedule-other"}},
+		{name: "built-shape rule declared elsewhere is kept next to a no longer declared Serverless one", ruleName: builtShape, adopted: serverlessRule, keep: []string{builtShape, serverlessRule}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			eb, lam := newFakeEB(), &fakeLambda{}
+			for _, rule := range []string{tc.ruleName, tc.adopted} {
+				if rule == "" {
+					continue
+				}
+				eb.rules["|"+rule] = true
+				eb.targets["|"+rule] = []ebtypes.Target{{Id: aws.String("t-" + rule), Arn: aws.String(testAliasARN)}}
+				lam.statements = append(lam.statements, statement("eb-"+rule, ruleARN("", rule), testAliasARN))
+			}
+			events := []map[string]any{{"schedule": map[string]any{"name": "1", "ruleName": tc.ruleName, "rate": "rate(1 hour)"}}}
+			if err := sync(t, eb, lam, events); err != nil {
+				t.Fatal(err)
+			}
+			for _, rule := range tc.keep {
+				if !eb.rules["|"+rule] {
+					t.Errorf("rule %s was deleted; calls = %v", rule, eb.calls)
+				}
+				if n := eb.called("DeleteRule " + rule); n != 0 {
+					t.Errorf("DeleteRule %s called %d times", rule, n)
+				}
+			}
+		})
+	}
+}
