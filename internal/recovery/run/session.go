@@ -78,6 +78,9 @@ type Input struct {
 	IAMReason       string
 	// IAMActor signs the reason in the OP (a hash or a role, never a name or an email): recover.CancelActorFromEnv.
 	IAMActor telemetry.Actor
+	// Secrets is the `secrets` block of the service, read and decrypted by the caller before anything is written; nil
+	// when the service declares none. It makes the SYNC_SECRETS step and the deletion of the keys that left the file.
+	Secrets *SecretsDesired
 	// HTTPAPI is the compiled HTTP API of the service; nil when it has none (the
 	// RECONCILE_HTTP_API step is then left out of the plan).
 	HTTPAPI *httpapisteps.ReconcileInput

@@ -30,6 +30,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 	"github.com/Drafteame/draft-deploy/internal/recovery/strategy"
 	"github.com/Drafteame/draft-deploy/internal/resources"
+	"github.com/Drafteame/draft-deploy/internal/secrets"
 
 	"github.com/Drafteame/draft-deploy/internal/pkg/awsclient"
 	"github.com/Drafteame/draft-deploy/internal/recovery/lambdaclient"
@@ -72,10 +73,12 @@ type Recovery struct {
 	AdoptDrift func(ctx context.Context, d recover.AdoptDeps, req recover.AdoptDriftRequest) (recover.AdoptDriftResult, error)
 	// Git answers the ordering of commits (--wait-busy); nil runs `git merge-base --is-ancestor` in the checkout. WaitSleep and
 	// WaitNow replace the clock of the wait, and Out the place the notice annotations go (stdout); tests inject them.
-	Git       run.Git
-	WaitSleep func(ctx context.Context, d time.Duration) error
-	WaitNow   func() time.Time
-	Out       io.Writer
+	// SecretsStore builds the Secrets Manager store of the secrets sync; nil is the production client. Tests inject a fake.
+	SecretsStore func(cfg awssdk.Config) secrets.Store
+	Git          run.Git
+	WaitSleep    func(ctx context.Context, d time.Duration) error
+	WaitNow      func() time.Time
+	Out          io.Writer
 }
 
 // EnvStackName optionally names the CloudFormation stack of the service that Serverless
@@ -179,6 +182,19 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 	if err != nil {
 		return err
 	}
+	// Read only, before anything is reserved or any client is made: a failure here leaves no STATE or OP. With --function the
+	// secret is only compared (as the classic deploy does): the other functions may still read keys the file no longer has.
+	switch {
+	case rr.svcCfg.Secrets == nil:
+	case rr.opts.Function != "":
+		if err := checkSecrets(ctx, r.secretsStore(rr.cfg), awsclient.SSM(rr.cfg), rr.svcCfg, rr.serviceDir); err != nil {
+			return fmt.Errorf("checking secrets: %w", err)
+		}
+	default:
+		if in.Secrets, err = secretsPreflight(ctx, r.secretsStore(rr.cfg), awsclient.SSM(rr.cfg), rr.svcCfg, rr.serviceDir); err != nil {
+			return err
+		}
+	}
 	if in.AllowIAMRemoval {
 		// The reason and the actor go into the OP before the first step when something is removed (iamRemovalReason,
 		// iamRemovalActor). The log carries the same actor that is stored: the hash, never the login.
@@ -260,6 +276,9 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 		ResolveEnv: func(ctx context.Context, env map[string]string) error {
 			return aws.ResolveSSMRefs(ctx, awsclient.SSM(rr.cfg), env)
 		},
+	}
+	if in.Secrets != nil {
+		deps.Clients.Secrets = r.secretsStore(rr.cfg)
 	}
 	if err := run.CheckSplitAliases(ctx, deps, in, rr.deferredSplits); err != nil {
 		return err

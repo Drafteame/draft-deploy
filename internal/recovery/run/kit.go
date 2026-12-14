@@ -16,9 +16,11 @@ import (
 	lambdasteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/lambda"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/lifecycle"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/runtime"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/secretsync"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/triggers"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 	"github.com/Drafteame/draft-deploy/internal/resources"
+	"github.com/Drafteame/draft-deploy/internal/secrets"
 )
 
 // Clients are the AWS clients of the deploy. Lambda is required; the others are
@@ -44,8 +46,10 @@ type Clients struct {
 	Permissions triggers.PermissionAPI
 	EventBridge triggers.EventBridgeAPI
 	IAM         resources.IAM
-	API         apiv2.APIGatewayV2
-	APIPerms    apiv2.LambdaPermissions
+	// Secrets is the Secrets Manager store of the SYNC_SECRETS step and of the deletion of the keys that left the file.
+	Secrets  secrets.Store
+	API      apiv2.APIGatewayV2
+	APIPerms apiv2.LambdaPermissions
 	// Logs sets the retention of the log groups after a forward deploy, as the
 	// non-recoverable deploy does. Optional: nil skips it (no retention applied).
 	Logs awsapi.CloudWatchLogs
@@ -67,6 +71,7 @@ type Kit struct {
 	// Alias, IAM, HTTPAPI and Triggers are nil when their clients were not given.
 	Alias    *alias.Controller
 	IAM      *iam.Steps
+	Secrets  *secretsync.Steps
 	HTTPAPI  *httpapisteps.Steps
 	Triggers *triggers.Steps
 }
@@ -134,6 +139,11 @@ func newKit(ctx context.Context, k kitInput) (*Kit, error) {
 	}
 	if k.clients.IAM != nil {
 		if kit.IAM, err = iam.New(iam.Config{Engine: runner, IAM: k.clients.IAM, Guard: guard}); err != nil {
+			return nil, err
+		}
+	}
+	if k.clients.Secrets != nil {
+		if kit.Secrets, err = secretsync.New(secretsync.Config{Engine: runner, Store: k.clients.Secrets, Guard: guard}); err != nil {
 			return nil, err
 		}
 	}

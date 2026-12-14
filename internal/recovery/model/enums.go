@@ -205,6 +205,7 @@ const (
 	StepValidateStage          StepKind = "VALIDATE_STAGE"
 	StepValidateService        StepKind = "VALIDATE_SERVICE"
 	StepEnsureIAM              StepKind = "ENSURE_IAM"
+	StepSyncSecrets            StepKind = "SYNC_SECRETS"
 	StepReconcileHTTPAPI       StepKind = "RECONCILE_HTTP_API"
 	StepSyncTriggers           StepKind = "SYNC_TRIGGERS"
 	StepDeleteFunction         StepKind = "DELETE_FUNCTION"

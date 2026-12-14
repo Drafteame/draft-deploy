@@ -79,7 +79,18 @@ type Op struct {
 	// email), written in the same transaction that closes the operation.
 	IAMRemovalActor  string `dynamodbav:"iamRemovalActor,omitempty"`
 	IAMRemovalReason string `dynamodbav:"iamRemovalReason,omitempty"`
-	ObservedRef      string `dynamodbav:"observedRef,omitempty"` // ONBOARD: s3://.../observed-<op>.json
+	// Secrets sync (recoverable mode, `secrets` block of service.pkl): SecretsSyncName is the Secrets Manager secret the
+	// deploy syncs, written in the update that moves the OP to RUNNING so a resume (which reads no EJSON flag) still plans
+	// the SYNC_SECRETS step. SecretsDeletedFrom is that secret and SecretsDeletedKeys are the NAMES (never values) of the keys the deploy removed from the secret
+	// after the rollout; SecretsPrunePreviousVersion and SecretsPruneVersion are the secret versions around that removal,
+	// for the restore command of rollback and revert.
+	// SecretsDeletedKeys is a JSON array of strings (a plain string attribute, like the rest of the audit fields).
+	SecretsSyncName             string `dynamodbav:"secretsSyncName,omitempty"`
+	SecretsDeletedFrom          string `dynamodbav:"secretsDeletedFrom,omitempty"`
+	SecretsDeletedKeys          string `dynamodbav:"secretsDeletedKeys,omitempty"`
+	SecretsPrunePreviousVersion string `dynamodbav:"secretsPrunePreviousVersion,omitempty"`
+	SecretsPruneVersion         string `dynamodbav:"secretsPruneVersion,omitempty"`
+	ObservedRef                 string `dynamodbav:"observedRef,omitempty"` // ONBOARD: s3://.../observed-<op>.json
 	// EXIT (DEV-964): who ran it, when (epoch milliseconds, UTC) and the CloudFormation stack that owns the
 	// service again; BaseGeneration is the generation it left at. A re-onboarding ONBOARD op links the EXIT op.
 	Actor    string `dynamodbav:"actor,omitempty"`

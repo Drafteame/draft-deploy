@@ -116,8 +116,8 @@ shows it (R6); R1 only refuses with a clear message.
   PREFLIGHT/VALIDATE_STAGE/VALIDATE_SERVICE with a Verify (they are closed FAILED).
 - **R4 pending steps (exception to "a pending step is closed only from X2's verify", decision of Nico):** a rollback closes a
   pending (INTENT/UNKNOWN) step FAILED WITHOUT reading AWS in these cases: PREFLIGHT / VALIDATE_* (they only read or invoke), and
-  UPDATE_PUBLISHED_CONFIG and ENSURE_IAM (they change no traffic and the rollback does not revert them: the first only touches
-  `$LATEST`, which serves nothing; the second is additive and what it added stays; the baseline written at the close comes from a NEW
+  UPDATE_PUBLISHED_CONFIG, ENSURE_IAM and SYNC_SECRETS (they change no traffic and the rollback does not revert them: the first only touches
+  `$LATEST`, which serves nothing; the second is additive and what it added stays; the third may have written the secret, which rollback never touches; the baseline written at the close comes from a NEW
   observation, so whatever stayed is recorded). For the last two the row is marked (`result` = `superseded by rollback; effect not
   verified`) and the rollback result carries a warning. Every other kind is closed only from a verify (X2's `Verifier`, by
   `Step.Function`): applied CONFIRMED, not applied FAILED, undecidable leaves the step and blocks AWS_RESULT_UNKNOWN. A pending
@@ -523,7 +523,7 @@ blocking, so the ledger says it.
   `CREATE_FUNCTION`, `UPDATE_CODE`, `UPDATE_PUBLISHED_CONFIG`, `PUBLISH_VERSION`, `UPDATE_UNPUBLISHED_FIELD` (reserved and provisioned
   concurrency, async invoke, tags), `PREFLIGHT`, `UPDATE_ALIAS`, `VALIDATE_STAGE`, `VALIDATE_SERVICE` (X6 sets it per function),
   `SYNC_TRIGGERS`, `DELETE_FUNCTION`.
-- **Empty means**: (a) a global step that belongs to no single function: `ENSURE_IAM`, `RECONCILE_HTTP_API`, `TAKEOVER`, `ADOPT`; or
+- **Empty means**: (a) a global step that belongs to no single function: `ENSURE_IAM`, `SYNC_SECRETS`, `RECONCILE_HTTP_API`, `TAKEOVER`, `ADOPT`; or
   (b) a row written before the field existed. The engine does not enforce which kinds must carry it (it cannot tell a global
   `VALIDATE_SERVICE` from a per-function one); the table above is the contract. A reader that needs the function of one of the
   function kinds and finds it empty MUST block (it cannot be resolved), never derive it from `Desired`.
@@ -711,7 +711,9 @@ SK = OP#<id>#STEP#<%012d>           one recorded step
 
 No global item, no secondary indexes, no Streams, no TTL. Large documents go to S3; DynamoDB holds the path and hash.
 Helpers: `model.PartitionKey`, `RequestSK`, `OpSK`, `FunctionSK`, `StepSK`, `StepPrefix`, `FunctionPrefix`.
-Secrets are never stored: only references (name and version in SSM or Secrets Manager).
+Secret VALUES are never stored: only references (name and version in SSM or Secrets Manager) and, for the `secrets` block of a service
+(SYNC_SECRETS, see below), the NAMES of keys. Not a value, and not a hash or any other function of a value (a hash of a low entropy value
+such as a flag or a port can be reversed).
 
 ## Fields (copied from SPEC #campos)
 
@@ -760,6 +762,8 @@ Secrets are never stored: only references (name and version in SSM or Secrets Ma
 | cancelActor / cancelReason | who canceled and why; only if it ended CANCELLED. The actor is a hash or a role, never a name or email; the reason is short and without PII | cancel signs the closure for audit (R6); written in the same fenced transaction that closes the op as CANCELLED, never on a refusal | sha256:0123456789abcdef / stuck deploy |
 | adoptActor / adoptReason | who adopted and why; only if it ended ADOPTED | adopt accepts AWS as is; this signs it for audit | role/platform-oncall |
 | iamRemovalActor / iamRemovalReason | (DEV-904) who ran `deploy --allow-iam-removal` and why; written in the OP update that moves it to RUNNING, before the first step, and only when the deploy found something to remove (a flag with nothing to remove leaves no trace). `resume` has no flag: it reads the authorization from these fields. The actor is a hash or a role, never a name or email; the reason is one plain line of at most 512 bytes, validated like an adopt reason | the reason of a permission removal outlives the CI logs | sha256:0123456789abcdef / s3:PutObject is not used since v12 |
+| secretsSyncName | the Secrets Manager secret a deploy with a `secrets` block syncs; written in the OP update that moves it to RUNNING, before the first step, only when the plan has a SYNC_SECRETS step. `resume` reads no EJSON file of its own: this field is what makes it plan the step again, so the pending step is resolved by reading the secret | a process that died around the write can be finished | dev/svc |
+| secretsDeletedFrom / secretsDeletedKeys / secretsPrunePreviousVersion / secretsPruneVersion | written after the rollout, when the keys that left the EJSON file were deleted from the secret: the secret, a JSON array of key NAMES (never values), and the secret versions around the deletion. They feed the warning of `rollback` and `revert` and the command that restores the previous version | the keys a release deleted can be named and restored | dev/svc / ["OLD_KEY"] / v2 / v3 |
 
 ONBOARD ops additionally carry `observedRef` (`s3://.../observed-op-0.json`, the photo of AWS).
 
@@ -810,7 +814,7 @@ None of them is a Lambda version.
   code of the reverted deploy there): the publish snapshots `$LATEST`. A function that publishes nothing is not touched.
 - Manifest field action: `SET REMOVE (only when explicit) PRESERVE`.
 - Step kinds (`model.StepKind`): CREATE_FUNCTION, UPDATE_CODE, UPDATE_PUBLISHED_CONFIG, PUBLISH_VERSION,
-  UPDATE_UNPUBLISHED_FIELD, PREFLIGHT, UPDATE_ALIAS, VALIDATE_STAGE, VALIDATE_SERVICE, ENSURE_IAM,
+  UPDATE_UNPUBLISHED_FIELD, PREFLIGHT, UPDATE_ALIAS, VALIDATE_STAGE, VALIDATE_SERVICE, ENSURE_IAM, SYNC_SECRETS,
   RECONCILE_HTTP_API, SYNC_TRIGGERS, DELETE_FUNCTION, TAKEOVER, ADOPT. New kinds are added here by K0 only.
 
 ## Conventions that parallel tasks rely on
@@ -1496,7 +1500,7 @@ contract-15 on, "per lane" (the places were updated in the text; this section wi
   exists). The INTENT `Create` keeps `attribute_not_exists`. The number is taken only when the INTENT write is about to be sent, so a failed
   write leaves NO gap: the sequence stays contiguous (1, 2, 3...) as before. Order of INTENT writes is a total order of the operation.
 - **Lanes.** A lane is the sequence of steps of one function: `Step.function` (contract-14), which the engine copies from `Spec.Function`.
-  Steps with an empty function (`ENSURE_IAM`, `RECONCILE_HTTP_API`, `TAKEOVER`, `ADOPT`) are the GLOBAL lane.
+  Steps with an empty function (`ENSURE_IAM`, `SYNC_SECRETS`, `RECONCILE_HTTP_API`, `TAKEOVER`, `ADOPT`) are the GLOBAL lane.
 - **Invariant (replaces "one open step per operation").**
   1. At most ONE open (INTENT or UNKNOWN) step per lane. Several INTENT can be open at once, each in a different lane.
   2. A global step starts only when NO lane has an open step, and no lane step starts while a global step runs (lane steps share, a global step
@@ -1782,3 +1786,27 @@ on `deploy` and on `prepare` (recoverable mode only). Everything below is off wi
 - **`--allow-older`** (or `DRAFT_DEPLOY_ALLOW_OLDER=true`) turns the rule off: a deliberate deploy of an older commit (a manual rollback by redeploy).
   Automatic deploys never pass it. The manual deploy workflow (`deploy_manual_all`) passes it when its `version` input is explicit, because a manual
   redeploy of an older commit is intentional; without it that redeploy would end `superseded` and change nothing. The `superseded` action says so.
+
+## Secrets sync in the recoverable mode (SYNC_SECRETS)
+
+- **When it runs.** The service declares a `secrets` block. Before anything is reserved (no STATE and no OP, so a failure leaves
+  nothing behind) the action decrypts the EJSON file in memory, reads the secret and compares them (`secrets.Check`: a read, never a
+  write). It stops there when the file cannot be decrypted, the secret cannot be read, or the file has no keys and the secret has some.
+  `plan` runs the same read and reports the same errors, and shows the key names it would add, modify and delete. With `--function` the
+  secret is only compared and a difference is a warning: the other functions may still read keys the file no longer has.
+- **The step.** SYNC_SECRETS is in the plan only when the preflight found keys to add or modify (or the secret does not exist). It is in
+  the global lane, after ENSURE_IAM (the role the functions run with exists) and before the first function step (a function that
+  deploys reads the keys when its environment starts). `STEP.desired` is the secret, the file and the key NAMES to add, modify and
+  delete; `STEP.result` is the same names and the secret versions before and after the write. A resume finds the keys already in the
+  secret (nothing to change) and confirms the step by reading the secret (`Verify`: every key of the file is there with its value); it
+  never writes the same keys twice. The lease guard runs right before every `Create` and `Put`.
+- **Deleting keys is not a step.** Keys that left the file are deleted once every function deployed (the twin of the prune of Lambda
+  versions): a hook of the close, with the lease held, that is not in the ledger and never fails the deploy. A failure is a warning, and
+  the next deploy that completes deletes them. The names go into the OP (`secretsDeletedKeys`) and the log. A deploy that does not
+  complete deletes nothing.
+- **Rollback and revert never touch the secret.** `rollback` closes a pending SYNC_SECRETS FAILED without reading AWS (like ENSURE_IAM)
+  and warns that the secret keeps whatever the call wrote. Both `rollback` and `revert` warn, per operation, that the secret was
+  created or updated and give the command that moves AWSCURRENT back (`aws secretsmanager update-secret-version-stage ...`), and name the
+  keys the deploy deleted with the command that restores them. Nothing runs it.
+- **What never leaves memory.** The values. The ledger, the OP, the STATE, the report, the log, the spans and the error messages carry
+  names and versions; an AWS error carries its operation and code, not its text.

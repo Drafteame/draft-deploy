@@ -42,7 +42,7 @@ must call it before rendering. A matching field is represented by a supported
 | HTTP route/integration | HTTP event method/path and function alias | API Gateway routes/integrations | ignore generated route/integration IDs | reimport definition |
 | HTTP stage | HTTP API stage settings | API Gateway stage | compare `autoDeploy` and supported metrics/CORS fields | ensure manual stage / promote deployment |
 | HTTP permission | HTTP route target | Lambda resource policy | compare statement meaning, not only Sid | add equivalent permission |
-| Secrets Manager secret | service `secrets` | not read by `plan` | — | add/update keys before the functions, delete removed keys after; see [secrets](secrets.md) |
+| Secrets Manager secret | service `secrets` | the EJSON file, decrypted in memory, against the secret | key NAMES only: added, modified and deleted (`keys.added`, `keys.modified`, `keys.deleted`); values are never read into the plan; keys starting with `_` are ignored | create or update the keys before the functions, delete removed keys once the deploy completes; see [secrets](secrets.md). Type `Secret`; `plan` never writes. A file that cannot be decrypted, a secret that cannot be read, or an empty file against a secret that has keys is a read error. Deleted keys add the warning `secret-keys-deleted-after-deploy` |
 
 Route health and Lambda version/deployment pruning are outside this contract.
 The plan must not delete Lambda functions merely because their names share a

@@ -61,6 +61,11 @@ type chiSvc struct {
 	killOnConfig *atomic.Bool
 	// killOnObserve kills the process at the next observation of AWS (the final one of a close), once, when set.
 	killOnObserve atomic.Bool
+	// sw and file are the Secrets Manager secret and the decrypted EJSON file of the service (secrets_sync_test.go); secrets is
+	// the preflight of the file against the secret, which the input carries.
+	sw      *secretsWorld
+	file    map[string]string
+	secrets *SecretsDesired
 }
 
 type chiOption func(*chiSvc)
@@ -123,6 +128,9 @@ func (s *chiSvc) deps() Deps {
 	d := s.e.execDeps()
 	d.Clients.IAM, d.Clients.API, d.Clients.APIPerms = s.w, s.w, s.w
 	d.Clients.Triggers, d.Clients.EventBridge, d.Clients.Permissions, d.Clients.Lifecycle = s.w, s.w, s.w, s.w
+	if s.sw != nil {
+		d.Clients.Secrets = s.sw
+	}
 	if s.killOnConfig != nil {
 		d.Clients.Lambda = &chiKillingLambda{Lambda: d.Clients.Lambda, armed: s.killOnConfig}
 	}
@@ -157,6 +165,7 @@ func (s *chiSvc) withService(in Input) Input {
 	}
 	in.IAM = &IAMDesired{Service: rService, Stage: rStage, Role: config.ResourceSpec{ManagedBy: config.ManagedBy, Name: "role"},
 		Trust: []string{"lambda.amazonaws.com"}, Policies: pol}
+	in.Secrets = s.secrets
 	in.HTTPAPI = &httpapisteps.ReconcileInput{Revision: rSHA, Desired: apiv2.Desired{
 		APIID: chiAPIID, Name: "dev-svc", AccountID: rAccount, Region: rRegion, Stage: "$default", Owned: true,
 		Routes: []apiv2.Route{{Key: "GET /users", Method: "GET", Path: "/users", FunctionName: s.e.names["a"],
