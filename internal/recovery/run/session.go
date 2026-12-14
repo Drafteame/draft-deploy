@@ -185,6 +185,10 @@ type Deps struct {
 	// ReadCache is the per-deploy cache of the repeated Lambda reads (readcache). nil
 	// makes one; a test that observes on its own gives it the same one.
 	ReadCache *readcache.Cache
+	// Progress, when set, receives one line per phase end and a line about every 10 functions of publish and traffic swap
+	// (the deploy log). Began is when the deploy began, for "live at"; zero: when Run started.
+	Progress func(line string)
+	Began    time.Time
 	// Observe overrides observe.Observe (tests).
 	Observe func(ctx context.Context, aliasName string, targets []observe.Target) (model.Snapshot, error)
 }
@@ -332,6 +336,7 @@ func Run(ctx context.Context, d Deps, in Input) (sess *Session, err error) {
 			endRun(err)
 		}
 	}()
+	r.prog = newProgress(r)
 	s := &Session{Ctx: wctx, PK: pk, Resolution: res, cancel: cancel, endRun: endRun, r: r}
 
 	switch res.Class {
@@ -391,6 +396,7 @@ type runner struct {
 	opID     string
 	// tagsChecked: the permission to read tags was verified in this run (see checkTagsVisible).
 	tagsChecked bool
+	prog        *progress
 }
 
 func (r *runner) proceed(s *Session) error {
@@ -788,13 +794,14 @@ func (r *runner) observe(targets []observe.Target) (model.Snapshot, error) {
 }
 
 func (r *runner) observeRaw(targets []observe.Target) (model.Snapshot, error) {
+	ctx := r.prog.observing(r.ctx, len(targets))
 	if r.d.Observe != nil {
-		return r.d.Observe(r.ctx, r.in.Alias, targets)
+		return r.d.Observe(ctx, r.in.Alias, targets)
 	}
 	if r.d.Clients.Lambda == nil {
 		return model.Snapshot{}, fmt.Errorf("%w: a Lambda client is required", ErrInvalidInput)
 	}
-	return observe.ObserveWith(r.ctx, r.d.Clients.reader(), r.in.Alias, targets, r.in.observeWorkers())
+	return observe.ObserveWith(ctx, r.d.Clients.reader(), r.in.Alias, targets, r.in.observeWorkers())
 }
 
 // ErrTagsUnreadable: the tags of a function cannot be trusted. The observation reads them from

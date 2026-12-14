@@ -165,6 +165,7 @@ func (x *executor) execute() (*Result, error) {
 	if err := x.start(); err != nil {
 		return x.failBeforeAlias(err)
 	}
+	x.r.prog.prepareDone()
 	x.warnLatest()
 	x.warnConcurrency()
 	if x.r.in.concurrency() > 1 {

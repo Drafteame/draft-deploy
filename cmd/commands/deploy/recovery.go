@@ -58,6 +58,7 @@ func preparePackage(ctx context.Context, o deployaction.Options, req deployactio
 	if req.Prepared != nil {
 		// The manifest of this run carries the generation prepare read just now; the one stored in S3 may be older.
 		req.Prepared.BaseGeneration = res.Manifest.BaseGeneration
+		req.Prepared.Functions = len(res.Manifest.Functions)
 	}
 	return res.Manifest.Hash, nil
 }
