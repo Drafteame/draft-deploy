@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -222,4 +223,25 @@ func functionAliasARN(function config.ResolvedFunction) string {
 }
 func sameTarget(observed, desired string) bool {
 	return observed == desired || strings.HasSuffix(observed, ":function:"+desired) || strings.HasSuffix(observed, ":"+desired)
+}
+
+// CheckServerlessSchedules is the guard that plan and deploy share: it refuses a service
+// whose functions still have live schedule rules created by Serverless that no schedule
+// event declares with its ruleName (see eventrule.CheckUndeclaredServerlessSchedules).
+func CheckServerlessSchedules(ctx context.Context, api eventrule.RuleAPI, svc *config.ServiceConfig, keys []string) error {
+	fns := make([]eventrule.ServerlessScheduleFunction, 0, len(keys))
+	for _, key := range keys {
+		function, err := svc.ResolveFunction(key)
+		if err != nil {
+			return err
+		}
+		declared := map[string]bool{}
+		for _, rule := range DesiredEventRules(function) {
+			if rule.Schedule != "" {
+				declared[rule.Name] = true
+			}
+		}
+		fns = append(fns, eventrule.ServerlessScheduleFunction{Key: key, AWSName: function.AWSName, Declared: declared})
+	}
+	return eventrule.CheckUndeclaredServerlessSchedules(ctx, api, svc.Name, svc.Stage, fns)
 }

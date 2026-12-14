@@ -679,6 +679,27 @@ Which rules draft-deploy removes (no new flag; `--allow-iam-removal` is only abo
 - Renaming a rule in the config (adopted to built, or the reverse) leaves the old rule running next to the new one: the
   same rule must be deleted by hand in the same release.
 
+### The guard against a second schedule
+
+`plan` and `deploy` refuse a service when a function still has a live schedule rule that Serverless created and no
+`schedule` event of that function declares it with its `ruleName`. Without it the job would run twice: the rule
+draft-deploy builds (`<function>-schedule-<name>`) next to the Serverless one.
+
+- **Which rules.** Every rule on the default bus whose name starts with `<service>-<stage>-<Function>EventsRuleSchedule`
+  (the function key with its first letter in upper case, `-` as `Dash` and `_` as `Underscore`, cut at 51 characters
+  like CloudFormation cuts the name) AND that has a target pointing at the function or one of its aliases. A rule with
+  the prefix that targets another function, or the same prefix in another service, is ignored.
+- **What is required.** Each of those rules must be the `ruleName` of some `schedule` event of that function. Two
+  schedules of one function can share the same cut prefix: declaring one of them does not cover the other.
+- **What happens.** `plan` reports a read error (exit 1); `deploy` fails before any write (before the HTTP API
+  preflight, the IAM role ensure and any function deploy), in the classic and in the recoverable mode. The message
+  lists ALL the undeclared rules and says to declare each with `ruleName`.
+- **A read that fails fails the check**: nothing is assumed about a rule that could not be listed.
+- **Reads it needs**: `events:ListRules` and `events:ListTargetsByRule` on the default bus, one `ListRules` per service
+  (prefix `<service>-<stage>-`) and one `ListTargetsByRule` per candidate rule.
+- The deletion rules above still apply: a rule declared with `ruleName` is never deleted, and an adopted one is never
+  deleted even when the config stops declaring it.
+
 ### Check on `usertracking` in dev (read only, DEV-954)
 
 `plan` of `usertracking` in dev with `ruleName = "usertracking-dev-track-event-rule-1"` on the `eventBridge` event, run

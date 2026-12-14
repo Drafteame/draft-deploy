@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
@@ -88,6 +89,16 @@ func Exec(ctx context.Context, opts Options, out io.Writer) error {
 		result.Warnings = append(result.Warnings, coreplan.Warning{Code: "otel-layer-unverified", Message: "generated OTel layer equivalence is not determined without publishing a layer version"})
 	}
 	reader := coreplan.LambdaReader{Client: lambdaclient.Lambda(cfg, nil), EventBridge: awsclient.EventBridge(cfg)}
+	functionKeys := make([]string, 0, len(svc.Functions))
+	for key := range svc.Functions {
+		functionKeys = append(functionKeys, key)
+	}
+	sort.Strings(functionKeys)
+	// The same check as the deploy: a live Serverless schedule rule that no event declares with its ruleName
+	// would run next to the one draft-deploy creates.
+	if guardErr := coreplan.CheckServerlessSchedules(ctx, reader.EventBridge, svc, functionKeys); guardErr != nil {
+		result.Errors = append(result.Errors, coreplan.ReadError{Resource: &coreplan.ResourceIdentity{Type: "EventBridge rule", Name: svc.Name + "-" + svc.Stage}, Operation: "Serverless schedule rules", Err: guardErr})
+	}
 	for key := range svc.Functions {
 		desired, resolveErr := svc.ResolveFunction(key)
 		if resolveErr != nil {
