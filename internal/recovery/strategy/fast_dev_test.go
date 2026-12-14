@@ -90,3 +90,38 @@ func TestSafeDeploy(t *testing.T) {
 		t.Errorf("prod with safe deploy: %+v %v", prod, err)
 	}
 }
+
+// A strict stage never degrades to direct (DEV-1143) and --safe-deploy does not touch it: prod with no traffic at all keeps the
+// full stages, judged by the healthcheck, with no watch and no bake; dev with the same traffic is direct and, plain, has no watch.
+func TestStrictStageIgnoresSafeDeployAndNeverDegrades(t *testing.T) {
+	noTraffic := map[string]model.TrafficClass{"a": model.TrafficLow, "b": model.TrafficLow}
+	for _, f := range []Flags{{}, {SafeDeploy: true}} {
+		r, err := Resolve("prod", nil, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := Build(r, noTraffic)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Strategy != config.StrategyGradual || p.Degraded || len(p.Stages) != 4 || p.Watch != 0 || p.Bake != 0 || !p.MetricsWindow {
+			t.Errorf("prod (safe=%v) plan: strategy %s degraded %v stages %d watch %s bake %s window %v",
+				f.SafeDeploy, p.Strategy, p.Degraded, len(p.Stages), p.Watch, p.Bake, p.MetricsWindow)
+		}
+		if p.Judge["a"] != JudgeHealthcheck || p.Judge["b"] != JudgeHealthcheck {
+			t.Errorf("prod (safe=%v) must judge no-traffic functions by the healthcheck: %+v", f.SafeDeploy, p.Judge)
+		}
+	}
+
+	r, err := Resolve("dev", nil, Flags{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := Build(r, noTraffic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Strategy != config.StrategyDirect || len(p.Stages) != 0 || p.Watch != 0 || p.MetricsWindow {
+		t.Errorf("dev plan: strategy %s stages %d watch %s window %v", p.Strategy, len(p.Stages), p.Watch, p.MetricsWindow)
+	}
+}
