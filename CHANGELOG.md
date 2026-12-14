@@ -1,3 +1,9 @@
+## v0.14.7 (2026-12-14)
+
+### Bug Fixes
+
+- strict stages never degrade a progressive deploy to direct [DEV-1143] (#117)
+
 ## v0.14.6 (2026-12-12)
 
 ### Bug Fixes
