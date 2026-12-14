@@ -32,7 +32,11 @@ func newCmd() *cobra.Command {
 		Short: "Show the recorded state of a service, or list blocked services",
 		Long: `Show the state of a service in recoverable mode: availability, generation,
 who holds the reservation, the active operation and, when blocked, why and what
-to run next. It only reads.
+to run next. It also says who has the service live: the operation that closed
+the current generation, with its actor, branch, trigger (manual, merge, tag or
+recover), commit, version and when it finished (JSON: the "live" object, null
+when no deploy closed the service; a rollback or a revert counts as the live
+one). It only reads.
 
   draft-deploy status --service-name igaming --stage prod
   draft-deploy status --service-name igaming --stage prod --json

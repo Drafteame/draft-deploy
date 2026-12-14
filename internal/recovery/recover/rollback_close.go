@@ -58,7 +58,7 @@ func (r *rollbacker) closeOp() error {
 	r.renewal.Stop()
 	cin := store.CloseInput{
 		PK: r.pk, OpID: r.state.ActiveOperationID, OpRevision: op.Revision, Fence: r.lease.Fence(), BaseGeneration: op.BaseGeneration,
-		Baseline: ref, Direction: model.DirectionRollback,
+		Baseline: ref, Direction: model.DirectionRollback, ClosedAt: time.Now(),
 	}
 	for range maxResultUnknownRetries {
 		if err = r.d.Store.Close(r.work, cin); !errors.Is(err, store.ErrResultUnknown) {

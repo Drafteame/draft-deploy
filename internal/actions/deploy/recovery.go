@@ -347,7 +347,7 @@ func (r *Recovery) input(ctx context.Context, rr recoveryRun, owner store.Owner,
 	in := run.Input{
 		Concurrency: rr.rollout.Concurrency, Resolved: &rr.rollout,
 		Service: svc.Name, Stage: svc.Stage, Account: rr.accountID, Region: rr.cfg.Region,
-		StackName: r.env(EnvStackName), RequestID: requestID, Owner: owner, ReleaseID: run.CheckoutSHA(r.env), ReleaseVersion: firstEnv(r.env, "DEPLOY_VERSION", "APP_VERSION"), Actor: r.env("GITHUB_ACTOR"), ReleaseSHA: run.CheckoutSHA(r.env), RunAttempt: attempt, Reonboard: rr.opts.Reonboard,
+		StackName: r.env(EnvStackName), RequestID: requestID, Owner: owner, ReleaseID: run.CheckoutSHA(r.env), ReleaseVersion: firstEnv(r.env, "DEPLOY_VERSION", "APP_VERSION"), Actor: run.DeployActor(r.env), Branch: run.DeployBranch(r.env), Trigger: run.DeployTrigger(r.env), ReleaseSHA: run.CheckoutSHA(r.env), RunAttempt: attempt, Reonboard: rr.opts.Reonboard,
 		Strategy: rr.strategy(), Rollout: *rr.policy, KeepVersions: rr.opts.KeepVersions,
 		FunctionHealth: map[string]alias.Health{},
 	}

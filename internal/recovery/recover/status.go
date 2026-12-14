@@ -80,6 +80,67 @@ type StatusOperation struct {
 	TraceID string `json:"traceId,omitempty"`
 }
 
+// StatusLive says who has the service live: the operation that closed the current generation, i.e. the one that left the
+// aliases as they are now.
+//
+// JSON: actor, branch, trigger (manual, merge, tag or recover), releaseSha, releaseVersion, finishedAt (RFC 3339, UTC), generation, plus kind and
+// status of that operation. Only generation, kind and status are always present: the rest is omitted when the operation did not
+// record it (an operation created before the field existed, or by a run that had none).
+//
+// A ROLLED_BACK close counts as the live one too: the service was restored to the release before it, but it is that operation
+// that closed the generation, and its actor and commit are those of the deploy that was rolled back. Read status before
+// deciding what a consumer says to a person.
+type StatusLive struct {
+	Actor          string         `json:"actor,omitempty"`
+	Branch         string         `json:"branch,omitempty"`
+	Trigger        string         `json:"trigger,omitempty"`
+	ReleaseSHA     string         `json:"releaseSha,omitempty"`
+	ReleaseVersion string         `json:"releaseVersion,omitempty"`
+	FinishedAt     string         `json:"finishedAt,omitempty"`
+	Generation     int64          `json:"generation"`
+	Kind           model.OpKind   `json:"kind"`
+	Status         model.OpStatus `json:"status"`
+}
+
+// statusClosedOpLister is what a StatusStore may also offer (*store.Store does): the operations that closed a generation. A
+// store without it shows no `live`.
+type statusClosedOpLister interface {
+	ListOpsClosedAt(ctx context.Context, pk string, gen int64) ([]model.Op, error)
+}
+
+// liveOf reads the operation that closed the current generation. It is nil (and no warning) when there is none to name: the
+// service never closed a deploy, or its last close was an onboarding, an adoption or an exit, which are not a deploy of anyone's
+// version. More than one closer is a corrupted ledger: no guess, a warning.
+func (r *StatusReader) liveOf(ctx context.Context, pk string, state model.State) (*StatusLive, string) {
+	lister, ok := r.store.(statusClosedOpLister)
+	if !ok || state.Generation < 1 || state.Exited {
+		return nil, ""
+	}
+	ops, err := lister.ListOpsClosedAt(ctx, pk, state.Generation)
+	if err != nil {
+		return nil, fmt.Sprintf("who has the service live could not be read: %v", err)
+	}
+	switch len(ops) {
+	case 0:
+		return nil, ""
+	case 1:
+	default:
+		return nil, fmt.Sprintf("%d operations closed generation %d: who has the service live was not told", len(ops), state.Generation)
+	}
+	op := ops[0]
+	if op.Kind != model.OpKindDeploy && op.Kind != model.OpKindRevert {
+		return nil, ""
+	}
+	live := &StatusLive{
+		Actor: op.Actor, Branch: op.Branch, Trigger: op.Trigger, ReleaseSHA: op.ReleaseSHA, ReleaseVersion: op.ReleaseVersion,
+		Generation: state.Generation, Kind: op.Kind, Status: op.Status,
+	}
+	if op.ClosedAt > 0 {
+		live.FinishedAt = time.UnixMilli(op.ClosedAt).UTC().Format(time.RFC3339)
+	}
+	return live, ""
+}
+
 // statusTraceID returns the trace id inside a stored W3C traceparent, or "".
 func statusTraceID(traceParent string) string {
 	link, ok := telemetry.LinkFromTraceParent(traceParent)
@@ -154,6 +215,7 @@ type StatusBlock struct {
 //	lease         object|null   owner, runId, epoch, expiresAtMs, expired
 //	operation     object|null   id, kind, status, phase, direction, baseGeneration, packageRef, traceId (optional)
 //	block         object|null   reason, message, blockedStep, step, suggestedCommand
+//	live          object|null   who has the service live (additive): actor, branch, trigger, releaseSha, releaseVersion, finishedAt, generation, kind, status; null when not registered or when no deploy closed it
 //	interruptedOnboarding bool  optional, true only for an interrupted first deploy: no OP row and the lease expired or has no owner (then suggestedCommand is set)
 //	onboardingInProgress  bool  optional, true for a first deploy with no OP row yet whose lease is still valid (no suggestedCommand)
 //	suggestedCommand string     optional, only with interruptedOnboarding
@@ -172,6 +234,8 @@ type ServiceStatus struct {
 	Lease         *StatusLease       `json:"lease"`
 	Operation     *StatusOperation   `json:"operation"`
 	Block         *StatusBlock       `json:"block"`
+	// Live is the operation that closed the current generation (additive; null when there is none).
+	Live *StatusLive `json:"live"`
 	// InterruptedOnboarding is true when the first deploy of the service
 	// reserved STATE (BUSY or BLOCKED, generation 0, no OP row for the active
 	// operation) and its lease has expired or has no owner. Optional (omitted
@@ -215,6 +279,11 @@ func (r *StatusReader) Service(ctx context.Context, req StatusRequest) (ServiceS
 		out.Availability = model.AvailabilityExited // the row keeps AVAILABLE; see model.AvailabilityExited
 	}
 	out.Generation = state.Generation
+	var liveWarning string
+	out.Live, liveWarning = r.liveOf(ctx, pk, state)
+	if liveWarning != "" {
+		out.Warnings = append(out.Warnings, liveWarning)
+	}
 	if state.LeaseOwner != "" {
 		out.Lease = &StatusLease{
 			Owner: state.LeaseOwner, RunID: state.LeaseRunID, Epoch: state.LeaseEpoch,
@@ -439,6 +508,11 @@ func (s ServiceStatus) WriteText(w io.Writer, now time.Time) error {
 	}
 	b.f("Availability: %s\n", s.Availability)
 	b.f("Generation:   %d\n", s.Generation)
+	if l := s.Live; l != nil {
+		b.f("Live:         %s\n", statusLiveLine(l))
+	} else {
+		b.s("Live:         unknown (no deploy has closed this service)\n")
+	}
 	if l := s.Lease; l != nil {
 		b.f("Reservation:  owner %s, run %s, epoch %d, %s\n", l.Owner, statusOr(l.RunID, "unknown"), l.Epoch, statusExpiry(l, now))
 	} else {
@@ -532,4 +606,26 @@ func statusWrite(w io.Writer, s string) error {
 		return fmt.Errorf("writing output: %w", err)
 	}
 	return nil
+}
+
+// statusLiveLine is the text of who has the service live: "<actor> (<source>) branch <branch>, commit <sha>, <finished>".
+func statusLiveLine(l *StatusLive) string {
+	parts := []string{statusOr(l.Actor, "unknown actor")}
+	if l.Trigger != "" {
+		parts[0] += " (" + l.Trigger + ")"
+	}
+	if l.Branch != "" {
+		parts = append(parts, "branch "+l.Branch)
+	}
+	if l.ReleaseSHA != "" {
+		parts = append(parts, "commit "+shortSHA(l.ReleaseSHA))
+	}
+	if l.ReleaseVersion != "" {
+		parts = append(parts, "version "+l.ReleaseVersion)
+	}
+	if l.FinishedAt != "" {
+		parts = append(parts, l.FinishedAt)
+	}
+	parts = append(parts, fmt.Sprintf("generation %d, %s %s", l.Generation, l.Kind, l.Status))
+	return strings.Join(parts, ", ")
 }

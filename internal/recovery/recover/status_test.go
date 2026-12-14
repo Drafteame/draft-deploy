@@ -241,6 +241,7 @@ func TestStatusJSONGolden(t *testing.T) {
     },
     "suggestedCommand": "draft-deploy resume --service-name orders --stage prod"
   },
+  "live": null,
   "steps": [
     {
       "number": 1,

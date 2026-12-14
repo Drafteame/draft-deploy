@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
@@ -79,6 +80,9 @@ type CloseInput struct {
 	// other closers (adopt: BLOCKED to ADOPTED). FinalStatus must be final.
 	FromStatus  model.OpStatus
 	FinalStatus model.OpStatus
+	// ClosedAt is when the close happens. The caller fixes it ONCE, before any retry: a retry after a lost response recognises
+	// its own write by the values it holds, so a clock read inside the close would never match. Zero writes no closedAt.
+	ClosedAt time.Time
 	// Functions are optional FUNCTION rows to write in the same transaction.
 	// Normally leave it empty: the SPEC's close writes only STATE and OP, and
 	// every row adds an operation and brings the limit of 100 closer.
@@ -132,6 +136,9 @@ func CloseWrites(in CloseInput) ([]Write, error) {
 		Set("baselineRef", in.Baseline.URI), // contract-16: where the baseline of this generation is
 		Set("baselineSha256", in.Baseline.SHA256),
 	}, in.OpChanges...)
+	if !in.ClosedAt.IsZero() {
+		opChanges = append(opChanges, Set("closedAt", in.ClosedAt.UnixMilli()))
+	}
 	op := UpdateRow(opKey, in.OpRevision, opChanges,
 		Eq("direction", in.Direction), Eq("status", from), Eq("baseGeneration", in.BaseGeneration))
 
@@ -269,7 +276,7 @@ func (in CloseInput) validate() error {
 	}
 	for _, ch := range in.OpChanges {
 		switch ch.attr {
-		case "status", "phase", "closedGeneration", "revision", "direction", "baseGeneration", "baselineRef", "baselineSha256":
+		case "status", "phase", "closedGeneration", "closedAt", "revision", "direction", "baseGeneration", "baselineRef", "baselineSha256":
 			return bad("OpChanges cannot change %q: the close owns it", ch.attr)
 		}
 	}
