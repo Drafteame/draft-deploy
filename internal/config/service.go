@@ -105,6 +105,9 @@ type VPCConfig struct {
 }
 
 type FunctionConfig struct {
+	// SourceDir is the directory with the handler's main.go, relative to the
+	// service directory. Empty means cmd/**/<function key>/.
+	SourceDir              string            `json:"sourceDir,omitempty"`
 	MemorySize             *int              `json:"memorySize,omitempty"`
 	Timeout                *int              `json:"timeout,omitempty"`
 	Concurrency            *int              `json:"concurrency,omitempty"`
@@ -232,6 +235,7 @@ func (s *ServiceConfig) ResolveFunction(funcKey string) (ResolvedFunction, error
 		VPC:               s.VPC,
 		AllowUnsafeDeploy: fn.AllowUnsafeDeploy,
 		LogRetentionDays:  s.logRetention(fn),
+		SourceDir:         fn.SourceDir,
 	}
 
 	env := make(map[string]string, len(s.Environment))
@@ -325,7 +329,7 @@ func FindSourceDir(serviceDir, funcKey string) (string, error) {
 	}
 
 	if found == "" {
-		return "", fmt.Errorf("source directory for function %q not found under %s", funcKey, cmdDir)
+		return "", fmt.Errorf("source directory for function %q not found under %s: a handler outside cmd/**/%s/ needs `sourceDir` in its lambda-config.pkl (check that draft-deploy and the jumpship package are recent enough to support it)", funcKey, cmdDir, funcKey)
 	}
 
 	return found, nil

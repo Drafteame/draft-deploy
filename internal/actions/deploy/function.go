@@ -77,7 +77,7 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 	result.events = formatEvents(resolved.Events)
 
 	logf := prefixLogger(funcKey)
-	sourceDir, err := config.FindSourceDir(serviceDir, funcKey)
+	sourceDir, err := config.ResolveSourceDir(serviceDir, funcKey, resolved.SourceDir)
 	if err != nil {
 		result.err = err
 		return result

@@ -169,7 +169,7 @@ func Exec(ctx context.Context, opts Options) (*Result, error) {
 		var runErr error
 		res, runErr = Run(ctx, opts, Deps{
 			Service: svc, ServiceDir: serviceDir, Account: account, Region: cfg.Region,
-			S3: awsclient.S3(cfg), DynamoDB: ddb, Build: defaultBuild, SourceOf: config.FindSourceDir,
+			S3: awsclient.S3(cfg), DynamoDB: ddb, Build: defaultBuild, SourceOf: svc.SourceDirOf,
 		})
 		return runErr
 	})
