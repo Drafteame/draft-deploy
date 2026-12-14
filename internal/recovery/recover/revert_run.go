@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
@@ -690,7 +691,10 @@ func (v *reverter) closeOp() error {
 	v.renewal.Stop() // the close releases the lease: a renewal after it would be refused by the fence
 	cin := store.CloseInput{
 		PK: v.pk, OpID: v.opID, OpRevision: op.Revision, Fence: v.lease.Fence(), BaseGeneration: op.BaseGeneration,
-		Baseline: ref, Direction: model.DirectionForward,
+		Baseline: ref, Direction: model.DirectionForward, ClosedAt: time.Now(),
+	}
+	if actor := strings.TrimSpace(v.in.Actor); actor != "" {
+		cin.OpChanges = append(cin.OpChanges, store.Set("rolledBackBy", actor))
 	}
 	for range maxResultUnknownRetries {
 		if err = v.d.Store.Close(v.work, cin); !errors.Is(err, store.ErrResultUnknown) {

@@ -226,6 +226,8 @@ type RollbackInput struct {
 	AcceptIrreversible bool
 	// Concurrency bounds the pool that resolves the pending steps and restores the aliases (0: 10, at most 25).
 	Concurrency int
+	// Actor is who runs the rollback (run.DeployActor); it is recorded as the rolledBackBy of the operation it closes. Optional.
+	Actor string
 }
 
 func (in RollbackInput) validate() error {

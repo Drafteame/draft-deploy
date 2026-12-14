@@ -80,6 +80,142 @@ type StatusOperation struct {
 	TraceID string `json:"traceId,omitempty"`
 }
 
+// StatusLive describes the release that is RUNNING now and the operation that left the service that way.
+//
+// JSON: actor, branch, trigger (manual, merge, tag or recover), releaseSha, releaseVersion and finishedAt (RFC 3339, UTC) are
+// those of the running release: the deploy that put it there. They are always present and null when they cannot be told (a
+// row from before the field existed, a release restored from an onboarding or an adoption, a ledger that cannot be walked).
+// Null is never a guess. generation (the current one), kind and status are those of the operation that closed it.
+//
+// When that operation is a ROLLED_BACK deploy (rolled back by the run itself or by the `rollback` command) or a REVERT, the
+// running release is the one restored, not the one reverted: its fields are read from the deploy that made it live, and
+// rolledBackAt (and rolledBackBy, when the command recorded who ran it) say who undid what. Both are omitted otherwise.
+type StatusLive struct {
+	Actor          *string        `json:"actor"`
+	Branch         *string        `json:"branch"`
+	Trigger        *string        `json:"trigger"`
+	ReleaseSHA     *string        `json:"releaseSha"`
+	ReleaseVersion *string        `json:"releaseVersion"`
+	FinishedAt     *string        `json:"finishedAt"`
+	Generation     int64          `json:"generation"`
+	Kind           model.OpKind   `json:"kind"`
+	Status         model.OpStatus `json:"status"`
+	RolledBackBy   *string        `json:"rolledBackBy,omitempty"`
+	RolledBackAt   *string        `json:"rolledBackAt,omitempty"`
+}
+
+// statusClosedOpLister is what a StatusStore may also offer (*store.Store does): the operations that closed a generation. A
+// store without it shows no `live`.
+type statusClosedOpLister interface {
+	ListOpsClosedAt(ctx context.Context, pk string, gen int64) ([]model.Op, error)
+}
+
+// liveWalkLimit bounds how many closes liveOf walks back through to find the deploy that made a restored release live.
+const liveWalkLimit = 10
+
+func strPtr(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
+
+func msTime(ms int64) *string {
+	if ms <= 0 {
+		return nil
+	}
+	return strPtr(time.UnixMilli(ms).UTC().Format(time.RFC3339))
+}
+
+// closerOf is the single operation that closed generation gen. found is false when none did; more than one is a corrupted
+// ledger, reported as an error.
+func closerOf(ctx context.Context, lister statusClosedOpLister, pk string, gen int64) (op model.Op, found bool, err error) {
+	ops, err := lister.ListOpsClosedAt(ctx, pk, gen)
+	if err != nil {
+		return model.Op{}, false, err
+	}
+	switch len(ops) {
+	case 0:
+		return model.Op{}, false, nil
+	case 1:
+		return ops[0], true, nil
+	}
+	return model.Op{}, false, fmt.Errorf("%d operations closed generation %d", len(ops), gen)
+}
+
+// runningAt finds the deploy whose release is the one running at generation gen, following the rollbacks and reverts that
+// closed generations after it. nil when it cannot be told reliably.
+func runningAt(ctx context.Context, lister statusClosedOpLister, pk string, gen int64) (*model.Op, error) {
+	for range liveWalkLimit {
+		if gen < 1 {
+			return nil, nil
+		}
+		op, found, err := closerOf(ctx, lister, pk, gen)
+		if err != nil || !found {
+			return nil, err
+		}
+		switch {
+		case op.Kind == model.OpKindDeploy && op.Status == model.OpSucceeded:
+			return &op, nil
+		case op.Kind == model.OpKindDeploy && op.Status == model.OpRolledBack:
+			gen = op.BaseGeneration
+		case op.Kind == model.OpKindRevert && op.Status == model.OpSucceeded && op.RevertFunction == "":
+			gen = op.RevertToGeneration
+		default:
+			return nil, nil
+		}
+	}
+	return nil, nil
+}
+
+// liveOf describes the release running now. It is nil (and no warning) when the service never closed a deploy or revert, or its
+// last close was an onboarding, an adoption or an exit, which are not a deploy of anyone's version. More than one closer, or a
+// store error, is a warning and no guess.
+func (r *StatusReader) liveOf(ctx context.Context, pk string, state model.State) (*StatusLive, string) {
+	lister, ok := r.store.(statusClosedOpLister)
+	if !ok || state.Generation < 1 || state.Exited {
+		return nil, ""
+	}
+	closer, found, err := closerOf(ctx, lister, pk, state.Generation)
+	if err != nil {
+		return nil, fmt.Sprintf("who has the service live could not be read: %v", err)
+	}
+	if !found || (closer.Kind != model.OpKindDeploy && closer.Kind != model.OpKindRevert) {
+		return nil, ""
+	}
+	live := &StatusLive{Generation: state.Generation, Kind: closer.Kind, Status: closer.Status}
+	running := &closer
+	if closer.Kind == model.OpKindRevert || closer.Status == model.OpRolledBack {
+		live.RolledBackBy = strPtr(closer.RolledBackBy)
+		live.RolledBackAt = msTime(closer.ClosedAt)
+		running = nil
+		var base int64
+		switch {
+		case closer.Kind == model.OpKindRevert && closer.RevertFunction != "":
+			// a revert of one function leaves a mix of releases: none of them is the running one
+			base = 0
+		case closer.Kind == model.OpKindRevert:
+			base = closer.RevertToGeneration
+		default:
+			base = closer.BaseGeneration
+		}
+		var warning string
+		if running, err = runningAt(ctx, lister, pk, base); err != nil {
+			warning = fmt.Sprintf("the release running could not be told: %v", err)
+		}
+		if running == nil {
+			return live, warning
+		}
+	}
+	if running.Status != model.OpSucceeded {
+		return live, ""
+	}
+	live.Actor, live.Branch, live.Trigger = strPtr(running.Actor), strPtr(running.Branch), strPtr(running.Trigger)
+	live.ReleaseSHA, live.ReleaseVersion = strPtr(running.ReleaseSHA), strPtr(running.ReleaseVersion)
+	live.FinishedAt = msTime(running.ClosedAt)
+	return live, ""
+}
+
 // statusTraceID returns the trace id inside a stored W3C traceparent, or "".
 func statusTraceID(traceParent string) string {
 	link, ok := telemetry.LinkFromTraceParent(traceParent)
@@ -154,6 +290,7 @@ type StatusBlock struct {
 //	lease         object|null   owner, runId, epoch, expiresAtMs, expired
 //	operation     object|null   id, kind, status, phase, direction, baseGeneration, packageRef, traceId (optional)
 //	block         object|null   reason, message, blockedStep, step, suggestedCommand
+//	live          object|null   who has the service live (additive): actor, branch, trigger, releaseSha, releaseVersion, finishedAt, generation, kind, status; null when not registered or when no deploy closed it
 //	interruptedOnboarding bool  optional, true only for an interrupted first deploy: no OP row and the lease expired or has no owner (then suggestedCommand is set)
 //	onboardingInProgress  bool  optional, true for a first deploy with no OP row yet whose lease is still valid (no suggestedCommand)
 //	suggestedCommand string     optional, only with interruptedOnboarding
@@ -172,6 +309,8 @@ type ServiceStatus struct {
 	Lease         *StatusLease       `json:"lease"`
 	Operation     *StatusOperation   `json:"operation"`
 	Block         *StatusBlock       `json:"block"`
+	// Live is the operation that closed the current generation (additive; null when there is none).
+	Live *StatusLive `json:"live"`
 	// InterruptedOnboarding is true when the first deploy of the service
 	// reserved STATE (BUSY or BLOCKED, generation 0, no OP row for the active
 	// operation) and its lease has expired or has no owner. Optional (omitted
@@ -215,6 +354,11 @@ func (r *StatusReader) Service(ctx context.Context, req StatusRequest) (ServiceS
 		out.Availability = model.AvailabilityExited // the row keeps AVAILABLE; see model.AvailabilityExited
 	}
 	out.Generation = state.Generation
+	var liveWarning string
+	out.Live, liveWarning = r.liveOf(ctx, pk, state)
+	if liveWarning != "" {
+		out.Warnings = append(out.Warnings, liveWarning)
+	}
 	if state.LeaseOwner != "" {
 		out.Lease = &StatusLease{
 			Owner: state.LeaseOwner, RunID: state.LeaseRunID, Epoch: state.LeaseEpoch,
@@ -439,6 +583,11 @@ func (s ServiceStatus) WriteText(w io.Writer, now time.Time) error {
 	}
 	b.f("Availability: %s\n", s.Availability)
 	b.f("Generation:   %d\n", s.Generation)
+	if l := s.Live; l != nil {
+		b.f("Live:         %s\n", statusLiveLine(l))
+	} else {
+		b.s("Live:         unknown (no deploy has closed this service)\n")
+	}
 	if l := s.Lease; l != nil {
 		b.f("Reservation:  owner %s, run %s, epoch %d, %s\n", l.Owner, statusOr(l.RunID, "unknown"), l.Epoch, statusExpiry(l, now))
 	} else {
@@ -532,4 +681,40 @@ func statusWrite(w io.Writer, s string) error {
 		return fmt.Errorf("writing output: %w", err)
 	}
 	return nil
+}
+
+// statusLiveLine is the text of the release running: "<actor> (<trigger>), branch <branch>, commit <sha>, <finished>", and when
+// it was restored by a rollback or revert, who undid the one after it.
+func statusLiveLine(l *StatusLive) string {
+	val := func(p *string) string {
+		if p == nil {
+			return ""
+		}
+		return *p
+	}
+	parts := []string{statusOr(val(l.Actor), "unknown actor")}
+	if t := val(l.Trigger); t != "" {
+		parts[0] += " (" + t + ")"
+	}
+	if v := val(l.Branch); v != "" {
+		parts = append(parts, "branch "+v)
+	}
+	if v := val(l.ReleaseSHA); v != "" {
+		parts = append(parts, "commit "+shortSHA(v))
+	}
+	if v := val(l.ReleaseVersion); v != "" {
+		parts = append(parts, "version "+v)
+	}
+	if v := val(l.FinishedAt); v != "" {
+		parts = append(parts, v)
+	}
+	parts = append(parts, fmt.Sprintf("generation %d, %s %s", l.Generation, l.Kind, l.Status))
+	if l.RolledBackAt != nil {
+		by := "rolled back"
+		if l.RolledBackBy != nil {
+			by += " by " + *l.RolledBackBy
+		}
+		parts = append(parts, by+" at "+*l.RolledBackAt)
+	}
+	return strings.Join(parts, ", ")
 }

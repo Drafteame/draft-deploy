@@ -457,7 +457,7 @@ func adoptClose(ctx context.Context, st AdoptStore, in AdoptInput, state model.S
 	ws, err := store.CloseWrites(store.CloseInput{
 		PK: in.PK, OpID: opID, OpRevision: op.Revision, Fence: in.Lease.Fence(), BaseGeneration: state.Generation,
 		Baseline: ref, Direction: op.Direction, FromStatus: op.Status, FinalStatus: model.OpAdopted,
-		OpChanges: []store.Change{store.Set("adoptActor", in.Actor), store.Set("adoptReason", in.Reason)},
+		ClosedAt: time.Now(), OpChanges: []store.Change{store.Set("adoptActor", in.Actor), store.Set("adoptReason", in.Reason)},
 	})
 	if err != nil {
 		return fmt.Errorf("adopt: build the close: %w", err)

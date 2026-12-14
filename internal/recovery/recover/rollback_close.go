@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
@@ -58,7 +59,10 @@ func (r *rollbacker) closeOp() error {
 	r.renewal.Stop()
 	cin := store.CloseInput{
 		PK: r.pk, OpID: r.state.ActiveOperationID, OpRevision: op.Revision, Fence: r.lease.Fence(), BaseGeneration: op.BaseGeneration,
-		Baseline: ref, Direction: model.DirectionRollback,
+		Baseline: ref, Direction: model.DirectionRollback, ClosedAt: time.Now(),
+	}
+	if actor := strings.TrimSpace(r.in.Actor); actor != "" {
+		cin.OpChanges = append(cin.OpChanges, store.Set("rolledBackBy", actor))
 	}
 	for range maxResultUnknownRetries {
 		if err = r.d.Store.Close(r.work, cin); !errors.Is(err, store.ErrResultUnknown) {

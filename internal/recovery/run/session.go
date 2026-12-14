@@ -57,6 +57,8 @@ type Input struct {
 	ReleaseID string
 	// ReleaseVersion (DEPLOY_VERSION), Actor (GITHUB_ACTOR) are telemetry too.
 	ReleaseVersion, Actor string
+	// Branch and Trigger are recorded in the OP row with the Actor: who has the service live, from which branch and why.
+	Branch, Trigger string
 	// PreparedBase, when not nil, is the STATE.generation that a `prepare` run by this very invocation read. It replaces the
 	// base of the manifest in S3, which keeps the one of the first prepare of the same content.
 	PreparedBase *int64
@@ -576,6 +578,7 @@ func (r *runner) acquire(s *Session, state model.State, base int64) error {
 		Key: model.Key{PK: r.pk, SK: model.OpSK(r.opID)}, Kind: model.OpKindDeploy, Status: model.OpPending, Phase: model.PhaseObserving,
 		Direction: model.DirectionForward, Revision: 1, BaseGeneration: base, PackageRef: d.Packages.URI(s.Package.ManifestKey),
 		TraceParent: telemetry.TraceParent(r.rctx), ReleaseSHA: r.in.ReleaseSHA, ReleaseVersion: strings.TrimSpace(r.in.ReleaseVersion),
+		Actor: strings.TrimSpace(r.in.Actor), Branch: strings.TrimSpace(r.in.Branch), Trigger: strings.TrimSpace(r.in.Trigger),
 	}
 	writes := []store.Write{w, store.Create(op)}
 	if r.hash != "" && s.Resolution.Class == store.RequestNew {

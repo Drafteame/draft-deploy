@@ -526,7 +526,7 @@ func (x *executor) closeResume() (*Result, error) {
 	}
 	cin := store.CloseInput{
 		PK: x.s.PK, OpID: x.opID, OpRevision: op.Revision, Fence: x.s.Lease.Fence(), BaseGeneration: op.BaseGeneration,
-		Baseline: ref, Direction: model.DirectionForward,
+		Baseline: ref, Direction: model.DirectionForward, ClosedAt: x.r.clk.Now(),
 	}
 	_, err = retryWrite(x.ctx, x.r.clk, func() (store.WriteInfo, error) { return store.WriteInfo{}, x.r.d.Store.Close(x.ctx, cin) })
 	if err != nil {

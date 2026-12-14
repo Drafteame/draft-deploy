@@ -96,6 +96,19 @@ type Op struct {
 	// ReleaseVersion is the release version (DEPLOY_VERSION) of the deploy that created the operation, trimmed, written once
 	// with the OP row. Optional: absent when the deploy had none and on operations created before the field existed.
 	ReleaseVersion string `json:"releaseVersion,omitempty" dynamodbav:"releaseVersion,omitempty"`
+	// Branch and Trigger say where a deploy came from, to know who has a service live in a stage: the branch being deployed
+	// (DEPLOY_BRANCH) and what started it (DEPLOY_TRIGGER: manual, merge, tag or recover). Written once with the OP row of a
+	// deploy, together with Actor (GITHUB_TRIGGERING_ACTOR, else GITHUB_ACTOR). All optional: an operation created before them,
+	// or by a run that had none, has them empty and every reader must accept that.
+	Branch  string `dynamodbav:"branch,omitempty"`
+	Trigger string `dynamodbav:"trigger,omitempty"`
+	// RolledBackBy is who ran the `rollback` or `revert` command that closed the operation (GITHUB_TRIGGERING_ACTOR, else
+	// GITHUB_ACTOR), written in the close transaction. It is not Actor, which stays who started the deploy. Absent when the
+	// operation was rolled back by the deploy itself, when the CI exported no actor and in an op from before the field.
+	RolledBackBy string `dynamodbav:"rolledBackBy,omitempty"`
+	// ClosedAt is when the operation closed into ClosedGeneration (epoch milliseconds, UTC), set by the close transaction.
+	// Absent on operations closed before the field existed and on those that close without raising the generation.
+	ClosedAt int64 `dynamodbav:"closedAt,omitempty"`
 	// Reauthorization of a package prepared against an old generation (L4,
 	// `reauthorize`). Separate from AdoptActor and AdoptReason on purpose: an op
 	// can carry an adopted drift AND a reauthorization, and each one is its own
