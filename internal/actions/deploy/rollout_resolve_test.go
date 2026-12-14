@@ -83,3 +83,21 @@ func TestStrategyFlagsWithoutRecoveryFailBeforeAnyCall(t *testing.T) {
 		}
 	}
 }
+
+// --safe-deploy reaches the resolver: dev and feature get the 60 s watch, prod is not changed.
+func TestResolveRolloutSafeDeploy(t *testing.T) {
+	for _, stage := range []string{"dev", "feature"} {
+		plain, err := resolveRollout(Options{}, &config.ServiceConfig{Stage: stage})
+		if err != nil || plain.Watch != 0 {
+			t.Fatalf("%s: %+v %v, want no watch by default", stage, plain, err)
+		}
+		safe, err := resolveRollout(Options{SafeDeploy: true}, &config.ServiceConfig{Stage: stage})
+		if err != nil || safe.Watch != strategy.SafeDeployWatch || !safe.Safe {
+			t.Fatalf("%s: %+v %v, want the 60 s watch", stage, safe, err)
+		}
+	}
+	prod, err := resolveRollout(Options{SafeDeploy: true}, &config.ServiceConfig{Stage: "prod"})
+	if err != nil || prod.Safe || prod.Strategy != config.StrategyGradual {
+		t.Fatalf("prod: %+v %v", prod, err)
+	}
+}

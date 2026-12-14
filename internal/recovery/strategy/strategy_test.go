@@ -29,9 +29,9 @@ func TestResolveDefaults(t *testing.T) {
 		pingSpac time.Duration
 		watch    time.Duration
 	}{
-		// dev and feature: direct to 100% then a 60 s watch. prod and every other stage: the progressive plan.
-		{"dev", config.StrategyDirect, nil, 0, 0, false, sec(30), sec(30), 10, sec(1), sec(60)},
-		{"feature", config.StrategyDirect, nil, 0, 0, false, sec(30), sec(30), 10, sec(1), sec(60)},
+		// dev and feature: direct to 100%, no watch, final pings 7 s apart. prod and every other stage: the progressive plan.
+		{"dev", config.StrategyDirect, nil, 0, 0, false, sec(30), sec(30), 10, sec(7), 0},
+		{"feature", config.StrategyDirect, nil, 0, 0, false, sec(30), sec(30), 10, sec(7), 0},
 		{"prod", config.StrategyGradual, []int{5, 20, 50, 75}, sec(45), sec(120), true, sec(60), sec(60), 10, sec(3), 0},
 		{"staging", config.StrategyGradual, []int{5, 20, 50, 75}, sec(45), sec(120), true, sec(60), sec(60), 10, sec(3), 0},
 	}
@@ -525,9 +525,9 @@ func TestResolveProdValidations(t *testing.T) {
 	if _, err := Resolve("prod", nil, Flags{StepSeconds: ip(30)}); err != nil {
 		t.Errorf("30 s hold in prod: %v", err)
 	}
-	// dev keeps its limits and the default direct + 60 s watch fits them
+	// dev keeps its limits and has no watch by default
 	r, err := Resolve("dev", nil, Flags{})
-	if err != nil || r.Watch != sec(60) {
+	if err != nil || r.Watch != 0 {
 		t.Fatalf("dev default: %+v %v", r, err)
 	}
 	if _, err := Resolve("dev", nil, Flags{WatchSeconds: ip(61)}); err == nil {

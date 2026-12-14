@@ -61,13 +61,13 @@ type RolloutSettings struct {
 	StepSeconds *int `json:"stepSeconds,omitempty"`
 	// BakeSeconds is the observation after 100% (gradual; direct uses 0).
 	BakeSeconds *int `json:"bakeSeconds,omitempty"`
-	// WatchSeconds is the observation after 100% of `direct` ("direct + watch").
+	// WatchSeconds is the observation after 100% of `direct` ("direct + watch"). Absent: none (a safe deploy of dev or feature sets 60).
 	WatchSeconds *int `json:"watchSeconds,omitempty"`
 	// EvaluationSeconds is the CloudWatch evaluation window; MetricsDelaySeconds the delay CloudWatch needs.
 	EvaluationSeconds   *int `json:"evaluationSeconds,omitempty"`
 	MetricsDelaySeconds *int `json:"metricsDelaySeconds,omitempty"`
-	// PingIntervalSeconds spaces the pings of a hold or a watch; PingSpacingSeconds spaces the
-	// final pings of a direct release.
+	// PingIntervalSeconds spaces the pings of a hold or a watch (20 in dev and feature, 30 elsewhere); PingSpacingSeconds spaces the
+	// final pings of a direct release (7 in dev and feature, 3 elsewhere).
 	PingIntervalSeconds *int `json:"pingIntervalSeconds,omitempty"`
 	PingSpacingSeconds  *int `json:"pingSpacingSeconds,omitempty"`
 	// PollSeconds is how often a gradual hold reads CloudWatch (one batched read for the service) to decide

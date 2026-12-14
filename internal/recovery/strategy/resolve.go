@@ -43,6 +43,9 @@ const (
 	MinTrafficLookback     = 180 * time.Second
 )
 
+// EnvSafeDeploy is the environment variable behind --safe-deploy: "true" turns it on.
+const EnvSafeDeploy = "DRAFT_DEPLOY_SAFE_DEPLOY"
+
 // Flags are the rollout flags of `deploy` already parsed. nil / empty means "not given".
 type Flags struct {
 	Strategy               string
@@ -56,6 +59,8 @@ type Flags struct {
 	Concurrency            *int
 	ErrorThreshold         *float64
 	MinInvocations         *float64
+	// SafeDeploy (--safe-deploy, DRAFT_DEPLOY_SAFE_DEPLOY) turns the watch of dev and feature back on for this one deploy.
+	SafeDeploy bool
 }
 
 // MinStrictStageHold is the shortest dwell of a stage of a progressive plan in a strict stage (prod).
@@ -72,6 +77,9 @@ type Rollout struct {
 	// Step is the hold of each intermediate step. Bake is the observation after 100%
 	// (gradual). Watch is the observation after 100% of a direct release.
 	Step, Bake, Watch time.Duration
+	// Safe is true when a safe deploy turned the watch on in a relaxed stage: the watch then runs whatever the traffic
+	// class of the functions, and judges every function by its CloudWatch errors (see Build).
+	Safe bool
 	// EvaluationWindow and MetricsDelay are the CloudWatch window and the delay it needs.
 	EvaluationWindow, MetricsDelay time.Duration
 	// PingInterval spaces the pings of a hold or a watch; PingSpacing the final pings of a direct release.
@@ -88,7 +96,7 @@ type Rollout struct {
 // IsStrict tells the stages with the strict minimums: everything but dev and feature.
 func IsStrict(stage string) bool { return stage != "dev" && stage != "feature" }
 
-// DefaultStrategy is direct (with a watch) in dev and feature, and the progressive plan (gradual) elsewhere: prod rolls out
+// DefaultStrategy is direct (no watch, see DefaultRelaxedWatch) in dev and feature, and the progressive plan (gradual) elsewhere: prod rolls out
 // 5, 20, 50, 75 and 100 percent. The executor degrades a staged plan to direct when no function has traffic, see Build in plan.go.
 func DefaultStrategy(stage string) config.Strategy {
 	if IsStrict(stage) {
@@ -103,11 +111,16 @@ var (
 	DefaultProdSteps = []int{5, 20, 50, 75}
 	// DefaultProdStageHold is the dwell of each stage of the progressive plan in a strict stage.
 	DefaultProdStageHold = 45 * time.Second
-	// DefaultRelaxedWatch is the observation after 100% of a direct release in dev and feature.
-	DefaultRelaxedWatch = 60 * time.Second
-	// DefaultRelaxedPingSpacing spaces the final pings of a direct release in dev and feature.
-	DefaultRelaxedPingSpacing = 1 * time.Second
-	// DefaultRelaxedPingInterval spaces the healthchecks of the watch (and of the holds) in dev and feature.
+	// DefaultRelaxedWatch is the observation after 100% of a direct release in dev and feature: none. Dev and feature get
+	// almost no traffic, so the only invocations CloudWatch could count are the pings, whose answer is already known.
+	DefaultRelaxedWatch = time.Duration(0)
+	// SafeDeployWatch is the observation a safe deploy turns on in dev and feature.
+	SafeDeployWatch = 60 * time.Second
+	// DefaultRelaxedPingSpacing spaces the final pings of a direct release in dev and feature: with FinalPings pings the
+	// release ends about two spacings after the code is live, and a function with reserved concurrency 1 is never pinged
+	// while its previous ping still runs.
+	DefaultRelaxedPingSpacing = 7 * time.Second
+	// DefaultRelaxedPingInterval spaces the healthchecks of a watch (and of the holds) in dev and feature.
 	DefaultRelaxedPingInterval = 20 * time.Second
 )
 
@@ -186,6 +199,7 @@ func Resolve(stage string, svc *config.RolloutSettings, f Flags) (Rollout, error
 	}
 	r := defaults(st, IsStrict(stage))
 	r.Stage = stage
+	safe := f.SafeDeploy && !r.Strict && st == config.StrategyDirect
 
 	ignorePkl := svc != nil && pklStrategy != "" && config.Strategy(pklStrategy) != st
 	// One setting from the pkl and from the flag: the flag wins; the name tells the source in errors.
@@ -244,6 +258,13 @@ func Resolve(stage string, svc *config.RolloutSettings, f Flags) (Rollout, error
 		}
 		*s.dst = secs(*v)
 	}
+
+	// A safe deploy watches for SafeDeployWatch unless this deploy gave the watch explicitly (flag) or the service
+	// already asks for one (service.pkl).
+	if safe && f.WatchSeconds == nil && r.Watch == 0 {
+		r.Watch = SafeDeployWatch
+	}
+	r.Safe = safe && r.Watch > 0
 
 	if r.Strict && st == config.StrategyGradual && p.BakeSeconds == nil && f.BakeSeconds == nil {
 		// A strict progressive plan observes the new version at 100% for StrictDefaultBake (never less than the delay plus the window,

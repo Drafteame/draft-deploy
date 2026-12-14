@@ -134,10 +134,18 @@ func Build(cfg Rollout, traffic map[string]model.TrafficClass) (Plan, error) {
 	case config.StrategyDirect:
 		// The watch observes traffic: it is skipped when every function was measured and has none (the final pings
 		// already judged the new version). A function that was not measured (new alias, unreadable metrics) keeps it.
-		if withTraffic > 0 || unmeasured > 0 {
+		if withTraffic > 0 || unmeasured > 0 || cfg.Safe {
 			p.Watch = cfg.Watch
 		}
 		p.MetricsWindow = p.Watch > 0 && withTraffic > 0
+		if cfg.Safe && p.Watch > 0 && len(traffic) > 0 {
+			// A safe deploy exists to catch the errors of the tests a developer runs during the watch, on functions that
+			// have no traffic of their own: every function is judged by its CloudWatch errors, whatever its class.
+			for fn := range p.Judge {
+				p.Judge[fn] = JudgeMetrics
+			}
+			p.MetricsWindow = true
+		}
 	default:
 		for _, pct := range cfg.Steps {
 			p.Stages = append(p.Stages, Stage{Percent: pct, Hold: cfg.Step, Window: true})

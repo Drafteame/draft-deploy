@@ -75,6 +75,10 @@ type Options struct {
 	ConcurrencySet  bool
 	WatchSeconds    int
 	WatchSecondsSet bool
+	// SafeDeploy (--safe-deploy, or DRAFT_DEPLOY_SAFE_DEPLOY=true) turns the CloudWatch watch of dev and feature back on for this
+	// deploy (60 s unless --rollout-watch-seconds or service.pkl say otherwise); an error during the watch rolls the release back.
+	// It changes nothing in prod (recoverable mode only).
+	SafeDeploy bool
 	// Reauthorize and ReauthorizeReason (--reauthorize, --reauthorize-reason) deploy a
 	// package that was prepared against an older generation (recoverable mode only).
 	Reauthorize       bool
@@ -189,6 +193,9 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 	// Same for the strategy flags: the classic deploy has one rollout, the one it always had.
 	if (opts.ConcurrencySet || opts.WatchSecondsSet || opts.TrafficLookbackSecondsSet || opts.TrafficLookbackSeconds != 0) && !rec.Enabled() {
 		return fmt.Errorf("--concurrency, --rollout-watch-seconds and --rollout-traffic-lookback-seconds need --state-table and --package-bucket (the recoverable mode)")
+	}
+	if opts.SafeDeploy && !rec.Enabled() {
+		return fmt.Errorf("--safe-deploy needs --state-table and --package-bucket (the recoverable mode)")
 	}
 	// Same for --parallel-deploys: the classic deploy has no limiter to size.
 	if opts.ParallelDeploys != 0 && !rec.Enabled() {
