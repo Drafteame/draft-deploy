@@ -66,6 +66,13 @@ type syncRecord struct {
 	Recorded bool
 }
 
+// syncAttempt is a SYNC_TRIGGERS of mode apply that did not confirm (failed, or ended unknown): its effects on the event source
+// mappings are not known from the row, so rollback looks for the ones the operation tagged on AWS.
+type syncAttempt struct {
+	Alias  string
+	Status model.StepStatus
+}
+
 type apiTouch struct {
 	Seq    int64
 	Status model.StepStatus
@@ -96,6 +103,8 @@ type ledgerView struct {
 	// row recorded it), so rollback can undo it. undone are the functions whose undo is already confirmed (a resumed rollback).
 	syncs  map[string]syncRecord
 	undone map[string]bool
+	// attempts are the SYNC_TRIGGERS of mode apply that did not confirm, by function (the last one wins).
+	attempts map[string]syncAttempt
 	// pending are the steps left INTENT or UNKNOWN, in order (TAKEOVER rows are not steps: the
 	// engine skips them, and so does this list).
 	pending []model.Step
@@ -123,7 +132,7 @@ func stepNumber(s model.Step) int64 {
 // skipped: the kinds rollback acts on always parse (they were written by the step packages),
 // and an unknown shape must never be guessed.
 func readLedger(steps []model.Step) ledgerView {
-	v := ledgerView{steps: steps, moves: map[string][]aliasMove{}, deletedCreated: map[string]bool{}, fields: map[string]*fieldTouch{}, syncs: map[string]syncRecord{}, undone: map[string]bool{}}
+	v := ledgerView{steps: steps, moves: map[string][]aliasMove{}, deletedCreated: map[string]bool{}, fields: map[string]*fieldTouch{}, syncs: map[string]syncRecord{}, undone: map[string]bool{}, attempts: map[string]syncAttempt{}}
 	for _, s := range steps {
 		seq := stepNumber(s)
 		if s.Kind != model.StepTakeover && (s.Status == model.StepIntent || s.Status == model.StepUnknown) {
@@ -186,7 +195,13 @@ func readLedger(steps []model.Step) ledgerView {
 				Mode  string `json:"mode"`
 				Alias string `json:"alias"`
 			}
-			if json.Unmarshal([]byte(s.Desired), &d) != nil || s.Status != model.StepConfirmed {
+			if json.Unmarshal([]byte(s.Desired), &d) != nil {
+				break
+			}
+			if s.Status != model.StepConfirmed {
+				if d.Mode == "apply" {
+					v.attempts[s.Function] = syncAttempt{Alias: d.Alias, Status: s.Status}
+				}
 				break
 			}
 			switch d.Mode {

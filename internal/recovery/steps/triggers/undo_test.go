@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/smithy-go"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/triggers"
@@ -130,5 +131,39 @@ func TestUnrestorableNamesWhatUndoCannotPutBack(t *testing.T) {
 	}
 	if _, ok := triggers.RecordedMappings(`{"mode":"apply","events":1}`); ok {
 		t.Fatal("a result without a record reads as recorded")
+	}
+}
+
+// A sync that created one mapping and then failed on the second (a queue that does not exist) records nothing in its
+// SYNC_TRIGGERS row. Undo finds the mapping the operation tagged on AWS and disables it, without deleting it.
+func TestUndoFindsTheMappingsOfAFailedApplyByTheOperationTag(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.aws.failAfter = map[string]int{"CreateEventSourceMapping": 1}
+	e.aws.failOn = map[string]error{"CreateEventSourceMapping": &smithy.GenericAPIError{Code: "InvalidParameterValueException"}}
+	in := triggers.SyncInput{Function: fn, Alias: "live", AliasARN: aliasARN, Events: []map[string]any{
+		{"sqs": map[string]any{"arn": queue, "batchSize": 5}},
+		{"sqs": map[string]any{"arn": otherQueue, "batchSize": 7}},
+	}}
+	if _, err := e.steps(e.engine()).Sync(t.Context(), in); err == nil {
+		t.Fatal("the sync did not fail on the second queue")
+	}
+	if st, _ := e.aws.mappingByArn(queue); st == "Disabled" {
+		t.Fatal("the sync left the created mapping disabled before the undo")
+	}
+	for _, r := range e.ledger() {
+		if r.Kind == model.StepSyncTriggers && r.Status == model.StepFailed && r.Result != "" {
+			t.Fatalf("the failed row records %q, want nothing", r.Result)
+		}
+	}
+	res, err := e.undoer(e.engine()).Undo(t.Context(), triggers.UndoInput{Function: fn, Alias: "live", OpID: opID})
+	if err != nil || res.Status != model.StepConfirmed {
+		t.Fatalf("res = %+v, err = %v", res, err)
+	}
+	if st, _ := e.aws.mappingByArn(queue); st != "Disabled" {
+		t.Fatalf("the mapping the failed apply created is %q, want Disabled", st)
+	}
+	if e.aws.count("DeleteEventSourceMapping") != 0 {
+		t.Fatal("undo deleted a mapping")
 	}
 }

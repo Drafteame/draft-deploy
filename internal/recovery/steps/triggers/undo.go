@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
@@ -22,6 +24,9 @@ const ModeUndo = modeUndo
 // MappingAPI is the part of Lambda a rollback needs to undo a sync.
 type MappingAPI interface {
 	ListEventSourceMappings(ctx context.Context, in *lambda.ListEventSourceMappingsInput, opts ...func(*lambda.Options)) (*lambda.ListEventSourceMappingsOutput, error)
+	// ListTags reads the owner and operation tags of a mapping: a mapping the operation created is found even when the
+	// SYNC_TRIGGERS step that created it failed and recorded nothing.
+	ListTags(ctx context.Context, in *lambda.ListTagsInput, opts ...func(*lambda.Options)) (*lambda.ListTagsOutput, error)
 	UpdateEventSourceMapping(ctx context.Context, in *lambda.UpdateEventSourceMappingInput, opts ...func(*lambda.Options)) (*lambda.UpdateEventSourceMappingOutput, error)
 }
 
@@ -52,6 +57,9 @@ func NewUndoer(run Runner, lam MappingAPI, guard func() error) (*Undoer, error) 
 type UndoInput struct {
 	Function string
 	Alias    string
+	// OpID is the operation being rolled back. Every mapping it created carries its op tag (OpTagKey), so the undo finds
+	// them on AWS even when the recorded mappings miss some (a SYNC_TRIGGERS step that failed records none).
+	OpID     string
 	Mappings []MappingChange
 }
 
@@ -111,33 +119,92 @@ func (u *Undoer) Undo(ctx context.Context, in UndoInput) (engine.Result, error) 
 	return u.run.Run(ctx, engine.Spec{
 		Kind: model.StepSyncTriggers, Function: in.Function, Desired: u.desired(in), Verify: u.VerifyUndo(in), AfterFailed: true,
 		Call: func(ctx context.Context) (string, error) {
-			for _, c := range in.Mappings {
+			owned, err := u.owned(ctx, in)
+			if err != nil {
+				return "", err
+			}
+			for _, c := range slices.Concat(in.Mappings, owned) {
 				if err := u.undoOne(ctx, in, c); err != nil {
 					return "", err
 				}
 			}
-			return canonical(map[string]any{"mode": modeUndo, "mappings": len(in.Mappings)}), nil
+			return canonical(map[string]any{"mode": modeUndo, "mappings": len(in.Mappings) + len(owned)}), nil
 		},
 	})
 }
 
-func (u *Undoer) find(ctx context.Context, in UndoInput, uuid string) (lambdatypes.EventSourceMappingConfiguration, bool, error) {
+// listAll reads every event source mapping of the function alias.
+func (u *Undoer) listAll(ctx context.Context, in UndoInput) ([]lambdatypes.EventSourceMappingConfiguration, error) {
+	var out []lambdatypes.EventSourceMappingConfiguration
 	var marker *string
 	for {
 		page, err := u.lam.ListEventSourceMappings(ctx, &lambda.ListEventSourceMappingsInput{FunctionName: aws.String(in.Function + ":" + in.Alias), Marker: marker})
 		if err != nil {
-			return lambdatypes.EventSourceMappingConfiguration{}, false, safe("ListEventSourceMappings", err)
+			return nil, safe("ListEventSourceMappings", err)
 		}
-		for _, m := range page.EventSourceMappings {
-			if aws.ToString(m.UUID) == uuid {
-				return m, true, nil
-			}
-		}
+		out = append(out, page.EventSourceMappings...)
 		if page.NextMarker == nil || *page.NextMarker == "" {
-			return lambdatypes.EventSourceMappingConfiguration{}, false, nil
+			return out, nil
 		}
 		marker = page.NextMarker
 	}
+}
+
+func (u *Undoer) find(ctx context.Context, in UndoInput, uuid string) (lambdatypes.EventSourceMappingConfiguration, bool, error) {
+	all, err := u.listAll(ctx, in)
+	if err != nil {
+		return lambdatypes.EventSourceMappingConfiguration{}, false, err
+	}
+	for _, m := range all {
+		if aws.ToString(m.UUID) == uuid {
+			return m, true, nil
+		}
+	}
+	return lambdatypes.EventSourceMappingConfiguration{}, false, nil
+}
+
+// owned returns the mappings of the function alias that the operation created (op tag and owner tag), as Created changes
+// not already in in.Mappings. A mapping created without the owner tag (the deploy role lacked lambda:TagResource) is not
+// found here: it stays, and Unrestorable and the rollback say so.
+func (u *Undoer) owned(ctx context.Context, in UndoInput) ([]MappingChange, error) {
+	if in.OpID == "" {
+		return nil, nil
+	}
+	all, err := u.listAll(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	known := map[string]bool{}
+	for _, c := range in.Mappings {
+		known[c.UUID] = true
+	}
+	var out []MappingChange
+	for _, m := range all {
+		uuid := aws.ToString(m.UUID)
+		arn := aws.ToString(m.EventSourceMappingArn)
+		if known[uuid] || arn == "" {
+			continue
+		}
+		tags, err := u.lam.ListTags(ctx, &lambda.ListTagsInput{Resource: aws.String(arn)}, singleLambda)
+		if err != nil {
+			return nil, safe("ListTags", err)
+		}
+		if tags.Tags[OwnerTagKey] != OwnerTagValue || tags.Tags[OpTagKey] != in.OpID {
+			continue
+		}
+		out = append(out, MappingChange{UUID: uuid, Source: sourceOf(aws.ToString(m.EventSourceArn)), Created: true})
+	}
+	return out, nil
+}
+
+// sourceOf names the kind of event source of a mapping, from its ARN.
+func sourceOf(arn string) string {
+	for _, k := range []string{"sqs", "kinesis", "dynamodb"} {
+		if strings.Contains(arn, ":"+k+":") {
+			return k
+		}
+	}
+	return "unknown"
 }
 
 func isDisabled(m lambdatypes.EventSourceMappingConfiguration) bool {
@@ -211,7 +278,11 @@ func sameFields(m lambdatypes.EventSourceMappingConfiguration, c MappingChange) 
 // previous values) or gone.
 func (u *Undoer) VerifyUndo(in UndoInput) engine.VerifyFunc {
 	return func(ctx context.Context) (bool, string, error) {
-		for _, c := range in.Mappings {
+		owned, err := u.owned(ctx, in)
+		if err != nil {
+			return false, "", err
+		}
+		for _, c := range slices.Concat(in.Mappings, owned) {
 			if c.UUID == "" {
 				continue
 			}

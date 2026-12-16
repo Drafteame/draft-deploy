@@ -528,12 +528,24 @@ func (r *rollbacker) undoTriggers() error {
 	if r.kit.undo == nil {
 		return nil
 	}
-	for _, name := range sortedKeys(r.view.syncs) {
+	names := map[string]bool{}
+	for n := range r.view.syncs {
+		names[n] = true
+	}
+	for n := range r.view.attempts {
+		names[n] = true
+	}
+	for _, name := range sortedKeys(names) {
 		rec := r.view.syncs[name]
-		if !rec.Recorded || r.view.undone[name] || r.isCreated(name) || slices.Contains(r.view.deleted, name) {
+		att, attempted := r.view.attempts[name]
+		if !(rec.Recorded || attempted) || r.view.undone[name] || r.isCreated(name) || slices.Contains(r.view.deleted, name) {
 			continue
 		}
-		if _, err := r.kit.undo.Undo(r.work, triggers.UndoInput{Function: name, Alias: rec.Alias, Mappings: rec.Mappings}); err != nil {
+		alias := rec.Alias
+		if alias == "" {
+			alias = att.Alias
+		}
+		if _, err := r.kit.undo.Undo(r.work, triggers.UndoInput{Function: name, Alias: alias, OpID: r.state.ActiveOperationID, Mappings: rec.Mappings}); err != nil {
 			return err
 		}
 		if r.triggersUndone == nil {
@@ -546,7 +558,14 @@ func (r *rollbacker) undoTriggers() error {
 
 // warnTriggers says, in the result, what the rollback did to the triggers and what it left.
 func (r *rollbacker) warnTriggers() {
-	if !r.view.syncApply {
+	for _, name := range sortedKeys(r.view.attempts) {
+		a := r.view.attempts[name]
+		if r.isCreated(name) || slices.Contains(r.view.deleted, name) {
+			continue
+		}
+		r.warn("not restored: triggers of %s: its SYNC_TRIGGERS step ended %s, so the mappings it created or changed are not known from the ledger. Mappings tagged with this operation were undone; a mapping it created without the owner tag (the deploy role lacked lambda:TagResource) is not found and stays", name, a.Status)
+	}
+	if !r.view.syncApply && len(r.view.attempts) == 0 {
 		return
 	}
 	for _, name := range sortedKeys(r.view.syncs) {
