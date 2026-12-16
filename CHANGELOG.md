@@ -1,3 +1,9 @@
+## v0.17.1 (2026-12-16)
+
+### Bug Fixes
+
+- **httpapi**: pin the active deployment when adopting an auto-deploy stage (#132)
+
 ## v0.17.0 (2026-12-14)
 
 ### Features
