@@ -1,3 +1,9 @@
+## v0.18.1 (2026-12-16)
+
+### Bug Fixes
+
+- **triggers**: enable again the mappings a rollback disabled and keep the ones a failed apply created (#135)
+
 ## v0.18.0 (2026-12-16)
 
 ### Features
