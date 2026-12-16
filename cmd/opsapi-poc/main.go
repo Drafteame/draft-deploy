@@ -76,7 +76,8 @@ func run() error {
 		return err
 	}
 
-	hs := &http.Server{Addr: *listen, Handler: srv, ReadHeaderTimeout: 5 * time.Second}
+	_, port, _ := net.SplitHostPort(*listen)
+	hs := &http.Server{Addr: *listen, Handler: hostGuard(port, srv), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		<-ctx.Done()
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -101,4 +102,22 @@ func requireLoopback(addr string) error {
 		return fmt.Errorf("--listen %q: the POC uses simulated identity and only listens on a loopback IP", addr)
 	}
 	return nil
+}
+
+// hostGuard refuses any request whose Host is not a loopback name of this port. Binding to loopback does not stop DNS
+// rebinding: a page whose hostname resolves to 127.0.0.1 is same-origin with the server and could send the simulated
+// identity headers. The Host it sends is its own name, so checking it closes that path.
+func hostGuard(port string, next http.Handler) http.Handler {
+	allowed := map[string]bool{
+		net.JoinHostPort("127.0.0.1", port): true,
+		net.JoinHostPort("localhost", port): true,
+		net.JoinHostPort("::1", port):       true,
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !allowed[r.Host] {
+			http.Error(w, "misdirected request", http.StatusMisdirectedRequest)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
