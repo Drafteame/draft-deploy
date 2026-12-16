@@ -190,8 +190,9 @@ func triggersOf(st model.Step) Triggers {
 		Mappings *[]struct {
 			Created bool `json:"created"`
 		} `json:"mappings"`
-		DeletedMappings *[]json.RawMessage `json:"deletedMappings"`
-		DeletedRules    *[]json.RawMessage `json:"deletedRules"`
+		// remove_stale writes the number of mappings and rules it deleted (see removeStale in steps/triggers).
+		DeletedMappings *int `json:"deletedMappings"`
+		DeletedRules    *int `json:"deletedRules"`
 	}
 	if json.Unmarshal([]byte(st.Result), &r) != nil {
 		return t
@@ -212,10 +213,10 @@ func triggersOf(st model.Step) Triggers {
 	case r.DeletedMappings != nil || r.DeletedRules != nil:
 		t.Known = true
 		if r.DeletedMappings != nil {
-			t.Removed += len(*r.DeletedMappings)
+			t.Removed += *r.DeletedMappings
 		}
 		if r.DeletedRules != nil {
-			t.Removed += len(*r.DeletedRules)
+			t.Removed += *r.DeletedRules
 		}
 	}
 	return t

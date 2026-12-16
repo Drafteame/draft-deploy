@@ -89,7 +89,7 @@ func TestBuildFailureFirstFailedStepAndReason(t *testing.T) {
 }
 
 func TestBuildRemoveStaleCounts(t *testing.T) {
-	res := `{"mode":"remove_stale","deletedMappings":["a","b"],"deletedRules":["r"]}`
+	res := `{"mode":"remove_stale","deletedMappings":2,"deletedRules":1}`
 	s := Build(Input{Result: "SUCCEEDED", Steps: []model.Step{
 		step(model.StepSyncTriggers, "f", model.StepConfirmed, `{"mode":"remove_stale"}`, res),
 	}})
@@ -101,9 +101,20 @@ func TestBuildRemoveStaleCounts(t *testing.T) {
 
 // A normal deploy writes an apply row and a remove_stale row for the same function. Both must survive: the apply
 // counts are not overwritten by the remove_stale row.
+// remove_stale that deleted nothing still writes its counts (0), so it is known.
+func TestBuildRemoveStaleZeroIsKnown(t *testing.T) {
+	s := Build(Input{Result: "SUCCEEDED", Steps: []model.Step{
+		step(model.StepSyncTriggers, "f", model.StepConfirmed, `{"mode":"remove_stale"}`, `{"mode":"remove_stale","deletedMappings":0,"deletedRules":0}`),
+	}})
+	tr := s.Functions[0].Triggers[0]
+	if !tr.Known || tr.Removed != 0 || len(s.Unknown) != 0 {
+		t.Fatalf("triggers = %+v unknown = %v", tr, s.Unknown)
+	}
+}
+
 func TestBuildKeepsApplyAndRemoveStaleRowsPerFunction(t *testing.T) {
 	apply := `{"mode":"apply","events":1,"mappings":[{"uuid":"a","source":"sqs","created":true}]}`
-	remove := `{"mode":"remove_stale","deletedMappings":["old"],"deletedRules":[]}`
+	remove := `{"mode":"remove_stale","deletedMappings":1,"deletedRules":0}`
 	s := Build(Input{Result: "SUCCEEDED", Steps: []model.Step{
 		step(model.StepSyncTriggers, "f", model.StepConfirmed, `{"mode":"apply"}`, apply),
 		step(model.StepSyncTriggers, "f", model.StepConfirmed, `{"mode":"remove_stale"}`, remove),
