@@ -1,3 +1,9 @@
+## v0.20.2 (2026-12-16)
+
+### Bug Fixes
+
+- **deploy**: read the remove_stale counts of the summary (#147)
+
 ## v0.20.1 (2026-12-16)
 
 ### Bug Fixes
