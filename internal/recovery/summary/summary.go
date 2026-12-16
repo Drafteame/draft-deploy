@@ -74,9 +74,9 @@ type Generation struct {
 
 // Function is one Lambda function: its steps, and its event source mappings when the deploy synced them.
 type Function struct {
-	Name     string    `json:"name"`
-	Steps    []Line    `json:"steps,omitempty"`
-	Triggers *Triggers `json:"triggers,omitempty"`
+	Name     string     `json:"name"`
+	Steps    []Line     `json:"steps,omitempty"`
+	Triggers []Triggers `json:"triggers,omitempty"` // one per SYNC_TRIGGERS row, in ledger order (apply, then remove_stale)
 }
 
 // Line is one ledger step. Status is the ledger status (CONFIRMED, FAILED, INTENT, UNKNOWN). Version is the published
@@ -138,7 +138,7 @@ func Build(in Input) Summary {
 		fn := &s.Functions[i]
 		if st.Kind == model.StepSyncTriggers {
 			t := triggersOf(st)
-			fn.Triggers = &t
+			fn.Triggers = append(fn.Triggers, t)
 			if !t.Known {
 				s.Unknown = append(s.Unknown, fmt.Sprintf("event source mappings of %s: %s, the result has no record of them", st.Function, status))
 			}
@@ -262,7 +262,7 @@ func Markdown(s Summary) string {
 		for _, l := range f.Steps {
 			fmt.Fprintf(&b, "| %s | %s | %s |\n", l.Kind, l.Status, lineDetail(l))
 		}
-		if t := f.Triggers; t != nil {
+		for _, t := range f.Triggers {
 			if t.Known {
 				fmt.Fprintf(&b, "| SYNC_TRIGGERS (%s) | %s | created %d, updated %d, removed %d |\n", t.Mode, t.Status, t.Created, t.Updated, t.Removed)
 			} else {

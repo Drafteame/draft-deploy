@@ -19,10 +19,10 @@ func TestBuildTriggersApplyCounts(t *testing.T) {
 	s := Build(Input{Service: "live-stats", Stage: "dev", Result: "SUCCEEDED", Steps: []model.Step{
 		step(model.StepSyncTriggers, "storelivestats", model.StepConfirmed, `{"mode":"apply"}`, res),
 	}})
-	if len(s.Functions) != 1 || s.Functions[0].Triggers == nil {
-		t.Fatalf("want one function with triggers, got %+v", s.Functions)
+	if len(s.Functions) != 1 || len(s.Functions[0].Triggers) != 1 {
+		t.Fatalf("want one function with one trigger row, got %+v", s.Functions)
 	}
-	tr := s.Functions[0].Triggers
+	tr := s.Functions[0].Triggers[0]
 	if !tr.Known || tr.Created != 1 || tr.Updated != 1 || tr.Mode != "apply" {
 		t.Fatalf("triggers = %+v", tr)
 	}
@@ -36,7 +36,7 @@ func TestBuildFailedSyncWithEmptyResultIsUnknown(t *testing.T) {
 	s := Build(Input{Service: "live-stats", Stage: "dev", Result: "FAILED", Steps: []model.Step{
 		step(model.StepSyncTriggers, "storelivestats", model.StepFailed, `{"mode":"apply"}`, ""),
 	}})
-	tr := s.Functions[0].Triggers
+	tr := s.Functions[0].Triggers[0]
 	if tr.Known {
 		t.Fatalf("a FAILED sync with empty result must not be known: %+v", tr)
 	}
@@ -93,9 +93,30 @@ func TestBuildRemoveStaleCounts(t *testing.T) {
 	s := Build(Input{Result: "SUCCEEDED", Steps: []model.Step{
 		step(model.StepSyncTriggers, "f", model.StepConfirmed, `{"mode":"remove_stale"}`, res),
 	}})
-	tr := s.Functions[0].Triggers
+	tr := s.Functions[0].Triggers[0]
 	if !tr.Known || tr.Removed != 3 || tr.Mode != "remove_stale" {
 		t.Fatalf("triggers = %+v", tr)
+	}
+}
+
+// A normal deploy writes an apply row and a remove_stale row for the same function. Both must survive: the apply
+// counts are not overwritten by the remove_stale row.
+func TestBuildKeepsApplyAndRemoveStaleRowsPerFunction(t *testing.T) {
+	apply := `{"mode":"apply","events":1,"mappings":[{"uuid":"a","source":"sqs","created":true}]}`
+	remove := `{"mode":"remove_stale","deletedMappings":["old"],"deletedRules":[]}`
+	s := Build(Input{Result: "SUCCEEDED", Steps: []model.Step{
+		step(model.StepSyncTriggers, "f", model.StepConfirmed, `{"mode":"apply"}`, apply),
+		step(model.StepSyncTriggers, "f", model.StepConfirmed, `{"mode":"remove_stale"}`, remove),
+	}})
+	trs := s.Functions[0].Triggers
+	if len(trs) != 2 {
+		t.Fatalf("want 2 trigger rows, got %+v", trs)
+	}
+	if trs[0].Mode != "apply" || trs[0].Created != 1 || !trs[0].Known {
+		t.Fatalf("apply row = %+v", trs[0])
+	}
+	if trs[1].Mode != "remove_stale" || trs[1].Removed != 1 || !trs[1].Known {
+		t.Fatalf("remove_stale row = %+v", trs[1])
 	}
 }
 
