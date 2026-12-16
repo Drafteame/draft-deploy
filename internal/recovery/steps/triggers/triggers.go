@@ -578,7 +578,17 @@ const (
 	OwnerTagValue = "draft-deploy"
 )
 
-func ownerTags() map[string]string { return map[string]string{OwnerTagKey: OwnerTagValue} }
+// OpTagKey names the operation that created a mapping: a retry of a failed apply finds the mapping its first attempt created and
+// still records it as created, so a rollback disables it.
+const OpTagKey = "draft-deploy:op"
+
+func (s *Steps) ownerTags() map[string]string {
+	t := map[string]string{OwnerTagKey: OwnerTagValue}
+	if s.opID != "" {
+		t[OpTagKey] = s.opID
+	}
+	return t
+}
 
 // MappingChange is what a Sync did to one event source mapping, kept in the result of the SYNC_TRIGGERS row so a rollback can
 // undo it: a created mapping is disabled, an updated one gets its previous batch size, batching window, response types and
@@ -587,6 +597,8 @@ type MappingChange struct {
 	UUID    string `json:"uuid"`
 	Source  string `json:"source"` // "sqs" or "kinesis"
 	Created bool   `json:"created,omitempty"`
+	// Reenabled: the mapping was disabled (by a rollback) and the sync enabled it again; undoing disables it again.
+	Reenabled bool `json:"reenabled,omitempty"`
 	// Previous* are the values an updated mapping had before the sync (absent when it had none).
 	PreviousBatchSize             *int32   `json:"previousBatchSize,omitempty"`
 	PreviousMaximumBatchingWindow *int32   `json:"previousMaximumBatchingWindow,omitempty"`
@@ -623,12 +635,10 @@ func (s *Steps) syncSQS(ctx context.Context, in SyncInput, c sqsConfig) (Mapping
 		return MappingChange{}, err
 	}
 	if len(existing) > 0 {
-		warnIfDisabled(in, existing[0])
-		_, err = s.lam.UpdateEventSourceMapping(ctx, &lambda.UpdateEventSourceMappingInput{
+		return s.updateMapping(ctx, in, "sqs", existing[0], &lambda.UpdateEventSourceMappingInput{
 			UUID: existing[0].UUID, FunctionName: aws.String(s.qualified(in)), BatchSize: aws.Int32(batch),
 			FunctionResponseTypes: types, ScalingConfig: scaling, MaximumBatchingWindowInSeconds: i32(c.MaximumBatchingWindow),
-		}, singleLambda)
-		return previousOf("sqs", existing[0]), safe("UpdateEventSourceMapping", err)
+		})
 	}
 	out, err := s.createMapping(ctx, in, &lambda.CreateEventSourceMappingInput{
 		EventSourceArn: aws.String(c.ARN), FunctionName: aws.String(s.qualified(in)), BatchSize: aws.Int32(batch), Enabled: aws.Bool(true),
@@ -643,6 +653,57 @@ func createdOf(source string, out *lambda.CreateEventSourceMappingOutput) Mappin
 		ch.UUID = aws.ToString(out.UUID)
 	}
 	return ch
+}
+
+// updateMapping updates a mapping that exists already and says what it changed:
+//   - a mapping this same operation created in an earlier, failed attempt of the apply (found by its operation tag when the step
+//     is retried) is recorded as created, so a rollback disables it;
+//   - a mapping draft-deploy owns that is disabled (a rollback disabled it) is enabled again: the deploy that brings the trigger
+//     back must consume the queue or stream. One someone else disabled, or that has no owner tag, stays as it is, with a warning.
+//
+// The tags are read only when they are needed (a disabled mapping, a retry); a role that cannot read them leaves the mapping
+// treated as not owned.
+func (s *Steps) updateMapping(ctx context.Context, in SyncInput, source string, m lambdatypes.EventSourceMappingConfiguration, up *lambda.UpdateEventSourceMappingInput) (MappingChange, error) {
+	var tags map[string]string
+	if isDisabled(m) || in.Retry {
+		var err error
+		if tags, err = s.mappingTags(ctx, in, m); err != nil {
+			return MappingChange{}, err
+		}
+	}
+	owned := tags[OwnerTagKey] == OwnerTagValue
+	createdHere := in.Retry && owned && s.opID != "" && tags[OpTagKey] == s.opID
+	change := previousOf(source, m)
+	if createdHere {
+		change = MappingChange{UUID: aws.ToString(m.UUID), Source: source, Created: true}
+	}
+	switch {
+	case isDisabled(m) && owned:
+		up.Enabled = aws.Bool(true)
+		change.Reenabled = !createdHere
+	case isDisabled(m):
+		warnIfDisabled(in, m)
+	}
+	_, err := s.lam.UpdateEventSourceMapping(ctx, up, singleLambda)
+	return change, safe("UpdateEventSourceMapping", err)
+}
+
+// mappingTags reads the tags of a mapping. A role without lambda:ListTags reads none (nil, no error): the mapping is then
+// treated as not owned.
+func (s *Steps) mappingTags(ctx context.Context, in SyncInput, m lambdatypes.EventSourceMappingConfiguration) (map[string]string, error) {
+	arn := aws.ToString(m.EventSourceMappingArn)
+	if arn == "" {
+		return nil, nil
+	}
+	out, err := s.lam.ListTags(ctx, &lambda.ListTagsInput{Resource: aws.String(arn)}, singleLambda)
+	if telemetry.ClassifyError(err) == telemetry.ClassPermission {
+		in.warn("the tags of mapping %s of %s cannot be read (lambda:ListTags is denied): it is treated as not owned by draft-deploy", aws.ToString(m.UUID), in.Function)
+		return nil, nil
+	}
+	if err != nil {
+		return nil, safe("ListTags", err)
+	}
+	return out.Tags, nil
 }
 
 // warnIfDisabled: an update never sends Enabled, so a mapping someone disabled stays disabled.
@@ -666,11 +727,9 @@ func (s *Steps) syncKinesis(ctx context.Context, in SyncInput, c kinesisConfig) 
 		return MappingChange{}, err
 	}
 	if len(existing) > 0 {
-		warnIfDisabled(in, existing[0])
-		_, err = s.lam.UpdateEventSourceMapping(ctx, &lambda.UpdateEventSourceMappingInput{
+		return s.updateMapping(ctx, in, "kinesis", existing[0], &lambda.UpdateEventSourceMappingInput{
 			UUID: existing[0].UUID, FunctionName: aws.String(s.qualified(in)), BatchSize: aws.Int32(batch), MaximumBatchingWindowInSeconds: i32(c.MaximumBatchingWindow),
-		}, singleLambda)
-		return previousOf("kinesis", existing[0]), safe("UpdateEventSourceMapping", err)
+		})
 	}
 	out, err := s.createMapping(ctx, in, &lambda.CreateEventSourceMappingInput{
 		EventSourceArn: aws.String(c.ARN), FunctionName: aws.String(s.qualified(in)), BatchSize: aws.Int32(batch),
@@ -944,7 +1003,7 @@ func (s *Steps) ownedMapping(ctx context.Context, in SyncInput, m lambdatypes.Ev
 // createMapping creates a mapping with the owner tag. When the role lacks lambda:TagResource the create is refused: it is retried
 // once without the tag (the mapping then is not owned, so a later RemoveAll never deletes it) and the sync says so.
 func (s *Steps) createMapping(ctx context.Context, in SyncInput, req *lambda.CreateEventSourceMappingInput) (*lambda.CreateEventSourceMappingOutput, error) {
-	req.Tags = ownerTags()
+	req.Tags = s.ownerTags()
 	out, err := s.lam.CreateEventSourceMapping(ctx, req, singleLambda)
 	if telemetry.ClassifyError(err) != telemetry.ClassPermission {
 		return out, err
@@ -1040,7 +1099,18 @@ func (s *Steps) mappingIs(ctx context.Context, in SyncInput, arn string, batch i
 	if window != nil && aws.ToInt32(m.MaximumBatchingWindowInSeconds) != int32(*window) {
 		return false, nil
 	}
-	return extra == nil || extra(m), nil
+	if extra != nil && !extra(m) {
+		return false, nil
+	}
+	if isDisabled(m) {
+		// A mapping draft-deploy owns must be consuming: one a rollback disabled is not yet applied.
+		tags, err := s.mappingTags(ctx, in, m)
+		if err != nil {
+			return false, err
+		}
+		return tags[OwnerTagKey] != OwnerTagValue, nil
+	}
+	return true, nil
 }
 
 func (s *Steps) ruleIs(ctx context.Context, in SyncInput, doc policyDoc, rule, bus string, same func(*eventbridge.DescribeRuleOutput) bool, input string) (bool, error) {
