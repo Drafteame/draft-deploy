@@ -630,10 +630,10 @@ func (s *Steps) syncSQS(ctx context.Context, in SyncInput, c sqsConfig) (Mapping
 		}, singleLambda)
 		return previousOf("sqs", existing[0]), safe("UpdateEventSourceMapping", err)
 	}
-	out, err := s.lam.CreateEventSourceMapping(ctx, &lambda.CreateEventSourceMappingInput{
+	out, err := s.createMapping(ctx, in, &lambda.CreateEventSourceMappingInput{
 		EventSourceArn: aws.String(c.ARN), FunctionName: aws.String(s.qualified(in)), BatchSize: aws.Int32(batch), Enabled: aws.Bool(true),
-		FunctionResponseTypes: types, ScalingConfig: scaling, MaximumBatchingWindowInSeconds: i32(c.MaximumBatchingWindow), Tags: ownerTags(),
-	}, singleLambda)
+		FunctionResponseTypes: types, ScalingConfig: scaling, MaximumBatchingWindowInSeconds: i32(c.MaximumBatchingWindow),
+	})
 	return createdOf("sqs", out), safe("CreateEventSourceMapping", err)
 }
 
@@ -672,10 +672,10 @@ func (s *Steps) syncKinesis(ctx context.Context, in SyncInput, c kinesisConfig) 
 		}, singleLambda)
 		return previousOf("kinesis", existing[0]), safe("UpdateEventSourceMapping", err)
 	}
-	out, err := s.lam.CreateEventSourceMapping(ctx, &lambda.CreateEventSourceMappingInput{
+	out, err := s.createMapping(ctx, in, &lambda.CreateEventSourceMappingInput{
 		EventSourceArn: aws.String(c.ARN), FunctionName: aws.String(s.qualified(in)), BatchSize: aws.Int32(batch),
-		StartingPosition: lambdatypes.EventSourcePosition(pos), Enabled: aws.Bool(true), MaximumBatchingWindowInSeconds: i32(c.MaximumBatchingWindow), Tags: ownerTags(),
-	}, singleLambda)
+		StartingPosition: lambdatypes.EventSourcePosition(pos), Enabled: aws.Bool(true), MaximumBatchingWindowInSeconds: i32(c.MaximumBatchingWindow),
+	})
 	return createdOf("kinesis", out), safe("CreateEventSourceMapping", err)
 }
 
@@ -842,12 +842,14 @@ func (s *Steps) removeStale(ctx context.Context, in SyncInput, p parsed) (mappin
 			continue
 		}
 		if in.RemoveAll {
-			owned, err := s.ownedMapping(ctx, m)
+			owned, err := s.ownedMapping(ctx, in, m)
 			if err != nil {
 				return mappings, rules, err
 			}
 			if !owned {
-				continue // adopted or somebody else's: never removed because the events list is empty
+				// adopted or somebody else's: never removed because the events list is empty
+				in.warn("mapping %s (%s) of %s stays: it has no draft-deploy owner tag (adopted or created outside draft-deploy), so removing the last trigger does not delete it", aws.ToString(m.UUID), aws.ToString(m.EventSourceArn), in.Function)
+				continue
 			}
 		}
 		guard := s.guard
@@ -922,16 +924,38 @@ func (s *Steps) removeStale(ctx context.Context, in SyncInput, p parsed) (mappin
 
 // ownedMapping: the event source mapping carries the owner tag, so draft-deploy created it. A mapping without an ARN in the
 // listing cannot be asked and is not owned.
-func (s *Steps) ownedMapping(ctx context.Context, m lambdatypes.EventSourceMappingConfiguration) (bool, error) {
+func (s *Steps) ownedMapping(ctx context.Context, in SyncInput, m lambdatypes.EventSourceMappingConfiguration) (bool, error) {
 	arn := aws.ToString(m.EventSourceMappingArn)
 	if arn == "" {
 		return false, nil
 	}
 	out, err := s.lam.ListTags(ctx, &lambda.ListTagsInput{Resource: aws.String(arn)}, singleLambda)
+	if telemetry.ClassifyError(err) == telemetry.ClassPermission {
+		// Without lambda:ListTags the owner cannot be read: the mapping is treated as not owned (never removed).
+		in.warn("mapping %s of %s was not removed: the deploy role cannot read its tags (lambda:ListTags is denied), so it cannot tell whether draft-deploy created it", aws.ToString(m.UUID), in.Function)
+		return false, nil
+	}
 	if err != nil {
 		return false, safe("ListTags", err)
 	}
 	return out.Tags[OwnerTagKey] == OwnerTagValue, nil
+}
+
+// createMapping creates a mapping with the owner tag. When the role lacks lambda:TagResource the create is refused: it is retried
+// once without the tag (the mapping then is not owned, so a later RemoveAll never deletes it) and the sync says so.
+func (s *Steps) createMapping(ctx context.Context, in SyncInput, req *lambda.CreateEventSourceMappingInput) (*lambda.CreateEventSourceMappingOutput, error) {
+	req.Tags = ownerTags()
+	out, err := s.lam.CreateEventSourceMapping(ctx, req, singleLambda)
+	if telemetry.ClassifyError(err) != telemetry.ClassPermission {
+		return out, err
+	}
+	req.Tags = nil
+	out, err2 := s.lam.CreateEventSourceMapping(ctx, req, singleLambda)
+	if err2 != nil {
+		return out, err // the refusal is not about the tag: the first error stands
+	}
+	in.warn("the mapping created for %s has no draft-deploy owner tag: the deploy role lacks lambda:TagResource, so removing the last trigger of the function will not delete it", in.Function)
+	return out, nil
 }
 
 // isNotFound: AWS says the thing is not there (the wanted state of a delete).
@@ -1079,7 +1103,7 @@ func (s *Steps) VerifyRemoveStale(in SyncInput) engine.VerifyFunc {
 				continue
 			}
 			if in.RemoveAll {
-				if owned, err := s.ownedMapping(ctx, m); err != nil {
+				if owned, err := s.ownedMapping(ctx, in, m); err != nil {
 					return false, "", err
 				} else if !owned {
 					continue

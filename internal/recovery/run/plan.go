@@ -130,6 +130,8 @@ type planInput struct {
 	observed model.Snapshot
 	class    planner.ClassifyResult
 	rt       *runtime.Steps
+	// cleared are the functions whose list of events became empty (clearedTriggers): they get a RemoveAll step.
+	cleared map[string]bool
 }
 
 // buildPlan turns the classification into steps with their inputs. Pure except
@@ -252,6 +254,8 @@ func buildPlan(pi planInput) ([]PlanStep, error) {
 		for _, key := range slices.Sorted(maps.Keys(pi.manifest.Functions)) {
 			if si, ok := pi.syncInput(key); ok {
 				add(model.StepSyncTriggers, key, "", StepSpec{Triggers: &si, RemoveStale: true})
+			} else if si, ok := pi.clearInput(key); ok {
+				add(model.StepSyncTriggers, key, "", StepSpec{Triggers: &si, RemoveStale: true})
 			}
 		}
 	}
@@ -367,6 +371,18 @@ func (pi planInput) syncInput(key string) (triggers.SyncInput, bool) {
 		}
 	}
 	return triggers.SyncInput{Function: m.Name, Alias: pi.in.Alias, AliasARN: pi.functionARN(m.Name) + ":" + pi.in.Alias, Events: events}, true
+}
+
+// clearInput is the RemoveAll input of a function whose events became empty.
+func (pi planInput) clearInput(key string) (triggers.SyncInput, bool) {
+	m := pi.manifest.Functions[key]
+	if !pi.cleared[m.Name] {
+		return triggers.SyncInput{}, false
+	}
+	if _, has := pi.syncInput(key); has {
+		return triggers.SyncInput{}, false
+	}
+	return triggers.SyncInput{Function: m.Name, Alias: pi.in.Alias, AliasARN: pi.functionARN(m.Name) + ":" + pi.in.Alias, RemoveAll: true}, true
 }
 
 func (pi planInput) functionARN(name string) string {

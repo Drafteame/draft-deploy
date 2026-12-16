@@ -79,6 +79,7 @@ type chiWorld struct {
 	next       int
 	mapFn      map[string]string // mapping uuid -> function name
 	mappings   map[string]*lambdatypes.EventSourceMappingConfiguration
+	mapTags    map[string]map[string]string // mapping uuid -> tags
 	rules      map[string]*eventbridge.DescribeRuleOutput
 	targets    map[string][]ebtypes.Target
 	statements map[string]string // Sid -> rule ARN, the policy of the alias
@@ -366,7 +367,14 @@ func (w *chiWorld) CreateEventSourceMapping(_ context.Context, in *lambda.Create
 		w.mappings[id] = &lambdatypes.EventSourceMappingConfiguration{
 			UUID: aws.String(id), EventSourceArn: in.EventSourceArn, BatchSize: in.BatchSize,
 			MaximumBatchingWindowInSeconds: in.MaximumBatchingWindowInSeconds, FunctionResponseTypes: in.FunctionResponseTypes, ScalingConfig: in.ScalingConfig,
-			FunctionArn: aws.String("arn:aws:lambda:" + rRegion + ":" + rAccount + ":function:" + fn + ":" + q),
+			FunctionArn:           aws.String("arn:aws:lambda:" + rRegion + ":" + rAccount + ":function:" + fn + ":" + q),
+			EventSourceMappingArn: aws.String("arn:aws:lambda:" + rRegion + ":" + rAccount + ":event-source-mapping:" + id),
+		}
+		if len(in.Tags) > 0 {
+			if w.mapTags == nil {
+				w.mapTags = map[string]map[string]string{}
+			}
+			w.mapTags[id] = in.Tags
 		}
 	})
 	return &lambda.CreateEventSourceMappingOutput{}, err
@@ -393,8 +401,22 @@ func (w *chiWorld) DeleteEventSourceMapping(_ context.Context, in *lambda.Delete
 	return &lambda.DeleteEventSourceMappingOutput{}, err
 }
 
-func (w *chiWorld) ListTags(context.Context, *lambda.ListTagsInput, ...func(*lambda.Options)) (*lambda.ListTagsOutput, error) {
-	return &lambda.ListTagsOutput{}, nil
+func (w *chiWorld) ListTags(_ context.Context, in *lambda.ListTagsInput, _ ...func(*lambda.Options)) (*lambda.ListTagsOutput, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	id := aws.ToString(in.Resource)
+	id = id[strings.LastIndex(id, ":")+1:]
+	return &lambda.ListTagsOutput{Tags: w.mapTags[id]}, nil
+}
+
+// tagMapping sets the owner tag of a mapping that exists already.
+func (w *chiWorld) tagMapping(id string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.mapTags == nil {
+		w.mapTags = map[string]map[string]string{}
+	}
+	w.mapTags[id] = map[string]string{"draft-deploy:owner": "draft-deploy"}
 }
 
 func (w *chiWorld) GetPolicy(_ context.Context, _ *lambda.GetPolicyInput, _ ...func(*lambda.Options)) (*lambda.GetPolicyOutput, error) {
@@ -562,6 +584,7 @@ func (s chiSnapshot) String() string { b, _ := json.Marshal(s); return string(b)
 func chiMapping(id, fn string, batch int32) *lambdatypes.EventSourceMappingConfiguration {
 	return &lambdatypes.EventSourceMappingConfiguration{
 		UUID: aws.String(id), EventSourceArn: aws.String(chiQueue), BatchSize: aws.Int32(batch),
-		FunctionArn: aws.String("arn:aws:lambda:" + rRegion + ":" + rAccount + ":function:" + fn + ":live"),
+		FunctionArn:           aws.String("arn:aws:lambda:" + rRegion + ":" + rAccount + ":function:" + fn + ":live"),
+		EventSourceMappingArn: aws.String("arn:aws:lambda:" + rRegion + ":" + rAccount + ":event-source-mapping:" + id),
 	}
 }
