@@ -8,8 +8,9 @@ Legend: **READ** = reads only. **MUTATES** = changes AWS, DynamoDB or the servic
 Sources: `internal/actions/deploy/deploy.go` (the opt-in), `internal/recovery/regression/doc.go`,
 `internal/recovery/planner/drift.go` (what drift is), `docs/recovery/runbook-serverless-onboarding.md` (the migration this
 undoes), `docs/recovery/exit-to-serverless.sh` (the level 3 script) and the AWS CloudFormation import documentation (links in
-level 3). Level 3 was written from the code and the AWS documentation; **the script has not been run against AWS yet**. That is
-why it must be rehearsed (see "Production gate"); section 4.7 holds what the rehearsal has to fill in.
+level 3). Level 3 was written from the code and the AWS documentation and **rehearsed against AWS in dev on 2026-12-02**, with
+`usertracking` instead of `platform-test` because it also covers an EventBridge rule (DEV-905). The rehearsal found three bugs of the
+script that only showed against real AWS, fixed in draft-deploy #85; its results are in sections 4.4 and 4.7.
 
 ## 1. Which level to use
 
@@ -235,14 +236,15 @@ with no stack) and draft-deploy only references them by ARN. A change to the rol
 a new queue) therefore needs a manual step, and the Serverless way back only recreates what `resources.yml` says. Before going
 back, compare `resources.yml` with the live role and queue and fix whichever is stale. For MVP 2, Terraform owns both.
 
-### 4.4 Recommendation (provisional until the rehearsal)
+### 4.4 Recommendation
 
 - **Production service with traffic: way A, import**, with `exit-to-serverless.sh`. Recreate (way B) deletes the functions and the
   API id and drops queued messages, which is not acceptable with traffic.
 - **dev and test services (`platform-test`): either**. Import is what gets rehearsed, because it is the only way out that
   keeps a production service alive. Recreate (4.9) is the fallback when an import stops on one of the stop conditions (4.8).
-- Final wording after the rehearsal: TO FILL AFTER THE REHEARSAL (which way was recommended, with the measured freeze window and the
-  problems that decided it).
+- Rehearsal (`usertracking`, dev, 2026-12-02): way A worked end to end, back and forth in one session. Measured freeze window 718 s, of which
+  about 4 minutes went into three bugs of the script (fixed, see H7 in 4.7). No traffic interruption: 271 test events, 0 lost (H6). The
+  recommendation stays: way A for a service with traffic.
 
 ### 4.5 Way A with the script: `docs/recovery/exit-to-serverless.sh`
 
@@ -344,11 +346,10 @@ an `AWS::Lambda::Permission` for the principal `events.amazonaws.com`. draft-dep
   an imported rule is listed under "Left live and unmanaged". `cleanup` never deletes a rule: remove it by hand once the Serverless
   one is verified.
 
-**UNVERIFIED until the rehearsal:** the identifier format of `AWS::Events::Rule`. `changeset` asks `get-template-summary` which keys
-it expects and cuts `{Arn, RuleName}` down to them (`Arn`, `RuleName`, `Name`, `EventBusName`, filled from the rule ARN); a key it
-cannot fill (for example `Id`) is reported as an identifier mismatch and nothing is created. Also unverified: whether the import
-accepts a rule on a custom event bus with these identifiers, and the import of the events permission with
-`FunctionName: <function>:<alias>`, `Id: <sid>`.
+**Verified in the rehearsal (2026-12-02):** the identifier of `AWS::Events::Rule` takes `Arn` OR `RuleName`, not both, and the import
+accepted a rule on a custom event bus and the events permission with `FunctionName: <function>:<alias>`, `Id: <sid>` as written (H7 in 4.7).
+`changeset` asks `get-template-summary` which keys it expects and cuts `{Arn, RuleName}` down to them (`Arn`, `RuleName`, `Name`,
+`EventBusName`, filled from the rule ARN); a key it cannot fill (for example `Id`) is reported as an identifier mismatch and nothing is created.
 
 Not imported, and not part of the stack: custom event buses, and the destination queue of an `AWS::Lambda::EventInvokeConfig`
 (usertracking: `UserTrackingDead-dev`; the invoke config itself is imported). They keep existing; the template refers to them by ARN.
@@ -378,7 +379,7 @@ Per the AWS "resource type support" page all of these types are importable. "In 
 | `AWS::Lambda::Permission` | imported (matched by function, qualifier and principal, also `events.amazonaws.com`; `draft-deploy-` and `eb-` statements excluded when another exists) | `FunctionName` (`<function>:<alias>`), `Id` (the statement id) | one Serverless statement is chosen by rule; two or more are reported as ambiguous and not imported |
 | `AWS::Lambda::EventSourceMapping` | imported (matched by function, qualifier and queue) | `Id` (the UUID) | no drift detection. A mapping that targets the unqualified function is not matched: see 4.7, step H3 |
 | `AWS::Lambda::EventInvokeConfig` | imported when the template has one | `FunctionName`, `Qualifier` | the destination queue (SQS) and the event bus are not in the stack and are not imported |
-| `AWS::Events::Rule` | imported (matched by `Name` and bus, or by bus + schedule/pattern + target alias when it has no `Name`) | `Arn`, `RuleName` (cut down to what `get-template-summary` returns) | format UNVERIFIED until the rehearsal; targets are inline. The custom event bus itself is not imported |
+| `AWS::Events::Rule` | imported (matched by `Name` and bus, or by bus + schedule/pattern + target alias when it has no `Name`) | `Arn`, `RuleName` (cut down to what `get-template-summary` returns) | format verified in the rehearsal (`Arn` or `RuleName`, not both); targets are inline. The custom event bus itself is not imported |
 | `AWS::Lambda::LayerVersion` | imported (the version the functions use) | `LayerVersionArn` | |
 | `AWS::ApiGatewayV2::Api`, `Stage`, `Integration`, `Route` | imported (matched by name, stage name, target function and route key) | `ApiId`; plus `StageName`, `IntegrationId`, `RouteId` | several integrations for one function: one is chosen by rule (see "What draft-deploy leaves behind") |
 | `AWS::IAM::Role` | imported | `RoleName` | |
@@ -388,7 +389,7 @@ Per the AWS "resource type support" page all of these types are importable. "In 
 | `AWS::S3::BucketPolicy` and everything else | dropped | | importable but not drift-detectable; the first `sls deploy` adds it |
 
 The identifier KEYS are in `jq_template` (`cands`) and are checked against `get-template-summary` by `changeset` before anything is
-created. The VALUE format of the composite identifiers (Permission, EventInvokeConfig) and the identifier of `AWS::Events::Rule` are the part to confirm in the rehearsal.
+created. The VALUE format of the composite identifiers (Permission, EventInvokeConfig) and the identifier of `AWS::Events::Rule` were confirmed in the rehearsal (H7 in 4.7).
 
 What the first Serverless deploy after the import will change, because it is not in the template (read the `drift` output and the
 deploy change set): tags (draft-deploy sets them exactly), reserved and provisioned concurrency, async invoke config, the API
@@ -396,7 +397,7 @@ stage `autoDeploy` (draft-deploy makes it manual), the API definition, resources
 log groups, anything reported as "NOT imported"), and versions published by draft-deploy that `serverless-prune-plugin` will clean
 by its own rules.
 
-### 4.7 What had to be done by hand (TO FILL AFTER THE REHEARSAL)
+### 4.7 What had to be done by hand
 
 Automated, so no longer by hand: the choice of the integration and of the permission statement when draft-deploy left several
 (rule in 4.5), the list of what stays live and unmanaged, the removal of the unused leftovers (`cleanup`, after the first deploy,
@@ -410,8 +411,7 @@ and running `scrub`. For a service with EventBridge rules: the custom event bus 
 the stack, so they must exist and be left alone; a draft-deploy rule (`-eb-`, `-schedule-`) listed under "Left live and unmanaged" is
 deleted by hand, after `verify` shows the Serverless rule ENABLED with its one target (`cleanup` never deletes a rule or a target).
 
-These are the steps the script cannot do. Each one is written as a plan; the lines marked TO FILL AFTER THE REHEARSAL are the
-placeholders DEV-905 has to complete with what really happened, the time each took, and the problems found.
+These are the steps the script cannot do. Each one is written as a plan, with what happened in the rehearsal of 2026-12-02 (DEV-905).
 
 - **H1. Produce the Serverless template.** In a clean checkout of the api commit that is deployed (the SAME commit and stage), with
   the service's `deploy.yml` hooks done (render the PKL app config and spread it into the `embed` folders), run
