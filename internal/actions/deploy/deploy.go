@@ -122,6 +122,9 @@ type Options struct {
 // This is also where an opt-in extension has to plug in: a new field must leave
 // the default deploy untouched when it is nil/zero (DefaultDeps leaves it unset).
 type Deps struct {
+	// NewRoleReader builds the IAM reader of the execution role check of the preflight from the run's config. Tests
+	// replace it so they never reach AWS; nil keeps the Deployer's own reader.
+	NewRoleReader func(awssdk.Config) resources.IAM
 	// LoadAWSConfig loads the SDK configuration for a profile.
 	LoadAWSConfig func(ctx context.Context, profile string) (awssdk.Config, error)
 	// GetAccountID returns the AWS account of cfg (STS GetCallerIdentity).
@@ -149,6 +152,7 @@ type Packager interface {
 func DefaultDeps() Deps {
 	return Deps{
 		LoadAWSConfig:     aws.LoadConfig,
+		NewRoleReader:     func(cfg awssdk.Config) resources.IAM { return resources.NewAWSIAM(cfg) },
 		GetAccountID:      aws.GetAccountID,
 		LoadServiceConfig: loadServiceConfig,
 		BuildAppConfig:    build.AppConfig,
@@ -286,6 +290,9 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 	}
 	preflightStart := time.Now()
 	preflight := deployer.NewWithLambda(cfg, lambdaclient.ClassicLambda(cfg, nil))
+	if deps.NewRoleReader != nil {
+		preflight = preflight.WithRoles(deps.NewRoleReader(cfg))
+	}
 	// The reads go out preflightWorkers at a time through that Limiter; what is done with each answer is done in the
 	// order of funcs, as when they were read one after the other.
 	resolved := make([]config.ResolvedFunction, len(funcs))
@@ -324,6 +331,12 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 			if firstSplit == nil {
 				return compatibilityErr
 			}
+		}
+		if change, ok := deployer.RoleChangeOf(desired, observed); ok {
+			if err := preflight.VerifyRoleChange(ctx, change); err != nil {
+				return err
+			}
+			log.Infof("[%s] %s", desired.AWSName, change)
 		}
 	}
 	telemetry.EarlyPhase(ctx, telemetry.SpanPreflight, preflightStart, time.Now())

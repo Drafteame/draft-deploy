@@ -38,7 +38,7 @@ func (e RoleCompatibilityError) Error() string {
 	if e.SplitAlias {
 		return fmt.Sprintf("%s: alias %s already splits traffic; gradual rollout is blocked", e.FunctionName, e.Alias)
 	}
-	return fmt.Sprintf("%s: execution role change is not supported during gradual rollout\nAlias: %s → version %s\nCurrent: %s\nDesired: %s", e.FunctionName, e.Alias, e.LiveVersion, e.CurrentRole, e.DesiredRole)
+	return fmt.Sprintf("%s: execution role change blocked\nAlias: %s → version %s\nCurrent: %s\nDesired: %s", e.FunctionName, e.Alias, e.LiveVersion, e.CurrentRole, e.DesiredRole)
 }
 
 // Split says where the alias stands for the outcome: From is the version the traffic comes from, To the version the alias points to and
@@ -68,15 +68,7 @@ func CheckRoleCompatibility(desired config.ResolvedFunction, observed RoleObserv
 	if observed.LiveVersion == "" || observed.CurrentRole == "" {
 		return fmt.Errorf("%s: cannot verify execution role for alias %s", desired.AWSName, desired.Alias)
 	}
-	if observed.CurrentRole != desired.Role {
-		return RoleCompatibilityError{
-			FunctionName: desired.AWSName,
-			Alias:        desired.Alias,
-			LiveVersion:  observed.LiveVersion,
-			CurrentRole:  observed.CurrentRole,
-			DesiredRole:  desired.Role,
-		}
-	}
+	// A different role is not refused here: RoleChangeOf reports it and VerifyRoleChange checks it against IAM.
 	return nil
 }
 

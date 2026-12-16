@@ -17,6 +17,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/recovery"
 	"github.com/Drafteame/draft-deploy/internal/recovery/run"
+	"github.com/Drafteame/draft-deploy/internal/resources"
 )
 
 // lambdaAlias plays the Lambda API for the preflight: one function whose alias is the one the dev smoke found after a kill.
@@ -67,7 +68,8 @@ func splitDepsOf(t *testing.T, lam lambdaAlias, deferral bool, deployed *bool) (
 			return awssdk.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("a", "b", ""),
 				HTTPClient: &http.Client{Transport: lam}}, nil
 		},
-		GetAccountID: func(context.Context, awssdk.Config) (string, error) { return "123456789012", nil },
+		GetAccountID:  func(context.Context, awssdk.Config) (string, error) { return "123456789012", nil },
+		NewRoleReader: func(awssdk.Config) resources.IAM { return noRoles{} },
 		LoadServiceConfig: func(context.Context, string, string, string, string) (*config.ServiceConfig, error) {
 			return &config.ServiceConfig{
 				Stage: "dev", Region: "us-east-1", Name: "svc", Role: "arn:aws:iam::123456789012:role/r", Runtime: "provided.al2023", Alias: "live",
@@ -122,9 +124,8 @@ func TestResumeDefersOnlyTheSplitAliasRefusal(t *testing.T) {
 	var deployed bool
 	deps, opts := splitDepsOf(t, lambdaAlias{role: "arn:aws:iam::123456789012:role/other"}, true, &deployed)
 	err := ExecWith(t.Context(), opts, deps)
-	var ce deployer.RoleCompatibilityError
-	if !errors.As(err, &ce) || ce.SplitAlias || ce.CurrentRole == "" || deployed {
-		t.Fatalf("err = %v (deployed %v), want the role compatibility refusal of the preflight", err, deployed)
+	if err == nil || !strings.Contains(err.Error(), "new execution role") || !strings.Contains(err.Error(), "does not exist") || deployed {
+		t.Fatalf("err = %v (deployed %v), want the role change refused by the preflight: the new role does not exist", err, deployed)
 	}
 }
 
@@ -153,4 +154,18 @@ func TestResumeOfAnOperationThatBeganAsCanaryIsRefusedBeforeItRuns(t *testing.T)
 			}
 		})
 	}
+}
+
+// noRoles is an IAM reader with no roles: every role is missing.
+type noRoles struct{}
+
+func (noRoles) GetRole(context.Context, string) (resources.Role, error) {
+	return resources.Role{}, resources.ErrNotFound
+}
+func (noRoles) CreateRole(context.Context, string, []string, string, map[string]string) (resources.Role, error) {
+	return resources.Role{}, errors.New("not used")
+}
+func (noRoles) UpdateTrust(context.Context, string, []string) error { return errors.New("not used") }
+func (noRoles) PutPolicy(context.Context, string, string, map[string]any) error {
+	return errors.New("not used")
 }

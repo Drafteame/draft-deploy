@@ -36,6 +36,28 @@ func NewAWSIAMSingleAttempt(cfg awssdk.Config) *AWSIAM {
 	return &AWSIAM{client: awsclient.IAMSingleAttempt(cfg), readOpts: []func(*iam.Options){func(o *iam.Options) { o.Retryer = awsclient.ReadRetryer() }}}
 }
 
+// RoleTrust returns the service principals a role trusts, with iam:GetRole alone: the checks of a role change and of an
+// external role run with credentials that may not read the role's policies, which GetRole also does.
+func (c *AWSIAM) RoleTrust(ctx context.Context, name string) ([]string, error) {
+	out, err := c.client.GetRole(ctx, &iam.GetRoleInput{RoleName: awssdk.String(name)}, c.readOpts...)
+	if err != nil {
+		if isIAMNotFound(err) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return trustOf(awssdk.ToString(out.Role.AssumeRolePolicyDocument)), nil
+}
+
+func trustOf(document string) []string {
+	var trust map[string]any
+	doc, _ := url.QueryUnescape(document)
+	if err := json.Unmarshal([]byte(doc), &trust); err != nil {
+		return nil
+	}
+	return services(trust)
+}
+
 func (c *AWSIAM) GetRole(ctx context.Context, name string) (Role, error) {
 	out, err := c.client.GetRole(ctx, &iam.GetRoleInput{RoleName: awssdk.String(name)}, c.readOpts...)
 	if err != nil {
