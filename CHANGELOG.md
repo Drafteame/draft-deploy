@@ -1,3 +1,9 @@
+## v0.20.1 (2026-12-16)
+
+### Bug Fixes
+
+- **release**: move the version tag onto the flake update commit (#146)
+
 ## v0.20.0 (2026-12-16)
 
 ### Features
