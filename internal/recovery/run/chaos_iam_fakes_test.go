@@ -269,7 +269,7 @@ func (w *chiWorld) GetIntegration(context.Context, string, string) (apiv2.Observ
 	return apiv2.ObservedIntegration{}, nil
 }
 
-func (w *chiWorld) UpdateStageAutoDeploy(_ context.Context, _, _ string, on bool) error {
+func (w *chiWorld) UpdateStageAutoDeploy(_ context.Context, _, _ string, on bool, _ string) error {
 	return w.do("UpdateStageAutoDeploy", func() { w.mu.Lock(); w.autoDeploy = on; w.mu.Unlock() })
 }
 

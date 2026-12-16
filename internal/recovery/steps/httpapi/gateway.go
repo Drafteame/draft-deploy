@@ -80,11 +80,11 @@ func (g gateway) WaitDeploymentReady(ctx context.Context, apiID, deploymentID st
 
 // Mutations: the guard, then the call, nothing in between.
 
-func (g gateway) UpdateStageAutoDeploy(ctx context.Context, apiID, stage string, on bool) error {
+func (g gateway) UpdateStageAutoDeploy(ctx context.Context, apiID, stage string, on bool, deploymentID string) error {
 	if err := g.guard(); err != nil {
 		return err
 	}
-	return g.c.UpdateStageAutoDeploy(ctx, apiID, stage, on)
+	return g.c.UpdateStageAutoDeploy(ctx, apiID, stage, on, deploymentID)
 }
 
 func (g gateway) ReimportAPI(ctx context.Context, apiID string, doc []byte) ([]string, error) {

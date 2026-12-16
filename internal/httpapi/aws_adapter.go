@@ -293,8 +293,14 @@ func (c *AWSClient) GetIntegration(ctx context.Context, apiID, integrationID str
 	return ObservedIntegration{ID: awssdk.ToString(out.IntegrationId), Type: string(out.IntegrationType), IntegrationURI: uri, FunctionARN: functionARNFromURI(uri)}, nil
 }
 
-func (c *AWSClient) UpdateStageAutoDeploy(ctx context.Context, apiID, stage string, enabled bool) error {
-	_, err := c.api.UpdateStage(ctx, &apigatewayv2.UpdateStageInput{ApiId: awssdk.String(apiID), StageName: awssdk.String(stage), AutoDeploy: awssdk.Bool(enabled)})
+// UpdateStageAutoDeploy sets AutoDeploy of a stage. A non-empty deploymentID is sent in the same call:
+// turning AutoDeploy off on a stage that serves a deployment pins that deployment, the way PromoteStage does.
+func (c *AWSClient) UpdateStageAutoDeploy(ctx context.Context, apiID, stage string, enabled bool, deploymentID string) error {
+	in := &apigatewayv2.UpdateStageInput{ApiId: awssdk.String(apiID), StageName: awssdk.String(stage), AutoDeploy: awssdk.Bool(enabled)}
+	if deploymentID != "" {
+		in.DeploymentId = awssdk.String(deploymentID)
+	}
+	_, err := c.api.UpdateStage(ctx, in)
 	return err
 }
 

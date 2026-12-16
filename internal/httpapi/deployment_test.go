@@ -22,7 +22,9 @@ func (*deploymentFake) ListRoutes(context.Context, string, string) (RoutePage, e
 func (*deploymentFake) GetIntegration(context.Context, string, string) (ObservedIntegration, error) {
 	return ObservedIntegration{}, nil
 }
-func (*deploymentFake) UpdateStageAutoDeploy(context.Context, string, string, bool) error { return nil }
+func (*deploymentFake) UpdateStageAutoDeploy(context.Context, string, string, bool, string) error {
+	return nil
+}
 func (*deploymentFake) ReimportAPI(context.Context, string, []byte) ([]string, error) {
 	return nil, nil
 }

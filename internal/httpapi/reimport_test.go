@@ -17,7 +17,9 @@ func (*reimportFake) ListRoutes(context.Context, string, string) (RoutePage, err
 func (*reimportFake) GetIntegration(context.Context, string, string) (ObservedIntegration, error) {
 	return ObservedIntegration{}, nil
 }
-func (*reimportFake) UpdateStageAutoDeploy(context.Context, string, string, bool) error { return nil }
+func (*reimportFake) UpdateStageAutoDeploy(context.Context, string, string, bool, string) error {
+	return nil
+}
 func (f *reimportFake) ReimportAPI(context.Context, string, []byte) ([]string, error) {
 	return f.warnings, nil
 }

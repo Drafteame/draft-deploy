@@ -76,6 +76,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/smithy-go"
@@ -405,15 +406,45 @@ func canonical(v any) string {
 	return string(b)
 }
 
-// safeError is an AWS error whose text is not used: the text is the operation and
-// the error code; Unwrap keeps the original for classification.
+// safeError is an AWS error reduced to the operation, the error code and the message
+// AWS sent, so the ledger and the log say why a call was refused, not only its type.
+// The message is one line, at most maxErrorMessage bytes, and every word that looks
+// like a host name, a path, an ARN or an e-mail is replaced (a domain name must never
+// reach the ledger or telemetry). Unwrap keeps the original for classification.
 type safeError struct {
 	op  string
 	err error
 }
 
-func (e *safeError) Error() string { return e.op + ": " + errorCode(e.err) }
+func (e *safeError) Error() string {
+	if msg := errorMessage(e.err); msg != "" {
+		return e.op + ": " + errorCode(e.err) + ": " + msg
+	}
+	return e.op + ": " + errorCode(e.err)
+}
 func (e *safeError) Unwrap() error { return e.err }
+
+const maxErrorMessage = 300
+
+// errorMessage is the message of an AWS API error as described on safeError; it is empty
+// for any other error.
+func errorMessage(err error) string {
+	var api smithy.APIError
+	if !errors.As(err, &api) {
+		return ""
+	}
+	words := strings.Fields(api.ErrorMessage())
+	for i, w := range words {
+		if strings.ContainsAny(strings.TrimRight(w, ".,;:"), "./:@\\") {
+			words[i] = "<redacted>"
+		}
+	}
+	msg := strings.Join(words, " ")
+	if len(msg) > maxErrorMessage {
+		msg = strings.ToValidUTF8(msg[:maxErrorMessage], "") + "..."
+	}
+	return msg
+}
 
 func errorCode(err error) string {
 	var api smithy.APIError
