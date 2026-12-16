@@ -61,8 +61,9 @@ scope here: any internal front, or a minimal static page.
 **Cost to run: ESTIMATED under USD 5 per month per account.** API Gateway and Lambda at internal traffic, plus a few
 Scans on a small table. Two monitors: 5xx and authorizer denials.
 
-**Gate before building it:** the dev spike of §3 must measure the critical-path pieces. That is a requirement of this
-plan, even though the MVP itself does not deploy.
+**Gate before building it:** the dev spike of §3. The plan owner set this gate. Technically, the spike measures the
+phase 2 pieces (invoke, worker, Step Functions) and decides whether phase 2 is viable; the read-only MVP does not
+depend on its results.
 
 ---
 
@@ -199,6 +200,7 @@ would add.
   - an EJSON decision;
   - `resume` without `releaseSha`.
 - The migration of the 74 services has finished.
+- One WorkOS client (audience) per instance; the MVP uses one client, which is acceptable for read-only.
 
 **Executor: the draft-deploy engine imported into a worker Lambda, in process.** There is no container, cluster or
 build service. CodeBuild and Fargate were rejected by rule 1: they take tens of seconds to start.
@@ -230,7 +232,7 @@ ambiguous retries.
 
 **Execution binding (N3).**
 
-- The worker receives only `requestId`, plus the original OIDC token for CI deploys. It reads the action row (read-only on the actions table) and checks its state and `paramsHash`.
+- The worker receives only `requestId`. The original OIDC token of a CI deploy is stored in the action row and read from there, never passed in the execution input, so it does not land in the Step Functions history; `states:GetExecutionHistory` is restricted anyway. It reads the action row (read-only on the actions table) and checks its state and `paramsHash`.
 - It binds the run in one ledger transaction:
   - put `EXEC#<requestId>` if absent, so a request runs once;
   - check that `STATE.generation` equals `expectedGeneration`.
@@ -257,6 +259,8 @@ Approvals go only through the front, until both directories are proven to come f
 - for a tag, a **main-commit record**: every push to `main` presents its OIDC token to each instance (`POST /commits`).
   - Repair when that run failed: re-run the job in GitHub. The re-run keeps the sha and the event.
   - There is no backfill endpoint, so there is no bypass.
+  - `POST /commits` runs in its own non-blocking job: a failure never blocks a merge.
+  - A tag pushed before its commit record lands is refused. The tag run retries the check for up to 2 minutes, then fails with the re-run instruction.
 
 Any `workflow_dispatch` token is refused for prod.
 
@@ -289,6 +293,7 @@ the pin changes.
 | API Lambda | Writes | Reads only |
 | Worker | Reads only | Writes |
 | Break-glass role | No access | Writes |
+| Step Functions role (DynamoDB integration) | Writes `STARTED` and the outcome | No access |
 
 Its stream goes to S3 Object Lock in compliance mode, and CloudTrail data events are on.
 
