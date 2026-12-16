@@ -1,3 +1,9 @@
+## v0.17.2 (2026-12-16)
+
+### Bug Fixes
+
+- **status**: suggest rollback when resume would refuse the ledger (#133)
+
 ## v0.17.1 (2026-12-16)
 
 ### Bug Fixes
