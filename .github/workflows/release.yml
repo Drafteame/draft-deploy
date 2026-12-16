@@ -8,6 +8,9 @@ name: Release
 # The flake update has to run after GoReleaser: the hashes pin release assets
 # that do not exist before the release job. It lands as a `ci:` commit on main,
 # which this workflow skips, so the release does not trigger another release.
+# The version tag is first pushed on the bump commit, then moved onto that flake
+# update commit, so `v<version>` resolves to a flake.nix whose hashes match the
+# published binaries. The move does not change the Go source the binaries were built from.
 #
 # Pushes with no bumpable commit (docs, ci, ...) end early instead of failing.
 
@@ -218,15 +221,33 @@ jobs:
           fi
 
       - name: Push
+        env:
+          VERSION: ${{ needs.bump_version.outputs.version }}
         run: |
           set -euo pipefail
           # main can move while the hashes are computed: put the ci: commit on top of it and retry, with a cap.
+          pushed=""
           for attempt in 1 2 3 4 5; do
             if git push origin main; then
-              exit 0
+              pushed=1
+              break
             fi
             echo "Push rejected (attempt $attempt/5): rebasing on origin/main." >&2
             git pull --rebase origin main
           done
-          echo "Could not push the flake update after 5 attempts." >&2
-          exit 1
+          if [ -z "$pushed" ]; then
+            echo "Could not push the flake update after 5 attempts." >&2
+            exit 1
+          fi
+
+          # Move the tag onto the flake update commit. Without this the tag names the bump commit, whose flake.nix still
+          # carries the previous version and hashes, so a consumer that resolves the tag gets the old binary.
+          # Pinned by sha: the bump commit still exists, so nothing that pins it by sha changes.
+          flake_commit="$(git log -1 --format=%H --grep="^ci: update flake version and binary hashes for ${VERSION}\$" origin/main)"
+          if [ -z "$flake_commit" ]; then
+            echo "No flake update commit for ${VERSION} on origin/main." >&2
+            exit 1
+          fi
+          git tag -f "v${VERSION}" "$flake_commit"
+          git push --force origin "refs/tags/v${VERSION}"
+          echo "Tag v${VERSION} now points at ${flake_commit}."
