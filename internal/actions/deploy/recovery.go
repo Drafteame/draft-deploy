@@ -154,6 +154,9 @@ type recoveryRun struct {
 	// classic rolloutStrategy(opts.Rollout) applies).
 	rollout strategy.Rollout
 	httpAPI httpapi.Desired
+	// ledger and pk read the steps of the operation for the deploy summary (read-only); set once the store is open.
+	ledger *store.Store
+	pk     string
 	// deferredSplits are the split aliases the preflight left for run.CheckSplitAliases (Recovery.DeferSplitAlias).
 	deferredSplits []deployer.RoleCompatibilityError
 	// observed is where the preflight found each function, for the outcomes that tell the state of an open operation.
@@ -249,6 +252,7 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 		return err
 	}
 	pk := model.PartitionKey(in.Account, in.Region, in.Service, in.Stage)
+	rr.ledger, rr.pk = st, pk
 	wait := rr.opts.WaitBusy
 	var notes []string // what the ordering rule could not check: they reach the report as warnings
 	if wait > 0 {
@@ -334,6 +338,7 @@ func (r *Recovery) conclude(err error, rep run.Report, in run.Input, rr recovery
 	}
 	rep.Observed = rr.observed
 	r.writeOutcome(err, rep, in)
+	r.writeSummary(rr, rep, in)
 	if rep.SupersededBy != "" {
 		title, why, action := outcome.Of(outcome.Superseded, outcome.Facts{Service: in.Service, Stage: in.Stage, LiveSHA: rep.SupersededBy})
 		// The annotation (one, with "What to do") is the renderer's, from outcome.json: here only the log.
