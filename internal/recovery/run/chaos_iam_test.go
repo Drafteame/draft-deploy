@@ -752,6 +752,7 @@ func TestChaos_CH08_2_RollbackOfADeployThatAddedPermissionsLeavesTheRoleAlone(t 
 				t.Fatalf("setup: the deploy must have added both policies: %v", role)
 			}
 			iamBefore, mutBefore := c.w.total(chiIAMCalls...), c.w.mutations()
+			esmBefore := c.w.total("UpdateEventSourceMapping")
 			ensure := 0
 			for _, r := range c.e.steps(t, opID) {
 				if r.Kind == model.StepEnsureIAM {
@@ -776,9 +777,10 @@ func TestChaos_CH08_2_RollbackOfADeployThatAddedPermissionsLeavesTheRoleAlone(t 
 			if c.w.total(chiIAMCalls...) != iamBefore {
 				t.Fatalf("rollback called IAM %d time(s)", c.w.total(chiIAMCalls...)-iamBefore)
 			}
-			// Rollback restored the stage (its own step), and nothing else of the world.
-			if got := c.w.mutations() - mutBefore; got != 1 || c.w.servedDeployment() != chiPrevious {
-				t.Fatalf("rollback made %d change(s) in the world and the stage serves %s, want only the stage back on %s", got, c.w.servedDeployment(), chiPrevious)
+			// Rollback restored the stage (its own step), and disabled the mapping the deploy's sync created (its record has no
+			// id, so the undo finds it by the operation tag), and nothing else of the world.
+			if got := c.w.mutations() - mutBefore; got != 2 || c.w.total("UpdateEventSourceMapping")-esmBefore != 1 || c.w.servedDeployment() != chiPrevious {
+				t.Fatalf("rollback made %d change(s) in the world and the stage serves %s, want the stage back on %s and one mapping disabled", got, c.w.servedDeployment(), chiPrevious)
 			}
 			n := 0
 			for _, r := range c.e.steps(t, opID) {

@@ -11,6 +11,7 @@ import (
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/triggers"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 )
 
@@ -19,10 +20,12 @@ type rbMappings struct {
 	mu      sync.Mutex
 	byID    map[string]*lambdatypes.EventSourceMappingConfiguration
 	updates []*lambda.UpdateEventSourceMappingInput
+	// tags by mapping ARN, as Lambda keeps them.
+	tags map[string]map[string]string
 }
 
 func newRBMappings(ms ...*lambdatypes.EventSourceMappingConfiguration) *rbMappings {
-	m := &rbMappings{byID: map[string]*lambdatypes.EventSourceMappingConfiguration{}}
+	m := &rbMappings{byID: map[string]*lambdatypes.EventSourceMappingConfiguration{}, tags: map[string]map[string]string{}}
 	for _, x := range ms {
 		m.byID[aws.ToString(x.UUID)] = x
 	}
@@ -37,6 +40,12 @@ func (m *rbMappings) ListEventSourceMappings(_ context.Context, _ *lambda.ListEv
 		out.EventSourceMappings = append(out.EventSourceMappings, *x)
 	}
 	return out, nil
+}
+
+func (m *rbMappings) ListTags(_ context.Context, in *lambda.ListTagsInput, _ ...func(*lambda.Options)) (*lambda.ListTagsOutput, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return &lambda.ListTagsOutput{Tags: m.tags[aws.ToString(in.Resource)]}, nil
 }
 
 func (m *rbMappings) UpdateEventSourceMapping(_ context.Context, in *lambda.UpdateEventSourceMappingInput, _ ...func(*lambda.Options)) (*lambda.UpdateEventSourceMappingOutput, error) {
@@ -179,5 +188,138 @@ func TestRollbackWithoutARecordOfTheMappingsSaysItDidNotUndoThem(t *testing.T) {
 	}
 	if len(m.updates) != 0 || !containsAny(res.Warnings, "does not record which event source mappings") {
 		t.Fatalf("updates %d, warnings %v", len(m.updates), res.Warnings)
+	}
+}
+
+// syncRow writes a SYNC_TRIGGERS apply row of the given status, with the alias and the result the deploy wrote.
+func (f *rbFx) syncRow(function string, status model.StepStatus, result string) {
+	f.t.Helper()
+	f.seq++
+	row := model.Step{Key: model.Key{PK: rbPK, SK: model.StepSK(rbOp, f.seq)}, Kind: model.StepSyncTriggers, Status: status, Function: function,
+		Desired: rbDesired(map[string]any{"mode": "apply", "function": function, "alias": "live"}), Result: result, LeaseEpoch: 1}
+	if err := f.old.Transact(f.t.Context(), store.Create(row)); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// The deploy's SYNC_TRIGGERS failed after it created one mapping: its row records nothing. Rollback finds the mapping the
+// operation tagged and disables it, leaves the untagged mapping alone, and says the failed step's effects were not all known.
+func TestRollbackFindsTaggedMappingsOfAFailedSyncAndSaysWhatItCannotRestore(t *testing.T) {
+	f := newRBFx(t, "a")
+	f.startDeploy(map[string]model.Classification{"a": model.ClassCodeOnly})
+	f.recordBaseline("a", "1", model.TrafficLow)
+	f.moveToGreen("a", model.StepConfirmed)
+	f.syncRow(rbName("a"), model.StepFailed, "")
+	f.block()
+	created := rbMapping("tagged-1", 10)
+	created.EventSourceMappingArn = aws.String("arn:aws:lambda:us-east-1:123456789012:event-source-mapping:tagged-1")
+	untagged := rbMapping("untagged-1", 10)
+	untagged.EventSourceMappingArn = aws.String("arn:aws:lambda:us-east-1:123456789012:event-source-mapping:untagged-1")
+	m := newRBMappings(created, untagged)
+	m.tags[aws.ToString(created.EventSourceMappingArn)] = map[string]string{triggers.OwnerTagKey: triggers.OwnerTagValue, triggers.OpTagKey: rbOp}
+	m.tags[aws.ToString(untagged.EventSourceMappingArn)] = map[string]string{triggers.OwnerTagKey: triggers.OwnerTagValue, triggers.OpTagKey: "op-other"}
+
+	res, err := f.rollbackWithTriggers(m)
+
+	if err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	f.requireClosed(t, res)
+	if got := aws.ToString(m.byID["tagged-1"].State); got != "Disabled" {
+		t.Fatalf("the mapping the operation created is %s, want Disabled", got)
+	}
+	if got := aws.ToString(m.byID["untagged-1"].State); got != "Enabled" {
+		t.Fatalf("a mapping of another operation is %s, want Enabled", got)
+	}
+	if !containsAny(res.Warnings, "not restored") {
+		t.Fatalf("warnings %v do not say what was not restored", res.Warnings)
+	}
+}
+
+// A failed apply followed by a confirmed retry that RECORDS its mappings is settled: the tag search still disables the
+// mapping the failed apply created, and no "not restored" warning is left.
+func TestRollbackDoesNotReportAFailedApplyThatAConfirmedRetrySettled(t *testing.T) {
+	f := newRBFx(t, "a")
+	f.startDeploy(map[string]model.Classification{"a": model.ClassCodeOnly})
+	f.recordBaseline("a", "1", model.TrafficLow)
+	f.moveToGreen("a", model.StepConfirmed)
+	f.syncRow(rbName("a"), model.StepFailed, "")
+	f.syncWithResult(rbName("a"), `{"mappings":[]}`)
+	f.block()
+	created := rbMapping("tagged-1", 10)
+	created.EventSourceMappingArn = aws.String("arn:aws:lambda:us-east-1:123456789012:event-source-mapping:tagged-1")
+	m := newRBMappings(created)
+	m.tags[aws.ToString(created.EventSourceMappingArn)] = map[string]string{triggers.OwnerTagKey: triggers.OwnerTagValue, triggers.OpTagKey: rbOp}
+
+	res, err := f.rollbackWithTriggers(m)
+
+	if err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	f.requireClosed(t, res)
+	if got := aws.ToString(m.byID["tagged-1"].State); got != "Disabled" {
+		t.Fatalf("the mapping the failed apply created is %s, want Disabled", got)
+	}
+	if containsAny(res.Warnings, "not restored") {
+		t.Fatalf("warnings %v report a failed apply that a recorded retry settled", res.Warnings)
+	}
+}
+
+// A failed apply followed by a retry confirmed from AWS WITHOUT a record (the verify has no mappings): the tag search
+// still runs and the warning stays, because the ledger does not know what the failed attempt changed.
+func TestRollbackKeepsTheTagUndoWhenTheConfirmingRetryHasNoRecord(t *testing.T) {
+	f := newRBFx(t, "a")
+	f.startDeploy(map[string]model.Classification{"a": model.ClassCodeOnly})
+	f.recordBaseline("a", "1", model.TrafficLow)
+	f.moveToGreen("a", model.StepConfirmed)
+	f.syncRow(rbName("a"), model.StepFailed, "")
+	f.syncWithResult(rbName("a"), "")
+	f.block()
+	created := rbMapping("tagged-1", 10)
+	created.EventSourceMappingArn = aws.String("arn:aws:lambda:us-east-1:123456789012:event-source-mapping:tagged-1")
+	m := newRBMappings(created)
+	m.tags[aws.ToString(created.EventSourceMappingArn)] = map[string]string{triggers.OwnerTagKey: triggers.OwnerTagValue, triggers.OpTagKey: rbOp}
+
+	res, err := f.rollbackWithTriggers(m)
+
+	if err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	f.requireClosed(t, res)
+	if got := aws.ToString(m.byID["tagged-1"].State); got != "Disabled" {
+		t.Fatalf("the mapping the failed apply created is %s, want Disabled (warnings %v)", got, res.Warnings)
+	}
+	if !containsAny(res.Warnings, "not restored") {
+		t.Fatalf("warnings %v do not say what was not restored", res.Warnings)
+	}
+}
+
+// Production shape (op-1aaa681d08a2304a): the blocked deploy's FAILED SYNC_TRIGGERS, then a TAKEOVER by the next
+// executor, then its RECONCILE restore. The undo must still run for the failed apply.
+func TestRollbackUndoesAFailedApplyWhenAnotherExecutorTookOver(t *testing.T) {
+	f := newRBFx(t, "a")
+	f.startDeploy(map[string]model.Classification{"a": model.ClassCodeOnly})
+	f.recordBaseline("a", "1", model.TrafficLow)
+	f.moveToGreen("a", model.StepConfirmed)
+	f.syncRow(rbName("a"), model.StepFailed, "")
+	f.seq++
+	take := model.Step{Key: model.Key{PK: rbPK, SK: model.StepSK(rbOp, f.seq)}, Kind: model.StepTakeover, Status: model.StepConfirmed, LeaseEpoch: 2}
+	if err := f.old.Transact(f.t.Context(), store.Create(take)); err != nil {
+		t.Fatal(err)
+	}
+	f.block()
+	created := rbMapping("tagged-1", 10)
+	created.EventSourceMappingArn = aws.String("arn:aws:lambda:us-east-1:123456789012:event-source-mapping:tagged-1")
+	m := newRBMappings(created)
+	m.tags[aws.ToString(created.EventSourceMappingArn)] = map[string]string{triggers.OwnerTagKey: triggers.OwnerTagValue, triggers.OpTagKey: rbOp}
+
+	res, err := f.rollbackWithTriggers(m)
+
+	if err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	f.requireClosed(t, res)
+	if got := aws.ToString(m.byID["tagged-1"].State); got != "Disabled" {
+		t.Fatalf("the mapping the failed apply created is %s, want Disabled (warnings %v)", got, res.Warnings)
 	}
 }
