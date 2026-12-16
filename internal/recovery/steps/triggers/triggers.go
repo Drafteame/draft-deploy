@@ -248,6 +248,8 @@ type SyncInput struct {
 	RemoveAll bool `json:"removeAll,omitempty"`
 	// Retry is the explicit retry of a step that verify found not applied.
 	Retry bool
+	// retried is set by Sync when this operation already has a FAILED apply of the function: the step is a retry.
+	retried bool
 	// Warn receives the warnings of the sync (a trigger left disabled). Optional.
 	Warn func(msg string) `json:"-"`
 }
@@ -398,7 +400,9 @@ func (s *Steps) Sync(ctx context.Context, in SyncInput) (engine.Result, error) {
 		Kind: model.StepSyncTriggers, Function: in.Function, Desired: in.desired(modeApply),
 		AfterFailed: in.Retry, Verify: s.VerifySync(in),
 		Call: func(ctx context.Context) (string, error) {
-			changes, err := s.apply(ctx, in, p)
+			rin := in
+			rin.retried = in.Retry || s.failedApplyBefore(ctx, in.Function)
+			changes, err := s.apply(ctx, rin, p)
 			if err != nil {
 				return "", err
 			}
@@ -434,6 +438,19 @@ func (s *Steps) RemoveStale(ctx context.Context, in SyncInput) (engine.Result, e
 			}
 			return canonical(map[string]any{"mode": modeRemoveStale, "deletedMappings": maps, "deletedRules": rules}), nil
 		},
+	})
+}
+
+// failedApplyBefore: this operation has a FAILED apply of the function, so the step now running is its retry (resume retries a
+// failed row through the engine, which does not tell the step). A ledger that cannot be read says no: the tags are then only read
+// for a disabled mapping.
+func (s *Steps) failedApplyBefore(ctx context.Context, function string) bool {
+	rows, err := s.ledger.ListSteps(ctx, s.pk, s.opID)
+	if err != nil {
+		return false
+	}
+	return slices.ContainsFunc(rows, func(r model.Step) bool {
+		return r.Kind == model.StepSyncTriggers && r.Status == model.StepFailed && r.Function == function && stepMode(r.Desired) == modeApply
 	})
 }
 
@@ -665,14 +682,14 @@ func createdOf(source string, out *lambda.CreateEventSourceMappingOutput) Mappin
 // treated as not owned.
 func (s *Steps) updateMapping(ctx context.Context, in SyncInput, source string, m lambdatypes.EventSourceMappingConfiguration, up *lambda.UpdateEventSourceMappingInput) (MappingChange, error) {
 	var tags map[string]string
-	if isDisabled(m) || in.Retry {
+	if isDisabled(m) || in.retried {
 		var err error
 		if tags, err = s.mappingTags(ctx, in, m); err != nil {
 			return MappingChange{}, err
 		}
 	}
 	owned := tags[OwnerTagKey] == OwnerTagValue
-	createdHere := in.Retry && owned && s.opID != "" && tags[OpTagKey] == s.opID
+	createdHere := in.retried && owned && s.opID != "" && tags[OpTagKey] == s.opID
 	change := previousOf(source, m)
 	if createdHere {
 		change = MappingChange{UUID: aws.ToString(m.UUID), Source: source, Created: true}

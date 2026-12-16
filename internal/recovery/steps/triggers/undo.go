@@ -225,7 +225,7 @@ func (u *Undoer) VerifyUndo(in UndoInput) engine.VerifyFunc {
 			if c.Created && !isDisabled(m) {
 				return false, "", nil
 			}
-			if !c.Created && !sameFields(m, c) {
+			if !c.Created && (!sameFields(m, c) || (c.Reenabled && !isDisabled(m))) {
 				return false, "", nil
 			}
 		}

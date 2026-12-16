@@ -1,12 +1,14 @@
 package triggers_test
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/smithy-go"
 
+	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/triggers"
 )
@@ -149,9 +151,9 @@ func TestRetryOfAFailedApplyRecordsTheMappingItsFirstAttemptCreatedAsCreated(t *
 	if _, err := e.steps(e.engine()).Sync(t.Context(), in); err == nil {
 		t.Fatal("the first attempt must fail")
 	}
-	in.Retry = true
 
-	if _, err := e.steps(e.engine()).Sync(t.Context(), in); err != nil {
+	// As in production: resume retries the FAILED row through the engine (AfterFailed); SyncInput.Retry is never set.
+	if _, err := e.steps(afterFailed{e.engine()}).Sync(t.Context(), in); err != nil {
 		t.Fatalf("retry: %v", err)
 	}
 
@@ -161,20 +163,52 @@ func TestRetryOfAFailedApplyRecordsTheMappingItsFirstAttemptCreatedAsCreated(t *
 	}
 }
 
+// afterFailed is how resume retries a FAILED row: the engine is told, the step is not.
+type afterFailed struct{ *engine.Engine }
+
+func (a afterFailed) Run(ctx context.Context, spec engine.Spec) (engine.Result, error) {
+	spec.AfterFailed = true
+	return a.Engine.Run(ctx, spec)
+}
+
 // A mapping an earlier deploy created (another operation) is an update on the retry, not a creation.
 func TestRetryDoesNotRecordAnEarlierDeploysMappingAsCreated(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
 	e.aws.seedOwnedMapping(queue, 10) // owner tag, but no operation tag: an earlier deploy made it
+	e.aws.failOn = map[string]error{"UpdateEventSourceMapping": &smithy.GenericAPIError{Code: "ServiceException"}}
 	in := syncOf(queue)
-	in.Retry = true
+	if _, err := e.steps(e.engine()).Sync(t.Context(), in); err == nil {
+		t.Fatal("the first attempt must fail")
+	}
 
-	if _, err := e.steps(e.engine()).Sync(t.Context(), in); err != nil {
+	if _, err := e.steps(afterFailed{e.engine()}).Sync(t.Context(), in); err != nil {
 		t.Fatal(err)
 	}
 
 	ch := lastSyncChanges(t, e)
 	if len(ch) != 1 || ch[0].Created || ch[0].PreviousBatchSize == nil || *ch[0].PreviousBatchSize != 10 {
 		t.Fatalf("changes = %+v, want an update with the previous batch", ch)
+	}
+}
+
+// A cut during the undo, before the call that disables the mapping again: verify must not call the undo done.
+func TestVerifyUndoRejectsAReenabledMappingThatIsStillEnabled(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.aws.seedOwnedMapping(queue, 5)
+	e.aws.setState(queue, "Disabled")
+	if _, err := e.steps(e.engine()).Sync(t.Context(), syncOf(queue)); err != nil {
+		t.Fatal(err)
+	}
+	in := triggers.UndoInput{Function: fn, Alias: "live", Mappings: lastSyncChanges(t, e)}
+
+	ok, _, err := e.undoer(e.engine()).VerifyUndo(in)(t.Context())
+	if err != nil || ok {
+		t.Fatalf("verify with the mapping still enabled = %v, %v; want not done", ok, err)
+	}
+	e.aws.setState(queue, "Disabled")
+	if ok, _, err := e.undoer(e.engine()).VerifyUndo(in)(t.Context()); err != nil || !ok {
+		t.Fatalf("verify with the mapping disabled = %v, %v", ok, err)
 	}
 }
