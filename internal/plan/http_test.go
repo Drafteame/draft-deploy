@@ -119,3 +119,41 @@ func TestCompareHTTPLiveAnyRouteAgainstDeclaredAnyIsUnchanged(t *testing.T) {
 		}
 	}
 }
+
+// AWS omits allowCredentials when it is false, so a desired false must compare equal to the absence.
+// Before the fix the stage showed a perpetual cors diff and the final plan exited 2 on every run.
+func TestCompareHTTPCORSFalseAndEmptyFieldsEqualAWSOmissions(t *testing.T) {
+	desired := httpapi.Desired{Name: "dev-service", CORS: map[string]any{
+		"allowCredentials": false,
+		"allowHeaders":     []any{"*"},
+		"allowMethods":     []any{"GET", "POST"},
+		"allowOrigins":     []any{"*"},
+		"exposeHeaders":    []any{},
+		"maxAge":           0,
+	}}
+	observed := httpapi.Observed{APIID: "api", OwnershipConfirmed: true, Stage: "$default", CORSObserved: true,
+		CORS: map[string]any{"allowHeaders": []string{"*"}, "allowMethods": []string{"GET", "POST"}, "allowOrigins": []string{"*"}}}
+	changes, _ := CompareHTTP(desired, observed)
+	for _, change := range changes {
+		if change.Resource.Type == "HTTP stage" {
+			t.Fatalf("cors change %+v, want none: AWS omits false and empty fields", change.Diffs)
+		}
+	}
+}
+
+// A real difference still shows: credentials enabled in the PKL but disabled on the stage.
+func TestCompareHTTPCORSTrueStillDiffers(t *testing.T) {
+	desired := httpapi.Desired{Name: "dev-service", CORS: map[string]any{"allowCredentials": true, "allowOrigins": []any{"*"}}}
+	observed := httpapi.Observed{APIID: "api", OwnershipConfirmed: true, Stage: "$default", CORSObserved: true,
+		CORS: map[string]any{"allowOrigins": []string{"*"}}}
+	changes, _ := CompareHTTP(desired, observed)
+	found := false
+	for _, change := range changes {
+		if change.Resource.Type == "HTTP stage" && len(change.Diffs) == 1 && change.Diffs[0].Field == "cors" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("allowCredentials true against an absent stage setting: want a cors change")
+	}
+}
