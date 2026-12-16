@@ -15,6 +15,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/lifecycle"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/triggers"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
@@ -141,8 +142,7 @@ func init() {
 // of a deploy that undoes things. Lambda is required. The mutating client must
 // be built with RetryMaxAttempts=1 (the engine owns the retries); Reader is the
 // one with the SDK retryer (nil: Lambda). API and APIPerms are only needed when
-// the deploy reconciled an HTTP API. IAM and the triggers have no client here:
-// permissions stay and triggers are never undone (SPEC).
+// the deploy reconciled an HTTP API. IAM has no client here: permissions stay (SPEC).
 type RollbackClients struct {
 	Lambda    awsapi.Lambda
 	Reader    awsapi.LambdaReader
@@ -150,8 +150,11 @@ type RollbackClients struct {
 	Metrics   alias.Metrics
 	Aliases   awsapi.LambdaAliasLister
 	Lifecycle lifecycle.TriggerLister
-	API       apiv2.APIGatewayV2
-	APIPerms  apiv2.LambdaPermissions
+	// Triggers undoes the event source mapping changes a deploy recorded (disable the created, restore the updated). nil: the
+	// mappings are not undone and rollback says so.
+	Triggers triggers.MappingAPI
+	API      apiv2.APIGatewayV2
+	APIPerms apiv2.LambdaPermissions
 }
 
 func (c RollbackClients) reader() awsapi.LambdaReader {

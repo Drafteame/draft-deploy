@@ -128,7 +128,7 @@ func productionClients(cfg awssdk.Config, account string) recoverpkg.RollbackCli
 	api := httpapisteps.NewClient(cfg, account)
 	return recoverpkg.RollbackClients{
 		Lambda: lam, Reader: lam, Invoker: lam, Metrics: awsclient.CloudWatch(cfg),
-		Aliases: lam, Lifecycle: lam, API: api, APIPerms: api,
+		Aliases: lam, Lifecycle: lam, Triggers: lam, API: api, APIPerms: api,
 	}
 }
 

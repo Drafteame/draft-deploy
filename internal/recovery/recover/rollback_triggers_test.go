@@ -1,0 +1,183 @@
+package recover
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
+
+	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/store"
+)
+
+// rbMappings is the Lambda side of the triggers a rollback undoes: mappings by UUID.
+type rbMappings struct {
+	mu      sync.Mutex
+	byID    map[string]*lambdatypes.EventSourceMappingConfiguration
+	updates []*lambda.UpdateEventSourceMappingInput
+}
+
+func newRBMappings(ms ...*lambdatypes.EventSourceMappingConfiguration) *rbMappings {
+	m := &rbMappings{byID: map[string]*lambdatypes.EventSourceMappingConfiguration{}}
+	for _, x := range ms {
+		m.byID[aws.ToString(x.UUID)] = x
+	}
+	return m
+}
+
+func (m *rbMappings) ListEventSourceMappings(_ context.Context, _ *lambda.ListEventSourceMappingsInput, _ ...func(*lambda.Options)) (*lambda.ListEventSourceMappingsOutput, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := &lambda.ListEventSourceMappingsOutput{}
+	for _, x := range m.byID {
+		out.EventSourceMappings = append(out.EventSourceMappings, *x)
+	}
+	return out, nil
+}
+
+func (m *rbMappings) UpdateEventSourceMapping(_ context.Context, in *lambda.UpdateEventSourceMappingInput, _ ...func(*lambda.Options)) (*lambda.UpdateEventSourceMappingOutput, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.updates = append(m.updates, in)
+	x := m.byID[aws.ToString(in.UUID)]
+	if in.Enabled != nil {
+		x.State = aws.String(map[bool]string{true: "Enabled", false: "Disabled"}[*in.Enabled])
+	}
+	if in.BatchSize != nil {
+		x.BatchSize = in.BatchSize
+	}
+	return &lambda.UpdateEventSourceMappingOutput{}, nil
+}
+
+// syncWithResult writes a confirmed SYNC_TRIGGERS apply row with the given result.
+func (f *rbFx) syncWithResult(function, result string) {
+	f.t.Helper()
+	f.seq++
+	row := model.Step{Key: model.Key{PK: rbPK, SK: model.StepSK(rbOp, f.seq)}, Kind: model.StepSyncTriggers, Status: model.StepConfirmed, Function: function,
+		Desired: rbDesired(map[string]any{"mode": "apply", "function": function}), Result: result, LeaseEpoch: 1}
+	if err := f.old.Transact(f.t.Context(), store.Create(row)); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *rbFx) rollbackWithTriggers(m *rbMappings) (RollbackResult, error) {
+	d := f.deps()
+	d.Clients.Triggers = m
+	return Rollback(f.t.Context(), d, f.input("exec-2"))
+}
+
+func rbTriggerFixture(t *testing.T, result string) *rbFx {
+	f := newRBFx(t, "a")
+	f.startDeploy(map[string]model.Classification{"a": model.ClassCodeOnly})
+	f.recordBaseline("a", "1", model.TrafficLow)
+	f.moveToGreen("a", model.StepConfirmed)
+	f.syncWithResult(rbName("a"), result)
+	f.block()
+	return f
+}
+
+const rbRecorded = `{"events":2,"mappings":[{"uuid":"new-1","source":"sqs","created":true},{"uuid":"old-1","source":"sqs","previousBatchSize":10,"previousMaximumBatchingWindow":0,"previousMaximumConcurrency":5}],"mode":"apply"}`
+
+func rbMapping(id string, batch int32) *lambdatypes.EventSourceMappingConfiguration {
+	return &lambdatypes.EventSourceMappingConfiguration{UUID: aws.String(id), BatchSize: aws.Int32(batch), State: aws.String("Enabled")}
+}
+
+// The deploy created one mapping and changed the batch of another: rollback disables the first, restores the second and
+// records both as one confirmed SYNC_TRIGGERS undo step.
+func TestRollbackUndoesTheMappingsTheDeployCreatedAndChanged(t *testing.T) {
+	f := rbTriggerFixture(t, rbRecorded)
+	m := newRBMappings(rbMapping("new-1", 10), rbMapping("old-1", 5))
+
+	res, err := f.rollbackWithTriggers(m)
+
+	if err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	f.requireClosed(t, res)
+	if got := aws.ToString(m.byID["new-1"].State); got != "Disabled" {
+		t.Fatalf("the created mapping is %s, want Disabled", got)
+	}
+	if got := aws.ToInt32(m.byID["old-1"].BatchSize); got != 10 {
+		t.Fatalf("batch of the changed mapping = %d, want the previous 10", got)
+	}
+	undo := 0
+	for _, s := range f.steps() {
+		if s.Kind == model.StepSyncTriggers && strings.Contains(s.Desired, `"mode":"undo"`) && s.Status == model.StepConfirmed {
+			undo++
+		}
+	}
+	if undo != 1 {
+		t.Fatalf("%d confirmed undo step(s), want 1", undo)
+	}
+	if !containsAny(res.Warnings, "disabled, not deleted") {
+		t.Fatalf("warnings %v do not say mappings are disabled, not deleted", res.Warnings)
+	}
+}
+
+// A second rollback pass (a cut run resumed) makes no call: the undo is already confirmed.
+func TestRollbackUndoOfTriggersIsIdempotentAcrossPasses(t *testing.T) {
+	f := rbTriggerFixture(t, rbRecorded)
+	m := newRBMappings(rbMapping("new-1", 10), rbMapping("old-1", 5))
+	if _, err := f.rollbackWithTriggers(m); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	calls := len(m.updates)
+	d := f.deps()
+	d.Clients.Triggers = m
+	_, _ = Rollback(f.t.Context(), d, f.input("exec-3"))
+	if len(m.updates) != calls {
+		t.Fatalf("a second pass made %d more update(s)", len(m.updates)-calls)
+	}
+}
+
+// What cannot be restored is named: the previous mapping had no batching window nor concurrency to put back.
+func TestRollbackSaysWhatTheTriggerUndoCannotRestore(t *testing.T) {
+	f := rbTriggerFixture(t, `{"events":1,"mappings":[{"uuid":"old-1","source":"sqs","previousBatchSize":10}],"mode":"apply"}`)
+	m := newRBMappings(rbMapping("old-1", 5))
+
+	res, err := f.rollbackWithTriggers(m)
+
+	if err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if !containsAny(res.Warnings, "had no batching window") || !containsAny(res.Warnings, "had no maximum concurrency") {
+		t.Fatalf("warnings %v do not name what stays", res.Warnings)
+	}
+}
+
+// A sync that changed nothing leaves nothing to undo and no "not recorded" warning.
+func TestRollbackOfASyncThatChangedNothingMakesNoTriggerCall(t *testing.T) {
+	f := rbTriggerFixture(t, `{"events":1,"mappings":[],"mode":"apply"}`)
+	m := newRBMappings()
+
+	res, err := f.rollbackWithTriggers(m)
+
+	if err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if len(m.updates) != 0 {
+		t.Fatalf("%d update(s) for a sync that changed nothing", len(m.updates))
+	}
+	if containsAny(res.Warnings, "does not record") {
+		t.Fatalf("warnings %v claim the ledger lacks a record", res.Warnings)
+	}
+}
+
+// An older release wrote no record: nothing is undone and the warning says why.
+func TestRollbackWithoutARecordOfTheMappingsSaysItDidNotUndoThem(t *testing.T) {
+	f := rbTriggerFixture(t, `{"events":1,"mode":"apply"}`)
+	m := newRBMappings(rbMapping("x", 5))
+
+	res, err := f.rollbackWithTriggers(m)
+
+	if err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if len(m.updates) != 0 || !containsAny(res.Warnings, "does not record which event source mappings") {
+		t.Fatalf("updates %d, warnings %v", len(m.updates), res.Warnings)
+	}
+}

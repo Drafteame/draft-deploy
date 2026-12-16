@@ -795,7 +795,9 @@ func (x *executor) syncTriggers(ps PlanStep) error {
 		_, err := x.kit.Triggers.Sync(x.ctx, in)
 		return err
 	}
-	_, err := x.kit.Triggers.RemoveStale(x.ctx, *ps.Spec.Triggers)
+	in := *ps.Spec.Triggers
+	in.Warn = x.warn
+	_, err := x.kit.Triggers.RemoveStale(x.ctx, in)
 	return err
 }
 

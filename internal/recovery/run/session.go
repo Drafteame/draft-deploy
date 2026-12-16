@@ -754,7 +754,11 @@ func (r *runner) evaluate(ctx context.Context, s *Session, manifest model.Manife
 		}
 		plan.IAM = dec
 	}
-	steps, err := buildPlan(planInput{in: in, d: d, manifest: manifest, pkg: s.Package, observed: observed, class: class, rt: &runtime.Steps{Lambda: d.Clients.Lambda, Clock: r.clk, Guard: s.guardCall}})
+	cleared, err := clearedTriggers(ctx, d.Store, r.pk, s.State.Generation, manifest)
+	if err != nil {
+		return model.BlockAWSError, fmt.Errorf("run: read the ledger of the previous generation: %w", err)
+	}
+	steps, err := buildPlan(planInput{in: in, d: d, manifest: manifest, pkg: s.Package, observed: observed, cleared: cleared, class: class, rt: &runtime.Steps{Lambda: d.Clients.Lambda, Clock: r.clk, Guard: s.guardCall}})
 	if err != nil {
 		return model.BlockCheckFailed, err
 	}

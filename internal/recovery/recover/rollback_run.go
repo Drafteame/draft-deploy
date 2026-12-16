@@ -118,9 +118,11 @@ type rollbacker struct {
 	work    context.Context
 	renewal *renewal
 	kit     *rollbackKit
-	res     RollbackResult
-	aliasOf map[string]string // function name -> its alias
-	mu      sync.Mutex        // protects res.Warnings while workers run
+	// triggersUndone are the functions whose event source mappings this run undid.
+	triggersUndone map[string]bool
+	res            RollbackResult
+	aliasOf        map[string]string // function name -> its alias
+	mu             sync.Mutex        // protects res.Warnings while workers run
 }
 
 func (r *rollbacker) run(ctx context.Context) (RollbackResult, error) {
