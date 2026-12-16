@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/Drafteame/draft-deploy/internal/config"
 	"github.com/Drafteame/draft-deploy/internal/deployer"
@@ -108,7 +109,11 @@ func compileUnit(ctx context.Context, d Deps, u *unit, group BuildGroupFunc) ([]
 	}
 	bySrc, err := group(ctx, u.module, srcs, u.tags, u.goarch)
 	if err != nil {
-		return nil, fmt.Errorf("build %s: %w", u.targets[0].key, err)
+		keys := make([]string, len(u.targets))
+		for i, t := range u.targets {
+			keys[i] = t.key
+		}
+		return nil, fmt.Errorf("build of %s: %w", strings.Join(keys, ", "), err)
 	}
 	raws := make([][]byte, len(u.targets))
 	for i, t := range u.targets {
