@@ -181,7 +181,20 @@ Critical-path total: **ESTIMATED under 1 s**.
 1. **GitHub OIDC to one IAM role per environment, then delete the static AWS keys.** The trust pins `sub = repo:Drafteame/api:environment:api-prod`, and the same for the other environments. To verify: whether the `sub` template can also pin `job_workflow_ref` or `event_name`.
 2. **Split prod by ref.** `api-prod` (branch policy `main`, `v*`, no reviewers) serves the `v*` tag push, `Manual deploy (V3)` from `main`, and `Recover service`: the normal release needs no new approval, and rollback or recover is one person. `api-prod-manual` (required reviewers, prevent self-review, no admin bypass) serves `Manual deploy (V3)` from any ref that is not `main` or `v*`. Every `main` commit is already reviewed: the `Block main` ruleset has no bypass actors and requires a pull request, one approval, code owners and last-push approval. `can_admins_bypass` is turned off on both, and every manual prod run (`Manual deploy (V3)`, `Recover service`) posts a Slack alert.
 
-Accepted residual: anyone with write access can manually deploy a reviewed `main` commit to prod, alerted.
+Control on `api-prod` runs: `Manual deploy (V3)` takes a free `version` input (branch, tag or SHA). Its
+`validate_prod_version` job, which runs from `main` and is covered by `Block main`, resolves it to a SHA and refuses
+anything that is not `main` or a `v*` release tag on `main`. Step 0 keeps that check; without it a run from `main` with
+`version=<other SHA>` would put unreviewed code in prod with one person.
+
+**Open decision: the non-main path.** Today code not on `main` cannot reach prod: the workflow check above plus the
+`api-prod` branch policy (`main`, `v*`). `api-prod-manual` would open that door (for example, a hotfix without a
+merge), with two people. Recommended: keep the door closed unless a concrete need is named. Then `api-prod-manual`
+and all approval machinery in §5.2 go away (`PENDING_APPROVAL`, approve and reject endpoints,
+`deploys.approve.prod`, expiries, front-only approval), and no two-person rule is needed.
+
+Accepted residual: anyone with write access can manually deploy a reviewed `main` commit to prod, alerted. Today that
+run can also weaken the rollout (`error_threshold`, `bake_seconds`, `step_seconds`, `steps`, `strategy`); prod
+requires a `reason` and the alert lists the changed values.
 
 Facts read on 2026-12-16 with `gh api`:
 
@@ -264,7 +277,17 @@ Approvals go only through the front, until both directories are proven to come f
   - `POST /commits` runs in its own non-blocking job: a failure never blocks a merge.
   - A tag pushed before its commit record lands is refused. The tag run retries the check for up to 2 minutes, then fails with the re-run instruction.
 
-Any `workflow_dispatch` token is refused for prod.
+`workflow_dispatch` tokens are refused for prod deploy actions. They are accepted only to upload a package bound to
+a `requestId`, with token sha equal to the request sha. A one-person manual deploy also needs that sha in the
+main-commit record. A non-main deploy (only if that path is kept) also needs the request `APPROVED`.
+
+Order for a manual deploy: request, approval when needed, then the dispatch build and upload, then start. Build plus
+upload of one service took 21.1 s in one run (prepare 18.4 s, upload 2.7 s, MEASURED n=1), plus runner start-up
+(ESTIMATED 30–90 s). The approval-to-start expiry is therefore 30 minutes, ESTIMATED with margin; the spike measures it.
+
+One-person prod requests may not weaken safety: a higher error threshold, shorter bake or hold, fewer steps or a
+different strategy are refused; break-glass covers the rare real need. `Recover service` today takes free-form
+`extra_args`; phase 2 removes it, since the API takes no free-form flags.
 
 **backend-ci.** `v0` is a moving tag: backend-ci `release.yml` force-moves it (`git tag -f`), and today it points to
 `4cc2d55` (v0.47.0). backend-ci merge and tag rights are therefore a root of trust (§5.3). The API records
@@ -277,7 +300,7 @@ the pin changes.
 |--------|--------|
 | `rollback`, `revert` to one of the last 3 generations and within 14 days | One, with a reason, an immediate alert and a review afterwards |
 | `cancel`, `takeover`, `resume` of an approved op | One |
-| Manual `deploy` of code on `main` | One: `Block main` already reviewed it |
+| Manual `deploy` of code on `main` | One: `Block main` already reviewed it. The sha must be in the main-commit record; no safety-weakening overrides |
 | Manual `deploy` of code not on `main` | Two |
 | CI `deploy` (merge to `main` deploys dev, `v*` tag deploys prod) | Pull request review (`Block main`), no new approval |
 
@@ -288,7 +311,7 @@ approved request, not to a push event.
 
 - Table: `draft_deploy_actions` per account (`SK = ACTION#<requestId>`).
 - States, forward only: `PENDING_APPROVAL → APPROVED → STARTED → SUCCEEDED | FAILED`, plus `REJECTED` and `EXPIRED`.
-- Expiry: 30 minutes pending, 10 minutes from approval to start.
+- Expiry: 30 minutes pending, 30 minutes from approval to start (ESTIMATED, see the order above).
 - Parameters are immutable, and `version` is pinned to a SHA.
 - Approval is one conditional update: `requesterSubject <> :approver AND expiresAt > :now`.
 
