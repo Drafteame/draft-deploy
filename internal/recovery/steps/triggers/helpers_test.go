@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"testing"
@@ -168,6 +169,7 @@ type fakeAWS struct {
 	attempts map[string]int
 
 	mappings     map[string]*lambdatypes.EventSourceMappingConfiguration // by uuid
+	mappingTags  map[string]map[string]string                            // by mapping ARN
 	rules        map[string]*eventbridge.DescribeRuleOutput
 	targets      map[string][]ebtypes.Target
 	statements   map[string]string // sid -> rule ARN, of the qualified resource "live"
@@ -187,7 +189,7 @@ type fakeAWS struct {
 }
 
 func newFakeAWS(log *eventLog) *fakeAWS {
-	return &fakeAWS{log: log, calls: map[string]int{}, attempts: map[string]int{}, mappings: map[string]*lambdatypes.EventSourceMappingConfiguration{},
+	return &fakeAWS{log: log, calls: map[string]int{}, attempts: map[string]int{}, mappings: map[string]*lambdatypes.EventSourceMappingConfiguration{}, mappingTags: map[string]map[string]string{},
 		rules: map[string]*eventbridge.DescribeRuleOutput{}, targets: map[string][]ebtypes.Target{}, statements: map[string]string{}}
 }
 
@@ -216,12 +218,25 @@ func (f *fakeAWS) count(name string) int {
 	return f.calls[name]
 }
 
+func mappingARN(id string) string {
+	return "arn:aws:lambda:us-east-1:123456789012:event-source-mapping:" + id
+}
+
+// seedMapping adds a mapping somebody else (or an earlier Serverless deploy) created: it carries no owner tag.
 func (f *fakeAWS) seedMapping(arn string, batch int32) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.next++
 	id := fmt.Sprintf("uuid-%d", f.next)
-	f.mappings[id] = &lambdatypes.EventSourceMappingConfiguration{UUID: aws.String(id), EventSourceArn: aws.String(arn), BatchSize: aws.Int32(batch)}
+	f.mappings[id] = &lambdatypes.EventSourceMappingConfiguration{UUID: aws.String(id), EventSourceArn: aws.String(arn), BatchSize: aws.Int32(batch), EventSourceMappingArn: aws.String(mappingARN(id))}
+}
+
+// seedOwnedMapping adds a mapping with the owner tag draft-deploy puts on the ones it creates.
+func (f *fakeAWS) seedOwnedMapping(arn string, batch int32) {
+	f.seedMapping(arn, batch)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.mappingTags[mappingARN(fmt.Sprintf("uuid-%d", f.next))] = map[string]string{triggers.OwnerTagKey: triggers.OwnerTagValue}
 }
 
 func (f *fakeAWS) seedRule(name string) {
@@ -283,9 +298,22 @@ func (f *fakeAWS) CreateEventSourceMapping(_ context.Context, in *lambda.CreateE
 	id := fmt.Sprintf("uuid-%d", f.next)
 	f.mappings[id] = &lambdatypes.EventSourceMappingConfiguration{UUID: aws.String(id), EventSourceArn: in.EventSourceArn, BatchSize: in.BatchSize,
 		MaximumBatchingWindowInSeconds: in.MaximumBatchingWindowInSeconds, FunctionResponseTypes: in.FunctionResponseTypes, ScalingConfig: in.ScalingConfig,
-		StartingPosition: in.StartingPosition}
+		StartingPosition: in.StartingPosition, EventSourceMappingArn: aws.String(mappingARN(id))}
+	if in.Tags != nil {
+		f.mappingTags[mappingARN(id)] = maps.Clone(in.Tags)
+	}
 	f.created = append(f.created, in)
-	return &lambda.CreateEventSourceMappingOutput{}, nil
+	return &lambda.CreateEventSourceMappingOutput{UUID: aws.String(id)}, nil
+}
+
+func (f *fakeAWS) ListTags(_ context.Context, in *lambda.ListTagsInput, opts ...func(*lambda.Options)) (*lambda.ListTagsOutput, error) {
+	f.setAttempts("ListTags", lambdaAttempts(opts))
+	if err := f.hit("ListTags"); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return &lambda.ListTagsOutput{Tags: maps.Clone(f.mappingTags[aws.ToString(in.Resource)])}, nil
 }
 
 func (f *fakeAWS) UpdateEventSourceMapping(_ context.Context, in *lambda.UpdateEventSourceMappingInput, opts ...func(*lambda.Options)) (*lambda.UpdateEventSourceMappingOutput, error) {
@@ -296,7 +324,16 @@ func (f *fakeAWS) UpdateEventSourceMapping(_ context.Context, in *lambda.UpdateE
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	m := f.mappings[aws.ToString(in.UUID)]
-	m.BatchSize, m.MaximumBatchingWindowInSeconds = in.BatchSize, in.MaximumBatchingWindowInSeconds
+	// As Lambda: a field that is not sent is left as it is.
+	if in.BatchSize != nil {
+		m.BatchSize = in.BatchSize
+	}
+	if in.MaximumBatchingWindowInSeconds != nil {
+		m.MaximumBatchingWindowInSeconds = in.MaximumBatchingWindowInSeconds
+	}
+	if in.Enabled != nil {
+		m.State = aws.String(map[bool]string{true: "Enabled", false: "Disabled"}[*in.Enabled])
+	}
 	if in.FunctionResponseTypes != nil {
 		m.FunctionResponseTypes = in.FunctionResponseTypes
 	}

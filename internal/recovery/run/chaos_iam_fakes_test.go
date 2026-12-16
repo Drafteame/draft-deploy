@@ -393,6 +393,10 @@ func (w *chiWorld) DeleteEventSourceMapping(_ context.Context, in *lambda.Delete
 	return &lambda.DeleteEventSourceMappingOutput{}, err
 }
 
+func (w *chiWorld) ListTags(context.Context, *lambda.ListTagsInput, ...func(*lambda.Options)) (*lambda.ListTagsOutput, error) {
+	return &lambda.ListTagsOutput{}, nil
+}
+
 func (w *chiWorld) GetPolicy(_ context.Context, _ *lambda.GetPolicyInput, _ ...func(*lambda.Options)) (*lambda.GetPolicyOutput, error) {
 	var out *lambda.GetPolicyOutput
 	var missing bool
