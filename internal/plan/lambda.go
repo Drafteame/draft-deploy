@@ -54,7 +54,7 @@ func CompareLambda(desired config.ResolvedFunction, tags map[string]string, obse
 	add("timeout", observed.Timeout, desired.Timeout)
 	add("runtime", observed.Runtime, desired.Runtime)
 	add("architecture", observed.Architecture, desired.Architecture)
-	add("role", observed.Role, desired.Role)
+	add("execution role", observed.Role, desired.Role)
 	if !reflect.DeepEqual(observed.Environment, desired.Environment) {
 		change.Diffs = append(change.Diffs, Difference{Field: "environment", Observed: redactedEnvironment(observed.Environment, desired.Environment, true), Desired: redactedEnvironment(observed.Environment, desired.Environment, false)})
 	}
@@ -87,7 +87,7 @@ func CompareLambdaLatest(desired config.ResolvedFunction, observed LambdaState) 
 	add("timeout", latest.Timeout, desired.Timeout)
 	add("runtime", latest.Runtime, desired.Runtime)
 	add("architecture", latest.Architecture, desired.Architecture)
-	add("role", latest.Role, desired.Role)
+	add("execution role", latest.Role, desired.Role)
 	if !reflect.DeepEqual(latest.Environment, desired.Environment) {
 		change.Diffs = append(change.Diffs, Difference{Field: "environment", Observed: redactedEnvironment(latest.Environment, desired.Environment, true), Desired: redactedEnvironment(latest.Environment, desired.Environment, false)})
 	}

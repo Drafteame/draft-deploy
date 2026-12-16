@@ -19,6 +19,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/pkg/awsclient"
 	"github.com/Drafteame/draft-deploy/internal/pkg/format"
 	"github.com/Drafteame/draft-deploy/internal/pkg/log"
+	"github.com/Drafteame/draft-deploy/internal/resources"
 )
 
 // LogFunc logs a formatted message, typically with a function-specific prefix.
@@ -65,6 +66,7 @@ type DeployResult struct {
 
 type Deployer struct {
 	lambda      awsclient.LambdaAPI
+	roles       resources.IAM
 	eventbridge eventBridgeAPI
 	cloudwatch  *cloudwatch.Client
 	logs        logGroupClient
@@ -79,6 +81,7 @@ func New(cfg aws.Config) *Deployer { return NewWithLambda(cfg, awsclient.LambdaS
 func NewWithLambda(cfg aws.Config, lam awsclient.LambdaAPI) *Deployer {
 	return &Deployer{
 		lambda:      lam,
+		roles:       resources.NewAWSIAM(cfg),
 		eventbridge: awsclient.EventBridge(cfg),
 		cloudwatch:  awsclient.CloudWatch(cfg),
 		logs:        awsclient.Logs(cfg),

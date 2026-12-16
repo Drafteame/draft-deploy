@@ -96,6 +96,7 @@ func ExecWith(ctx context.Context, opts Options, out io.Writer, deps deployactio
 		result.Warnings = append(result.Warnings, coreplan.Warning{Code: "otel-layer-unverified", Message: "generated OTel layer equivalence is not determined without publishing a layer version"})
 	}
 	reader := coreplan.LambdaReader{Client: lambdaclient.Lambda(cfg, nil), EventBridge: awsclient.EventBridge(cfg)}
+	roles := deployer.New(cfg)
 	functionKeys := make([]string, 0, len(svc.Functions))
 	for key := range svc.Functions {
 		functionKeys = append(functionKeys, key)
@@ -131,6 +132,12 @@ func ExecWith(ctx context.Context, opts Options, out io.Writer, deps deployactio
 			if compatibilityErr := deployer.CheckRoleCompatibility(desired, roleObservation); compatibilityErr != nil {
 				result.Errors = append(result.Errors, coreplan.ReadError{Resource: &coreplan.ResourceIdentity{Type: "Lambda", Name: desired.AWSName}, Operation: "execution role compatibility", Err: compatibilityErr})
 				continue
+			}
+			if change, ok := deployer.RoleChangeOf(desired, roleObservation); ok {
+				if verifyErr := roles.VerifyRoleChange(ctx, change); verifyErr != nil {
+					result.Errors = append(result.Errors, coreplan.ReadError{Resource: &coreplan.ResourceIdentity{Type: "Lambda", Name: desired.AWSName}, Operation: "execution role change", Err: verifyErr})
+					continue
+				}
 			}
 		}
 		change, warnings := coreplan.CompareLambda(desired, svc.Tags, observed)

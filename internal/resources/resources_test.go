@@ -2,6 +2,7 @@ package resources
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/Drafteame/draft-deploy/internal/config"
@@ -50,5 +51,34 @@ func TestEnsureRoleTreatsTrustAsUnorderedSet(t *testing.T) {
 	}
 	if trust[0] != "lambda.amazonaws.com" || trust[1] != "events.amazonaws.com" {
 		t.Fatalf("trust input mutated: %v", trust)
+	}
+}
+
+func TestExternalRoleIsCheckedNotWritten(t *testing.T) {
+	spec := config.ResourceSpec{Ref: "arn:aws:iam::123456789012:role/SharedLambdaRole-dev"}
+	cases := []struct {
+		name    string
+		role    Role
+		wantErr string
+	}{
+		{"exists and trusts lambda", Role{Name: "SharedLambdaRole-dev", Trust: []string{"lambda.amazonaws.com"}}, ""},
+		{"does not exist", Role{}, "does not exist"},
+		{"no lambda trust", Role{Name: "SharedLambdaRole-dev", Trust: []string{"ec2.amazonaws.com"}}, "does not trust lambda.amazonaws.com"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := &fakeIAM{role: c.role}
+			res, err := EnsureRole(context.Background(), f, "live-stats", "dev", spec, nil, nil)
+			if c.wantErr == "" {
+				if err != nil || res.Role.ARN != spec.Ref {
+					t.Fatalf("res = %+v, err = %v", res, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), c.wantErr) {
+				t.Fatalf("err = %v, want %q", err, c.wantErr)
+			}
+			if f.creates != 0 || f.trust != 0 || f.policies != 0 {
+				t.Fatalf("external role was written: creates=%d trust=%d policies=%d", f.creates, f.trust, f.policies)
+			}
+		})
 	}
 }

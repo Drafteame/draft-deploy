@@ -33,7 +33,11 @@ func TestDefaultDepsAreTheProductionFunctions(t *testing.T) {
 	}
 	// A new field must be added here on purpose, with its production default (or
 	// with the reason it has none, as Recovery).
-	if n := reflect.TypeOf(d).NumField(); n != 6 {
-		t.Errorf("Deps has %d fields, this test knows 6: give the new one a production default and check it here", n)
+	// NewRoleReader is the IAM reader of the execution role check: its production default is the account's IAM.
+	if d.NewRoleReader == nil {
+		t.Error("DefaultDeps().NewRoleReader is nil: the execution role check would have no IAM reader")
+	}
+	if n := reflect.TypeOf(d).NumField(); n != 7 {
+		t.Errorf("Deps has %d fields, this test knows 7: give the new one a production default and check it here", n)
 	}
 }
