@@ -671,7 +671,7 @@ func (s *chiSvc) rollbackRun(t *testing.T, run int64) (rec.RollbackResult, error
 	d := s.e.execDeps()
 	return rec.Rollback(t.Context(), rec.RollbackDeps{
 		Store: s.e.store, Baseline: s.e.bl, GitHub: gh, Clock: s.e.clk,
-		Clients: rec.RollbackClients{Lambda: d.Clients.Lambda, Invoker: s.e.lam, Metrics: stubMetrics{}, Aliases: stubAliases{}, Lifecycle: s.w, API: s.w, APIPerms: s.w},
+		Clients: rec.RollbackClients{Lambda: d.Clients.Lambda, Invoker: s.e.lam, Metrics: stubMetrics{}, Aliases: stubAliases{}, Lifecycle: s.w, API: s.w, APIPerms: s.w, Triggers: s.w},
 		Sleep:   func(ctx context.Context, _ time.Duration) error { <-ctx.Done(); return ctx.Err() },
 		// The previous run is over and its lease expired: nothing to wait for.
 		TakeoverSleep: func(context.Context, time.Duration) error { return nil }, PollEvery: time.Second, WaitMax: 3 * time.Second,
@@ -996,48 +996,40 @@ func TestChaos_CH08_3_b_ARollbackCutAfterTheStageWentBackIsFinishedWithoutPromot
 }
 
 // CH-08.4: rollback of a change of the batch size of a trigger. The deploy changed an existing
-// SQS mapping from batch 10 to 5. Rollback does not undo it: the mapping keeps the new batch,
-// pointing at the alias, which does go back, so the previous version receives events with the new
-// batch. Rollback makes no call to the triggers and says so in its report ("a person decides").
-// Way out, as the Annex says: a new deploy with the previous value, here a NEW package prepared
-// against the generation the rollback closed.
-func TestChaos_CH08_4_RollbackOfATriggerChangeLeavesTheNewConfigurationOnTheAlias(t *testing.T) {
+// SQS mapping from batch 10 to 5 and recorded the previous batch in its ledger. Rollback puts the
+// previous batch back (one UpdateEventSourceMapping, recorded as a SYNC_TRIGGERS undo step) and
+// says what it does not undo: EventBridge rules, targets, permissions and filters.
+func TestChaos_CH08_4_RollbackOfATriggerChangeRestoresThePreviousBatch(t *testing.T) {
 	for _, mode := range []string{"fail", "die"} {
 		t.Run(mode, func(t *testing.T) {
 			c, opID := chiAtValidation(t, mode, chiPreviousBatch)
 			if got := c.w.snapshot().Mappings; !reflect.DeepEqual(got, []string{chiQueue + "/5"}) {
 				t.Fatalf("setup: the deploy must have changed the batch to 5: %v", got)
 			}
-			updates, trig := c.w.count("UpdateEventSourceMapping"), c.w.total("CreateEventSourceMapping", "UpdateEventSourceMapping", "DeleteEventSourceMapping", "PutRule", "PutTargets", "DeleteRule", "RemoveTargets", "AddPermission", "RemovePermission")
-			syncs := 0
-			for _, r := range c.e.steps(t, opID) {
-				if r.Kind == model.StepSyncTriggers {
-					syncs++
-				}
-			}
+			updates := c.w.count("UpdateEventSourceMapping")
 
 			res, err := c.rollback(t)
 
 			if err != nil || res.Status != model.OpRolledBack || res.ClosedGeneration != 2 {
 				t.Fatalf("rollback: %v (%+v)", err, res)
 			}
-			requireWarning(t, res, "new sources, filters and batch sizes are not undone (CH-08.4)")
-			if got := c.w.snapshot().Mappings; !reflect.DeepEqual(got, []string{chiQueue + "/5"}) {
-				t.Fatalf("mappings = %v: the new batch must stay", got)
+			requireWarning(t, res, "EventBridge rules, their targets and permissions, and trigger filters are not undone")
+			if got := c.w.snapshot().Mappings; !reflect.DeepEqual(got, []string{chiQueue + "/10"}) {
+				t.Fatalf("mappings = %v: the previous batch must be back", got)
 			}
-			if got := c.w.total("CreateEventSourceMapping", "UpdateEventSourceMapping", "DeleteEventSourceMapping", "PutRule", "PutTargets", "DeleteRule", "RemoveTargets", "AddPermission", "RemovePermission"); got != trig || c.w.count("UpdateEventSourceMapping") != updates {
-				t.Fatalf("rollback made %d call(s) to the triggers", got-trig)
+			if got := c.w.count("UpdateEventSourceMapping") - updates; got != 1 {
+				t.Fatalf("rollback made %d UpdateEventSourceMapping call(s), want 1", got)
 			}
-			n := 0
+			undo := 0
 			for _, r := range c.e.steps(t, opID) {
-				if r.Kind == model.StepSyncTriggers {
-					n++
+				if r.Kind == model.StepSyncTriggers && strings.Contains(r.Desired, `"mode":"undo"`) && r.Status == model.StepConfirmed {
+					undo++
 				}
 			}
-			if n != syncs {
-				t.Fatalf("rollback wrote %d SYNC_TRIGGERS step(s)", n-syncs)
+			if undo != 1 {
+				t.Fatalf("the ledger has %d confirmed undo step(s), want 1", undo)
 			}
-			// The mapping points at the alias, and the alias is back: the old code receives the new batch.
+			// The mapping points at the alias, and the alias is back.
 			list, err := c.w.ListEventSourceMappings(t.Context(), &lambda.ListEventSourceMappingsInput{FunctionName: aws.String(c.e.names["a"])})
 			if err != nil || len(list.EventSourceMappings) != 1 || !strings.HasSuffix(aws.ToString(list.EventSourceMappings[0].FunctionArn), ":live") {
 				t.Fatalf("mappings = %+v (%v), want one delivering to the live alias", list, err)

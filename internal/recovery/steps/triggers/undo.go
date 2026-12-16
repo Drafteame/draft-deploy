@@ -59,12 +59,12 @@ type UndoInput struct {
 // (written before the record existed, or closed from what AWS showed): the deploy may have changed mappings, but which is unknown.
 func RecordedMappings(result string) (mappings []MappingChange, recorded bool) {
 	var r struct {
-		Mappings []MappingChange `json:"mappings"`
+		Mappings *[]MappingChange `json:"mappings"`
 	}
-	if json.Unmarshal([]byte(result), &r) != nil || len(r.Mappings) == 0 {
+	if json.Unmarshal([]byte(result), &r) != nil || r.Mappings == nil {
 		return nil, false
 	}
-	return r.Mappings, true
+	return *r.Mappings, true
 }
 
 // Unrestorable lists, in words, what undoing the changes cannot put back. Names a UUID and a field, never a value.
@@ -109,7 +109,7 @@ func DesiredOf(desired string) (UndoInput, bool) {
 // writes what is not back yet, and a mapping that is gone is done.
 func (u *Undoer) Undo(ctx context.Context, in UndoInput) (engine.Result, error) {
 	return u.run.Run(ctx, engine.Spec{
-		Kind: model.StepSyncTriggers, Function: in.Function, Desired: u.desired(in), Verify: u.VerifyUndo(in),
+		Kind: model.StepSyncTriggers, Function: in.Function, Desired: u.desired(in), Verify: u.VerifyUndo(in), AfterFailed: true,
 		Call: func(ctx context.Context) (string, error) {
 			for _, c := range in.Mappings {
 				if err := u.undoOne(ctx, in, c); err != nil {

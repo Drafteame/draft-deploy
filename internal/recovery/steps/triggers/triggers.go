@@ -41,9 +41,11 @@
 // config stops declaring it. "ruleName" is part of the events digest, so changing
 // it changes the step.
 //
-// A function with no events does nothing (today's syncEvents is not even called):
-// no step, zero Result. Rule parity: stale EventBridge rules are only removed when
-// the package declares at least one rule.
+// A function with no events does nothing unless the step asks for RemoveAll: then
+// RemoveStale deletes the event source mappings that carry the draft-deploy owner
+// tag and the rules draft-deploy built, and nothing else (adopted or external
+// mappings and rules stay). Without RemoveAll, stale EventBridge rules are only
+// removed when the package declares at least one rule.
 //
 // # The gate, and how it differs from X5's
 //
@@ -400,10 +402,10 @@ func (s *Steps) Sync(ctx context.Context, in SyncInput) (engine.Result, error) {
 			if err != nil {
 				return "", err
 			}
-			res := map[string]any{"mode": modeApply, "events": len(in.Events)}
-			if len(changes) > 0 {
-				res["mappings"] = changes
+			if changes == nil {
+				changes = []MappingChange{} // present and empty: "recorded, nothing changed" differs from an older result with no record
 			}
+			res := map[string]any{"mode": modeApply, "events": len(in.Events), "mappings": changes}
 			return canonical(res), nil
 		},
 	})

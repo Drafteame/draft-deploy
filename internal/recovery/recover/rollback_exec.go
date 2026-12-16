@@ -20,6 +20,7 @@ import (
 	httpapisteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/httpapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/lifecycle"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/runtime"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/triggers"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
@@ -56,6 +57,9 @@ func (r *rollbacker) execute() error {
 		return err
 	}
 	if err := r.restoreAPI(); err != nil {
+		return err
+	}
+	if err := r.undoTriggers(); err != nil {
 		return err
 	}
 	if err := r.deleteCreated(); err != nil {
@@ -119,7 +123,11 @@ func (r *rollbacker) resolveLane(p model.Step) error {
 	var err error
 	switch p.Kind {
 	case model.StepSyncTriggers:
-		return syncPendingError(p, r.state.ActiveOperationID) // prepare refused it before the lease
+		in, undo := triggers.DesiredOf(p.Desired)
+		if !undo || r.kit.undo == nil {
+			return syncPendingError(p, r.state.ActiveOperationID) // prepare refused it before the lease
+		}
+		verify = r.kit.undo.VerifyUndo(in)
 	case model.StepUpdatePublishedConfig, model.StepEnsureIAM, model.StepSyncSecrets, model.StepPreflight, model.StepValidateStage, model.StepValidateService:
 		verify = func(context.Context) (bool, string, error) { return false, "", nil }
 	case model.StepUpdateAlias:
@@ -510,6 +518,54 @@ func (r *rollbacker) restoreFields() error {
 	return nil
 }
 
+// --- 3b. the event source mappings ----------------------------------------------
+
+// undoTriggers puts back what the deploy's SYNC_TRIGGERS recorded for each function: the mappings it created are disabled (never
+// deleted) and the ones it updated get their previous values. A function the deploy created is skipped (deleting it removes its
+// mappings), and so is one whose undo is already confirmed (a resumed rollback). What the ledger does not record, or what no
+// client was given for, is not guessed: warnTriggers says it.
+func (r *rollbacker) undoTriggers() error {
+	if r.kit.undo == nil {
+		return nil
+	}
+	for _, name := range sortedKeys(r.view.syncs) {
+		rec := r.view.syncs[name]
+		if !rec.Recorded || r.view.undone[name] || r.isCreated(name) || slices.Contains(r.view.deleted, name) {
+			continue
+		}
+		if _, err := r.kit.undo.Undo(r.work, triggers.UndoInput{Function: name, Alias: rec.Alias, Mappings: rec.Mappings}); err != nil {
+			return err
+		}
+		if r.triggersUndone == nil {
+			r.triggersUndone = map[string]bool{}
+		}
+		r.triggersUndone[name] = true
+	}
+	return nil
+}
+
+// warnTriggers says, in the result, what the rollback did to the triggers and what it left.
+func (r *rollbacker) warnTriggers() {
+	if !r.view.syncApply {
+		return
+	}
+	for _, name := range sortedKeys(r.view.syncs) {
+		rec := r.view.syncs[name]
+		switch {
+		case r.isCreated(name) || slices.Contains(r.view.deleted, name):
+		case !rec.Recorded:
+			r.warn("the deploy synchronized the triggers of %s but its ledger does not record which event source mappings it created or changed (an older release wrote no record): they are not undone", name)
+		case r.kit.undo == nil:
+			r.warn("the event source mappings the deploy created or changed for %s are not undone: this rollback has no Lambda trigger client", name)
+		case r.view.undone[name] || r.triggersUndone[name]:
+			for _, why := range triggers.Unrestorable(rec.Mappings) {
+				r.warn("triggers of %s: %s", name, why)
+			}
+		}
+	}
+	r.warn("event source mappings the deploy created were disabled, not deleted (a later deploy enables or removes them); EventBridge rules, their targets and permissions, and trigger filters are not undone")
+}
+
 // --- 4. the HTTP API ---------------------------------------------------------
 
 // restoreAPI moves the stage back to the deployment recorded BEFORE the deploy
@@ -618,9 +674,7 @@ func (r *rollbacker) addWarnings() {
 	if len(r.view.deleted) > 0 {
 		r.warn("functions deleted by the deploy cannot come back: %s", joinNames(r.view.deleted))
 	}
-	if r.view.syncApply {
-		r.warn("the deploy applied a trigger synchronization: new sources, filters and batch sizes are not undone (CH-08.4)")
-	}
+	r.warnTriggers()
 	for _, s := range r.view.steps {
 		if s.Kind == model.StepEnsureIAM && s.Status == model.StepConfirmed {
 			r.warn("the IAM permissions the deploy added stay (the previous code does not use them); a later deploy removes them")

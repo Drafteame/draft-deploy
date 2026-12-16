@@ -427,7 +427,7 @@ func TestRollbackRefusesToCloseWhileAMappingDeliversToLatest(t *testing.T) {
 
 // --- IAM and triggers: never undone ---------------------------------------------
 
-func TestRollbackLeavesIAMAndTriggersAndSaysSo(t *testing.T) {
+func TestRollbackLeavesIAMAndUnrecordedTriggersAndSaysSo(t *testing.T) {
 	f := newRBFx(t, "a")
 	f.startDeploy(map[string]model.Classification{"a": model.ClassCodeOnly})
 	f.recordBaseline("a", "1", model.TrafficLow)
@@ -440,7 +440,7 @@ func TestRollbackLeavesIAMAndTriggersAndSaysSo(t *testing.T) {
 		t.Fatalf("rollback: %v", err)
 	}
 	f.requireClosed(t, res)
-	for _, want := range []string{"IAM permissions the deploy added stay", "trigger synchronization"} {
+	for _, want := range []string{"IAM permissions the deploy added stay", "does not record which event source mappings"} {
 		if !containsAny(res.Warnings, want) {
 			t.Fatalf("warnings %v lack %q", res.Warnings, want)
 		}

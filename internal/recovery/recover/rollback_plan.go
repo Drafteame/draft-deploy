@@ -9,7 +9,19 @@ import (
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/lifecycle"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/triggers"
 )
+
+// stepModeOf reads the top-level "mode" of a step's desired value.
+func stepModeOf(desired string) string {
+	var d struct {
+		Mode string `json:"mode"`
+	}
+	if json.Unmarshal([]byte(desired), &d) != nil {
+		return ""
+	}
+	return d.Mode
+}
 
 // What rollback undoes is read from the LEDGER of the operation (the steps the
 // deploy wrote) and from the baseline of its base generation, never from the
@@ -46,6 +58,14 @@ type createdFn struct {
 }
 
 // apiTouch is the RECONCILE_HTTP_API of the deploy.
+// syncRecord is what one function's SYNC_TRIGGERS of mode apply recorded.
+type syncRecord struct {
+	Alias    string
+	Seq      int64
+	Mappings []triggers.MappingChange
+	Recorded bool
+}
+
 type apiTouch struct {
 	Seq    int64
 	Status model.StepStatus
@@ -70,8 +90,12 @@ type ledgerView struct {
 	// latestTouched: UPDATE_CODE or UPDATE_PUBLISHED_CONFIG ran (applied to $LATEST,
 	// which rollback does not revert).
 	latestTouched bool
-	// syncApply: SYNC_TRIGGERS in mode apply was confirmed (not undone).
+	// syncApply: SYNC_TRIGGERS in mode apply was confirmed.
 	syncApply bool
+	// syncs are the confirmed SYNC_TRIGGERS of mode apply, by function: what the deploy did to the event source mappings (when the
+	// row recorded it), so rollback can undo it. undone are the functions whose undo is already confirmed (a resumed rollback).
+	syncs  map[string]syncRecord
+	undone map[string]bool
 	// pending are the steps left INTENT or UNKNOWN, in order (TAKEOVER rows are not steps: the
 	// engine skips them, and so does this list).
 	pending []model.Step
@@ -99,7 +123,7 @@ func stepNumber(s model.Step) int64 {
 // skipped: the kinds rollback acts on always parse (they were written by the step packages),
 // and an unknown shape must never be guessed.
 func readLedger(steps []model.Step) ledgerView {
-	v := ledgerView{steps: steps, moves: map[string][]aliasMove{}, deletedCreated: map[string]bool{}, fields: map[string]*fieldTouch{}}
+	v := ledgerView{steps: steps, moves: map[string][]aliasMove{}, deletedCreated: map[string]bool{}, fields: map[string]*fieldTouch{}, syncs: map[string]syncRecord{}, undone: map[string]bool{}}
 	for _, s := range steps {
 		seq := stepNumber(s)
 		if s.Kind != model.StepTakeover && (s.Status == model.StepIntent || s.Status == model.StepUnknown) {
@@ -159,10 +183,20 @@ func readLedger(steps []model.Step) ledgerView {
 			v.latestTouched = true
 		case model.StepSyncTriggers:
 			var d struct {
-				Mode string `json:"mode"`
+				Mode  string `json:"mode"`
+				Alias string `json:"alias"`
 			}
-			if json.Unmarshal([]byte(s.Desired), &d) == nil && d.Mode == "apply" && s.Status == model.StepConfirmed {
+			if json.Unmarshal([]byte(s.Desired), &d) != nil || s.Status != model.StepConfirmed {
+				break
+			}
+			switch d.Mode {
+			case "apply":
 				v.syncApply = true
+				ms, recorded := triggers.RecordedMappings(s.Result)
+				prev := v.syncs[s.Function]
+				v.syncs[s.Function] = syncRecord{Alias: d.Alias, Seq: seq, Mappings: append(prev.Mappings, ms...), Recorded: recorded || prev.Recorded}
+			case triggers.ModeUndo:
+				v.undone[s.Function] = true
 			}
 		}
 	}
@@ -275,7 +309,7 @@ func (v ledgerView) refusal(opID string) error {
 	}
 	for _, p := range v.pending {
 		switch {
-		case p.Kind == model.StepSyncTriggers:
+		case p.Kind == model.StepSyncTriggers && stepModeOf(p.Desired) != triggers.ModeUndo:
 			return syncPendingError(p, opID)
 		case !resolvableKind(p.Kind):
 			return fmt.Errorf("%w: step %d (%s) of %s is %s and rollback has nothing to close it with; a person has to decide (`draft-deploy resume` completes the deploy forward, it does not revert it)",

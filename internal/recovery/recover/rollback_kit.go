@@ -15,6 +15,7 @@ import (
 	lambdasteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/lambda"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/lifecycle"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/runtime"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/triggers"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 )
 
@@ -30,6 +31,7 @@ type rollbackKit struct {
 	runtime *runtime.Steps
 	life    *lifecycle.Steps
 	api     *httpapisteps.Steps // nil when the deploy did not reconcile an HTTP API
+	undo    *triggers.Undoer    // nil when no Triggers client was given
 }
 
 func (r *rollbacker) newKit() (*rollbackKit, error) {
@@ -55,6 +57,11 @@ func (r *rollbacker) newKit() (*rollbackKit, error) {
 	k.life = &lifecycle.Steps{
 		Engine: eng, Ledger: r.d.Store, PK: r.pk, OpID: opID, Lambda: c.Lambda, Guard: r.lease.Guard,
 		Aliases: c.Aliases, Triggers: c.Lifecycle, Clock: clk,
+	}
+	if c.Triggers != nil {
+		if k.undo, err = triggers.NewUndoer(eng, c.Triggers, r.lease.Guard); err != nil {
+			return nil, err
+		}
 	}
 	if c.API != nil {
 		if k.api, err = httpapisteps.New(httpapisteps.Config{
