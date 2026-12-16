@@ -1,3 +1,9 @@
+## v0.18.2 (2026-12-16)
+
+### Bug Fixes
+
+- **recovery**: say the rollback by a person in the title, the impact and the action (#139)
+
 ## v0.18.1 (2026-12-16)
 
 ### Bug Fixes
