@@ -118,7 +118,7 @@ with releases and service migrations.
 
 Source: `internal/recovery/strategy/resolve.go` and `feasibility.go`.
 
-## 3. Dev spike: measure the critical path (not executed: needs OK)
+## 3. Dev spike: measure the critical path (not executed; runs only if phase 1 is approved)
 
 **Purpose.** Replace every ESTIMATED row of the latency budget (§4) with measurements. It runs in dev
 (`776658659836`) only, never in prod, and triggers no deploy workflow.
@@ -131,7 +131,7 @@ Source: `internal/recovery/strategy/resolve.go` and `feasibility.go`.
 | A second HTTP API with a JWT authorizer, or JWT verification inside the API Lambda with a test key | Measures JWT cost |
 | API Lambda (Go, arm64) | Verifies the JWT, does one conditional `PutItem` on a temporary table, then `Invoke` with `InvocationType=Event` on the worker. Logs epoch-ms timestamps at each point |
 | Worker Lambda (Go, arm64) | Built from this repo with the engine imported. Its handler logs the epoch-ms start and runs one read-only `status` against the dev ledger. No write, no deploy |
-| Step Functions Standard state machine with one Lambda task | Measures `StartExecution` against an async invoke (§5.2) |
+| Step Functions Standard state machine with one Lambda task | Why: §5.2 chooses between self-chaining and a Step Functions loop by this number (async invoke versus `StartExecution`). Dropped if §5.2 settles on self-chaining |
 | DynamoDB table `opsapi-spike-actions` | On-demand, temporary |
 
 **Metrics**, each n = 5 cold and n = 5 warm, reported as median and max:
