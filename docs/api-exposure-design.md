@@ -179,7 +179,9 @@ Critical-path total: **ESTIMATED under 1 s**.
 ### 5.1 Step 0, no new service (recommended first)
 
 1. **GitHub OIDC to one IAM role per environment, then delete the static AWS keys.** The trust pins `sub = repo:Drafteame/api:environment:api-prod`, and the same for the other environments. To verify: whether the `sub` template can also pin `job_workflow_ref` or `event_name`.
-2. **Split prod by ref.** `api-prod` (branch policy `main`, `v*`, no reviewers) serves the `v*` tag push, `Manual deploy (V3)` from `main`, and `Recover service`: the normal release needs no new approval, and rollback or recover is one person. `api-prod-manual` (required reviewers, prevent self-review, no admin bypass) serves `Manual deploy (V3)` from any ref that is not `main` or `v*`. Every `main` commit is already reviewed: the `Block main` ruleset has no bypass actors and requires a pull request, one approval, code owners and last-push approval.
+2. **Split prod by ref.** `api-prod` (branch policy `main`, `v*`, no reviewers) serves the `v*` tag push, `Manual deploy (V3)` from `main`, and `Recover service`: the normal release needs no new approval, and rollback or recover is one person. `api-prod-manual` (required reviewers, prevent self-review, no admin bypass) serves `Manual deploy (V3)` from any ref that is not `main` or `v*`. Every `main` commit is already reviewed: the `Block main` ruleset has no bypass actors and requires a pull request, one approval, code owners and last-push approval. `can_admins_bypass` is turned off on both, and every manual prod run (`Manual deploy (V3)`, `Recover service`) posts a Slack alert.
+
+Accepted residual: anyone with write access can manually deploy a reviewed `main` commit to prod, alerted.
 
 Facts read on 2026-12-16 with `gh api`:
 
