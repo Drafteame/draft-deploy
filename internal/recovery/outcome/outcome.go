@@ -331,11 +331,11 @@ var catalog = map[ID]entry{
 		detailOr("A step failed after traffic moved and the previous version was restored."),
 		text("Open the trace to see which step failed, fix the cause and push again. The previous version is live."), "STRATEGIES.md"},
 	RolledBackByCommand: {SeverityNotice,
-		func(f Facts) string { return f.subject() + " was rolled back by a person" },
+		func(f Facts) string { return f.subject() + " rolled back" },
 		func(f Facts) string {
 			return withDetail("The operation was rolled back by a person with `rollback`. The previous version is live again.", f)
 		},
-		text("Nothing. Check the cause in the trace of the interrupted deploy and fix it before the next deploy."), "runbook-emergency.md"},
+		text("No action needed for the rollback. Before the next deploy, check why the interrupted deploy failed (Trace)."), "runbook-emergency.md"},
 	RolledBackUnhealthy: {SeverityWarning,
 		func(f Facts) string {
 			return f.subject() + " was rolled back, but the previous version is not healthy"
@@ -770,7 +770,7 @@ func impactOf(id ID, f Facts) (text, kind string) {
 	case BlockedDrift, BlockedRollbackFailed, BlockedOther:
 		return "New deploys are paused until someone recovers it", "paused"
 	case RolledBackByCommand:
-		return "Rolled back by a person" + live(" is live again"), "rolled_back"
+		return "Previous version is live", "rolled_back"
 	case RolledBackUnhealthy:
 		return "Rolled back, but the restored version failed its healthcheck", "rolled_back"
 	case Reverted:
@@ -797,6 +797,12 @@ func impactOf(id ID, f Facts) (text, kind string) {
 
 // whatOf is the line of what failed: the function and the number that decided in **bold**, or the title when there is no more to say.
 func whatOf(id ID, f Facts, title string) string {
+	if id == RolledBackByCommand {
+		if f.Operation == "" {
+			return "The previous version is back"
+		}
+		return "Operation " + f.Operation + " put the previous version back"
+	}
 	if f.Function == "" {
 		return title
 	}
