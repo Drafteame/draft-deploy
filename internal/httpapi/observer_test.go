@@ -35,8 +35,10 @@ func (f *observerFake) GetIntegration(_ context.Context, _, id string) (Observed
 	}
 	return integration, nil
 }
-func (*observerFake) UpdateStageAutoDeploy(context.Context, string, string, bool) error { return nil }
-func (*observerFake) ReimportAPI(context.Context, string, []byte) ([]string, error)     { return nil, nil }
+func (*observerFake) UpdateStageAutoDeploy(context.Context, string, string, bool, string) error {
+	return nil
+}
+func (*observerFake) ReimportAPI(context.Context, string, []byte) ([]string, error) { return nil, nil }
 func (*observerFake) CreateDeployment(context.Context, string, string) (string, error) {
 	return "", nil
 }

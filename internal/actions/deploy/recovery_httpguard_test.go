@@ -39,7 +39,7 @@ func (g *guardAPI) ListAuthorizers(context.Context, string, string) (httpapi.Aut
 func (g *guardAPI) GetIntegration(context.Context, string, string) (httpapi.ObservedIntegration, error) {
 	return httpapi.ObservedIntegration{ID: "i"}, nil
 }
-func (g *guardAPI) UpdateStageAutoDeploy(context.Context, string, string, bool) error {
+func (g *guardAPI) UpdateStageAutoDeploy(context.Context, string, string, bool, string) error {
 	g.writes++
 	return nil
 }

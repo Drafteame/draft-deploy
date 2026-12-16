@@ -258,6 +258,27 @@ func TestALostResponseOnPromoteIsVerifiedAndARetryFinishes(t *testing.T) {
 	}
 }
 
+func TestAStageServerlessCreatedWithAutoDeployIsAdoptedPinningItsDeployment(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t) // the stage serves d-0 with AutoDeploy on
+	if _, err := e.steps(e.engine()).Reconcile(t.Context(), newInput(false)); err != nil {
+		t.Fatal(err)
+	}
+	if e.gw.autoDeploy {
+		t.Fatal("AutoDeploy is still on")
+	}
+}
+
+func TestARefusedCallKeepsTheAWSMessageInTheError(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.gw.failOn = map[string]error{"UpdateStageAutoDeploy": &smithy.GenericAPIError{Code: "BadRequestException", Message: "Invalid\nrequest: deploymentId is required"}}
+	_, err := e.steps(e.engine()).Reconcile(t.Context(), newInput(false))
+	if err == nil || !strings.Contains(err.Error(), "Reconcile: BadRequestException: Invalid request: deploymentId is required") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
 func TestInvalidInputWritesNothing(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)

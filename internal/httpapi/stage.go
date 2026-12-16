@@ -6,7 +6,9 @@ import (
 )
 
 // AdoptDefaultStage makes the existing default stage manual without changing
-// the deployment it currently serves.
+// the deployment it currently serves. The active deployment is sent together with
+// AutoDeploy=false, the same shape PromoteStage uses; a stage with no deployment
+// (a first deployment of an owned API) gets AutoDeploy=false alone.
 func AdoptDefaultStage(ctx context.Context, client APIGatewayV2, observed Observed, allowEmptyDeployment bool) (Observed, error) {
 	if observed.APIID == "" {
 		return Observed{}, fmt.Errorf("cannot adopt stage without API ID")
@@ -18,7 +20,7 @@ func AdoptDefaultStage(ctx context.Context, client APIGatewayV2, observed Observ
 		return Observed{}, fmt.Errorf("API %s stage %s has no active deployment", observed.APIID, observed.Stage)
 	}
 	if observed.AutoDeploy {
-		if err := client.UpdateStageAutoDeploy(ctx, observed.APIID, observed.Stage, false); err != nil {
+		if err := client.UpdateStageAutoDeploy(ctx, observed.APIID, observed.Stage, false, observed.ActiveDeployment); err != nil {
 			return Observed{}, fmt.Errorf("disabling auto deploy for API %s stage %s: %w", observed.APIID, observed.Stage, err)
 		}
 		updated, err := client.GetStage(ctx, observed.APIID, observed.Stage)

@@ -313,8 +313,10 @@ func (g *memGW) ListRoutes(context.Context, string, string) (apiv2.RoutePage, er
 func (g *memGW) GetIntegration(context.Context, string, string) (apiv2.ObservedIntegration, error) {
 	return apiv2.ObservedIntegration{}, nil
 }
-func (g *memGW) UpdateStageAutoDeploy(context.Context, string, string, bool) error { return nil }
-func (g *memGW) ReimportAPI(context.Context, string, []byte) ([]string, error)     { return nil, nil }
+func (g *memGW) UpdateStageAutoDeploy(context.Context, string, string, bool, string) error {
+	return nil
+}
+func (g *memGW) ReimportAPI(context.Context, string, []byte) ([]string, error) { return nil, nil }
 func (g *memGW) CreateDeployment(context.Context, string, string) (string, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()

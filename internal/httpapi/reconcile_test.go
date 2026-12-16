@@ -49,7 +49,7 @@ func (f *reconcileFake) GetIntegration(context.Context, string, string) (Observe
 	f.order = append(f.order, "get-integration")
 	return ObservedIntegration{}, nil
 }
-func (f *reconcileFake) UpdateStageAutoDeploy(context.Context, string, string, bool) error {
+func (f *reconcileFake) UpdateStageAutoDeploy(context.Context, string, string, bool, string) error {
 	f.order = append(f.order, "disable-autodeploy")
 	f.stage.AutoDeploy = false
 	return nil

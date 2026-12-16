@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/smithy-go"
+
 	"github.com/Drafteame/draft-deploy/internal/config"
 	apiv2 "github.com/Drafteame/draft-deploy/internal/httpapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
@@ -231,12 +233,17 @@ func (f *fakeGW) GetIntegration(context.Context, string, string) (apiv2.Observed
 	return apiv2.ObservedIntegration{}, f.hit("GetIntegration")
 }
 
-func (f *fakeGW) UpdateStageAutoDeploy(_ context.Context, _, _ string, on bool) error {
+// UpdateStageAutoDeploy refuses, as API Gateway answered for a stage created by Serverless (AutoDeploy on,
+// serving a deployment), a call that turns AutoDeploy off without the deployment the stage serves.
+func (f *fakeGW) UpdateStageAutoDeploy(_ context.Context, _, _ string, on bool, deploymentID string) error {
 	if err := f.hit("UpdateStageAutoDeploy"); err != nil {
 		return err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if !on && f.autoDeploy && f.active != "" && deploymentID != f.active {
+		return &smithy.GenericAPIError{Code: "BadRequestException", Message: "stage serves deployment " + f.active + ", UpdateStage sent " + deploymentID}
+	}
 	f.autoDeploy = on
 	return nil
 }

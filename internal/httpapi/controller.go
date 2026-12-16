@@ -173,7 +173,7 @@ type APIGatewayV2 interface {
 	GetStage(context.Context, string, string) (Observed, error)
 	ListRoutes(context.Context, string, string) (RoutePage, error)
 	GetIntegration(context.Context, string, string) (ObservedIntegration, error)
-	UpdateStageAutoDeploy(context.Context, string, string, bool) error
+	UpdateStageAutoDeploy(context.Context, string, string, bool, string) error
 	ReimportAPI(context.Context, string, []byte) ([]string, error)
 	CreateDeployment(context.Context, string, string) (string, error)
 	PromoteStage(context.Context, string, string, string) error
