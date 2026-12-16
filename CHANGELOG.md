@@ -1,3 +1,13 @@
+## v0.19.0 (2026-12-16)
+
+### Features
+
+- **deploy**: allow an execution role change, checked against IAM [DEV-1155] (#142)
+
+### Bug Fixes
+
+- **rollback**: undo the triggers a failed sync created (#143)
+
 ## v0.18.2 (2026-12-16)
 
 ### Bug Fixes
