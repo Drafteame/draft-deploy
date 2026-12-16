@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -539,12 +540,45 @@ func statusBlockOf(state model.State, op *model.Op, steps []StatusStep, req Stat
 		b.SuggestedCommand = statusResumeCommand(req.Service, req.Stage)
 		b.AlternativeCommand = fmt.Sprintf("draft-deploy rollback --service-name %s --stage %s", req.Service, req.Stage)
 	}
+	if strings.HasPrefix(b.SuggestedCommand, "draft-deploy resume ") {
+		if failed, ok := statusResumeRefused(steps); ok {
+			// resume would refuse this ledger before writing anything (see run.checkRolloutProven): it shows a service validation, which
+			// resume reads as "the rollout is done", next to a failed step that never ran again, which is what the restore of a failed deploy leaves.
+			b.Message = fmt.Sprintf("%s; step %d %s ended FAILED and was never run again, so resume would refuse this operation: it did not finish and cannot be continued forward", b.Message, failed.Number, failed.Kind)
+			b.SuggestedCommand = fmt.Sprintf("draft-deploy rollback --service-name %s --stage %s", req.Service, req.Stage)
+			b.AlternativeCommand = ""
+		}
+	}
 	for i := range steps {
 		if steps[i].Number == b.BlockedStep && b.BlockedStep != 0 {
 			b.Step = &steps[i]
 		}
 	}
 	return b
+}
+
+// statusResumeRefused reports whether `resume` refuses the ledger without running anything (a RestoredLedgerError, same rule as
+// run.checkRolloutProven on the ledger alone): the ledger has a VALIDATE_SERVICE row and a step, other than PREFLIGHT, VALIDATE_STAGE
+// and VALIDATE_SERVICE, ended FAILED with no later CONFIRMED row of the same kind and function. It returns the first such step.
+func statusResumeRefused(steps []StatusStep) (StatusStep, bool) {
+	if !slices.ContainsFunc(steps, func(s StatusStep) bool { return s.Kind == model.StepValidateService }) {
+		return StatusStep{}, false
+	}
+	for i, s := range steps {
+		if s.Status != model.StepFailed {
+			continue
+		}
+		switch s.Kind {
+		case model.StepPreflight, model.StepValidateStage, model.StepValidateService:
+			continue
+		}
+		if !slices.ContainsFunc(steps[i+1:], func(n StatusStep) bool {
+			return n.Kind == s.Kind && n.Function == s.Function && n.Status == model.StepConfirmed
+		}) {
+			return s, true
+		}
+	}
+	return StatusStep{}, false
 }
 
 func statusIsAdopt(cmd string) bool { return strings.HasPrefix(cmd, "draft-deploy adopt ") }

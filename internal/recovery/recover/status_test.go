@@ -539,3 +539,68 @@ func TestStatusBlockedWithNothingHalfDoneSuggestsResumeOrRollback(t *testing.T) 
 		})
 	}
 }
+
+// The ledger a failed deploy leaves after its own restore (step 6 failed, the alias went back, the validation passed) is refused by
+// `resume` before anything runs: status names rollback, not resume.
+func TestStatusBlockedByAFailedStepBehindAValidationSuggestsRollback(t *testing.T) {
+	t.Parallel()
+	rollback := "draft-deploy rollback --service-name addresses --stage dev"
+	for _, tc := range []struct {
+		name  string
+		steps []model.StepKind
+		later model.StepKind // a CONFIRMED row of the failed step's kind after it
+		want  string
+	}{
+		{"failed step, restore and validation", []model.StepKind{model.StepReconcileHTTPAPI, model.StepUpdateAlias, model.StepValidateService}, "", rollback},
+		{"the failed step ran again", []model.StepKind{model.StepReconcileHTTPAPI, model.StepUpdateAlias, model.StepValidateService}, model.StepReconcileHTTPAPI, "draft-deploy resume --service-name addresses --stage dev"},
+		{"no validation in the ledger", []model.StepKind{model.StepReconcileHTTPAPI, model.StepUpdateAlias}, "", "draft-deploy resume --service-name addresses --stage dev"},
+		{"a failed validation is run again by resume", []model.StepKind{model.StepValidateService}, "", "draft-deploy resume --service-name addresses --stage dev"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			e := newStatusEnv(t)
+			pk := statusTestPK("addresses", "dev")
+			op := statusTestOp(pk, "op1", model.OpBlocked)
+			op.BlockReason, op.BlockedStep = model.BlockAWSError, 6
+			st := statusTestState(pk, model.AvailabilityBlocked, "op1")
+			st.LeaseOwner, st.LeaseEpoch, st.LeaseRunID, st.LeaseExpiresAt = "run-9", 3, "9001/1", statusTestNow.UnixMilli()+120_000
+			rows := []model.Step{statusTestStep(pk, "op1", 5, model.StepUpdateAlias, model.StepConfirmed)}
+			for i, k := range tc.steps {
+				status := model.StepConfirmed
+				if i == 0 && k == model.StepReconcileHTTPAPI || len(tc.steps) == 1 {
+					status = model.StepFailed
+				}
+				rows = append(rows, statusTestStep(pk, "op1", int64(6+i), k, status))
+			}
+			if tc.later != "" {
+				rows = append(rows, statusTestStep(pk, "op1", 20, tc.later, model.StepConfirmed))
+			}
+			e.put(append([]any{st, op}, anySlice(rows)...)...)
+			got, err := statusReader(e).Service(t.Context(), statusReq("addresses", "dev"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b := got.Block; b == nil || b.SuggestedCommand != tc.want || b.AlternativeCommand != "" {
+				t.Fatalf("block %+v, want %q", b, tc.want)
+			}
+			var out bytes.Buffer
+			if err := got.WriteText(&out, statusTestNow); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(out.String(), "Next:         "+tc.want) {
+				t.Errorf("text lacks the command %q:\n%s", tc.want, out.String())
+			}
+			if tc.want == rollback && !strings.Contains(out.String(), "resume would refuse this operation") {
+				t.Errorf("text does not say why:\n%s", out.String())
+			}
+		})
+	}
+}
+
+func anySlice(rows []model.Step) []any {
+	out := make([]any, len(rows))
+	for i, r := range rows {
+		out[i] = r
+	}
+	return out
+}
