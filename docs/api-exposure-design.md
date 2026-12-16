@@ -1,342 +1,412 @@
 # draft-deploy control plane: design
 
-Status: plan only, to see how the target would look, plus a read-only POC (`internal/recovery/opsapi`, `cmd/opsapi-poc`). Nothing here is activated or requested: every change, including the `api-prod` settings, is a recommendation for the team to decide.
+Status: **plan only**, to see how the target would look, plus a read-only POC (`internal/recovery/opsapi`,
+`cmd/opsapi-poc`). Nothing here is activated or requested. Every change, GitHub settings included, is a recommendation
+for the team to decide.
 
-Target: every deploy action goes through one draft-deploy API. The web front, GitHub Actions and the CLI become
-clients of that API. It is the only place with authorization, the two-person rule, audit and execution.
+Target: every deploy action goes through one draft-deploy API. The web front, GitHub Actions and the CLI become its
+clients. It is the only place with authorization, the two-person rule, audit and execution.
+
+## 0. Design rules, in priority order
+
+1. **The API adds no time to a deploy beyond the HTTP layer.**
+   - A deploy through the API lasts what it lasts today through the CLI or CI, plus the request overhead (milliseconds).
+   - No queues, no polling, no container start-up and no synchronous step on the critical path that costs seconds.
+   - §5 checks every piece against this rule.
+2. **Easy to deploy and operate.** Few pieces, no clusters, nothing that deploys itself.
+3. **Everything centralized.** One authz, one approval model, one audit, one executor.
 
 ## 1. Problem
 
-Today, in Drafteame/api, anyone with write access can dispatch `Recover service` or `Manual deploy (V3)` for prod.
+Facts read from GitHub on 2026-12-16:
 
-- The `api-prod` GitHub Environment has a branch policy (`main`, `v*`), no required reviewers, and `can_admins_bypass: true`.
-  - Source: `GET repos/Drafteame/api/environments/api-prod`, read on 2026-12-16.
-- Deploy credentials are static AWS keys stored in three GitHub Environments: `api-dev`, `api-feature` and `api-prod`.
-- Authorization, approval and audit are split across GitHub settings, workflow YAML, Slack messages and ledger rows.
-- Each of them can be bypassed by whoever holds the keys or write access.
+**`api-prod` GitHub Environment** of Drafteame/api:
 
-| Need | Covered today by | Gap |
-|------|------------------|-----|
-| See the state of a service now | `draft-deploy status` | Needs AWS credentials for the account |
-| See every blocked service | Daily reminder (`status --blocked`) | Once a day |
-| Who deployed what, history | OP rows in the ledger, GitHub runs | No view; needs AWS credentials |
-| Operate with guardrails | `Recover service`, `Manual deploy (V3)`, Slack Recover button | No approval in prod; no single authz |
-| Deploy credentials out of reach | — | Static keys in GitHub; any workflow on `main` can use the prod ones |
-| One audit trail for CI, CLI and people | — | Three partial trails |
+- branch policy `main` and `v*`;
+- **no required reviewers**;
+- `can_admins_bypass: true`.
 
-A read-only dashboard (Datadog, or a page generated from the ledger) closes only the first three rows. The last
-three need a control plane, which is why the target is an API and not a dashboard. It is also why phase 1 is
-read-only: it builds the foundation (deployment, identity, instances) at no risk.
+**Rulesets** of Drafteame/api:
 
-## 2. Target architecture
+- `Block main`: pull request with 1 approval, code owners and last-push approval; no bypass actors.
+- `Lock release tags`: `v*` tags cannot be updated or deleted.
+- `Protect release tags`: creating a `v*` tag is blocked except for one bypass user.
 
-```
-      front (browser)              CLI (laptop)                 GitHub Actions
-      WorkOS JWT                   SigV4, Identity Center       SigV4, GitHub OIDC -> IAM role
-           |                            |                            |
-           v                            v                            v
-  +------------- control plane, one per AWS account (feature, dev, prod) --------------+
-  |  web API (JWT authorizer)       iam API (AWS_IAM authorizer)                         |
-  |              \                    /                                                  |
-  |               API Lambda: authn mapping, authz, two-person rule, idempotency         |
-  |                 writes ACTION#<requestId> in the ledger, then StartBuild             |
-  |                                   |                                                  |
-  |               CodeBuild project "draft-deploy-executor"                              |
-  |                 container with the draft-deploy CLI of a pinned version              |
-  |                 deploy role of the account, logs, timeout, StopBuild                 |
-  |                                   |                                                  |
-  |   DynamoDB draft_deploy_state (ledger, also the audit)   S3 draft-deploy-packages-*  |
-  +--------------------------------------------------------------------------------------+
-           break-glass: CLI direct mode with draft-deploy-breakglass (MFA, 1 h, alerted)
-```
+**Prod deploys** start from a `v*` tag push (`Deploy Services (V2)`). Manual and recovery runs come from
+`workflow_dispatch` of `Manual deploy (V3)` and `Recover service`.
 
-### One instance per account
+**Deploy credentials** are static AWS keys in the `api-dev`, `api-feature` and `api-prod` environments.
 
-- Accounts: feature `636385746594`, dev `776658659836`, prod `632258128187`.
-- Each instance reads and writes only its own ledger and deploys only into its own account. There is no cross-account trust.
+| Need | Today | Gap |
+|------|-------|-----|
+| See the state of a service now | `draft-deploy status` | Needs AWS credentials |
+| See every blocked service | Daily reminder | Once a day |
+| Who deployed what | OP rows, GitHub runs | No view |
+| Approval for manual prod actions | — | Anyone with write dispatches prod |
+| Deploy credentials out of reach | — | Static keys in GitHub |
+| One audit for CI, CLI and people | — | Three partial trails |
+| Operate from a front with live state | — | — |
 
-### The front
+## 2. The cheap alternative first (step 0)
 
-- The front has a **stage selector** (feature, dev, prod). Each stage is a different base URL (`https://deploy.<stage>.<domain>`).
-- **There is no cross-account aggregator, on purpose.** It would need one principal trusted by every account, and that is exactly the trust the per-account split removes.
-- Views that span stages, such as "everything blocked", are built in the browser. It calls `/blocked` on each instance in parallel, with the same WorkOS token.
+Two changes with no new service close most of the risk. **Recommendation: do them first, whatever happens to the
+rest of this plan.**
 
-### API Lambda
+1. **GitHub OIDC to one IAM role per environment, then delete the static keys.**
+   - The role trust pins `sub = repo:Drafteame/api:environment:api-prod` (and the same for dev and feature).
+   - Verify whether the OIDC `sub` template can also pin `job_workflow_ref` or `event_name`. If it cannot, `api-prod` must only be referenced by push-triggered workflows; a CI lint checks it.
+2. **Split the prod environment.**
+   - `api-prod` stays automatic for the `v*` tag push of `Deploy Services (V2)`.
+   - `api-prod-manual` gets required reviewers, prevent self-review and no admin bypass. `Manual deploy (V3)` and `Recover service` use it.
+   - Prod manual actions then need a second person, and the release flow of the team does not slow down.
 
-Requests are short: map the identity, decide, record, start the executor. It never deploys in-process.
+| Need | Step 0 | Control plane |
+|------|--------|---------------|
+| Approval for manual prod actions | Yes (`api-prod-manual`) | Yes |
+| Deploy credentials out of reach | Yes (OIDC, short-lived) | Yes |
+| Live state for people without AWS credentials | No | Yes (phase 1) |
+| One audit for CI, CLI, front and break-glass | No: GitHub runs + CloudTrail + OP rows | Yes |
+| Authz independent of GitHub write access | No: GitHub reviewers and environments | Yes |
+| Operate from a front | No | Yes |
+| Laptop CLI without long-lived prod credentials | No | Yes (phase 2) |
 
-### Executor: CodeBuild, without Step Functions (decision I1)
+**What is left after step 0** is the front with live state, one audit trail and authz decoupled from GitHub. That
+justifies phase 1 (read-only, cheap). It justifies phase 2 (owning the executor, tier 0) only if the team wants to
+operate from the front and the gates of §10 pass. **Recommendation:** step 0, then phase 1; decide phase 2 later,
+on demand.
 
-| | CodeBuild | Step Functions + Fargate |
-|---|---|---|
-| Pieces to run | One project per account: image, role, timeout | Cluster, task definition, state machine, subnets and public IP or NAT |
-| Network | Without VPC config it has internet egress; no NAT | Needs a subnet with a public IP, or NAT (about USD 32 per month per AZ) |
-| Start-up | Tens of seconds to provision | Tens of seconds to pull and start the task |
-| Maximum duration | 36 h build timeout | No limit (task); 1 year (Standard execution) |
-| Cancel | `StopBuild` | `StopExecution` and `StopTask` |
-| Logs | Built-in, CloudWatch per build | `awslogs` driver to configure |
-| Run id for the lease | Build id (`cb:<build id>`) | Execution name |
-| Cost of a 10-minute deploy | Cents (per-minute billing) | About one cent, plus NAT if used |
-| Concurrency | Account quota on concurrent builds, adjustable | Fargate task quota |
-
-CodeBuild does the same job with fewer pieces and no network to run. Step Functions would only add orchestration
-that the API does not need: the approval wait lives in the API and the ledger, and retries live in the engine.
-
-How it works:
-
-- The API calls `StartBuild` on the `draft-deploy-executor` project.
-  - It passes environment overrides: `REQUEST_ID`, the action and its typed parameters.
-  - It never passes a buildspec override or free-form flags.
-- The project's image holds the draft-deploy CLI of a version pinned in Terraform.
-- **Builds stay in CI.** CI runs `draft-deploy prepare`, which builds a content-addressed package (`packages/<svc>/<stage>/<hash>/manifest.json` with the sha256 of each zip). CI uploads it with a presigned URL from the API. The executor deploys only from a package ref and never needs source code or toolchains.
-
-### Where it lives, and how it is deployed without depending on itself
-
-- **Code:** this repo. It needs the engine and the ledger code, which are `internal/`.
-- **Images:** the release pipeline (goreleaser) also pushes an executor image per version to ECR.
-- **Infrastructure:** Terraform in `infra-draftea`, applied by its CI, never by draft-deploy.
-  - Upgrading means changing the image tag; going back means reverting that change.
-  - A broken draft-deploy release cannot break the deployment of the control plane.
-
-## 3. Identity and authorization (decision I2)
-
-The API supports **two authentication mechanisms**, and both map to **one permission model**:
-
-| Client | Mechanism | Verified by | Who the API sees |
-|--------|-----------|-------------|------------------|
-| Front | WorkOS AuthKit JWT (company SSO) | `web` API: API Gateway JWT authorizer (WorkOS issuer) | Person: WorkOS email; WorkOS role permissions |
-| CLI | SigV4 with IAM Identity Center credentials (`aws sso login`) | `iam` API: API Gateway `AWS_IAM` authorizer | Person: Identity Center user name (company email) from the session; permission set |
-| GitHub Actions | SigV4 with a role assumed through GitHub OIDC (`AssumeRoleWithWebIdentity`) | AWS STS, against the role trust policy, then the `AWS_IAM` authorizer | Machine: the CI role; its trust pins `repo:Drafteame/api:ref:refs/heads/main` and `refs/tags/v*` |
-
-Why two mechanisms and not three:
-
-- The WorkOS device flow for the CLI is not confirmed.
-- SigV4 is standard on both laptops and CI.
-- Moving GitHub's OIDC check into the IAM trust policy means AWS enforces it, not our code.
-
-The CI role holds only `execute-api:Invoke` on its instance. It has no deploy permission, so there are still no AWS
-deploy keys in GitHub. One prerequisite: every engineer who uses the CLI needs IAM Identity Center access to the
-account. Engineer use of Identity Center is not confirmed today; if it is missing, adopting it comes before phase 3.
-
-### Mapping to the permission model
-
-The Lambda turns each caller into one `Principal{kind: person|ci, subject, permissions}`:
-
-| Permission | WorkOS role | Identity Center permission set | CI role |
-|------------|-------------|-------------------------------|---------|
-| `deploys.read` | `deploy-viewer` and above | `DeployViewer` and above | yes |
-| `deploys.operate.nonprod` | `deploy-operator` | `DeployOperator` | dev and feature roles: `deploy` only |
-| `deploys.operate.prod` | `deploy-operator` | `DeployOperator` | prod role: `deploy` only |
-| `deploys.approve.prod` | `deploy-approver` | `DeployApprover` | never |
-
-- The mapping lives in the instance configuration, versioned in Terraform.
-- The subject of a person is the **company email, lower-cased**, in both mechanisms. The same person cannot approve their own request by switching from the CLI to the front.
-- WorkOS roles, not FGA (decision C8). Ownership (`entity.datadog.yaml` `metadata.owner`) routes approvals and notifications and does not block anyone: incidents cross teams.
-
-### Two-person rule (prod)
-
-- **A person's prod action** needs approval by another person (§5).
-- **CI's prod deploy of a merged commit** is accepted without a second approval in the API. The pull request review that `main`'s branch protection requires already approved it, and the role trust proves the call comes from `main` or a `v*` tag of Drafteame/api.
-- **No single-person override in the API.** The emergency path is break-glass (§7).
-
-## 4. Endpoints and shared identifiers
-
-Under `/v1` on each instance (an account can hold more than one stage, so the stage stays in the path), JSON,
-`Cache-Control: no-store`. Account, region, table and bucket come from the instance configuration, never from the request.
-
-| Endpoint | Phase |
-|----------|-------|
-| `GET /stages/{stage}/services`, `GET /stages/{stage}/services/{service}/status`, `GET /stages/{stage}/blocked` | 1 (`status` and `blocked` are in the POC) |
-| `GET /stages/{stage}/services/{service}/ops`, `.../ops/{operationId}` | 1 |
-| `POST /stages/{stage}/services/{service}/actions` with `{action, params, reason}`; action is `deploy`, `rollback`, `revert`, `resume`, `cancel` or `takeover` | 2 |
-| `POST /actions/{requestId}/approve`, `POST /actions/{requestId}/reject`, `GET /actions/{requestId}` | 2 |
-| `POST /packages/uploads` (presigned PUT for a content-addressed package) | 2 |
-
-`adopt`, `exit` and `reauthorize` stay CLI-only (break-glass) until there is demand. They need judgement and are rare.
-
-These identifiers are the same in every phase:
-
-| Identifier | Shape | Meaning |
-|------------|-------|---------|
-| `requestId` | `req-<ulid>`; the client's `Idempotency-Key` maps to it | One action request, its approval and its outcome |
-| `operationId` | `op-<16 hex>` (ledger, unchanged) | The ledger operation the execution created or continued |
-| `runRef` | `gha:<run_id>/<attempt>` (today) or `cb:<build id>` (executor) | Who executes. Also the prefix of the lease owner |
-
-One engine change keeps old and new runs compatible. `resume` and `takeover` ask GitHub whether the holder's run
-ended. That check moves behind a `RunChecker` interface keyed by the `runRef` prefix: GitHub for `gha:`,
-CodeBuild `BatchGetBuilds` for `cb:`. Ledgers that hold both kinds of owners stay valid during the migration.
-
-## 5. Action requests and approvals (decision I5)
-
-**Where they are stored.** In the ledger of the instance, under the service partition
-(`PK = SERVICE#<acct>#<region>#<service>#<stage>`, `SK = ACTION#<requestId>`). They sit next to the operations
-they start. Every transition is a conditional write, like the rest of the ledger. This is a contract change to the
-key layout (`docs/recovery/CONTRACTS.md`): `ACTION#` is a new SK family that existing readers never match (`OP#`,
-`STATE`, `REQUEST#`).
-
-**What a request records:**
-
-- `requestId`;
-- the requester's subject and kind;
-- the action and its typed parameters;
-- `paramsHash`: the sha256 of the canonical JSON of action, service, stage and parameters. Every ref in it is resolved at creation: `version` becomes a commit SHA, and the package ref and `expectedGeneration` are recorded;
-- `reason` and `createdAt`;
-- then, as it moves on: the approver, `approvedAt`, `runRef`, `operationId`, the outcome and `closedAt`.
-
-**States**, forward only:
+## 3. Target architecture
 
 ```
-PENDING_APPROVAL -> APPROVED -> STARTED -> SUCCEEDED | FAILED
-       |               |
-       +-> REJECTED    +-> EXPIRED
-       +-> EXPIRED
+   front (browser)           CLI (laptop)                     GitHub Actions
+   WorkOS JWT, aud per       SigV4, IAM Identity Center       GitHub OIDC JWT, aud per instance
+   instance                  (phase 2)
+        \                         |                                 /
+         v                        v                                v
+   +----------------- control plane, one per AWS account (feature, dev, prod) ------------------+
+   |  API Lambda (behind API Gateway)                                                            |
+   |    verify identity -> authz -> conditional put in draft_deploy_actions -> async invoke      |
+   |    reads the ledger (read-only); writes only draft_deploy_actions                           |
+   |                                  |  InvocationType=Event (no queue)                         |
+   |                                  v                                                          |
+   |  worker Lambda: the draft-deploy engine imported as a Go library, in process                |
+   |    deploy role of the account; writes only the ledger                                       |
+   |    near its deadline it stops at a safe checkpoint and invokes itself (self-chaining)       |
+   |                                  |  async destination (off the critical path)               |
+   |                                  v                                                          |
+   |  recorder Lambda: outcome into draft_deploy_actions; stream -> S3 Object Lock               |
+   |                                                                                             |
+   |  DynamoDB draft_deploy_state (ledger)   draft_deploy_actions   S3 draft-deploy-packages-*   |
+   +---------------------------------------------------------------------------------------------+
+      break-glass: CLI direct mode, draft-deploy-breakglass role (Identity Center, MFA, 1 h, alerted)
 ```
 
-Non-prod requests and CI deploys are created as `APPROVED`.
+- **One instance per account:** feature `636385746594`, dev `776658659836`, prod `632258128187`. Each reads and writes only its own ledger and deploys only into its own account. There is no cross-account trust.
+- **Front.** A stage selector (feature, dev, prod), one base URL per instance. There is no cross-account aggregator, on purpose: it would need a principal trusted by every account. Cross-stage views (everything blocked) are built in the browser from each instance.
+- **Executor: a worker Lambda, no extra service.** It imports the engine (`internal/recovery/...`) and runs the same code the CLI runs, against the same ledger, lease and conditional writes. There is no container, no cluster, no queue and no Step Functions.
+- **Builds stay in CI.** CI runs `draft-deploy prepare`, which builds and uploads a content-addressed package with a presigned URL from the API. The worker deploys only from a package ref.
+- **Where it lives.**
+  - **Code:** this repo. The worker needs `internal/`.
+  - **Artifacts:** the release workflow uploads the Lambda zips to S3, through its own GitHub OIDC role (no long-lived key).
+  - **Infrastructure:** Terraform in `infra-draftea` pins each zip by sha256. It is applied by `infra-draftea` CI, never by draft-deploy, so the control plane never deploys itself.
+
+### Self-chaining (when a run passes 15 minutes)
+
+Measured on 2026-12-15, `usertracking` prod with `gradual 5/20/50/75` took 4 min 8 s:
+
+| Phase | Time |
+|-------|------|
+| Build and upload | 3 s |
+| Prepare (lease, observe, plan) | 18 s |
+| Publish | 11 s |
+| Traffic swap | 3 min 5 s |
+
+The default prod plan (`DefaultProdSteps` 5/20/50/75, `DefaultProdStageHold` 45 s, the first stage waiting up to
+90 s for data, `StrictDefaultBake` 120 s) holds for about 6 minutes, plus publish time. Most runs fit in 15 minutes.
+The long tail (many functions under Lambda API throttling, longer holds set in `service.pkl`) may not.
+
+How self-chaining works:
+
+- The worker runs with a deadline of its remaining time minus 60 s.
+- At the next safe checkpoint (between stages, never inside an alias move), it records the position in the ledger. That is the same step record that `resume` already uses.
+- It hands the lease to the next hop and invokes itself asynchronously with the same `requestId` and hop + 1. The next hop continues from the ledger.
+- Holds are measured from the stage start recorded in the ledger, not from the hop start. A hop during a hold therefore adds no time.
+
+## 4. What cannot run in the worker Lambda
+
+| Piece | Why | Where it goes |
+|-------|-----|---------------|
+| Building packages (`go build`, toolchains, PKL build) | Toolchains and CPU time | CI, `prepare` (unchanged) |
+| PKL evaluation at deploy time (`internal/pkg/pkl` runs the `pkl` binary; deploy logs "Evaluating PKL config") | External binary | Resolved in CI and recorded in the package manifest; the worker reads it from the manifest |
+| `git rev-parse` (`internal/actions/deploy/resolve.go`) | No checkout | Not needed with a package ref |
+| `resume` from the op's `releaseSha` | Today it re-reads the release checkout | Must run from the package manifest and the baseline |
+| EJSON service secrets (synced on deploy) | Needs private keys | Either decryption stays in CI and the worker receives a ref, or the worker reads the keys from Secrets Manager. Decided in the spike |
+| Zips on disk | `/tmp` holds up to 10 GB | Fine; better if the engine passes S3 refs to `UpdateFunctionCode` and never downloads |
+| Memory | Up to 10 GB | Fine |
+
+These are the feasibility gate of phase 2 (§10). The extra piece is added only if an action cannot be made to
+checkpoint or cannot drop one of these dependencies. Even then, the minimum is to keep that one action on today's CI
+path, not to add a container service.
+
+## 5. Latency budget (rule 1)
+
+Compared with the same deploy started today by CI or the CLI.
+
+| Step | Path | Added time | Notes |
+|------|------|-----------|-------|
+| API Gateway | Critical | ~10–30 ms | Estimate |
+| Verify JWT (WorkOS or GitHub OIDC) | Critical | <1 ms warm; ~100 ms to fetch the JWKS on a cold container | JWKS cached per container |
+| SigV4 verification (CLI) | Critical | Included in API Gateway | Phase 2 |
+| Authz | Critical | <1 ms | In memory |
+| Idempotency and request record (conditional put, `draft_deploy_actions`) | Critical | ~5–10 ms | Required: it is the control. One write |
+| Read STATE for `expectedGeneration` | Critical | ~5 ms | One GetItem |
+| Async invoke of the worker | Critical | ~20–50 ms | `InvocationType=Event`, no queue in our code |
+| Worker cold start (Go, arm64) | Critical | ~100–300 ms (estimate); 0 when warm | Provisioned concurrency 1 in prod removes it, if measured as needed |
+| Engine run | Critical | 0 | Same engine, same AWS calls as today |
+| Self-chaining hop | Critical only outside holds | 0 inside a hold; ≤ one cold start otherwise | Hops are placed in holds |
+| Outcome record, audit stream, Slack | Off | 0 | Async destination and DynamoDB stream |
+| Usertracking or Datadog export | Off | 0 | Async copies |
+| CI waiting for the result | Not the deploy | ≤1 s after the end | Long-poll `GET /actions/{id}?wait=25` returns when the state changes; it never adds to the deploy itself |
+| Human approval (manual prod actions) | Policy, not HTTP | Human time | Not for CI deploys; rollback to a known generation is one person (§7) |
+
+**Total on the critical path: well under one second.** It must be measured before phase 2 (n = 5 per action, §10).
+
+**Rejected by rule 1:**
+
+| Option | Cost |
+|--------|------|
+| CodeBuild | Tens of seconds to provision a build |
+| Fargate | Tens of seconds to pull and start a task |
+| Step Functions as a queue in front of either | Adds start-up time and pieces |
+| Dispatching GitHub workflows | Minutes of runner start-up |
+
+## 6. Identity and authorization
+
+| Client | Mechanism | Verified by | Principal |
+|--------|-----------|-------------|-----------|
+| Front | WorkOS AuthKit JWT; **a WorkOS client (audience) per instance**, at least prod separate | API Lambda, cached JWKS, `aud` of this instance | Person: WorkOS email; WorkOS role |
+| GitHub Actions | GitHub OIDC JWT, **audience per instance** | API Lambda: signature, `aud`, then the claims below | CI: repository, ref, sha, workflow, actor, run id |
+| CLI (phase 2) | SigV4, IAM Identity Center | API Gateway `AWS_IAM` | Person: Identity Center user; permission set |
+
+**Why the CI token is checked by our code, not by an IAM role.** SigV4 would hide `sha`, `event_name`,
+`workflow_ref`, `actor` and `run_id`. The API needs them to bind a deploy to reviewed code and to audit who caused it.
+A prod CI deploy is accepted only if all of these hold:
+
+- `repository = Drafteame/api` and `event_name = push`.
+- `job_workflow_ref` is the backend-ci deploy workflow at its pinned ref.
+- `workflow_ref` is `Deploy Services (V2)` on `refs/heads/main` or a `refs/tags/v*` ref.
+- The token's `sha` equals the commit recorded in the package manifest.
+- For a tag, that `sha` is a commit of `main`. The API keeps a **main-commit registry**, fed by the push-to-`main` runs, which present their own OIDC token on every merge. Merges are squash-only, so the tag target is that commit. No GitHub credential is needed. A tag on an unreviewed commit is refused even when the tag bypass user creates it.
+
+Any `workflow_dispatch` token is refused for prod actions. A manual action is made by a person through the front or
+the CLI, and goes through approval.
+
+**Permissions** (WorkOS roles, no FGA; Identity Center permission sets mirror them; mapping versioned in Terraform):
+
+| Permission | Allows |
+|------------|--------|
+| `deploys.read` | Every read |
+| `deploys.operate.nonprod` | Actions in dev and feature |
+| `deploys.operate.prod` | Requesting prod actions; one-person actions of §7 |
+| `deploys.approve.prod` | Approving another person's prod request, **only through the front** until both directories are proven to come from the same source (decision M5) |
+
+Ownership (`entity.datadog.yaml`) routes approvals and notifications; it does not block anyone.
+
+## 7. Actions, approvals and the one-person rule
+
+**Product decision, made explicit (M1).** Recommendation:
+
+| Action | People | Why |
+|--------|--------|-----|
+| `rollback`, `revert` to a generation that was already live | One, with a mandatory reason, an immediate alert and a review afterwards | It restores code that already ran in prod. A 30-minute approval wait in an incident would push people to break-glass |
+| `cancel`, `takeover`, `resume` of an approved op | One, with a reason | No new code |
+| `deploy` of new code, manual | Two | New code with no pull request gate behind it |
+| `deploy` from CI (§6 checks) | Pull request review | Already reviewed by `Block main` |
+
+**Where requests and approvals live.**
+
+- Table: `draft_deploy_actions`, per account. Key: `PK = SERVICE#<acct>#<region>#<service>#<stage>`, `SK = ACTION#<requestId>`.
+- A request records:
+  - the requester's subject and kind;
+  - the action and its typed parameters;
+  - `paramsHash`: the sha256 of the canonical JSON, with `version` resolved to a commit SHA;
+  - the package ref, `expectedGeneration`, `reason` and `createdAt`;
+  - later: the approver, `approvedAt`, `runRef`, `operationId` and the outcome.
+- States, forward only: `PENDING_APPROVAL → APPROVED → STARTED → SUCCEEDED | FAILED`, plus `REJECTED` and `EXPIRED`.
 
 **Expiry.**
 
-- A prod request expires **30 minutes** after creation if nobody approves it.
-- An approved request must start within **10 minutes** of approval.
-- Expiry is checked inside the conditional write that starts it: `expiresAt > :now`.
+- A pending prod request expires after 30 minutes.
+- An approved one must start within 10 minutes.
+- Both are checked inside the conditional write that starts it.
 
 **Invalidation.**
 
-- Parameters are immutable: there is no edit endpoint, so a change is a new request with a new approval.
-- `version` is pinned to a SHA when the request is created, so a branch that moves cannot change what was approved.
-- The start write also requires the service's current generation to equal `expectedGeneration`. If anything deployed in between, the approved request cannot start and a new one is needed. The engine's own conditional writes remain the final guard.
+- Parameters are immutable, and `version` is pinned to a SHA.
+- The start write requires the current generation to equal `expectedGeneration`.
+- Any change means a new request.
 
-**Approval.** A conditional update:
+**Approval** is one conditional update:
 
 ```
 status = PENDING_APPROVAL AND requesterSubject <> :approver AND expiresAt > :now
 ```
 
-It records the approver's subject, kind and `approvedAt`. Rejection works the same way, with a reason.
+It records the approver's subject and `approvedAt`.
 
-## 6. Phases
+**Shared identifiers**, valid in every phase:
+
+| Identifier | Meaning |
+|------------|---------|
+| `requestId` (`req-<ulid>`) | Mapped from `Idempotency-Key` |
+| `operationId` (`op-<hex>`) | The ledger operation |
+| `runRef` | Who executes: `gha:<run>/<attempt>` today, `lambda:<requestId>/<hop>` for the worker. Also the lease owner prefix |
+
+`resume` and `takeover` check the previous owner through a `RunChecker` keyed by that prefix: GitHub for `gha:`, the
+actions table for `lambda:`.
+
+## 8. Audit
+
+**Source of truth: `draft_deploy_actions`.** It is a separate table, so the audit has its own IAM boundary (B3):
+
+| Writer | Writes to the actions table | Writes to the ledger |
+|--------|-----------------------------|----------------------|
+| API Lambda | Requests, approvals | No (read-only) |
+| recorder Lambda | Outcomes, from the worker's async destination | No |
+| worker Lambda | No | Yes |
+| break-glass role | No | Yes |
+
+**Tamper evidence.**
+
+- A DynamoDB stream of the table goes to S3 with Object Lock in compliance mode (1 year).
+- CloudTrail data events are on for the table.
+- A rewrite of a row is visible against the locked copy. Nobody can delete the locked copy, including the account root, until retention ends.
+
+**Off the critical path (rule 1).** Only the request record is synchronous, because it is the control. Outcomes, the
+stream, Slack and any usertracking or Datadog copy are asynchronous.
+
+**Break-glass.** It cannot write the actions table. Its audit is CloudTrail (`AssumeRoleWithSAML` for Identity Center
+sessions, plus every API call) and the OP rows it writes in the ledger.
+
+Reads are access logs, not audit (POC: `SlogAudit`).
+
+## 9. Roots of trust and other doors (B4)
+
+"Only place with authz" is true only when these are closed or named. Each is a gate before deleting the prod keys (§10):
+
+| Door | Today | Plan |
+|------|-------|------|
+| People and roles with write on prod Lambda, CloudFormation or `draft_deploy_state` | Not inventoried | Inventory with IAM Access Analyzer by someone with prod read. Keep only the worker, break-glass and the Terraform apply role |
+| `infra-draftea` merge rights and its apply credentials | Holds the permission mapping, the roles and the artifact hashes: whoever merges there is effectively an approver | Code owners `platform` plus two approvals on control-plane paths; apply through an OIDC role; credentials inventoried |
+| Lambda artifacts | — | Uploaded by the draft-deploy release workflow through a GitHub OIDC role scoped to one S3 prefix; pinned by sha256 in Terraform |
+| WorkOS admins | Not inventoried | Named list; role changes alerted |
+| GitHub org admins | Can change rulesets (`Block main`, tag rules) | Named list; ruleset changes alerted |
+| `Protect release tags` bypass user | One user can create `v*` tags | Covered by the main-commit registry (§6); review whether one user is enough |
+
+**The real root of trust** is the people who can merge to `infra-draftea`, administer the AWS accounts, administer
+WorkOS roles and administer the GitHub org. The control plane enforces on top of them; it cannot protect against them.
+
+## 10. Phases and gates
 
 | Phase | What ships | Front | GitHub workflows | CLI |
 |-------|-----------|-------|------------------|-----|
-| **1, read-only** | Instances with the API Lambda (`web` and `iam` APIs) and read routes | Reads, with the stage selector | Unchanged | Unchanged; may read through the API |
-| **2, the API executes** | Action requests, approvals, the CodeBuild executor, presigned package upload, `RunChecker` | Reads and actions | Become clients: build, `prepare`, upload, then `POST /actions` as the OIDC CI role and wait for the result. `Recover service` is retired. Static AWS keys are deleted from GitHub (dev first, prod last) | Actions call the API by default; direct mode only with the break-glass role |
-| **3, clean-up** | Remove the GitHub-run lease code path once no `gha:` owner is open | Same | Same | Same |
+| **Step 0** (recommended, §2) | OIDC roles per environment; `api-prod-manual` | — | Short-lived credentials; manual prod needs a second person | Unchanged |
+| **1, read-only** | Instances with the API Lambda and read routes, **web only** (WorkOS); no `iam` API (M6) | Reads, stage selector | Unchanged | Unchanged (reads the ledger directly) |
+| **2, the API executes** (decided later, behind gates) | Actions table, approvals, worker and recorder Lambdas, main-commit registry, CI OIDC, `iam` API for the CLI | Reads and actions | Build, `prepare`, upload, then `POST /actions` with the OIDC token and long-poll the result. `Recover service` and `Manual deploy (V3)` are retired. Static keys are gone after step 0 | Actions through the API; direct mode only with break-glass |
+| **3, clean-up** | `gha:` path of `RunChecker` and its GitHub credential removed | Same | Same | Same |
 
-The transitional phase where the API dispatches workflows was dropped. It added a GitHub App with `actions: write`,
-the most valuable credential of that design, for a short period. Until phase 2, the current path is unchanged.
+**Gates before any phase 2 infrastructure (M2):**
 
-**Recommendation for the team, not part of the plan:** required reviewers and "prevent self-review" on `api-prod`,
-with admin bypass off, until phase 2.
+1. A spike proves the six actions run in the worker from a package ref. That covers: no checkout; PKL resolved in the manifest; the EJSON decision; `resume` without `releaseSha`; self-chaining at checkpoints.
+2. An n = 5 measurement per action of end-to-end time, today versus through the API. It must meet rule 1.
+3. The migration of the 74 services to recoverable deploys has finished. Two migrations do not overlap.
 
-- **Impact:** every prod deploy, including the deploy of a `v*` tag, waits for a second person. That changes the release flow of the whole team.
-- **Benefit:** closes today's gap (§1), where a single person can dispatch prod.
-- **Owner:** the team decides; a GitHub admin applies it.
+**Gate before deleting the prod path through GitHub (M3).** A break-glass drill with the API turned off, done by a
+member of the real group, with the time measured and the alert checked. The alert fires on `AssumeRoleWithSAML`,
+which is what Identity Center sessions log; the drill confirms it. `--reason` is client-side and is not the control;
+the alert is.
 
-## 7. Emergency path (API down)
+**Credential during migration (M4).** While any `gha:` lease owner can still be open, `RunChecker` needs to read
+GitHub run status. That credential is a GitHub App installed only on Drafteame/api, with `actions: read`.
 
-- **Until phase 2.** The current path: GitHub Actions UI plus the CLI runbook (`docs/recovery/runbook-emergency.md`).
-- **From phase 2 on: break-glass.** The CLI in direct mode, with the `draft-deploy-breakglass` role of the account.
-  - The role is assumable only through IAM Identity Center, by a small named group, with MFA, for at most one hour.
-  - An EventBridge rule on its `AssumeRole` CloudTrail event posts to Slack.
-  - The CLI refuses direct mode without `--reason`. It writes an `ACTION#<requestId>` row with kind `breakglass`, the actor and the reason before acting, so the audit stays in one place (§9).
-  - It uses the same ledger and the same lease as the executor, so there is no split brain. When the API comes back, it shows what break-glass did.
+- Its key lives in Secrets Manager.
+- It cannot cancel runs: a takeover of a live `gha:` run is refused, and a person cancels the run in GitHub.
+- It is deleted in phase 3.
+- It is the only long-lived credential of the design.
+
+## 11. Emergency path (API down)
+
+- **Before phase 2:** today's path, the GitHub Actions UI plus the CLI runbook (`docs/recovery/runbook-emergency.md`).
+- **From phase 2:** break-glass. The CLI in direct mode with `draft-deploy-breakglass`.
+  - The role is assumed only through Identity Center, by a small named group, with MFA, for at most one hour.
+  - `AssumeRoleWithSAML` triggers a Slack alert.
+  - It uses the same ledger and lease as the worker, so there is no split brain.
   - Every use is reviewed after the incident.
 
-## 8. Security
-
-### Threat model
+## 12. Security
 
 | Threat | Control |
 |--------|---------|
-| Stolen employee token or SSO session | Short WorkOS token TTL and Identity Center session; prod needs a second person; audit by subject |
-| Self-approval | Approver ≠ requester, by lower-cased email across both mechanisms, inside the conditional write |
-| Forged CI identity | GitHub OIDC trust policy pins repository and ref; a workflow on a branch cannot assume the prod role |
-| Compromised workflow on `main` | Same exposure as today, through code review only. CI holds only `execute-api:Invoke`, and a deploy needs a package plus an authorized request |
-| Malicious package | Content-addressed; the executor checks every zip sha256 against the manifest; only an authorized request deploys it |
-| Input injection | Typed parameters and enums only; no free-form flags; no buildspec override in `StartBuild` |
-| Compromised dev instance | No cross-account trust; it cannot reach prod |
-| Compromised prod API Lambda | It can start builds of one fixed project, not deploy by itself (the deploy role belongs to the project). Requests, approvals and audit still apply |
-| CSRF on the front | Bearer token in a header; no cookies; CORS allowlist of the front origin |
-| Scan cost or denial of service | API Gateway throttling; 30 s cache on Scan-backed reads; per-subject action limit |
-| Information disclosure | Typed views only; errors carry a code and a request id (POC: `apiError`) |
-| Replayed action | `Idempotency-Key` mapped to `requestId`; conditional put of `ACTION#<requestId>` |
+| Stolen employee token | Audience per instance (a dev token is useless in prod); short TTL; two people for new code |
+| Self-approval | Approvals only through the front; approver ≠ requester inside the conditional write |
+| `workflow_dispatch` posing as CI | `event_name = push` required; dispatch is a person and goes through approval |
+| Tag on unreviewed code | Main-commit registry; tag creation ruleset |
+| Compromised workflow on `main` | Code review (`Block main`); the token only lets it deploy the reviewed sha |
+| Malicious package | Content-addressed; the worker checks every zip sha256; the manifest sha must equal the token sha |
+| Input injection | Typed parameters and enums only; no free-form flags |
+| Compromised dev instance | No cross-account trust; prod audience differs |
+| Compromised API Lambda | It can invoke the worker with a request, not deploy; it cannot touch the ledger; requests are audited and locked |
+| Audit tampering | Separate table; no write for the worker or break-glass; Object Lock copy; CloudTrail data events |
+| Scan cost or denial of service | API Gateway throttling; 30 s cache on Scan reads; per-subject action limit |
+| Information disclosure | Typed views; errors with a code and a request id (POC: `apiError`) |
 
-### Least privilege, per account
+**Least privilege, per account:**
 
 | Principal | Permissions |
 |-----------|-------------|
-| API Lambda, phase 1 | `dynamodb:GetItem`, `Query` and `Scan` on `draft_deploy_state`. In code, the store sits on `ReadOnlyDynamoDB` (in the POC) |
-| API Lambda, phase 2 | Plus `PutItem`/`UpdateItem` limited to `ACTION#` items (`dynamodb:LeadingKeys` cannot match a SK, so this is enforced in code and by tests); `codebuild:StartBuild`, `StopBuild` and `BatchGetBuilds` on the executor project; S3 presign for the packages prefix |
-| Executor project role | Today's CI deploy permissions for the account, nothing more; trusted only by `codebuild.amazonaws.com` with `aws:SourceArn` of the project |
-| CI role (GitHub OIDC) | `execute-api:Invoke` on its instance only |
-| Break-glass role | Same as the executor; Identity Center group with MFA; alerted |
+| API Lambda | Read on `draft_deploy_state` (the store also sits on `ReadOnlyDynamoDB`, in the POC); write on `draft_deploy_actions`; `lambda:InvokeFunction` on the worker; S3 presign for packages |
+| worker Lambda | Today's CI deploy permissions for the account; read/write on `draft_deploy_state`; `lambda:InvokeFunction` on itself |
+| recorder Lambda | Write on `draft_deploy_actions` only |
+| break-glass role | Same as the worker; Identity Center with MFA; alerted |
 
-### Credentials
-
-- No AWS keys in GitHub after phase 2.
-- No GitHub App.
-- The WorkOS issuer comes from the existing `workos` secret.
-- Nothing else is long-lived.
-
-## 9. Audit: one source of truth (decision I6)
-
-**The ledger is the source of truth.** Every action request, approval, start and outcome is an `ACTION#<requestId>`
-row in `draft_deploy_state` of the account, next to the `OP#` row it produced. That covers:
-
-- people from the front and the CLI;
-- CI;
-- break-glass.
-
-Rows are never deleted: the ledger contract has no TTL.
-
-Rejected as the source:
-
-- **usertracking events.** Delivery is best-effort. They are keyed by WorkOS employee ids, so they cannot represent the CI role or an Identity Center session. They live in the api product stack.
-- **A separate audit table.** A second store that can disagree with the ledger it describes.
-
-Anything else is a copy:
-
-- Slack notifications.
-- An optional export to Datadog.
-- API access logs: one line per read (POC: `SlogAudit`). Reads change nothing, so they are logs, not audit.
-
-## 10. Cost and operation
+## 13. Cost and operation
 
 - **AWS, per account:**
-  - API Gateway plus Lambda are close to free at internal traffic.
-  - CodeBuild is billed per build minute: cents per deploy.
-  - ECR storage holds the executor images.
-  - Expected well under USD 30 per month per account, with no NAT.
-- **Owner:** the `platform` team.
-  - Monitors: 5xx, authorizer denials, failed or timed-out builds, break-glass use, expired approvals.
+  - API Gateway and Lambda are close to free at internal traffic.
+  - Worker time is billed per millisecond (a 6-minute deploy at 1 GB costs about half a cent).
+  - Two DynamoDB tables on demand, and an S3 Object Lock bucket.
+  - Expected under USD 10 per month per account. There is no NAT, no cluster and no build service.
+- **Owner:** `platform`.
+  - Monitors: 5xx, authorizer denials, worker errors and timeouts, chained hops, break-glass use, expired approvals.
   - Each instance has an `entity.datadog.yaml`.
-- **Contract:** ledger views keep `schemaVersion`; fields are only added within a version. `ACTION#` is documented in `CONTRACTS.md` before phase 2.
 
-## 11. Where it lives: alternatives
+## 14. Alternatives
 
 | Option | Verdict |
 |--------|---------|
-| **draft-deploy (code) + infra-draftea (Terraform)** | Chosen. Owns the engine and the ledger; deployed by Terraform, outside draft-deploy's and api's blast radius |
-| Drafteame/api | Rejected. Product monorepo; deployed by the pipeline it would control; cannot import the engine |
-| platform-idp | Rejected. Deploys with static keys in GitHub; `lambda-rollback` uses one shared API key with no actor; a second IdP (Cognito, dev-only) |
-| One instance for all accounts | Rejected. Cross-account deploy trust from one place; a non-prod compromise reaches prod |
-| API dispatching GitHub workflows | Rejected as a phase. It needs a GitHub App with `actions: write` over the repo, and GitHub stays a bypass |
+| **Worker Lambda with the engine in process** | Chosen: meets rule 1, fewest pieces |
+| CodeBuild, Fargate, Step Functions | Rejected by rule 1 (start-up time) and rule 2 (more pieces) |
+| API dispatching GitHub workflows | Rejected: runner start-up time, a GitHub App with `actions: write`, and GitHub stays a bypass |
+| Drafteame/api as home | Rejected: deployed by the pipeline it controls; cannot import the engine |
+| platform-idp as home | Rejected: static keys, API key with no actor, a second IdP |
+| One instance for all accounts | Rejected: cross-account deploy trust |
+| Step 0 only, no control plane | Valid if the team does not want a front or one audit trail (§2) |
 
-## 12. The POC in this PR (phase 1 seed)
+## 15. The POC in this PR (phase 1 seed)
 
 What it proves:
 
 - `StatusReader`, the code behind `draft-deploy status`, serves HTTP unchanged.
-- The order authenticate → validate → authorize → read → audit holds. A refused request never touches the table, and every request leaves exactly one log record.
+- The order authenticate → validate → authorize → read → log holds. A refused request never touches the table, and every request leaves exactly one log record.
 - The store works over a client that cannot write.
 
 What is simulated: `SimulatedAuthenticator` believes the `X-Opsapi-Sim-*` headers.
 
 - Every principal it returns is flagged.
 - The policy refuses it unless `AllowSimulated` is set.
-- `cmd/opsapi-poc` listens only on a loopback IP and is not in the release (goreleaser builds `main.go`).
+- `cmd/opsapi-poc` listens only on a loopback IP and is not in the release.
 
-Not included: actions, WorkOS, SigV4, the executor and infrastructure.
+Not included: actions, WorkOS, OIDC, SigV4, the worker and infrastructure.
 
 ```bash
 go run ./cmd/opsapi-poc --stage dev --account 776658659836 --state-table draft_deploy_state --profile <dev profile>
@@ -344,11 +414,10 @@ curl -H 'X-Opsapi-Sim-User: me@example.com' -H 'X-Opsapi-Sim-Permissions: deploy
   localhost:8088/v1/stages/dev/services/platform-test/status
 ```
 
-## 13. Open risks
+## 16. Open risks
 
-1. **Deploy from a package ref without source.** Unverified for every action.
-   - `prepare` uploads packages, but each command still has to prove it runs from the package and the baseline alone, with no checkout.
-   - Today `resume` runs "from the op's `releaseSha`". That is phase 2 work.
-2. **IAM Identity Center for engineers.** Needed for the CLI from phase 2. Use is not confirmed.
-3. **CodeBuild concurrency quota.** Must cover a burst of merges deploying many services at once. Size the quota before phase 2.
-4. **WorkOS outage.** The front stops; the CLI and CI keep working through SigV4.
+1. **The phase 2 feasibility gate (§4, §10) may fail for some action.** That action then stays on the CI path.
+2. **The latency numbers in §5 are estimates.** They must be measured.
+3. **IAM Identity Center for engineers is not confirmed.** It is needed for the CLI from phase 2.
+4. **The OIDC `sub` customization for step 0 is not verified.** Does it support `job_workflow_ref` or `event_name`?
+5. **WorkOS outage.** The front stops; CI and the CLI keep working.
