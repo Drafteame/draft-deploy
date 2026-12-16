@@ -179,7 +179,7 @@ Critical-path total: **ESTIMATED under 1 s**.
 ### 5.1 Step 0, no new service (recommended first)
 
 1. **GitHub OIDC to one IAM role per environment, then delete the static AWS keys.** The trust pins `sub = repo:Drafteame/api:environment:api-prod`, and the same for the other environments. To verify: whether the `sub` template can also pin `job_workflow_ref` or `event_name`.
-2. **Split prod.** `api-prod` stays automatic for the `v*` tag push. `api-prod-manual` (required reviewers, prevent self-review, no admin bypass) serves `Manual deploy (V3)` and `Recover service`.
+2. **Split prod.** `api-prod` stays automatic for the `v*` tag push: the normal release needs no new approval, the pull request review covers it. `api-prod-manual` (required reviewers, prevent self-review, no admin bypass) serves `Manual deploy (V3)`. `Recover service` only resumes or rolls back a recorded operation and adds no new code, so it follows the one-person rollback rule (§5.2): its own environment `api-prod-recover`, branch policy `main`, no reviewers, no admin bypass, a Slack alert on every run.
 
 Facts read on 2026-12-16 with `gh api`:
 
@@ -275,8 +275,11 @@ the pin changes.
 |--------|--------|
 | `rollback`, `revert` to one of the last 3 generations and within 14 days | One, with a reason, an immediate alert and a review afterwards |
 | `cancel`, `takeover`, `resume` of an approved op | One |
-| Manual `deploy` of new code | Two |
-| CI `deploy` | Pull request review (`Block main`) |
+| Manual `deploy` of new code: a version never live in prod (an untagged `main` commit included) | Two |
+| CI `deploy` (merge to `main` deploys dev, `v*` tag deploys prod) | Pull request review (`Block main`), no new approval |
+
+A version that was live in prod recently is a `rollback`/`revert` (first row). Code that is not on `main` never reaches
+prod: the package must come from a push-event upload token, and the `api-prod` branch policy is `main`, `v*`.
 
 **Requests and approvals.**
 
