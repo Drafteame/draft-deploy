@@ -164,9 +164,13 @@ the stage of the HTTP API. The functions the deploy created are deleted. Reserve
 concurrency stays at the larger of the previous and the new value: a rollback
 never leaves less capacity.
 
-Does not come back: the IAM permissions the deploy added, a trigger's filter or
-batch size, $LATEST (it may keep the failed code; it gets no traffic), and a
-function the deploy deleted. If the deploy deleted functions rollback refuses
+The event source mappings the deploy changed get their batch size, batching window,
+response types and maximum concurrency back, when the ledger recorded them. The
+mappings the deploy created are disabled, not deleted.
+
+Does not come back: the IAM permissions the deploy added, a trigger's filter,
+EventBridge rules and their targets, $LATEST (it may keep the failed code; it gets
+no traffic), and a function the deploy deleted. If the deploy deleted functions rollback refuses
 until you say you know it: --accept-irreversible.
 
 If the rollback is cut half way, run it again: it takes the turn, resolves what
