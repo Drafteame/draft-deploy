@@ -257,3 +257,33 @@ func TestRollbackDoesNotReportAFailedApplyThatAConfirmedRetrySettled(t *testing.
 		t.Fatalf("warnings %v report a failed apply that a confirmed retry settled", res.Warnings)
 	}
 }
+
+// Production shape (op-1aaa681d08a2304a): the blocked deploy's FAILED SYNC_TRIGGERS, then a TAKEOVER by the next
+// executor, then its RECONCILE restore. The undo must still run for the failed apply.
+func TestRollbackUndoesAFailedApplyWhenAnotherExecutorTookOver(t *testing.T) {
+	f := newRBFx(t, "a")
+	f.startDeploy(map[string]model.Classification{"a": model.ClassCodeOnly})
+	f.recordBaseline("a", "1", model.TrafficLow)
+	f.moveToGreen("a", model.StepConfirmed)
+	f.syncRow(rbName("a"), model.StepFailed, "")
+	f.seq++
+	take := model.Step{Key: model.Key{PK: rbPK, SK: model.StepSK(rbOp, f.seq)}, Kind: model.StepTakeover, Status: model.StepConfirmed, LeaseEpoch: 2}
+	if err := f.old.Transact(f.t.Context(), store.Create(take)); err != nil {
+		t.Fatal(err)
+	}
+	f.block()
+	created := rbMapping("tagged-1", 10)
+	created.EventSourceMappingArn = aws.String("arn:aws:lambda:us-east-1:123456789012:event-source-mapping:tagged-1")
+	m := newRBMappings(created)
+	m.tags[aws.ToString(created.EventSourceMappingArn)] = map[string]string{triggers.OwnerTagKey: triggers.OwnerTagValue, triggers.OpTagKey: rbOp}
+
+	res, err := f.rollbackWithTriggers(m)
+
+	if err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	f.requireClosed(t, res)
+	if got := aws.ToString(m.byID["tagged-1"].State); got != "Disabled" {
+		t.Fatalf("the mapping the failed apply created is %s, want Disabled (warnings %v)", got, res.Warnings)
+	}
+}
