@@ -207,6 +207,7 @@ func readLedger(steps []model.Step) ledgerView {
 			switch d.Mode {
 			case "apply":
 				v.syncApply = true
+				delete(v.attempts, s.Function) // a confirmed apply after a failed one: the function is settled
 				ms, recorded := triggers.RecordedMappings(s.Result)
 				prev := v.syncs[s.Function]
 				v.syncs[s.Function] = syncRecord{Alias: d.Alias, Seq: seq, Mappings: append(prev.Mappings, ms...), Recorded: recorded || prev.Recorded}

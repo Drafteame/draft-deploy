@@ -235,3 +235,25 @@ func TestRollbackFindsTaggedMappingsOfAFailedSyncAndSaysWhatItCannotRestore(t *t
 		t.Fatalf("warnings %v do not say what was not restored", res.Warnings)
 	}
 }
+
+// A failed apply followed by a confirmed retry of the same function is settled: no "not restored" warning.
+func TestRollbackDoesNotReportAFailedApplyThatAConfirmedRetrySettled(t *testing.T) {
+	f := newRBFx(t, "a")
+	f.startDeploy(map[string]model.Classification{"a": model.ClassCodeOnly})
+	f.recordBaseline("a", "1", model.TrafficLow)
+	f.moveToGreen("a", model.StepConfirmed)
+	f.syncRow(rbName("a"), model.StepFailed, "")
+	f.syncWithResult(rbName("a"), "")
+	f.block()
+	m := newRBMappings()
+
+	res, err := f.rollbackWithTriggers(m)
+
+	if err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	f.requireClosed(t, res)
+	if containsAny(res.Warnings, "not restored") {
+		t.Fatalf("warnings %v report a failed apply that a confirmed retry settled", res.Warnings)
+	}
+}
