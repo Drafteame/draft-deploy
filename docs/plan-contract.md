@@ -32,6 +32,7 @@ must call it before rendering. A matching field is represented by a supported
 | Resource | PKL fields consumed | AWS source | Normalization | Deploy action |
 | --- | --- | --- | --- | --- |
 | Lambda function | memory, timeout, runtime, architecture, role, environment, layers, VPC | Lambda function configuration | sort set-like VPC IDs and layers only when deploy treats them as sets; preserve environment keys | create/update function |
+| IAM role | `resources.role`: `resource.roleName` (exact physical name; empty keeps `<service>-<stage>-<name>`), `trustServices`, `policyNames`, `resource.managedPolicyArns` | IAM role (looked up by its exact name), its tags, trust policy, inline policies, attached managed policies | trust and managed ARNs compare as sets; a role tagged `managedBy=draft-deploy` is adopted, one without the tag is a conflict | create role / update trust, inline and managed policies (add-only). An attached managed ARN the spec does not list is a warning (`undeclared-managed-policy`); it is detached only with `--allow-iam-removal --reason` |
 | Lambda alias | `alias` | Lambda alias and routing config | distinguish one version from weighted routing | publish version/update alias |
 | Lambda concurrency | `concurrency`, `provisionedConcurrency` | Lambda reserved/provisioned concurrency | absent is distinct from zero | put/delete concurrency |
 | Lambda tags | service `tags` | Lambda list tags | exclude AWS-reserved keys | add/update/delete managed tags |

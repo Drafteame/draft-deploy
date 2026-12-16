@@ -236,6 +236,22 @@ func (w *chiWorld) PutPolicy(_ context.Context, role, name string, doc map[strin
 	return w.do("PutPolicy", func() { w.mu.Lock(); w.roles[role].Policies[name] = doc; w.mu.Unlock() })
 }
 
+func (w *chiWorld) AttachManagedPolicy(_ context.Context, role, arn string) error {
+	return w.do("AttachManagedPolicy", func() {
+		w.mu.Lock()
+		w.roles[role].ManagedPolicies = append(w.roles[role].ManagedPolicies, arn)
+		w.mu.Unlock()
+	})
+}
+
+func (w *chiWorld) DetachManagedPolicy(_ context.Context, role, arn string) error {
+	return w.do("DetachManagedPolicy", func() {
+		w.mu.Lock()
+		w.roles[role].ManagedPolicies = slices.DeleteFunc(w.roles[role].ManagedPolicies, func(a string) bool { return a == arn })
+		w.mu.Unlock()
+	})
+}
+
 func (w *chiWorld) WaitRole(context.Context, string) error { return nil }
 
 // --- HTTP API ----------------------------------------------------------------------------

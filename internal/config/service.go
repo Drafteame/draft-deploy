@@ -47,6 +47,22 @@ type ResourceSpec struct {
 	Name            string `json:"name,omitempty"`
 	Ref             string `json:"ref,omitempty"`
 	ReplaceOnChange bool   `json:"replaceOnChange,omitempty"`
+	// RoleName (role only) is the exact physical IAM role name. Empty keeps
+	// <service>-<stage>-<name>.
+	RoleName string `json:"roleName,omitempty"`
+	// ManagedPolicyArns (role only) are AWS or customer managed policies the role
+	// must have attached. Reconciliation only attaches; a deploy detaches an ARN
+	// that is not listed only with --allow-iam-removal.
+	ManagedPolicyArns []string `json:"managedPolicyArns,omitempty"`
+}
+
+// PhysicalRoleName is the IAM role name of a managed role: RoleName when set,
+// otherwise <service>-<stage>-<name>.
+func (r ResourceSpec) PhysicalRoleName(service, stage string) string {
+	if r.RoleName != "" {
+		return r.RoleName
+	}
+	return service + "-" + stage + "-" + r.Name
 }
 
 type ResourcesConfig struct {

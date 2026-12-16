@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"github.com/aws/smithy-go"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -259,6 +260,26 @@ func (f *fakeIAM) PutPolicy(_ context.Context, role, name string, doc map[string
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.roles[role].Policies[name] = doc
+	return nil
+}
+
+func (f *fakeIAM) AttachManagedPolicy(_ context.Context, role, arn string) error {
+	if err := f.hit("AttachManagedPolicy"); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.roles[role].ManagedPolicies = append(f.roles[role].ManagedPolicies, arn)
+	return nil
+}
+
+func (f *fakeIAM) DetachManagedPolicy(_ context.Context, role, arn string) error {
+	if err := f.hit("DetachManagedPolicy"); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.roles[role].ManagedPolicies = slices.DeleteFunc(f.roles[role].ManagedPolicies, func(a string) bool { return a == arn })
 	return nil
 }
 

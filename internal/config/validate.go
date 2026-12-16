@@ -37,6 +37,9 @@ func (s *ServiceConfig) Validate() error {
 		if err := validateResource("role", s.Resources.Role.Resource); err != nil {
 			return err
 		}
+		if err := validateRoleFields(s.Resources.Role.Resource); err != nil {
+			return err
+		}
 		for _, service := range s.Resources.Role.TrustServices {
 			if strings.TrimSpace(service) == "" {
 				return fmt.Errorf("role trustServices cannot contain empty values")
@@ -74,7 +77,35 @@ func (s *ServiceConfig) Validate() error {
 	return nil
 }
 
+var (
+	roleNamePattern   = regexp.MustCompile(`^[\w+=,.@-]{1,64}$`)
+	managedARNPattern = regexp.MustCompile(`^arn:aws[a-z-]*:iam::(aws|\d{12}):policy/.+$`)
+)
+
+func validateRoleFields(r ResourceSpec) error {
+	if r.RoleName != "" && !roleNamePattern.MatchString(r.RoleName) {
+		return fmt.Errorf("role roleName %q is not a valid IAM role name", r.RoleName)
+	}
+	seen := map[string]struct{}{}
+	for _, arn := range r.ManagedPolicyArns {
+		if !managedARNPattern.MatchString(arn) {
+			return fmt.Errorf("role managedPolicyArns has an invalid policy ARN %q", arn)
+		}
+		if _, dup := seen[arn]; dup {
+			return fmt.Errorf("role managedPolicyArns lists %q twice", arn)
+		}
+		seen[arn] = struct{}{}
+	}
+	return nil
+}
+
 func validateResource(kind string, r ResourceSpec) error {
+	if kind != "role" && (r.RoleName != "" || len(r.ManagedPolicyArns) > 0) {
+		return fmt.Errorf("%s cannot declare roleName or managedPolicyArns (role only)", kind)
+	}
+	if r.Ref != "" && (r.RoleName != "" || len(r.ManagedPolicyArns) > 0) {
+		return fmt.Errorf("%s external reference cannot also declare roleName or managedPolicyArns", kind)
+	}
 	managed := r.ManagedBy != ""
 	external := r.Ref != ""
 	if managed == external {
@@ -116,7 +147,7 @@ func (s *ServiceConfig) EffectiveRole(account string) (string, error) {
 	if spec.Ref != "" {
 		return spec.Ref, nil
 	}
-	return fmt.Sprintf("arn:aws:iam::%s:role/%s", account, s.ResourceName(spec.Name)), nil
+	return fmt.Sprintf("arn:aws:iam::%s:role/%s", account, spec.PhysicalRoleName(s.Name, s.Stage)), nil
 }
 
 // QueueARN resolves only queues provisioned outside draft-deploy. Queue

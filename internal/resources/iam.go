@@ -17,6 +17,8 @@ type Role struct {
 	ManagedBy string
 	Trust     []string
 	Policies  map[string]map[string]any
+	// ManagedPolicies are the ARNs of the managed policies attached to the role.
+	ManagedPolicies []string
 }
 
 type IAM interface {
@@ -24,6 +26,10 @@ type IAM interface {
 	CreateRole(context.Context, string, []string, string, map[string]string) (Role, error)
 	UpdateTrust(context.Context, string, []string) error
 	PutPolicy(context.Context, string, string, map[string]any) error
+	// AttachManagedPolicy attaches a managed policy ARN to the role (idempotent).
+	AttachManagedPolicy(ctx context.Context, role, policyARN string) error
+	// DetachManagedPolicy detaches a managed policy ARN from the role.
+	DetachManagedPolicy(ctx context.Context, role, policyARN string) error
 }
 
 type RoleReadiness interface {
@@ -37,12 +43,24 @@ type RoleResult struct {
 }
 
 // EnsureRole changes only a role explicitly marked as draft-deploy-managed.
-// External refs are returned without an AWS read or write.
+// External refs are returned without an AWS read or write. It is add-only for
+// managed policies: nothing is detached.
 func EnsureRole(ctx context.Context, client IAM, service, stage string, spec config.ResourceSpec, trust []string, policies map[string]config.PolicyConfig) (RoleResult, error) {
+	return EnsureRoleDetaching(ctx, client, service, stage, spec, trust, policies, false)
+}
+
+// EnsureRoleDetaching is EnsureRole that, when detach is true (the deploy carries
+// --allow-iam-removal), also detaches the managed policies of an existing role
+// that spec.ManagedPolicyArns does not list.
+//
+// A role that exists and carries the managedBy=draft-deploy tag is adopted as is:
+// it is never recreated or renamed, and only its trust, inline policies and
+// managed policies are reconciled. A role without the tag is an error.
+func EnsureRoleDetaching(ctx context.Context, client IAM, service, stage string, spec config.ResourceSpec, trust []string, policies map[string]config.PolicyConfig, detach bool) (RoleResult, error) {
 	if spec.Ref != "" {
 		return RoleResult{Role: Role{Name: spec.Ref, ARN: spec.Ref}}, nil
 	}
-	name := service + "-" + stage + "-" + spec.Name
+	name := spec.PhysicalRoleName(service, stage)
 	role, err := client.GetRole(ctx, name)
 	if err != nil {
 		if !errors.Is(err, ErrNotFound) {
@@ -61,6 +79,11 @@ func EnsureRole(ctx context.Context, client IAM, service, stage string, spec con
 		for policyName, policy := range policies {
 			if err := client.PutPolicy(ctx, name, policyName, policy.Document); err != nil {
 				return RoleResult{Role: role, Created: true}, fmt.Errorf("applying role policy %q: %w", policyName, err)
+			}
+		}
+		for _, arn := range spec.ManagedPolicyArns {
+			if err := client.AttachManagedPolicy(ctx, name, arn); err != nil {
+				return RoleResult{Role: role, Created: true}, fmt.Errorf("attaching managed policy %q: %w", arn, err)
 			}
 		}
 		return RoleResult{Role: role, Created: true}, nil
@@ -83,6 +106,34 @@ func EnsureRole(ctx context.Context, client IAM, service, stage string, spec con
 			return result, fmt.Errorf("updating role policy %q: %w", policyName, err)
 		}
 		result.Updated = true
+	}
+	attached := make(map[string]struct{}, len(role.ManagedPolicies))
+	for _, arn := range role.ManagedPolicies {
+		attached[arn] = struct{}{}
+	}
+	for _, arn := range spec.ManagedPolicyArns {
+		if _, ok := attached[arn]; ok {
+			continue
+		}
+		if err := client.AttachManagedPolicy(ctx, name, arn); err != nil {
+			return result, fmt.Errorf("attaching managed policy %q: %w", arn, err)
+		}
+		result.Updated = true
+	}
+	if detach {
+		declared := make(map[string]struct{}, len(spec.ManagedPolicyArns))
+		for _, arn := range spec.ManagedPolicyArns {
+			declared[arn] = struct{}{}
+		}
+		for _, arn := range role.ManagedPolicies {
+			if _, ok := declared[arn]; ok {
+				continue
+			}
+			if err := client.DetachManagedPolicy(ctx, name, arn); err != nil {
+				return result, fmt.Errorf("detaching managed policy %q: %w", arn, err)
+			}
+			result.Updated = true
+		}
 	}
 	return result, nil
 }

@@ -489,7 +489,7 @@ func checkIAM(ctx context.Context, client resources.IAM, d IAMDesired, in Input,
 	if d.Role.Ref != "" {
 		return planner.IAMDecision{}, telemetry.PlanInfo{}, nil
 	}
-	name := d.Service + "-" + d.Stage + "-" + d.Role.Name
+	name := d.Role.PhysicalRoleName(d.Service, d.Stage)
 	role, err := client.GetRole(ctx, name)
 	var current planner.IAMPolicy
 	switch {
@@ -503,6 +503,7 @@ func checkIAM(ctx context.Context, client resources.IAM, d IAMDesired, in Input,
 			return planner.IAMDecision{}, telemetry.PlanInfo{}, err
 		}
 		current.TrustServices = slices.Clone(role.Trust)
+		current.ManagedPolicies = slices.Clone(role.ManagedPolicies)
 	}
 	docs := make(map[string]map[string]any, len(d.Policies))
 	for n, p := range d.Policies {
@@ -513,6 +514,10 @@ func checkIAM(ctx context.Context, client resources.IAM, d IAMDesired, in Input,
 		return planner.IAMDecision{}, telemetry.PlanInfo{}, err
 	}
 	desired.TrustServices = slices.Clone(d.Trust)
+	desired.ManagedPolicies = d.Role.ManagedPolicyArns
+	if !in.AllowIAMRemoval {
+		desired.ManagedPolicies = append(slices.Clone(role.ManagedPolicies), d.Role.ManagedPolicyArns...)
+	}
 	code, cfg := planChanges(class)
 	dec, err := planner.CheckIAMRule(planner.IAMRuleInput{
 		Current: current, Desired: desired, AllowRemoval: in.AllowIAMRemoval, Reason: in.IAMReason,

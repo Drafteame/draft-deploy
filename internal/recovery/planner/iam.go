@@ -75,11 +75,18 @@ type IAMPolicy struct {
 	// removed from the trust policy is a removal and one added is an addition, so
 	// the trust policy cannot dodge the rule.
 	TrustServices []string
+	// ManagedPolicies are the ARNs of the managed policies attached to the role.
+	// Each one is the pair (Allow, "managed", arn): detaching one is a removal.
+	ManagedPolicies []string
 }
 
 // iamTrustAction is the Action of the pair that stands for a trust service
 // (Resource is the service principal). It has no ":" so it never equals an IAM action.
 const iamTrustAction = "trust"
+
+// iamManagedAction is the Action of the pair that stands for an attached managed
+// policy (Resource is its ARN). It has no ":" so it never equals an IAM action.
+const iamManagedAction = "managed"
 
 // IAMPair is one compared permission. Action is lowercased; a NotAction or
 // NotResource token is prefixed with "NotAction:" / "NotResource:". A trust
@@ -228,6 +235,10 @@ func iamPairSet(p IAMPolicy) map[IAMPair]IAMPair {
 	out := map[IAMPair]IAMPair{}
 	for _, svc := range p.TrustServices {
 		pr := IAMPair{Effect: "Allow", Action: iamTrustAction, Resource: svc}
+		out[pr] = pr
+	}
+	for _, arn := range p.ManagedPolicies {
+		pr := IAMPair{Effect: "Allow", Action: iamManagedAction, Resource: arn}
 		out[pr] = pr
 	}
 	for _, s := range p.Statements {

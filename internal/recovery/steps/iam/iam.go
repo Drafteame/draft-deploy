@@ -160,7 +160,7 @@ type EnsureInput struct {
 	Retry bool
 }
 
-func (in EnsureInput) roleName() string { return in.Service + "-" + in.Stage + "-" + in.Role.Name }
+func (in EnsureInput) roleName() string { return in.Role.PhysicalRoleName(in.Service, in.Stage) }
 
 func (in EnsureInput) validate() error {
 	switch {
@@ -181,7 +181,9 @@ func (in EnsureInput) desired() string {
 	}
 	trust := slices.Clone(in.Trust)
 	slices.Sort(trust)
-	return canonical(map[string]any{"role": in.roleName(), "trust": trust, "policies": digests, "allowRemoval": in.AllowRemoval})
+	managed := slices.Clone(in.Role.ManagedPolicyArns)
+	slices.Sort(managed)
+	return canonical(map[string]any{"role": in.roleName(), "trust": trust, "managed": managed, "policies": digests, "allowRemoval": in.AllowRemoval})
 }
 
 // EnsureIAM applies the IAM rule, then creates or updates the service role as a
@@ -202,7 +204,7 @@ func (s *Steps) EnsureIAM(ctx context.Context, in EnsureInput) (engine.Result, e
 		AfterFailed: in.Retry,
 		Verify:      s.VerifyIAM(in),
 		Call: func(ctx context.Context) (string, error) {
-			res, err := resources.EnsureRole(ctx, guarded{s.iam, s.guard}, in.Service, in.Stage, in.Role, in.Trust, in.Policies)
+			res, err := resources.EnsureRoleDetaching(ctx, guarded{s.iam, s.guard}, in.Service, in.Stage, in.Role, in.Trust, in.Policies, in.AllowRemoval)
 			if err != nil {
 				return "", safe("EnsureRole", err)
 			}
@@ -227,6 +229,7 @@ func (s *Steps) check(ctx context.Context, in EnsureInput) error {
 			return err
 		}
 		current.TrustServices = slices.Clone(role.Trust)
+		current.ManagedPolicies = slices.Clone(role.ManagedPolicies)
 	}
 	docs := make(map[string]map[string]any, len(in.Policies))
 	for name, p := range in.Policies {
@@ -237,11 +240,23 @@ func (s *Steps) check(ctx context.Context, in EnsureInput) error {
 		return err
 	}
 	desired.TrustServices = slices.Clone(in.Trust)
+	desired.ManagedPolicies = desiredManaged(role.ManagedPolicies, in.Role.ManagedPolicyArns, in.AllowRemoval)
 	_, err = planner.CheckIAMRule(planner.IAMRuleInput{
 		Current: current, Desired: desired, AllowRemoval: in.AllowRemoval, Reason: in.Reason,
 		HasCodeChange: in.HasCodeChange, HasConfigChange: in.HasConfigChange,
 	})
 	return rejected(err)
+}
+
+// desiredManaged is the managed policy set the IAM rule compares. A deploy only
+// attaches: attached policies the spec does not list stay (a warning in plan, not a
+// removal). With --allow-iam-removal the declared list is exact, so the ones it
+// does not list are removals and are detached.
+func desiredManaged(attached, declared []string, allowRemoval bool) []string {
+	if allowRemoval {
+		return slices.Clone(declared)
+	}
+	return append(slices.Clone(attached), declared...)
 }
 
 // merge parses every policy of a role into one IAMPolicy (what planner.IAMRuleInput
@@ -306,6 +321,18 @@ func (s *Steps) VerifyIAM(in EnsureInput) engine.VerifyFunc {
 				return false, "", nil
 			}
 		}
+		for _, arn := range in.Role.ManagedPolicyArns {
+			if !slices.Contains(role.ManagedPolicies, arn) {
+				return false, "", nil
+			}
+		}
+		if in.AllowRemoval {
+			for _, arn := range role.ManagedPolicies {
+				if !slices.Contains(in.Role.ManagedPolicyArns, arn) {
+					return false, "", nil
+				}
+			}
+		}
 		return true, canonical(map[string]any{"verified": true}), nil
 	}
 }
@@ -344,6 +371,20 @@ func (g guarded) PutPolicy(ctx context.Context, role, name string, doc map[strin
 		return err
 	}
 	return g.IAM.PutPolicy(ctx, role, name, doc)
+}
+
+func (g guarded) AttachManagedPolicy(ctx context.Context, role, arn string) error {
+	if err := g.guard(); err != nil {
+		return err
+	}
+	return g.IAM.AttachManagedPolicy(ctx, role, arn)
+}
+
+func (g guarded) DetachManagedPolicy(ctx context.Context, role, arn string) error {
+	if err := g.guard(); err != nil {
+		return err
+	}
+	return g.IAM.DetachManagedPolicy(ctx, role, arn)
 }
 
 // WaitRole is a read: it is not guarded.

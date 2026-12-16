@@ -69,6 +69,20 @@ func (c *AWSIAM) GetRole(ctx context.Context, name string) (Role, error) {
 		}
 		role.Policies[policy] = value
 	}
+	paginator := iam.NewListAttachedRolePoliciesPaginator(c.client, &iam.ListAttachedRolePoliciesInput{RoleName: awssdk.String(name)})
+	for paginator.HasMorePages() {
+		page, err := paginator.NextPage(ctx, func(o *iam.Options) {
+			for _, apply := range c.readOpts {
+				apply(o)
+			}
+		})
+		if err != nil {
+			return Role{}, err
+		}
+		for _, attached := range page.AttachedPolicies {
+			role.ManagedPolicies = append(role.ManagedPolicies, awssdk.ToString(attached.PolicyArn))
+		}
+	}
 	return role, nil
 }
 
@@ -104,6 +118,16 @@ func (c *AWSIAM) PutPolicy(ctx context.Context, role, name string, document map[
 		return err
 	}
 	_, err = c.client.PutRolePolicy(ctx, &iam.PutRolePolicyInput{RoleName: awssdk.String(role), PolicyName: awssdk.String(name), PolicyDocument: awssdk.String(string(doc))})
+	return err
+}
+
+func (c *AWSIAM) AttachManagedPolicy(ctx context.Context, role, policyARN string) error {
+	_, err := c.client.AttachRolePolicy(ctx, &iam.AttachRolePolicyInput{RoleName: awssdk.String(role), PolicyArn: awssdk.String(policyARN)})
+	return err
+}
+
+func (c *AWSIAM) DetachManagedPolicy(ctx context.Context, role, policyARN string) error {
+	_, err := c.client.DetachRolePolicy(ctx, &iam.DetachRolePolicyInput{RoleName: awssdk.String(role), PolicyArn: awssdk.String(policyARN)})
 	return err
 }
 

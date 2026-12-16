@@ -310,13 +310,13 @@ func observeResources(ctx context.Context, service *config.ServiceConfig, cfg aw
 		return observed, nil
 	}
 	if role := service.Resources.Role; role != nil && role.Resource.Ref == "" {
-		name := service.ResourceName(role.Resource.Name)
+		name := role.Resource.PhysicalRoleName(service.Name, service.Stage)
 		value, err := resources.NewAWSIAM(cfg).GetRole(ctx, name)
 		if err != nil && !errors.Is(err, resources.ErrNotFound) {
 			return nil, fmt.Errorf("reading IAM role %q: %w", name, err)
 		}
 		if err == nil {
-			observed[name] = coreplan.ResourceObservation{Exists: true, ManagedBy: value.ManagedBy, Name: value.Name, Trust: value.Trust, Policies: value.Policies}
+			observed[name] = coreplan.ResourceObservation{Exists: true, ManagedBy: value.ManagedBy, Name: value.Name, Trust: value.Trust, Policies: value.Policies, ManagedPolicies: value.ManagedPolicies}
 		}
 	}
 	if api := service.Resources.HTTPAPI; api != nil && api.Ref == "" {

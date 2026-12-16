@@ -27,6 +27,9 @@ func (s *iamServer) RoundTrip(req *http.Request) (*http.Response, error) {
 	if strings.Contains(body, "Action=ListRolePolicies") {
 		return xml(200, `<ListRolePoliciesResponse><ListRolePoliciesResult><PolicyNames/><IsTruncated>false</IsTruncated></ListRolePoliciesResult></ListRolePoliciesResponse>`), nil
 	}
+	if strings.Contains(body, "Action=ListAttachedRolePolicies") {
+		return xml(200, `<ListAttachedRolePoliciesResponse><ListAttachedRolePoliciesResult><AttachedPolicies/><IsTruncated>false</IsTruncated></ListAttachedRolePoliciesResult></ListAttachedRolePoliciesResponse>`), nil
+	}
 	return xml(200, `<GetRoleResponse><GetRoleResult><Role><RoleName>r</RoleName><Arn>arn:aws:iam::1:role/r</Arn><AssumeRolePolicyDocument>%7B%7D</AssumeRolePolicyDocument></Role></GetRoleResult></GetRoleResponse>`), nil
 }
 
