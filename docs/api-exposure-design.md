@@ -363,14 +363,14 @@ Remove the `gha:` path and the GitHub App.
 What it proves:
 
 - `StatusReader` serves HTTP unchanged.
-- The order authenticate → validate → authorize → read → log holds. A refused request never touches the table, and every request leaves one log record.
+- The order authenticate → validate → authorize → read → log holds. A refused request never touches the table, and every request to a `/v1` route leaves one log record.
 - The store works over a client that cannot write.
 
 What is simulated: `SimulatedAuthenticator` believes the `X-Opsapi-Sim-*` headers.
 
 - Every principal it returns is flagged.
 - The policy refuses it unless `AllowSimulated` is set.
-- `cmd/opsapi-poc` listens only on loopback and is not in the release.
+- `cmd/opsapi-poc` listens only on loopback, answers 421 to any Host other than `127.0.0.1`, `localhost` or `[::1]` on its port (the defense against DNS rebinding), and is not in the release.
 
 ```bash
 go run ./cmd/opsapi-poc --stage dev --account 776658659836 --state-table draft_deploy_state --profile <dev profile>
