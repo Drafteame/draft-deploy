@@ -135,3 +135,9 @@ func ZipBinary(binaryPath, zipPath string) error {
 func (b *Builder) Compile(ctx context.Context, outputPath string) error {
 	return b.compile(ctx, outputPath)
 }
+
+// ZipBinaryAt is ZipBinary with the Deflate level as a parameter. It is for
+// measuring levels; production uses ZipBinary.
+func ZipBinaryAt(binaryPath, zipPath string, level int) error {
+	return createZipAt(binaryPath, zipPath, level)
+}
