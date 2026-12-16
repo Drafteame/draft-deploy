@@ -236,16 +236,20 @@ func TestRollbackFindsTaggedMappingsOfAFailedSyncAndSaysWhatItCannotRestore(t *t
 	}
 }
 
-// A failed apply followed by a confirmed retry of the same function is settled: no "not restored" warning.
+// A failed apply followed by a confirmed retry that RECORDS its mappings is settled: the tag search still disables the
+// mapping the failed apply created, and no "not restored" warning is left.
 func TestRollbackDoesNotReportAFailedApplyThatAConfirmedRetrySettled(t *testing.T) {
 	f := newRBFx(t, "a")
 	f.startDeploy(map[string]model.Classification{"a": model.ClassCodeOnly})
 	f.recordBaseline("a", "1", model.TrafficLow)
 	f.moveToGreen("a", model.StepConfirmed)
 	f.syncRow(rbName("a"), model.StepFailed, "")
-	f.syncWithResult(rbName("a"), "")
+	f.syncWithResult(rbName("a"), `{"mappings":[]}`)
 	f.block()
-	m := newRBMappings()
+	created := rbMapping("tagged-1", 10)
+	created.EventSourceMappingArn = aws.String("arn:aws:lambda:us-east-1:123456789012:event-source-mapping:tagged-1")
+	m := newRBMappings(created)
+	m.tags[aws.ToString(created.EventSourceMappingArn)] = map[string]string{triggers.OwnerTagKey: triggers.OwnerTagValue, triggers.OpTagKey: rbOp}
 
 	res, err := f.rollbackWithTriggers(m)
 
@@ -253,8 +257,40 @@ func TestRollbackDoesNotReportAFailedApplyThatAConfirmedRetrySettled(t *testing.
 		t.Fatalf("rollback: %v", err)
 	}
 	f.requireClosed(t, res)
+	if got := aws.ToString(m.byID["tagged-1"].State); got != "Disabled" {
+		t.Fatalf("the mapping the failed apply created is %s, want Disabled", got)
+	}
 	if containsAny(res.Warnings, "not restored") {
-		t.Fatalf("warnings %v report a failed apply that a confirmed retry settled", res.Warnings)
+		t.Fatalf("warnings %v report a failed apply that a recorded retry settled", res.Warnings)
+	}
+}
+
+// A failed apply followed by a retry confirmed from AWS WITHOUT a record (the verify has no mappings): the tag search
+// still runs and the warning stays, because the ledger does not know what the failed attempt changed.
+func TestRollbackKeepsTheTagUndoWhenTheConfirmingRetryHasNoRecord(t *testing.T) {
+	f := newRBFx(t, "a")
+	f.startDeploy(map[string]model.Classification{"a": model.ClassCodeOnly})
+	f.recordBaseline("a", "1", model.TrafficLow)
+	f.moveToGreen("a", model.StepConfirmed)
+	f.syncRow(rbName("a"), model.StepFailed, "")
+	f.syncWithResult(rbName("a"), "")
+	f.block()
+	created := rbMapping("tagged-1", 10)
+	created.EventSourceMappingArn = aws.String("arn:aws:lambda:us-east-1:123456789012:event-source-mapping:tagged-1")
+	m := newRBMappings(created)
+	m.tags[aws.ToString(created.EventSourceMappingArn)] = map[string]string{triggers.OwnerTagKey: triggers.OwnerTagValue, triggers.OpTagKey: rbOp}
+
+	res, err := f.rollbackWithTriggers(m)
+
+	if err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	f.requireClosed(t, res)
+	if got := aws.ToString(m.byID["tagged-1"].State); got != "Disabled" {
+		t.Fatalf("the mapping the failed apply created is %s, want Disabled (warnings %v)", got, res.Warnings)
+	}
+	if !containsAny(res.Warnings, "not restored") {
+		t.Fatalf("warnings %v do not say what was not restored", res.Warnings)
 	}
 }
 
