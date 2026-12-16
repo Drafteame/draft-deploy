@@ -19,6 +19,12 @@ func (f fakeRoles) GetRole(_ context.Context, name string) (resources.Role, erro
 	return resources.Role{Name: name, Trust: trust}, nil
 }
 
+// RoleTrust makes fakeRoles a resources.TrustReader, as AWSIAM is: the check must not depend on GetRole.
+func (f fakeRoles) RoleTrust(ctx context.Context, name string) ([]string, error) {
+	role, err := f.GetRole(ctx, name)
+	return role.Trust, err
+}
+
 func (f fakeRoles) CreateRole(context.Context, string, []string, string, map[string]string) (resources.Role, error) {
 	panic("not used")
 }
@@ -58,10 +64,10 @@ func TestVerifyRoleChange(t *testing.T) {
 }
 
 func TestRoleNameFromARN(t *testing.T) {
-	if got := RoleName("arn:aws:iam::123456789012:role/platform/shared-role-dev"); got != "shared-role-dev" {
+	if got := resources.RoleName("arn:aws:iam::123456789012:role/platform/shared-role-dev"); got != "shared-role-dev" {
 		t.Fatalf("RoleName = %q", got)
 	}
-	if got := RoleName("plain-role"); got != "plain-role" {
+	if got := resources.RoleName("plain-role"); got != "plain-role" {
 		t.Fatalf("RoleName = %q", got)
 	}
 }

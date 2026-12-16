@@ -28,21 +28,43 @@ type IAM interface {
 	PutPolicy(context.Context, string, string, map[string]any) error
 }
 
-// checkExternalRole reads an external role by its name (or the name of its ARN) and refuses it when it does not
-// exist or does not trust lambda.amazonaws.com. Nothing is written.
-func checkExternalRole(ctx context.Context, client IAM, ref string) error {
-	name := ref
-	if i := strings.LastIndex(ref, "/"); i >= 0 {
-		name = ref[i+1:]
+// TrustReader is implemented by clients that read a role's trust with iam:GetRole alone.
+type TrustReader interface {
+	RoleTrust(context.Context, string) ([]string, error)
+}
+
+// RoleName returns the name of a role given as a name or as an ARN (with or without a path).
+func RoleName(role string) string {
+	if i := strings.LastIndex(role, "/"); i >= 0 {
+		return role[i+1:]
 	}
-	role, err := client.GetRole(ctx, name)
+	return role
+}
+
+// LookupTrust returns the service principals a role trusts. It is ErrNotFound when the role does not exist. A client
+// that implements TrustReader answers with iam:GetRole alone; any other client reads the whole role.
+func LookupTrust(ctx context.Context, client IAM, name string) ([]string, error) {
+	if t, ok := client.(TrustReader); ok {
+		return t.RoleTrust(ctx, RoleName(name))
+	}
+	role, err := client.GetRole(ctx, RoleName(name))
+	if err != nil {
+		return nil, err
+	}
+	return role.Trust, nil
+}
+
+// checkExternalRole reads an external role and refuses it when it does not exist or does not trust
+// lambda.amazonaws.com. Nothing is written.
+func checkExternalRole(ctx context.Context, client IAM, ref string) error {
+	trust, err := LookupTrust(ctx, client, ref)
 	if errors.Is(err, ErrNotFound) {
 		return fmt.Errorf("external role %q does not exist", ref)
 	}
 	if err != nil {
 		return fmt.Errorf("reading external role %q: %w", ref, err)
 	}
-	if !slices.Contains(role.Trust, "lambda.amazonaws.com") {
+	if !slices.Contains(trust, "lambda.amazonaws.com") {
 		return fmt.Errorf("external role %q does not trust lambda.amazonaws.com", ref)
 	}
 	return nil
