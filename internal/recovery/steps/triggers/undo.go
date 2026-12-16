@@ -161,7 +161,12 @@ func (u *Undoer) undoOne(ctx context.Context, in UndoInput, c MappingChange) err
 		}
 		up.Enabled = aws.Bool(false)
 	default:
-		if !sameFields(m, c) {
+		restore := !sameFields(m, c)
+		disable := c.Reenabled && !isDisabled(m)
+		if !restore && !disable {
+			return nil
+		}
+		if restore {
 			up.BatchSize = c.PreviousBatchSize
 			up.MaximumBatchingWindowInSeconds = c.PreviousMaximumBatchingWindow
 			for _, ft := range c.PreviousResponseTypes {
@@ -170,8 +175,9 @@ func (u *Undoer) undoOne(ctx context.Context, in UndoInput, c MappingChange) err
 			if c.PreviousMaximumConcurrency != nil {
 				up.ScalingConfig = &lambdatypes.ScalingConfig{MaximumConcurrency: c.PreviousMaximumConcurrency}
 			}
-		} else {
-			return nil
+		}
+		if disable {
+			up.Enabled = aws.Bool(false)
 		}
 	}
 	if err := u.guard(); err != nil {
@@ -219,7 +225,7 @@ func (u *Undoer) VerifyUndo(in UndoInput) engine.VerifyFunc {
 			if c.Created && !isDisabled(m) {
 				return false, "", nil
 			}
-			if !c.Created && !sameFields(m, c) {
+			if !c.Created && (!sameFields(m, c) || (c.Reenabled && !isDisabled(m))) {
 				return false, "", nil
 			}
 		}

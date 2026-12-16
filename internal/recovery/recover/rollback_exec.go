@@ -563,7 +563,7 @@ func (r *rollbacker) warnTriggers() {
 			}
 		}
 	}
-	r.warn("event source mappings the deploy created were disabled, not deleted (a later deploy enables or removes them); EventBridge rules, their targets and permissions, and trigger filters are not undone")
+	r.warn("event source mappings the deploy created were disabled, not deleted (a later deploy that declares them enables them again, one that drops them removes them); EventBridge rules, their targets and permissions, and trigger filters are not undone")
 }
 
 // --- 4. the HTTP API ---------------------------------------------------------
