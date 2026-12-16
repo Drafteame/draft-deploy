@@ -1,3 +1,9 @@
+## v0.18.0 (2026-12-16)
+
+### Features
+
+- **rollback**: undo the event source mappings a deploy created or changed (#134)
+
 ## v0.17.2 (2026-12-16)
 
 ### Bug Fixes
