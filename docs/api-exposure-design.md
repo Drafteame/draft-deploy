@@ -1,6 +1,6 @@
 # draft-deploy control plane: design
 
-Status: proposal plus a read-only POC (`internal/recovery/opsapi`, `cmd/opsapi-poc`).
+Status: plan only, to see how the target would look, plus a read-only POC (`internal/recovery/opsapi`, `cmd/opsapi-poc`). Nothing here is activated or requested: every change, including the `api-prod` settings, is a recommendation for the team to decide.
 
 Target: every deploy action goes through one draft-deploy API. The web front, GitHub Actions and the CLI become
 clients of that API. It is the only place with authorization, the two-person rule, audit and execution.
