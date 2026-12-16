@@ -50,9 +50,9 @@ func CompareHTTP(desired httpapi.Desired, observed httpapi.Observed) (changes []
 		id := ResourceIdentity{Type: "HTTP stage", Name: observed.Stage}
 		changes = append(changes, Change{Resource: id, Action: Update, Diffs: []Difference{{Field: "autoDeploy", Observed: true, Desired: false}}})
 	}
-	if observed.CORSObserved && !reflect.DeepEqual(normalJSON(desired.CORS), normalJSON(observed.CORS)) {
+	if observed.CORSObserved && !reflect.DeepEqual(normalCORS(desired.CORS), normalCORS(observed.CORS)) {
 		id := ResourceIdentity{Type: "HTTP stage", Name: observed.Stage}
-		changes = append(changes, Change{Resource: id, Action: Update, Diffs: []Difference{{Field: "cors", Observed: normalJSON(observed.CORS), Desired: normalJSON(desired.CORS)}}})
+		changes = append(changes, Change{Resource: id, Action: Update, Diffs: []Difference{{Field: "cors", Observed: normalCORS(observed.CORS), Desired: normalCORS(desired.CORS)}}})
 	} else if !observed.CORSObserved {
 		id := ResourceIdentity{Type: "HTTP stage", Name: observed.Stage}
 		warnings = append(warnings, Warning{Resource: &id, Code: "cors-unverified", Message: "CORS configuration is not exposed by the current read adapter"})
@@ -116,6 +116,43 @@ func routeTarget(route httpapi.ObservedRoute, integrations map[string]httpapi.Ob
 		return integration.FunctionARN
 	}
 	return id
+}
+
+// normalCORS compares CORS settings the way the API reports them: API Gateway omits a
+// field it does not set (allowCredentials false, maxAge 0, empty lists), so an absent
+// field and a zero value are the same setting. Both sides go through this function, so
+// a desired false and an observed absence compare equal, while a true on either side still shows.
+func normalCORS(value any) any {
+	m, ok := normalJSON(value).(map[string]any)
+	if !ok {
+		return normalJSON(value)
+	}
+	out := map[string]any{}
+	for k, v := range m {
+		if !isUnsetCORSValue(v) {
+			out[k] = v
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func isUnsetCORSValue(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return true
+	case bool:
+		return !x
+	case float64:
+		return x == 0
+	case string:
+		return x == ""
+	case []any:
+		return len(x) == 0
+	}
+	return false
 }
 
 func normalJSON(value any) any {
