@@ -1,3 +1,13 @@
+## v0.20.0 (2026-12-16)
+
+### Features
+
+- **deploy**: write a read-only summary of the operation from the ledger (#144)
+
+### Bug Fixes
+
+- **plan**: treat absent CORS fields as their zero value (#145)
+
 ## v0.19.0 (2026-12-16)
 
 ### Features
