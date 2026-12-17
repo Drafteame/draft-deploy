@@ -23,6 +23,22 @@ const (
 // ErrOwnerMismatch: the tool a deploy is about to use is not the one that owns the service.
 var ErrOwnerMismatch = errors.New("owner check failed")
 
+// ExitOwnerRefused is the exit code of `check-owner` when it refuses the deploy: the tool is not the owner.
+// Every other failure (a ledger or stack that cannot be read, a usage error) exits 1.
+const ExitOwnerRefused = 3
+
+// RefusedError: the deploy's tool is not the owner of the service. It wraps ErrOwnerMismatch, so a
+// refusal and a read error both match ErrOwnerMismatch, and only a refusal matches RefusedError.
+type RefusedError struct{ msg string }
+
+func (e *RefusedError) Error() string { return e.msg }
+
+func (e *RefusedError) Unwrap() error { return ErrOwnerMismatch }
+
+func refusedf(format string, args ...any) error {
+	return &RefusedError{msg: fmt.Sprintf(ErrOwnerMismatch.Error()+": "+format, args...)}
+}
+
 // CheckOwnerOptions are the flags of `check-owner`.
 type CheckOwnerOptions struct {
 	Service, Stage, Account, Region string
@@ -65,16 +81,16 @@ func RunCheckOwner(ctx context.Context, env CommandEnv, opts CheckOwnerOptions) 
 
 	switch {
 	case opts.Tool == ToolServerless && found && !state.Exited:
-		return fmt.Errorf("%w: %s deploys with Serverless but draft-deploy still owns it (ledger %s, generation %d). "+
+		return refusedf("%s deploys with Serverless but draft-deploy still owns it (ledger %s, generation %d). "+
 			"Set deploy.type of this stage to draft-deploy, or finish the way back to Serverless and run `draft-deploy exit --service-name %s --stage %s` (docs/recovery/runbook-exit.md)",
-			ErrOwnerMismatch, name, state.Availability, state.Generation, opts.Service, opts.Stage)
+			name, state.Availability, state.Generation, opts.Service, opts.Stage)
 	case opts.Tool == ToolServerless:
 		_, err = fmt.Fprintf(env.Out, "%s: Serverless owns it (no active ledger)\n", name)
 		return err
 	case found && state.Exited && !opts.Reonboard:
-		return fmt.Errorf("%w: %s left draft-deploy (operation %s) and draft-deploy deploys are refused. "+
+		return refusedf("%s left draft-deploy (operation %s) and draft-deploy deploys are refused. "+
 			"Deploy it with Serverless (deploy.type serverless for this stage), or bring it back with `deploy --reonboard` after deleting the Serverless stack (docs/recovery/runbook-exit.md, 4.10)",
-			ErrOwnerMismatch, name, state.ExitOpID)
+			name, state.ExitOpID)
 	case found:
 		_, err = fmt.Fprintf(env.Out, "%s: draft-deploy owns it (generation %d)\n", name, state.Generation)
 		return err
@@ -90,8 +106,8 @@ func RunCheckOwner(ctx context.Context, env CommandEnv, opts CheckOwnerOptions) 
 	case err != nil:
 		return fmt.Errorf("%w: %s has no ledger and the stack %s could not be read: %w", ErrOwnerMismatch, name, stack, err)
 	case exists:
-		return fmt.Errorf("%w: %s has no draft-deploy ledger but the Serverless stack %s exists. "+
-			"Migrate it first (docs/recovery/runbook-serverless-onboarding.md) or set deploy.type of this stage to serverless", ErrOwnerMismatch, name, stack)
+		return refusedf("%s has no draft-deploy ledger but the Serverless stack %s exists. "+
+			"Migrate it first (docs/recovery/runbook-serverless-onboarding.md) or set deploy.type of this stage to serverless", name, stack)
 	}
 	_, err = fmt.Fprintf(env.Out, "%s: new service (no ledger, no stack): its first draft-deploy deploy is the onboarding\n", name)
 	return err
