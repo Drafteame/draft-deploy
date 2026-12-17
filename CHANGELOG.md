@@ -1,3 +1,9 @@
+## v0.20.3 (2026-12-17)
+
+### Bug Fixes
+
+- **plan**: treat a missing live alias as a create and move its mappings (#148)
+
 ## v0.20.2 (2026-12-16)
 
 ### Bug Fixes
