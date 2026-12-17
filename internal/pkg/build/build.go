@@ -3,6 +3,7 @@ package build
 
 import (
 	"archive/zip"
+	"compress/flate"
 	"context"
 	"fmt"
 	"io"
@@ -75,7 +76,17 @@ func (b *Builder) compile(ctx context.Context, outputPath string) error {
 	return nil
 }
 
-func createZip(binaryPath, zipPath string) (err error) {
+// defaultDeflateLevel is the Deflate level of every bootstrap ZIP. Level 1
+// zips about 45% faster than archive/zip's level 5 for ZIPs about 12% larger;
+// the measurements are in the PR that set it.
+const defaultDeflateLevel = 1
+
+func createZip(binaryPath, zipPath string) error {
+	return createZipAt(binaryPath, zipPath, defaultDeflateLevel)
+}
+
+// createZipAt is createZip with the Deflate level of the entry as a parameter.
+func createZipAt(binaryPath, zipPath string, level int) (err error) {
 	zipFile, err := os.Create(zipPath)
 	if err != nil {
 		return fmt.Errorf("creating zip file: %w", err)
@@ -107,6 +118,9 @@ func createZip(binaryPath, zipPath string) (err error) {
 	header.SetMode(0755)
 
 	w := zip.NewWriter(zipFile)
+	w.RegisterCompressor(zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {
+		return flate.NewWriter(out, level)
+	})
 
 	writer, err := w.CreateHeader(header)
 	if err != nil {
