@@ -36,15 +36,24 @@ func TestReadLambdaWithoutAliasIsAStateNotAnError(t *testing.T) {
 	}
 }
 
-func TestMissingAliasIsPlannedAsACreateOfTheAlias(t *testing.T) {
-	desired := config.ResolvedFunction{AWSName: "guestusers-feature-createGuestUser", Alias: "live", MemorySize: 512}
-	state := LambdaState{Exists: true, AliasMissing: true, Latest: &LambdaVersionState{MemorySize: 256}}
+func TestMissingAliasComparesTheFunctionAndCreatesTheAlias(t *testing.T) {
+	desired := config.ResolvedFunction{AWSName: "guestusers-feature-createGuestUser", Alias: "live", MemorySize: 512, Role: "SharedLambdaRole-feature"}
+	state := LambdaState{Exists: true, AliasMissing: true, Latest: &LambdaVersionState{MemorySize: 256, Role: "AddressesLambdaRole"}}
 	change, warnings := CompareLambda(desired, nil, state)
-	if len(warnings) != 0 || change.Action != Create || change.Resource.Type != "Lambda alias" || change.Resource.Name != "guestusers-feature-createGuestUser:live" {
+	if len(warnings) != 0 || change.Action != Update || change.Resource.Type != "Lambda" {
 		t.Fatalf("change = %+v, warnings = %v", change, warnings)
 	}
-	if len(change.Diffs) != 0 {
-		t.Fatalf("the alias has no configuration to compare yet: %v", change.Diffs)
+	var memory, role bool
+	for _, d := range change.Diffs {
+		memory = memory || (d.Field == "memorySize" && d.Observed == 256 && d.Desired == 512)
+		role = role || (d.Field == "execution role" && d.Observed == "AddressesLambdaRole")
+	}
+	if !memory || !role {
+		t.Fatalf("diffs = %v: the first deploy's configuration changes must show", change.Diffs)
+	}
+	alias := AliasCreateOf(desired)
+	if alias.Action != Create || alias.Resource.Type != "Lambda alias" || alias.Resource.Name != "guestusers-feature-createGuestUser:live" {
+		t.Fatalf("alias = %+v", alias)
 	}
 }
 

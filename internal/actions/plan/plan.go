@@ -144,6 +144,9 @@ func ExecWith(ctx context.Context, opts Options, out io.Writer, deps deployactio
 		if len(change.Diffs) > 0 || change.Action == coreplan.Create {
 			result.Changes = append(result.Changes, change)
 		}
+		if observed.AliasMissing {
+			result.Changes = append(result.Changes, coreplan.AliasCreateOf(desired))
+		}
 		if latestChange, differs := coreplan.CompareLambdaLatest(desired, observed); differs {
 			result.Changes = append(result.Changes, latestChange)
 		}
