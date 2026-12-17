@@ -1,3 +1,9 @@
+## v0.21.0 (2026-12-17)
+
+### Features
+
+- **check-owner**: exit 3 when the owner refuses the deploy [DEV-1237] (#149)
+
 ## v0.20.3 (2026-12-17)
 
 ### Bug Fixes
