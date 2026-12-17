@@ -231,6 +231,14 @@ func (f *fakeAWS) seedMapping(arn string, batch int32) {
 	f.mappings[id] = &lambdatypes.EventSourceMappingConfiguration{UUID: aws.String(id), EventSourceArn: aws.String(arn), BatchSize: aws.Int32(batch), EventSourceMappingArn: aws.String(mappingARN(id))}
 }
 
+// seedMappingOn adds a mapping attached to function (an unqualified name or ARN, as Serverless created it).
+func (f *fakeAWS) seedMappingOn(function, arn string, batch int32) {
+	f.seedMapping(arn, batch)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.mappings[fmt.Sprintf("uuid-%d", f.next)].FunctionArn = aws.String(function)
+}
+
 // seedOwnedMapping adds a mapping with the owner tag draft-deploy puts on the ones it creates.
 func (f *fakeAWS) seedOwnedMapping(arn string, batch int32) {
 	f.seedMapping(arn, batch)
@@ -280,6 +288,9 @@ func (f *fakeAWS) ListEventSourceMappings(_ context.Context, in *lambda.ListEven
 	defer f.mu.Unlock()
 	out := &lambda.ListEventSourceMappingsOutput{}
 	for _, m := range f.mappings {
+		if in.FunctionName != nil && m.FunctionArn != nil && *m.FunctionArn != aws.ToString(in.FunctionName) {
+			continue // attached to another function or alias
+		}
 		if in.EventSourceArn == nil || *in.EventSourceArn == aws.ToString(m.EventSourceArn) {
 			out.EventSourceMappings = append(out.EventSourceMappings, *m)
 		}
@@ -296,7 +307,7 @@ func (f *fakeAWS) CreateEventSourceMapping(_ context.Context, in *lambda.CreateE
 	defer f.mu.Unlock()
 	f.next++
 	id := fmt.Sprintf("uuid-%d", f.next)
-	f.mappings[id] = &lambdatypes.EventSourceMappingConfiguration{UUID: aws.String(id), EventSourceArn: in.EventSourceArn, BatchSize: in.BatchSize,
+	f.mappings[id] = &lambdatypes.EventSourceMappingConfiguration{UUID: aws.String(id), EventSourceArn: in.EventSourceArn, BatchSize: in.BatchSize, FunctionArn: in.FunctionName,
 		MaximumBatchingWindowInSeconds: in.MaximumBatchingWindowInSeconds, FunctionResponseTypes: in.FunctionResponseTypes, ScalingConfig: in.ScalingConfig,
 		StartingPosition: in.StartingPosition, EventSourceMappingArn: aws.String(mappingARN(id))}
 	if in.Tags != nil {
@@ -339,6 +350,9 @@ func (f *fakeAWS) UpdateEventSourceMapping(_ context.Context, in *lambda.UpdateE
 	}
 	if in.ScalingConfig != nil {
 		m.ScalingConfig = in.ScalingConfig
+	}
+	if in.FunctionName != nil {
+		m.FunctionArn = in.FunctionName
 	}
 	f.updated = append(f.updated, in)
 	return &lambda.UpdateEventSourceMappingOutput{}, nil
