@@ -93,3 +93,49 @@ func TestCheckOwnerWithARowDoesNotReadTheStack(t *testing.T) {
 	}
 	f.requireNotExited(t)
 }
+
+// A refusal is a RefusedError (exit ExitOwnerRefused); a ledger or stack that cannot be read is not.
+func TestCheckOwnerRefusalIsDistinctFromAReadError(t *testing.T) {
+	refusals := []struct {
+		name  string
+		setup func(f *exitFix)
+		opts  CheckOwnerOptions
+	}{
+		{"serverless, active ledger", func(*exitFix) {}, ownerOpts(ToolServerless, false)},
+		{"draft-deploy, exited, no --reonboard", func(f *exitFix) { *f = *exitedFixture(t) }, ownerOpts(ToolDraftDeploy, false)},
+		{"draft-deploy, no ledger, Serverless stack exists", otherService, ownerOpts(ToolDraftDeploy, false)},
+	}
+	for _, c := range refusals {
+		t.Run("refused: "+c.name, func(t *testing.T) {
+			f := exitFixture(t)
+			c.setup(f)
+			err := RunCheckOwner(t.Context(), f.env, c.opts)
+			var refused *RefusedError
+			if !errors.As(err, &refused) || !errors.Is(err, ErrOwnerMismatch) {
+				t.Fatalf("err = %v, want a RefusedError", err)
+			}
+		})
+	}
+	reads := []struct {
+		name  string
+		setup func(f *exitFix)
+		opts  CheckOwnerOptions
+	}{
+		{"ledger unreadable", func(f *exitFix) {
+			f.env.Identity = func(context.Context) (string, string, error) { return "", "", errors.New("no creds") }
+		}, ownerOpts(ToolServerless, false)},
+		{"draft-deploy, no ledger, stack unreadable", func(f *exitFix) { otherService(f); f.env.CFN = failCFN{err: errors.New("AccessDenied")} }, ownerOpts(ToolDraftDeploy, false)},
+		{"unknown tool", func(*exitFix) {}, ownerOpts("sam", false)},
+	}
+	for _, c := range reads {
+		t.Run("read error: "+c.name, func(t *testing.T) {
+			f := exitFixture(t)
+			c.setup(f)
+			err := RunCheckOwner(t.Context(), f.env, c.opts)
+			var refused *RefusedError
+			if err == nil || errors.As(err, &refused) {
+				t.Fatalf("err = %v, want a non-refusal error", err)
+			}
+		})
+	}
+}

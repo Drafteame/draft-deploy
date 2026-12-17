@@ -3,10 +3,12 @@
 package checkowner
 
 import (
+	"errors"
 	"os"
 
 	"github.com/spf13/cobra"
 
+	"github.com/Drafteame/draft-deploy/internal/pkg/log"
 	"github.com/Drafteame/draft-deploy/internal/recovery"
 	recoverpkg "github.com/Drafteame/draft-deploy/internal/recovery/recover"
 )
@@ -48,6 +50,9 @@ or a stack that cannot be read is a failure. The message says what to do.
                       ledger but a Serverless stack exists; passes with an active ledger and
                       for a new service (no ledger, no stack).
 
+Exit codes: 0 the tool owns the service; 3 refused (the other tool owns it); 1 the ledger or the
+stack could not be read, or a usage error.
+
 Needs --state-table and --package-bucket (or their environment variables).`,
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
@@ -56,7 +61,13 @@ Needs --state-table and --package-bucket (or their environment variables).`,
 			if err != nil {
 				return err
 			}
-			return recoverpkg.RunCheckOwner(cmd.Context(), env, opts)
+			err = recoverpkg.RunCheckOwner(cmd.Context(), env, opts)
+			var refused *recoverpkg.RefusedError
+			if errors.As(err, &refused) {
+				// A refusal exits with its own code, so CI can tell it from a read error (exit 1).
+				log.Exitf(recoverpkg.ExitOwnerRefused, "%v", err)
+			}
+			return err
 		},
 	}
 	f := cmd.Flags()
