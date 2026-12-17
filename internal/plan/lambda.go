@@ -28,12 +28,20 @@ type LambdaState struct {
 	Latest       *LambdaVersionState
 	Live         *LambdaVersionState
 	Destinations *config.Destinations
+	// AliasMissing: the function exists but the alias the PKL names does not (a function adopted from Serverless
+	// before its first deploy). The deploy creates the alias; nothing is live yet.
+	AliasMissing bool
 }
 
 // CompareLambda compares configuration only. Code hashes and version IDs are
 // intentionally absent: plan describes deployable configuration, not code.
 func CompareLambda(desired config.ResolvedFunction, tags map[string]string, observed LambdaState) (Change, []Warning) {
 	id := ResourceIdentity{Type: "Lambda", Name: desired.AWSName}
+	if observed.Exists && observed.AliasMissing && observed.Latest != nil {
+		// No live version yet: the first deploy publishes $LATEST, so its configuration is what the function will have.
+		// The alias itself is reported by AliasCreateOf.
+		observed = withVersion(observed, observed.Latest)
+	}
 	if !observed.Exists {
 		return Change{Resource: id, Action: Create, Diffs: []Difference{
 			{Field: "memorySize", Desired: desired.MemorySize},
@@ -68,6 +76,18 @@ func CompareLambda(desired config.ResolvedFunction, tags map[string]string, obse
 		return change, []Warning{{Resource: &id, Code: "split-alias", Message: fmt.Sprintf("alias %q routes traffic to multiple versions", desired.Alias)}}
 	}
 	return change, nil
+}
+
+// AliasCreateOf is the change of an alias the deploy creates (the function has no live alias yet).
+func AliasCreateOf(desired config.ResolvedFunction) Change {
+	return Change{Resource: ResourceIdentity{Type: "Lambda alias", Name: desired.AWSName + ":" + desired.Alias}, Action: Create}
+}
+
+// withVersion returns the observed state with the configuration of v in its top-level fields (what compares against desired).
+func withVersion(s LambdaState, v *LambdaVersionState) LambdaState {
+	s.Runtime, s.Architecture, s.MemorySize, s.Timeout, s.Role = v.Runtime, v.Architecture, v.MemorySize, v.Timeout, v.Role
+	s.Environment, s.Layers, s.VPC = v.Environment, v.Layers, v.VPC
+	return s
 }
 
 // CompareLambdaLatest reports drift in the mutable $LATEST configuration

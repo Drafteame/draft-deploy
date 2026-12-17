@@ -66,6 +66,12 @@ func (r LambdaReader) ReadLambda(ctx context.Context, name, alias string) (Lambd
 	}
 	live, err := r.Client.GetFunction(ctx, &lambda.GetFunctionInput{FunctionName: awssdk.String(name), Qualifier: awssdk.String(alias)})
 	if err != nil {
+		// The function exists (read above), so a missing qualifier is the alias itself: the deploy creates it.
+		var missing *types.ResourceNotFoundException
+		if errors.As(err, &missing) {
+			state.AliasMissing = true
+			return state, nil
+		}
 		return LambdaState{}, fmt.Errorf("getting alias %s for function %s: %w", alias, name, err)
 	}
 	if live.Configuration == nil {

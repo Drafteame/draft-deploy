@@ -230,8 +230,12 @@ func (u *Undoer) undoOne(ctx context.Context, in UndoInput, c MappingChange) err
 	default:
 		restore := !sameFields(m, c)
 		disable := c.Reenabled && !isDisabled(m)
-		if !restore && !disable {
+		if !restore && !disable && !c.Moved {
 			return nil
+		}
+		if c.Moved {
+			// The sync moved it from the unqualified function to the alias: it goes back there.
+			up.FunctionName = aws.String(c.PreviousFunction)
 		}
 		if restore {
 			up.BatchSize = c.PreviousBatchSize
@@ -292,6 +296,9 @@ func (u *Undoer) VerifyUndo(in UndoInput) engine.VerifyFunc {
 			}
 			if !found {
 				continue
+			}
+			if c.Moved {
+				return false, "", nil // still on the alias: the move is not undone
 			}
 			if c.Created && !isDisabled(m) {
 				return false, "", nil

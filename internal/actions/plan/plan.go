@@ -144,16 +144,29 @@ func ExecWith(ctx context.Context, opts Options, out io.Writer, deps deployactio
 		if len(change.Diffs) > 0 || change.Action == coreplan.Create {
 			result.Changes = append(result.Changes, change)
 		}
+		if observed.AliasMissing {
+			result.Changes = append(result.Changes, coreplan.AliasCreateOf(desired))
+		}
 		if latestChange, differs := coreplan.CompareLambdaLatest(desired, observed); differs {
 			result.Changes = append(result.Changes, latestChange)
 		}
 		result.Warnings = append(result.Warnings, warnings...)
 		resource := coreplan.ResourceIdentity{Type: "Lambda", Name: desired.AWSName}
-		mappings, mappingsErr := reader.ReadEventMappings(ctx, desired.AWSName, desired.Alias)
+		mappingsOn := desired.Alias
+		if observed.AliasMissing {
+			mappingsOn = "" // attached to the unqualified function until the deploy moves them to the alias
+		}
+		mappings, mappingsErr := reader.ReadEventMappings(ctx, desired.AWSName, mappingsOn)
 		if mappingsErr != nil {
 			result.Errors = append(result.Errors, coreplan.ReadError{Resource: &resource, Operation: "Lambda event source mappings", Err: mappingsErr})
 		} else {
-			eventChanges, eventWarnings := coreplan.CompareEventMappings(desired, mappings)
+			var eventChanges []coreplan.Change
+			var eventWarnings []coreplan.Warning
+			if observed.AliasMissing {
+				eventChanges, eventWarnings = coreplan.CompareEventMappingsMovingTo(desired, mappings, desired.AWSName+":"+desired.Alias)
+			} else {
+				eventChanges, eventWarnings = coreplan.CompareEventMappings(desired, mappings)
+			}
 			result.Changes = append(result.Changes, eventChanges...)
 			result.Warnings = append(result.Warnings, eventWarnings...)
 		}

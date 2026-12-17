@@ -504,10 +504,15 @@ func stepMode(desired string) string {
 func (s *Steps) qualified(in SyncInput) string { return in.Function + ":" + in.Alias }
 
 func (s *Steps) listMappings(ctx context.Context, in SyncInput, arn string) ([]lambdatypes.EventSourceMappingConfiguration, error) {
+	return s.listOn(ctx, s.qualified(in), arn)
+}
+
+// listOn lists the mappings of one source attached to function (the alias, or the unqualified name).
+func (s *Steps) listOn(ctx context.Context, function, arn string) ([]lambdatypes.EventSourceMappingConfiguration, error) {
 	var out []lambdatypes.EventSourceMappingConfiguration
 	var marker *string
 	for {
-		req := &lambda.ListEventSourceMappingsInput{FunctionName: aws.String(s.qualified(in)), Marker: marker}
+		req := &lambda.ListEventSourceMappingsInput{FunctionName: aws.String(function), Marker: marker}
 		if arn != "" {
 			req.EventSourceArn = aws.String(arn)
 		}
@@ -521,6 +526,31 @@ func (s *Steps) listMappings(ctx context.Context, in SyncInput, arn string) ([]l
 		}
 		marker = page.NextMarker
 	}
+}
+
+// findMapping returns the mapping of a source the trigger uses. The one on the alias wins. Without it, the one still
+// attached to the unqualified function is returned with moved true: a Serverless deploy attached it there, before the
+// migration, and the sync moves it to the alias instead of creating a second consumer of the same queue. Moved is false
+// when there is no mapping at all (the caller creates one).
+func (s *Steps) findMapping(ctx context.Context, in SyncInput, arn string) (found lambdatypes.EventSourceMappingConfiguration, moved, ok bool, err error) {
+	onAlias, err := s.listMappings(ctx, in, arn)
+	if err != nil {
+		return found, false, false, err
+	}
+	if len(onAlias) > 0 {
+		return onAlias[0], false, true, nil
+	}
+	unqualifiedARN := strings.TrimSuffix(in.AliasARN, ":"+in.Alias)
+	onFunction, err := s.listOn(ctx, in.Function, arn)
+	if err != nil {
+		return found, false, false, err
+	}
+	for _, m := range onFunction {
+		if fa := aws.ToString(m.FunctionArn); fa == in.Function || fa == unqualifiedARN {
+			return m, true, true, nil
+		}
+	}
+	return found, false, false, nil
 }
 
 func i32(v *int) *int32 {
@@ -616,6 +646,10 @@ type MappingChange struct {
 	Created bool   `json:"created,omitempty"`
 	// Reenabled: the mapping was disabled (by a rollback) and the sync enabled it again; undoing disables it again.
 	Reenabled bool `json:"reenabled,omitempty"`
+	// Moved: the mapping was attached to the unqualified function and the sync moved it to the alias. PreviousFunction is the
+	// name it was attached to; the undo moves it back there.
+	Moved            bool   `json:"moved,omitempty"`
+	PreviousFunction string `json:"previousFunction,omitempty"`
 	// Previous* are the values an updated mapping had before the sync (absent when it had none).
 	PreviousBatchSize             *int32   `json:"previousBatchSize,omitempty"`
 	PreviousMaximumBatchingWindow *int32   `json:"previousMaximumBatchingWindow,omitempty"`
@@ -635,7 +669,7 @@ func previousOf(source string, m lambdatypes.EventSourceMappingConfiguration) Ma
 }
 
 func (s *Steps) syncSQS(ctx context.Context, in SyncInput, c sqsConfig) (MappingChange, error) {
-	existing, err := s.listMappings(ctx, in, c.ARN)
+	existing, moved, ok, err := s.findMapping(ctx, in, c.ARN)
 	if err != nil {
 		return MappingChange{}, err
 	}
@@ -651,17 +685,26 @@ func (s *Steps) syncSQS(ctx context.Context, in SyncInput, c sqsConfig) (Mapping
 	if err := s.guard(); err != nil {
 		return MappingChange{}, err
 	}
-	if len(existing) > 0 {
-		return s.updateMapping(ctx, in, "sqs", existing[0], &lambda.UpdateEventSourceMappingInput{
-			UUID: existing[0].UUID, FunctionName: aws.String(s.qualified(in)), BatchSize: aws.Int32(batch),
+	if ok {
+		ch, err := s.updateMapping(ctx, in, "sqs", existing, &lambda.UpdateEventSourceMappingInput{
+			UUID: existing.UUID, FunctionName: aws.String(s.qualified(in)), BatchSize: aws.Int32(batch),
 			FunctionResponseTypes: types, ScalingConfig: scaling, MaximumBatchingWindowInSeconds: i32(c.MaximumBatchingWindow),
 		})
+		return markMoved(ch, in, moved), err
 	}
 	out, err := s.createMapping(ctx, in, &lambda.CreateEventSourceMappingInput{
 		EventSourceArn: aws.String(c.ARN), FunctionName: aws.String(s.qualified(in)), BatchSize: aws.Int32(batch), Enabled: aws.Bool(true),
 		FunctionResponseTypes: types, ScalingConfig: scaling, MaximumBatchingWindowInSeconds: i32(c.MaximumBatchingWindow),
 	})
 	return createdOf("sqs", out), safe("CreateEventSourceMapping", err)
+}
+
+// markMoved records that a mapping was moved from the unqualified function (see findMapping).
+func markMoved(ch MappingChange, in SyncInput, moved bool) MappingChange {
+	if moved {
+		ch.Moved, ch.PreviousFunction = true, in.Function
+	}
+	return ch
 }
 
 func createdOf(source string, out *lambda.CreateEventSourceMappingOutput) MappingChange {
@@ -731,7 +774,7 @@ func warnIfDisabled(in SyncInput, m lambdatypes.EventSourceMappingConfiguration)
 }
 
 func (s *Steps) syncKinesis(ctx context.Context, in SyncInput, c kinesisConfig) (MappingChange, error) {
-	existing, err := s.listMappings(ctx, in, c.ARN)
+	existing, moved, ok, err := s.findMapping(ctx, in, c.ARN)
 	if err != nil {
 		return MappingChange{}, err
 	}
@@ -743,10 +786,11 @@ func (s *Steps) syncKinesis(ctx context.Context, in SyncInput, c kinesisConfig) 
 	if err := s.guard(); err != nil {
 		return MappingChange{}, err
 	}
-	if len(existing) > 0 {
-		return s.updateMapping(ctx, in, "kinesis", existing[0], &lambda.UpdateEventSourceMappingInput{
-			UUID: existing[0].UUID, FunctionName: aws.String(s.qualified(in)), BatchSize: aws.Int32(batch), MaximumBatchingWindowInSeconds: i32(c.MaximumBatchingWindow),
+	if ok {
+		ch, err := s.updateMapping(ctx, in, "kinesis", existing, &lambda.UpdateEventSourceMappingInput{
+			UUID: existing.UUID, FunctionName: aws.String(s.qualified(in)), BatchSize: aws.Int32(batch), MaximumBatchingWindowInSeconds: i32(c.MaximumBatchingWindow),
 		})
+		return markMoved(ch, in, moved), err
 	}
 	out, err := s.createMapping(ctx, in, &lambda.CreateEventSourceMappingInput{
 		EventSourceArn: aws.String(c.ARN), FunctionName: aws.String(s.qualified(in)), BatchSize: aws.Int32(batch),
