@@ -28,12 +28,18 @@ type LambdaState struct {
 	Latest       *LambdaVersionState
 	Live         *LambdaVersionState
 	Destinations *config.Destinations
+	// AliasMissing: the function exists but the alias the PKL names does not (a function adopted from Serverless
+	// before its first deploy). The deploy creates the alias; nothing is live yet.
+	AliasMissing bool
 }
 
 // CompareLambda compares configuration only. Code hashes and version IDs are
 // intentionally absent: plan describes deployable configuration, not code.
 func CompareLambda(desired config.ResolvedFunction, tags map[string]string, observed LambdaState) (Change, []Warning) {
 	id := ResourceIdentity{Type: "Lambda", Name: desired.AWSName}
+	if observed.Exists && observed.AliasMissing {
+		return Change{Resource: ResourceIdentity{Type: "Lambda alias", Name: desired.AWSName + ":" + desired.Alias}, Action: Create}, nil
+	}
 	if !observed.Exists {
 		return Change{Resource: id, Action: Create, Diffs: []Difference{
 			{Field: "memorySize", Desired: desired.MemorySize},

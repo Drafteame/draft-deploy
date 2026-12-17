@@ -20,6 +20,17 @@ type EventMapping struct {
 // CompareEventMappings compares only SQS/Kinesis mappings, whose ownership is
 // proven by reading mappings qualified to this function alias.
 func CompareEventMappings(function config.ResolvedFunction, observed []EventMapping) ([]Change, []Warning) {
+	return compareEventMappings(function, observed, "")
+}
+
+// CompareEventMappingsMovingTo compares mappings read from the unqualified function while the alias does not exist yet.
+// A mapping of a desired source that is attached to the unqualified function is not created: the deploy moves it to
+// alias (a "function" difference), so it is reported as an update even when its settings already match.
+func CompareEventMappingsMovingTo(function config.ResolvedFunction, observed []EventMapping, alias string) ([]Change, []Warning) {
+	return compareEventMappings(function, observed, alias)
+}
+
+func compareEventMappings(function config.ResolvedFunction, observed []EventMapping, movingTo string) ([]Change, []Warning) {
 	warnings := []Warning{}
 	desired := []EventMapping{}
 	for _, raw := range function.Events {
@@ -78,6 +89,9 @@ func CompareEventMappings(function config.ResolvedFunction, observed []EventMapp
 		}
 		delete(byARN, want.SourceARN)
 		diffs := eventDiff(got, want)
+		if movingTo != "" {
+			diffs = append([]Difference{{Field: "function", Observed: function.AWSName, Desired: movingTo}}, diffs...)
+		}
 		if len(diffs) > 0 {
 			changes = append(changes, Change{Resource: resource, Action: Update, Diffs: diffs})
 		}
