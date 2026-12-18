@@ -25,6 +25,8 @@ type EventRule struct {
 	Schedule  string
 	Input     any
 	TargetARN string
+	// Enabled is the state the event asks for; nil when any state is right.
+	Enabled *bool
 }
 
 // ObservedTarget is one target of an observed rule.
@@ -42,6 +44,7 @@ type ObservedEventRule struct {
 	Input     any
 	TargetARN string
 	Targets   []ObservedTarget
+	State     string
 }
 
 // DesiredEventRules is the rule of every eventBridge and schedule event of the
@@ -57,9 +60,10 @@ func DesiredEventRules(function config.ResolvedFunction) []EventRule {
 					RuleName string `json:"ruleName"`
 					EventBus string `json:"eventBus"`
 					Pattern  any    `json:"pattern"`
+					Enabled  *bool  `json:"enabled"`
 				}
 				if json.Unmarshal(data, &v) == nil {
-					result = append(result, EventRule{Name: eventrule.EventBridgeName(function.AWSName, v.Name, v.RuleName), EventBus: v.EventBus, Pattern: v.Pattern, TargetARN: functionAliasARN(function)})
+					result = append(result, EventRule{Name: eventrule.EventBridgeName(function.AWSName, v.Name, v.RuleName), EventBus: v.EventBus, Pattern: v.Pattern, TargetARN: functionAliasARN(function), Enabled: v.Enabled})
 				}
 			}
 			if kind == "schedule" {
@@ -68,9 +72,10 @@ func DesiredEventRules(function config.ResolvedFunction) []EventRule {
 					RuleName string `json:"ruleName"`
 					Rate     string `json:"rate"`
 					Input    any    `json:"input"`
+					Enabled  *bool  `json:"enabled"`
 				}
 				if json.Unmarshal(data, &v) == nil {
-					result = append(result, EventRule{Name: eventrule.ScheduleName(function.AWSName, v.Name, v.RuleName), Schedule: v.Rate, Input: v.Input, TargetARN: functionAliasARN(function)})
+					result = append(result, EventRule{Name: eventrule.ScheduleName(function.AWSName, v.Name, v.RuleName), Schedule: v.Rate, Input: v.Input, TargetARN: functionAliasARN(function), Enabled: v.Enabled})
 				}
 			}
 		}
@@ -141,6 +146,9 @@ func CompareEventRules(function config.ResolvedFunction, observed []ObservedEven
 		add("pattern", normalJSON(got.Pattern), normalJSON(want.Pattern))
 		add("schedule", got.Schedule, want.Schedule)
 		add("input", normalJSON(got.Input), normalJSON(want.Input))
+		if want.Enabled != nil {
+			add("state", got.State, string(eventrule.RuleState(*want.Enabled)))
+		}
 		if !sameTarget(got.TargetARN, want.TargetARN) {
 			add("target", got.TargetARN, want.TargetARN)
 		}

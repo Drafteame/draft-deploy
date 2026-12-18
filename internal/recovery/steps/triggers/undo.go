@@ -35,6 +35,7 @@ type MappingAPI interface {
 //     the position in the queue, and a disabled mapping can be enabled again;
 //   - a mapping the deploy only updated gets its previous batch size, batching window, response types and maximum
 //     concurrency back, when the ledger has them.
+//   - a mapping the deploy enabled or disabled (Reenabled, Disabled) gets its previous state back.
 //
 // What it cannot do is reported by Unrestorable, never silently skipped: an unset batching window or maximum concurrency
 // cannot be cleared by UpdateEventSourceMapping, and a deploy that recorded no mapping (an older release, or a sync that a cut
@@ -230,7 +231,8 @@ func (u *Undoer) undoOne(ctx context.Context, in UndoInput, c MappingChange) err
 	default:
 		restore := !sameFields(m, c)
 		disable := c.Reenabled && !isDisabled(m)
-		if !restore && !disable && !c.Moved {
+		enable := c.Disabled && isDisabled(m)
+		if !restore && !disable && !enable && !c.Moved {
 			return nil
 		}
 		if c.Moved {
@@ -249,6 +251,9 @@ func (u *Undoer) undoOne(ctx context.Context, in UndoInput, c MappingChange) err
 		}
 		if disable {
 			up.Enabled = aws.Bool(false)
+		}
+		if enable {
+			up.Enabled = aws.Bool(true)
 		}
 	}
 	if err := u.guard(); err != nil {
@@ -303,7 +308,7 @@ func (u *Undoer) VerifyUndo(in UndoInput) engine.VerifyFunc {
 			if c.Created && !isDisabled(m) {
 				return false, "", nil
 			}
-			if !c.Created && (!sameFields(m, c) || (c.Reenabled && !isDisabled(m))) {
+			if !c.Created && (!sameFields(m, c) || (c.Reenabled && !isDisabled(m)) || (c.Disabled && isDisabled(m))) {
 				return false, "", nil
 			}
 		}

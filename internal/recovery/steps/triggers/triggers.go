@@ -266,6 +266,7 @@ type sqsConfig struct {
 	MaximumBatchingWindow *int   `json:"maximumBatchingWindow,omitempty"`
 	FunctionResponseType  string `json:"functionResponseType,omitempty"`
 	MaximumConcurrency    *int   `json:"maximumConcurrency,omitempty"`
+	Enabled               *bool  `json:"enabled,omitempty"`
 }
 
 type kinesisConfig struct {
@@ -273,6 +274,7 @@ type kinesisConfig struct {
 	StartingPosition      string `json:"startingPosition"`
 	BatchSize             int    `json:"batchSize"`
 	MaximumBatchingWindow *int   `json:"maximumBatchingWindow,omitempty"`
+	Enabled               *bool  `json:"enabled,omitempty"`
 }
 
 type ebConfig struct {
@@ -280,6 +282,7 @@ type ebConfig struct {
 	RuleName string         `json:"ruleName,omitempty"`
 	EventBus string         `json:"eventBus,omitempty"`
 	Pattern  map[string]any `json:"pattern"`
+	Enabled  *bool          `json:"enabled,omitempty"`
 }
 
 type scheduleConfig struct {
@@ -287,6 +290,7 @@ type scheduleConfig struct {
 	RuleName string         `json:"ruleName,omitempty"`
 	Rate     string         `json:"rate"`
 	Input    map[string]any `json:"input,omitempty"`
+	Enabled  *bool          `json:"enabled,omitempty"`
 }
 
 func (c ebConfig) rule(function string) string {
@@ -591,7 +595,7 @@ func (s *Steps) apply(ctx context.Context, in SyncInput, p parsed) ([]MappingCha
 		if c.EventBus != "" {
 			put.EventBusName = aws.String(c.EventBus)
 		}
-		if err := s.keepLiveState(ctx, in, put, c.EventBus, rule); err != nil {
+		if err := s.setState(ctx, in, put, c.EventBus, rule, c.Enabled); err != nil {
 			return changes, err
 		}
 		tgt := ebtypes.Target{Arn: aws.String(in.AliasARN)}
@@ -602,7 +606,7 @@ func (s *Steps) apply(ctx context.Context, in SyncInput, p parsed) ([]MappingCha
 	for _, c := range p.schedule {
 		rule := c.rule(in.Function)
 		put := &eventbridge.PutRuleInput{Name: aws.String(rule), ScheduleExpression: aws.String(c.Rate), State: ebtypes.RuleStateEnabled}
-		if err := s.keepLiveState(ctx, in, put, "", rule); err != nil {
+		if err := s.setState(ctx, in, put, "", rule, c.Enabled); err != nil {
 			return changes, err
 		}
 		tgt := ebtypes.Target{Arn: aws.String(in.AliasARN)}
@@ -644,8 +648,11 @@ type MappingChange struct {
 	UUID    string `json:"uuid"`
 	Source  string `json:"source"` // "sqs" or "kinesis"
 	Created bool   `json:"created,omitempty"`
-	// Reenabled: the mapping was disabled (by a rollback) and the sync enabled it again; undoing disables it again.
+	// Reenabled: the mapping was disabled (by a rollback, or its event now asks for it enabled) and the sync enabled it; undoing
+	// disables it again.
 	Reenabled bool `json:"reenabled,omitempty"`
+	// Disabled: the mapping was enabled and the sync disabled it, because its event asks for it disabled; undoing enables it again.
+	Disabled bool `json:"disabled,omitempty"`
 	// Moved: the mapping was attached to the unqualified function and the sync moved it to the alias. PreviousFunction is the
 	// name it was attached to; the undo moves it back there.
 	Moved            bool   `json:"moved,omitempty"`
@@ -686,14 +693,14 @@ func (s *Steps) syncSQS(ctx context.Context, in SyncInput, c sqsConfig) (Mapping
 		return MappingChange{}, err
 	}
 	if ok {
-		ch, err := s.updateMapping(ctx, in, "sqs", existing, &lambda.UpdateEventSourceMappingInput{
+		ch, err := s.updateMapping(ctx, in, "sqs", existing, c.Enabled, &lambda.UpdateEventSourceMappingInput{
 			UUID: existing.UUID, FunctionName: aws.String(s.qualified(in)), BatchSize: aws.Int32(batch),
 			FunctionResponseTypes: types, ScalingConfig: scaling, MaximumBatchingWindowInSeconds: i32(c.MaximumBatchingWindow),
 		})
 		return markMoved(ch, in, moved), err
 	}
 	out, err := s.createMapping(ctx, in, &lambda.CreateEventSourceMappingInput{
-		EventSourceArn: aws.String(c.ARN), FunctionName: aws.String(s.qualified(in)), BatchSize: aws.Int32(batch), Enabled: aws.Bool(true),
+		EventSourceArn: aws.String(c.ARN), FunctionName: aws.String(s.qualified(in)), BatchSize: aws.Int32(batch), Enabled: aws.Bool(eventrule.EnabledOnCreate(c.Enabled)),
 		FunctionResponseTypes: types, ScalingConfig: scaling, MaximumBatchingWindowInSeconds: i32(c.MaximumBatchingWindow),
 	})
 	return createdOf("sqs", out), safe("CreateEventSourceMapping", err)
@@ -718,14 +725,17 @@ func createdOf(source string, out *lambda.CreateEventSourceMappingOutput) Mappin
 // updateMapping updates a mapping that exists already and says what it changed:
 //   - a mapping this same operation created in an earlier, failed attempt of the apply (found by its operation tag when the step
 //     is retried) is recorded as created, so a rollback disables it;
-//   - a mapping draft-deploy owns that is disabled (a rollback disabled it) is enabled again: the deploy that brings the trigger
-//     back must consume the queue or stream. One someone else disabled, or that has no owner tag, stays as it is, with a warning.
+//   - an event with an explicit state (want) gets it, whoever owns the mapping, and the change records it so a rollback puts the
+//     previous state back;
+//   - without one, a mapping draft-deploy owns that is disabled (a rollback disabled it) is enabled again: the deploy that brings
+//     the trigger back must consume the queue or stream. One someone else disabled, or that has no owner tag, stays as it is,
+//     with a warning.
 //
-// The tags are read only when they are needed (a disabled mapping, a retry); a role that cannot read them leaves the mapping
-// treated as not owned.
-func (s *Steps) updateMapping(ctx context.Context, in SyncInput, source string, m lambdatypes.EventSourceMappingConfiguration, up *lambda.UpdateEventSourceMappingInput) (MappingChange, error) {
+// The tags are read only when they are needed (a disabled mapping without an explicit state, a retry); a role that cannot read
+// them leaves the mapping treated as not owned.
+func (s *Steps) updateMapping(ctx context.Context, in SyncInput, source string, m lambdatypes.EventSourceMappingConfiguration, want *bool, up *lambda.UpdateEventSourceMappingInput) (MappingChange, error) {
 	var tags map[string]string
-	if isDisabled(m) || in.retried {
+	if (isDisabled(m) && want == nil) || in.retried {
 		var err error
 		if tags, err = s.mappingTags(ctx, in, m); err != nil {
 			return MappingChange{}, err
@@ -738,6 +748,13 @@ func (s *Steps) updateMapping(ctx context.Context, in SyncInput, source string, 
 		change = MappingChange{UUID: aws.ToString(m.UUID), Source: source, Created: true}
 	}
 	switch {
+	case want != nil && *want && isDisabled(m):
+		up.Enabled = aws.Bool(true)
+		change.Reenabled = !createdHere
+	case want != nil && !*want && !isDisabled(m):
+		up.Enabled = aws.Bool(false)
+		change.Disabled = !createdHere
+	case want != nil:
 	case isDisabled(m) && owned:
 		up.Enabled = aws.Bool(true)
 		change.Reenabled = !createdHere
@@ -769,7 +786,7 @@ func (s *Steps) mappingTags(ctx context.Context, in SyncInput, m lambdatypes.Eve
 // warnIfDisabled: an update never sends Enabled, so a mapping someone disabled stays disabled.
 func warnIfDisabled(in SyncInput, m lambdatypes.EventSourceMappingConfiguration) {
 	if st := aws.ToString(m.State); st == "Disabled" || st == "Disabling" {
-		in.warn("trigger %s (%s) is %s in AWS and stays so: the deploy does not change the state of an existing trigger", aws.ToString(m.EventSourceArn), in.Function, strings.ToUpper(st))
+		in.warn("trigger %s (%s) is %s in AWS and stays so: its event sets no enabled state", aws.ToString(m.EventSourceArn), in.Function, strings.ToUpper(st))
 	}
 }
 
@@ -787,22 +804,27 @@ func (s *Steps) syncKinesis(ctx context.Context, in SyncInput, c kinesisConfig) 
 		return MappingChange{}, err
 	}
 	if ok {
-		ch, err := s.updateMapping(ctx, in, "kinesis", existing, &lambda.UpdateEventSourceMappingInput{
+		ch, err := s.updateMapping(ctx, in, "kinesis", existing, c.Enabled, &lambda.UpdateEventSourceMappingInput{
 			UUID: existing.UUID, FunctionName: aws.String(s.qualified(in)), BatchSize: aws.Int32(batch), MaximumBatchingWindowInSeconds: i32(c.MaximumBatchingWindow),
 		})
 		return markMoved(ch, in, moved), err
 	}
 	out, err := s.createMapping(ctx, in, &lambda.CreateEventSourceMappingInput{
 		EventSourceArn: aws.String(c.ARN), FunctionName: aws.String(s.qualified(in)), BatchSize: aws.Int32(batch),
-		StartingPosition: lambdatypes.EventSourcePosition(pos), Enabled: aws.Bool(true), MaximumBatchingWindowInSeconds: i32(c.MaximumBatchingWindow),
+		StartingPosition: lambdatypes.EventSourcePosition(pos), Enabled: aws.Bool(eventrule.EnabledOnCreate(c.Enabled)), MaximumBatchingWindowInSeconds: i32(c.MaximumBatchingWindow),
 	})
 	return createdOf("kinesis", out), safe("CreateEventSourceMapping", err)
 }
 
-// keepLiveState makes PutRule leave the state of an existing rule as it is: a new rule is
-// created ENABLED, a rule that exists is put with the state it has (a rule someone disabled
-// stays disabled, with a warning). The state is not part of the package.
-func (s *Steps) keepLiveState(ctx context.Context, in SyncInput, put *eventbridge.PutRuleInput, bus, rule string) error {
+// setState sets the State of PutRule. An explicit state of the event is sent as it is. Without
+// one, PutRule leaves the state of an existing rule as it is: a new rule is created ENABLED, a
+// rule that exists is put with the state it has (a rule someone disabled stays disabled, with a
+// warning).
+func (s *Steps) setState(ctx context.Context, in SyncInput, put *eventbridge.PutRuleInput, bus, rule string, enabled *bool) error {
+	if enabled != nil {
+		put.State = eventrule.RuleState(*enabled)
+		return nil
+	}
 	d := &eventbridge.DescribeRuleInput{Name: aws.String(rule)}
 	if bus != "" {
 		d.EventBusName = aws.String(bus)
@@ -819,7 +841,7 @@ func (s *Steps) keepLiveState(ctx context.Context, in SyncInput, put *eventbridg
 		put.State = r.State
 	}
 	if r.State == ebtypes.RuleStateDisabled {
-		in.warn("trigger %s is DISABLED in AWS and stays disabled: the deploy does not change the state of an existing trigger", rule)
+		in.warn("trigger %s is DISABLED in AWS and stays disabled: its event sets no enabled state", rule)
 	}
 	return nil
 }
@@ -1102,7 +1124,7 @@ func (s *Steps) VerifySync(in SyncInput) engine.VerifyFunc {
 			return false, "", err
 		}
 		for _, c := range p.sqs {
-			ok, err := s.mappingIs(ctx, in, c.ARN, orDefault(c.BatchSize, 10), c.MaximumBatchingWindow, func(m lambdatypes.EventSourceMappingConfiguration) bool {
+			ok, err := s.mappingIs(ctx, in, c.ARN, orDefault(c.BatchSize, 10), c.MaximumBatchingWindow, c.Enabled, func(m lambdatypes.EventSourceMappingConfiguration) bool {
 				if c.FunctionResponseType != "" && !(len(m.FunctionResponseTypes) == 1 && string(m.FunctionResponseTypes[0]) == c.FunctionResponseType) {
 					return false
 				}
@@ -1113,7 +1135,7 @@ func (s *Steps) VerifySync(in SyncInput) engine.VerifyFunc {
 			}
 		}
 		for _, c := range p.kinesis {
-			ok, err := s.mappingIs(ctx, in, c.ARN, orDefault(c.BatchSize, 100), c.MaximumBatchingWindow, nil)
+			ok, err := s.mappingIs(ctx, in, c.ARN, orDefault(c.BatchSize, 100), c.MaximumBatchingWindow, c.Enabled, nil)
 			if !ok || err != nil {
 				return false, "", err
 			}
@@ -1125,7 +1147,7 @@ func (s *Steps) VerifySync(in SyncInput) engine.VerifyFunc {
 		for _, c := range p.eb {
 			rule := c.rule(in.Function)
 			ok, err := s.ruleIs(ctx, in, doc, rule, c.EventBus, func(r *eventbridge.DescribeRuleOutput) bool {
-				return sameJSON(aws.ToString(r.EventPattern), c.Pattern)
+				return sameJSON(aws.ToString(r.EventPattern), c.Pattern) && stateIs(r, c.Enabled)
 			}, "")
 			if !ok || err != nil {
 				return false, "", err
@@ -1138,7 +1160,7 @@ func (s *Steps) VerifySync(in SyncInput) engine.VerifyFunc {
 				input = jsonString(c.Input)
 			}
 			ok, err := s.ruleIs(ctx, in, doc, rule, "", func(r *eventbridge.DescribeRuleOutput) bool {
-				return aws.ToString(r.ScheduleExpression) == c.Rate
+				return aws.ToString(r.ScheduleExpression) == c.Rate && stateIs(r, c.Enabled)
 			}, input)
 			if !ok || err != nil {
 				return false, "", err
@@ -1148,7 +1170,7 @@ func (s *Steps) VerifySync(in SyncInput) engine.VerifyFunc {
 	}
 }
 
-func (s *Steps) mappingIs(ctx context.Context, in SyncInput, arn string, batch int32, window *int, extra func(lambdatypes.EventSourceMappingConfiguration) bool) (bool, error) {
+func (s *Steps) mappingIs(ctx context.Context, in SyncInput, arn string, batch int32, window *int, want *bool, extra func(lambdatypes.EventSourceMappingConfiguration) bool) (bool, error) {
 	ms, err := s.listMappings(ctx, in, arn)
 	if err != nil || len(ms) == 0 {
 		return false, err
@@ -1163,6 +1185,9 @@ func (s *Steps) mappingIs(ctx context.Context, in SyncInput, arn string, batch i
 	if extra != nil && !extra(m) {
 		return false, nil
 	}
+	if want != nil {
+		return isDisabled(m) != *want, nil
+	}
 	if isDisabled(m) {
 		// A mapping draft-deploy owns must be consuming: one a rollback disabled is not yet applied.
 		tags, err := s.mappingTags(ctx, in, m)
@@ -1172,6 +1197,11 @@ func (s *Steps) mappingIs(ctx context.Context, in SyncInput, arn string, batch i
 		return tags[OwnerTagKey] != OwnerTagValue, nil
 	}
 	return true, nil
+}
+
+// stateIs: the rule has the state its event asks for; any state when the event sets none.
+func stateIs(r *eventbridge.DescribeRuleOutput, want *bool) bool {
+	return want == nil || r.State == eventrule.RuleState(*want)
 }
 
 func (s *Steps) ruleIs(ctx context.Context, in SyncInput, doc policyDoc, rule, bus string, same func(*eventbridge.DescribeRuleOutput) bool, input string) (bool, error) {
@@ -1187,7 +1217,7 @@ func (s *Steps) ruleIs(ctx context.Context, in SyncInput, doc policyDoc, rule, b
 		}
 		return false, safe("DescribeRule", err)
 	}
-	// The state is the live one: apply leaves an existing rule as it is, so any state is right.
+	// Without an explicit state (see stateIs) apply leaves an existing rule as it is, so any state is right.
 	if !same(r) {
 		return false, nil
 	}

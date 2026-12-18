@@ -33,6 +33,7 @@ type sqsEventConfig struct {
 	MaximumBatchingWindow *int   `json:"maximumBatchingWindow,omitempty"`
 	FunctionResponseType  string `json:"functionResponseType,omitempty"`
 	MaximumConcurrency    *int   `json:"maximumConcurrency,omitempty"`
+	Enabled               *bool  `json:"enabled,omitempty"`
 }
 
 type kinesisEventConfig struct {
@@ -40,6 +41,7 @@ type kinesisEventConfig struct {
 	StartingPosition      string `json:"startingPosition"`
 	BatchSize             int    `json:"batchSize"`
 	MaximumBatchingWindow *int   `json:"maximumBatchingWindow,omitempty"`
+	Enabled               *bool  `json:"enabled,omitempty"`
 }
 
 type eventBridgeEventConfig struct {
@@ -47,6 +49,7 @@ type eventBridgeEventConfig struct {
 	RuleName string         `json:"ruleName,omitempty"`
 	EventBus string         `json:"eventBus,omitempty"`
 	Pattern  map[string]any `json:"pattern"`
+	Enabled  *bool          `json:"enabled,omitempty"`
 }
 
 type scheduleEventConfig struct {
@@ -54,6 +57,7 @@ type scheduleEventConfig struct {
 	RuleName string         `json:"ruleName,omitempty"`
 	Rate     string         `json:"rate"`
 	Input    map[string]any `json:"input,omitempty"`
+	Enabled  *bool          `json:"enabled,omitempty"`
 }
 
 func (d *Deployer) syncEvents(ctx context.Context, logf LogFunc, functionName, alias, functionArn, aliasArn string, events []map[string]any) error {
@@ -181,10 +185,11 @@ func (d *Deployer) syncSQSEvent(ctx context.Context, logf LogFunc, functionName,
 
 	if len(existing.EventSourceMappings) > 0 {
 		esm := existing.EventSourceMappings[0]
-		warnMappingDisabled(logf, cfg.ARN, esm)
+		warnMappingDisabled(logf, cfg.ARN, esm, cfg.Enabled)
 
 		input := &lambda.UpdateEventSourceMappingInput{
 			UUID:                  esm.UUID,
+			Enabled:               cfg.Enabled,
 			FunctionName:          aws.String(qualifiedName),
 			BatchSize:             aws.Int32(batchSize),
 			FunctionResponseTypes: responseTypes,
@@ -204,7 +209,7 @@ func (d *Deployer) syncSQSEvent(ctx context.Context, logf LogFunc, functionName,
 		EventSourceArn:        aws.String(cfg.ARN),
 		FunctionName:          aws.String(qualifiedName),
 		BatchSize:             aws.Int32(batchSize),
-		Enabled:               aws.Bool(true),
+		Enabled:               aws.Bool(eventrule.EnabledOnCreate(cfg.Enabled)),
 		FunctionResponseTypes: responseTypes,
 		ScalingConfig:         scalingConfig,
 	}
@@ -241,10 +246,11 @@ func (d *Deployer) syncKinesisEvent(ctx context.Context, logf LogFunc, functionN
 
 	if len(existing.EventSourceMappings) > 0 {
 		esm := existing.EventSourceMappings[0]
-		warnMappingDisabled(logf, cfg.ARN, esm)
+		warnMappingDisabled(logf, cfg.ARN, esm, cfg.Enabled)
 
 		input := &lambda.UpdateEventSourceMappingInput{
 			UUID:         esm.UUID,
+			Enabled:      cfg.Enabled,
 			FunctionName: aws.String(qualifiedName),
 			BatchSize:    aws.Int32(batchSize),
 		}
@@ -263,7 +269,7 @@ func (d *Deployer) syncKinesisEvent(ctx context.Context, logf LogFunc, functionN
 		FunctionName:     aws.String(qualifiedName),
 		BatchSize:        aws.Int32(batchSize),
 		StartingPosition: types.EventSourcePosition(startingPosition),
-		Enabled:          aws.Bool(true),
+		Enabled:          aws.Bool(eventrule.EnabledOnCreate(cfg.Enabled)),
 	}
 
 	if cfg.MaximumBatchingWindow != nil {
@@ -275,10 +281,16 @@ func (d *Deployer) syncKinesisEvent(ctx context.Context, logf LogFunc, functionN
 	return err
 }
 
-// keepLiveRuleState sets the State of put: ENABLED for a rule that does not exist yet, the
-// state it has for one that does. A rule someone disabled stays disabled, with a warning: the
-// state of an existing trigger is not part of the config.
-func (d *Deployer) keepLiveRuleState(ctx context.Context, logf LogFunc, put *eventbridge.PutRuleInput, bus string) error {
+// setRuleState sets the State of put. An explicit state from the config is sent as it is.
+// Without one: ENABLED for a rule that does not exist yet, the state it has for one that does,
+// so a rule someone disabled stays disabled, with a warning.
+func (d *Deployer) setRuleState(ctx context.Context, logf LogFunc, put *eventbridge.PutRuleInput, bus string, enabled *bool) error {
+	if enabled != nil {
+		put.State = eventrule.RuleState(*enabled)
+
+		return nil
+	}
+
 	put.State = ebtypes.RuleStateEnabled
 
 	in := &eventbridge.DescribeRuleInput{Name: put.Name}
@@ -301,16 +313,21 @@ func (d *Deployer) keepLiveRuleState(ctx context.Context, logf LogFunc, put *eve
 	}
 
 	if r.State == ebtypes.RuleStateDisabled {
-		logf("  warning: rule %s is DISABLED in AWS and stays disabled: the deploy does not change the state of an existing trigger", aws.ToString(put.Name))
+		logf("  warning: rule %s is DISABLED in AWS and stays disabled: its event sets no enabled state", aws.ToString(put.Name))
 	}
 
 	return nil
 }
 
-// warnMappingDisabled: an update never sends Enabled, so a mapping someone disabled stays disabled.
-func warnMappingDisabled(logf LogFunc, arn string, m types.EventSourceMappingConfiguration) {
+// warnMappingDisabled: an update without an explicit state does not send Enabled, so a mapping
+// someone disabled stays disabled.
+func warnMappingDisabled(logf LogFunc, arn string, m types.EventSourceMappingConfiguration, enabled *bool) {
+	if enabled != nil {
+		return
+	}
+
 	if st := aws.ToString(m.State); st == "Disabled" || st == "Disabling" {
-		logf("  warning: event source mapping %s is %s in AWS and stays so: the deploy does not change the state of an existing trigger", format.ShortARN(arn), strings.ToUpper(st))
+		logf("  warning: event source mapping %s is %s in AWS and stays so: its event sets no enabled state", format.ShortARN(arn), strings.ToUpper(st))
 	}
 }
 
@@ -329,7 +346,7 @@ func (d *Deployer) syncEventBridgeRule(ctx context.Context, logf LogFunc, ruleNa
 		putRuleInput.EventBusName = aws.String(cfg.EventBus)
 	}
 
-	if err := d.keepLiveRuleState(ctx, logf, putRuleInput, cfg.EventBus); err != nil {
+	if err := d.setRuleState(ctx, logf, putRuleInput, cfg.EventBus, cfg.Enabled); err != nil {
 		return err
 	}
 
@@ -351,7 +368,7 @@ func (d *Deployer) syncScheduleRule(ctx context.Context, logf LogFunc, ruleName,
 		ScheduleExpression: aws.String(cfg.Rate),
 	}
 
-	if err := d.keepLiveRuleState(ctx, logf, putRuleInput, ""); err != nil {
+	if err := d.setRuleState(ctx, logf, putRuleInput, "", cfg.Enabled); err != nil {
 		return err
 	}
 

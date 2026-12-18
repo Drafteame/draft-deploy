@@ -32,3 +32,24 @@ func TestCompareEventMappingsContinuesAfterUnsupportedEvent(t *testing.T) {
 		t.Fatal("eventBridge should be handled by its dedicated comparator")
 	}
 }
+
+func TestCompareEventMappingsReportsTheStateOnlyWhenTheEventSetsOne(t *testing.T) {
+	enabled, disabled := true, false
+	observed := []EventMapping{{SourceARN: "queue", BatchSize: 10, Enabled: &enabled}}
+
+	unset := config.ResolvedFunction{AWSName: "fn", Events: []map[string]any{{"sqs": map[string]any{"arn": "queue"}}}}
+	if changes, _ := CompareEventMappings(unset, []EventMapping{{SourceARN: "queue", BatchSize: 10, Enabled: &disabled}}); len(changes) != 0 {
+		t.Fatalf("no explicit state: changes=%v", changes)
+	}
+
+	off := config.ResolvedFunction{AWSName: "fn", Events: []map[string]any{{"sqs": map[string]any{"arn": "queue", "enabled": false}}}}
+	changes, _ := CompareEventMappings(off, observed)
+	if len(changes) != 1 || len(changes[0].Diffs) != 1 || changes[0].Diffs[0].Field != "enabled" || changes[0].Diffs[0].Desired != false {
+		t.Fatalf("changes=%v", changes)
+	}
+
+	on := config.ResolvedFunction{AWSName: "fn", Events: []map[string]any{{"sqs": map[string]any{"arn": "queue", "enabled": true}}}}
+	if changes, _ := CompareEventMappings(on, observed); len(changes) != 0 {
+		t.Fatalf("already enabled: changes=%v", changes)
+	}
+}

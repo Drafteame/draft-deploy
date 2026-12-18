@@ -15,6 +15,8 @@ type EventMapping struct {
 	BatchWindow        int
 	ResponseTypes      []string
 	MaximumConcurrency *int
+	// Enabled is the state the event asks for (nil: any state is right) or, read from AWS, the state the mapping has.
+	Enabled *bool
 }
 
 // CompareEventMappings compares only SQS/Kinesis mappings, whose ownership is
@@ -53,6 +55,7 @@ func compareEventMappings(function config.ResolvedFunction, observed []EventMapp
 				MaximumBatchingWindow *int   `json:"maximumBatchingWindow"`
 				FunctionResponseType  string `json:"functionResponseType"`
 				MaximumConcurrency    *int   `json:"maximumConcurrency"`
+				Enabled               *bool  `json:"enabled"`
 			}
 			if json.Unmarshal(data, &v) != nil || v.ARN == "" {
 				continue
@@ -65,7 +68,7 @@ func compareEventMappings(function config.ResolvedFunction, observed []EventMapp
 					batch = 100
 				}
 			}
-			mapping := EventMapping{SourceARN: v.ARN, BatchSize: batch, MaximumConcurrency: v.MaximumConcurrency}
+			mapping := EventMapping{SourceARN: v.ARN, BatchSize: batch, MaximumConcurrency: v.MaximumConcurrency, Enabled: v.Enabled}
 			if v.MaximumBatchingWindow != nil {
 				mapping.BatchWindow = *v.MaximumBatchingWindow
 			}
@@ -114,7 +117,17 @@ func eventDiff(got, want EventMapping) []Difference {
 	add("maximumBatchingWindow", got.BatchWindow, want.BatchWindow)
 	add("functionResponseTypes", got.ResponseTypes, want.ResponseTypes)
 	add("maximumConcurrency", intPtrValue(got.MaximumConcurrency), intPtrValue(want.MaximumConcurrency))
+	if want.Enabled != nil {
+		add("enabled", boolPtrValue(got.Enabled), *want.Enabled)
+	}
 	return diffs
+}
+
+func boolPtrValue(v *bool) any {
+	if v == nil {
+		return nil
+	}
+	return *v
 }
 
 func intPtrValue(v *int) any {

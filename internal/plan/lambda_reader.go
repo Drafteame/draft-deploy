@@ -133,6 +133,8 @@ func (r LambdaReader) ReadEventMappings(ctx context.Context, name, alias string)
 			if mapping.ScalingConfig != nil {
 				item.MaximumConcurrency = intPointer(mapping.ScalingConfig.MaximumConcurrency)
 			}
+			st := awssdk.ToString(mapping.State)
+			item.Enabled = awssdk.Bool(st != "Disabled" && st != "Disabling")
 			result = append(result, item)
 		}
 		if awssdk.ToString(out.NextMarker) == "" {
@@ -176,7 +178,7 @@ func (r LambdaReader) ReadEventRules(ctx context.Context, function config.Resolv
 			}
 			return nil, fmt.Errorf("describing EventBridge rule %s: %w", rule.Name, err)
 		}
-		observed, err := r.observeRule(ctx, function, rule.Name, rule.EventBus, described.Arn, described.EventBusName, described.EventPattern, described.ScheduleExpression)
+		observed, err := r.observeRule(ctx, function, rule.Name, rule.EventBus, described.Arn, described.EventBusName, described.EventPattern, described.ScheduleExpression, described.State)
 		if err != nil {
 			return nil, err
 		}
@@ -195,7 +197,7 @@ func (r LambdaReader) ReadEventRules(ctx context.Context, function config.Resolv
 				if seen[eventrule.BusName(bus)+"|"+name] {
 					continue
 				}
-				observed, err := r.observeRule(ctx, function, name, bus, rule.Arn, rule.EventBusName, rule.EventPattern, rule.ScheduleExpression)
+				observed, err := r.observeRule(ctx, function, name, bus, rule.Arn, rule.EventBusName, rule.EventPattern, rule.ScheduleExpression, rule.State)
 				if err != nil {
 					return nil, err
 				}
@@ -216,8 +218,8 @@ func (r LambdaReader) ReadEventRules(ctx context.Context, function config.Resolv
 
 // observeRule reads every target of a rule. TargetARN and Input are those of the
 // target that points at the alias (the one adoption keeps), "" when there is none.
-func (r LambdaReader) observeRule(ctx context.Context, function config.ResolvedFunction, name, bus string, arn, busName, pattern, schedule *string) (ObservedEventRule, error) {
-	observed := ObservedEventRule{Name: name, ARN: awssdk.ToString(arn), EventBus: awssdk.ToString(busName), Pattern: parseJSON(pattern), Schedule: awssdk.ToString(schedule)}
+func (r LambdaReader) observeRule(ctx context.Context, function config.ResolvedFunction, name, bus string, arn, busName, pattern, schedule *string, state ebtypes.RuleState) (ObservedEventRule, error) {
+	observed := ObservedEventRule{Name: name, ARN: awssdk.ToString(arn), EventBus: awssdk.ToString(busName), Pattern: parseJSON(pattern), Schedule: awssdk.ToString(schedule), State: string(state)}
 	var token *string
 	for {
 		out, err := r.EventBridge.ListTargetsByRule(ctx, &eventbridge.ListTargetsByRuleInput{Rule: awssdk.String(name), EventBusName: optionalEventBus(bus), NextToken: token})

@@ -73,17 +73,44 @@ are (CONTRACTS.md, "`--function` scope"):
   alias and its resource policy stay in AWS. Triggers (event source mappings,
   EventBridge rules) of the function are not touched and keep invoking it.
 
-## State of an existing trigger
+## State of a trigger
 
-The deploy does not manage the state of a trigger once it exists, in the
-recoverable and in the classic mode:
+The `enabled` above switches a whole function. The state of one trigger is the
+`enabled` of its event (`sqs`, `kinesis`, `eventBridge`, `schedule`), a
+`Boolean?` in the jumpship `lambda-config.pkl`:
 
-- A new EventBridge rule is created `ENABLED`, and a new event source mapping
-  (SQS, Kinesis) with `Enabled = true`.
-- An update keeps the state: `PutRule` sends the state the rule has, and
-  `UpdateEventSourceMapping` does not send `Enabled`.
-- A trigger that is `DISABLED` in AWS stays disabled, and the deploy logs a
-  warning with its name. The recoverable verification accepts it as it is.
+```pkl
+schedule {
+  new {
+    name = "nightly"
+    rate = "rate(1 day)"
+    enabled = module.stage == "prod"
+  }
+}
+```
+
+The same rules hold in the recoverable and in the classic mode:
+
+| Event `enabled` | New trigger | Existing trigger |
+| --- | --- | --- |
+| unset | created enabled | keeps the state it has in AWS |
+| `true` | created enabled | enabled, if it was disabled |
+| `false` | created disabled | disabled, if it was enabled |
+
+- Without an explicit state, an update keeps the state: `PutRule` sends the
+  state the rule has (`DescribeRule` first), and `UpdateEventSourceMapping`
+  does not send `Enabled`. A trigger that is `DISABLED` in AWS stays disabled,
+  and the deploy logs a warning with its name. The recoverable verification
+  accepts any state. One exception, in the recoverable mode only: a mapping
+  draft-deploy owns that a rollback disabled is enabled again.
+- With an explicit state, every deploy applies it, whoever created the trigger
+  and whatever state it has, and logs no warning: `PutRule` and
+  `UpdateEventSourceMapping` send it. The recoverable verification requires it.
+- A rollback of the recoverable mode puts back the state of a mapping the
+  deploy enabled or disabled. EventBridge rules are not rolled back (see
+  `Undoer`), their state included.
+- `plan` compares the state only when the event sets it: field `enabled` of a
+  mapping, field `state` (`ENABLED`, `DISABLED`) of a rule.
 
 ## Version skew
 
