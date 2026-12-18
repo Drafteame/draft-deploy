@@ -25,6 +25,7 @@ const (
 	ClassifyKeyLayers              = "layers"
 	ClassifyKeyEnv                 = "environment"
 	ClassifyKeySnapStart           = "snapStart"
+	ClassifyKeyTracing             = "tracing" // Lambda TracingConfig mode: Active or PassThrough
 	ClassifyKeyRole                = "role"
 	ClassifyKeyArchitectures       = "architectures"
 	ClassifyKeyArchitecture        = "architecture" // fallback when architectures is absent
@@ -293,7 +294,7 @@ func classifyUnstable(key string, o model.FunctionSnapshot) (ClassifyUnstable, b
 var classifyConfigOrder = []string{
 	ClassifyKeyRuntime, ClassifyKeyHandler, ClassifyKeyMemory, ClassifyKeyTimeout, ClassifyKeyLayers,
 	ClassifyKeyEnv, ClassifyKeySnapStart, ClassifyKeyRole, ClassifyKeyArchitectures,
-	ClassifyKeyVPCSubnets, ClassifyKeyVPCSecurityGroups,
+	ClassifyKeyVPCSubnets, ClassifyKeyVPCSecurityGroups, ClassifyKeyTracing,
 }
 
 // classifyHasLatest reports whether the snapshot carries the configuration of
@@ -650,6 +651,7 @@ func classifyPublished(d model.ManifestFunction, o model.PublishedConfig) ([]str
 		func() error { return classifyArchitectures(d, o, mark) },
 		func() error { return list(ClassifyKeyVPCSubnets, o.VPCSubnetIDs, false) },
 		func() error { return list(ClassifyKeyVPCSecurityGroups, o.VPCSecurityGroupIDs, false) },
+		func() error { return str(ClassifyKeyTracing, o.Tracing, nil) },
 	}
 	for _, step := range steps {
 		if err := step(); err != nil {

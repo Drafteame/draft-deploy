@@ -275,12 +275,17 @@ func functionVersion(c *types.FunctionConfiguration) *LambdaVersionState {
 	if len(c.Architectures) > 0 {
 		v.Architecture = string(c.Architectures[0])
 	}
+	v.Tracing = "PassThrough"
+	if c.TracingConfig != nil && c.TracingConfig.Mode != "" {
+		v.Tracing = string(c.TracingConfig.Mode)
+	}
 	return v
 }
 
 func copyVersion(state *LambdaState, v *LambdaVersionState) {
 	state.Runtime, state.MemorySize, state.Timeout, state.Role, state.Architecture = v.Runtime, v.MemorySize, v.Timeout, v.Role, v.Architecture
 	state.Environment, state.Layers, state.VPC = v.Environment, v.Layers, v.VPC
+	state.Tracing = v.Tracing
 }
 
 func intValue(v *int32) int {
@@ -299,6 +304,7 @@ func intPointer(v *int32) *int {
 
 type LambdaVersionState struct {
 	Runtime, Architecture, Role string
+	Tracing                     string
 	MemorySize, Timeout         int
 	Environment                 map[string]string
 	Layers                      []string

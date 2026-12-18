@@ -71,3 +71,20 @@ func TestCompareLambdaEnvironmentOmitsEqualKeys(t *testing.T) {
 	}
 	t.Fatal("expected environment diff")
 }
+
+func TestCompareLambdaReportsTracingOnlyWhenTheServiceSetsIt(t *testing.T) {
+	base := config.ResolvedFunction{AWSName: "fn", Alias: "live", MemorySize: 128, Timeout: 3, Runtime: "provided.al2023", Architecture: "arm64"}
+	observed := LambdaState{Exists: true, MemorySize: 128, Timeout: 3, Runtime: base.Runtime, Architecture: base.Architecture, Tracing: "Active"}
+	if change, _ := CompareLambda(base, nil, observed); len(change.Diffs) != 0 {
+		t.Fatalf("diffs = %v, want none: tracing is not managed", change.Diffs)
+	}
+	base.Tracing = "Active"
+	if change, _ := CompareLambda(base, nil, observed); len(change.Diffs) != 0 {
+		t.Fatalf("diffs = %v, want none: equal", change.Diffs)
+	}
+	base.Tracing = "PassThrough"
+	change, _ := CompareLambda(base, nil, observed)
+	if len(change.Diffs) != 1 || change.Diffs[0].Field != "tracing" || change.Diffs[0].Observed != "Active" || change.Diffs[0].Desired != "PassThrough" {
+		t.Fatalf("diffs = %v, want a tracing difference Active -> PassThrough", change.Diffs)
+	}
+}

@@ -247,3 +247,23 @@ func TestCreateFromManifest(t *testing.T) {
 		t.Fatalf("a function cannot be created without role: %v", err)
 	}
 }
+
+func TestCreateFunctionSendsTheTracingModeOnlyWhenSet(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	if _, err := e.steps.CreateFunction(t.Context(), createInput()); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.lam.creates[0]; got.TracingConfig != nil {
+		t.Fatalf("tracing = %+v, want none: AWS keeps its default", got.TracingConfig)
+	}
+	e = newEnv(t)
+	in := createInput()
+	in.Tracing = "Active"
+	if _, err := e.steps.CreateFunction(t.Context(), in); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.lam.creates[0]; got.TracingConfig == nil || got.TracingConfig.Mode != lambdatypes.TracingModeActive {
+		t.Fatalf("tracing = %+v, want Active", got.TracingConfig)
+	}
+}

@@ -182,8 +182,8 @@ func buildPlan(pi planInput) ([]PlanStep, error) {
 				Handler: handlerOf(m), Architecture: arch(m), MemoryMB: cfgInt(m, planner.ClassifyKeyMemory),
 				TimeoutSec: cfgInt(m, planner.ClassifyKeyTimeout), Layers: cfgStrings(m, planner.ClassifyKeyLayers),
 				Env: cfgMap(m, planner.ClassifyKeyEnv), SubnetIDs: cfgStrings(m, planner.ClassifyKeyVPCSubnets),
-				SecurityIDs: cfgStrings(m, planner.ClassifyKeyVPCSecurityGroups),
-				Code:        lifecycle.Code{Bucket: pi.d.Bucket, Key: z.Key, ObjectVersion: z.VersionID}, CodeSHA256: m.ZipSHA256,
+				SecurityIDs: cfgStrings(m, planner.ClassifyKeyVPCSecurityGroups), Tracing: cfgString(m, planner.ClassifyKeyTracing),
+				Code: lifecycle.Code{Bucket: pi.d.Bucket, Key: z.Key, ObjectVersion: z.VersionID}, CodeSHA256: m.ZipSHA256,
 			}})
 		case model.StepUpdateCode:
 			z, ok := pi.pkg.Zips[cs.Function]

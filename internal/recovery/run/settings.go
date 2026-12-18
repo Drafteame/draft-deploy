@@ -125,6 +125,8 @@ func changeSettings(m model.ManifestFunction, fields []string) lambdasteps.Setti
 			s.Env = cfgMap(m, f)
 		case planner.ClassifyKeySnapStart:
 			s.SnapStart = cfgString(m, f)
+		case planner.ClassifyKeyTracing:
+			s.Tracing = cfgString(m, f)
 		case planner.ClassifyKeyRole:
 			s.Role = cfgString(m, f)
 		case planner.ClassifyKeyVPCSubnets, planner.ClassifyKeyVPCSecurityGroups:
@@ -147,7 +149,7 @@ func changeSettings(m model.ManifestFunction, fields []string) lambdasteps.Setti
 // requires.
 //
 // TODO(L1 round): L1 does not read yet FunctionSnapshot.Latest,
-// VersionCodeSHA256 nor PublishedConfig.EphemeralStorageMB, Tracing, DeadLetter,
+// VersionCodeSHA256 nor PublishedConfig.EphemeralStorageMB, DeadLetter,
 // KMSKeyArn, FileSystemConfigs, Logging and VPCIPv6AllowedForDualStack. Until it
 // does, an existing function that needs a PUBLISH_VERSION cannot get its plan.
 // Nothing is guessed: guessing would make X3 compare against invented values.
@@ -199,7 +201,7 @@ func createdBaseline(m model.ManifestFunction) lambdasteps.Settings {
 	s := lambdasteps.Settings{
 		Runtime: cfgString(m, planner.ClassifyKeyRuntime), Handler: handlerOf(m), Role: cfgString(m, planner.ClassifyKeyRole),
 		Architecture: arch(m), MemoryMB: cfgInt(m, planner.ClassifyKeyMemory), TimeoutSec: cfgInt(m, planner.ClassifyKeyTimeout),
-		EphemeralMB: defaultEphemeralMB, SnapStart: defaultSnapStart, Tracing: defaultTracing,
+		EphemeralMB: defaultEphemeralMB, SnapStart: defaultSnapStart, Tracing: orDefault(cfgString(m, planner.ClassifyKeyTracing), defaultTracing),
 		Layers: cfgStrings(m, planner.ClassifyKeyLayers), Env: cfgMap(m, planner.ClassifyKeyEnv),
 	}
 	if sn, sg := cfgStrings(m, planner.ClassifyKeyVPCSubnets), cfgStrings(m, planner.ClassifyKeyVPCSecurityGroups); len(sn)+len(sg) > 0 {

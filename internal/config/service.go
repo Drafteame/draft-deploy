@@ -9,26 +9,29 @@ import (
 )
 
 type ServiceConfig struct {
-	Stage         string                    `json:"stage"`
-	Region        string                    `json:"region"`
-	Name          string                    `json:"name"`
-	Type          string                    `json:"type"`
-	Role          string                    `json:"role"`
-	Observability string                    `json:"observability"`
-	Runtime       string                    `json:"runtime"`
-	Architecture  string                    `json:"architecture"`
-	Timeout       int                       `json:"timeout"`
-	MemorySize    int                       `json:"memorySize"`
-	BuildTags     string                    `json:"buildTags"`
-	Environment   map[string]string         `json:"environment"`
-	Layers        []string                  `json:"layers"`
-	VPC           *VPCConfig                `json:"vpc"`
-	Tags          map[string]string         `json:"tags"`
-	LogRetention  int                       `json:"logRetentionDays,omitempty"`
-	Alias         string                    `json:"alias"`
-	HTTPAPI       *HTTPAPIConfig            `json:"httpApi"`
-	Secrets       *SecretsConfig            `json:"secrets"`
-	Functions     map[string]FunctionConfig `json:"functions"`
+	Stage         string `json:"stage"`
+	Region        string `json:"region"`
+	Name          string `json:"name"`
+	Type          string `json:"type"`
+	Role          string `json:"role"`
+	Observability string `json:"observability"`
+	// Tracing is the Lambda TracingConfig mode for every function: "Active" or "PassThrough". Empty means the
+	// service does not manage it (a function keeps what it has; a new one gets AWS's PassThrough).
+	Tracing      string                    `json:"tracing,omitempty"`
+	Runtime      string                    `json:"runtime"`
+	Architecture string                    `json:"architecture"`
+	Timeout      int                       `json:"timeout"`
+	MemorySize   int                       `json:"memorySize"`
+	BuildTags    string                    `json:"buildTags"`
+	Environment  map[string]string         `json:"environment"`
+	Layers       []string                  `json:"layers"`
+	VPC          *VPCConfig                `json:"vpc"`
+	Tags         map[string]string         `json:"tags"`
+	LogRetention int                       `json:"logRetentionDays,omitempty"`
+	Alias        string                    `json:"alias"`
+	HTTPAPI      *HTTPAPIConfig            `json:"httpApi"`
+	Secrets      *SecretsConfig            `json:"secrets"`
+	Functions    map[string]FunctionConfig `json:"functions"`
 	// Skipped holds the keys of the functions the PKL disables for Stage
 	// (FunctionConfig.Enabled), sorted. Parse moves them out of Functions, so
 	// nothing downstream builds, publishes or wires them.
@@ -143,8 +146,10 @@ type FunctionConfig struct {
 	Environment            map[string]string `json:"environment,omitempty"`
 	Destinations           *Destinations     `json:"destinations,omitempty"`
 	AllowUnsafeDeploy      bool              `json:"allowUnsafeDeploy,omitempty"`
-	LogRetention           *int              `json:"logRetentionDays,omitempty"`
-	Events                 []map[string]any  `json:"events,omitempty"`
+	// Tracing overrides ServiceConfig.Tracing for this function ("Active" or "PassThrough").
+	Tracing      string           `json:"tracing,omitempty"`
+	LogRetention *int             `json:"logRetentionDays,omitempty"`
+	Events       []map[string]any `json:"events,omitempty"`
 	// Enabled switches the function per stage. A missing stage means enabled
 	// and keys of other stages are ignored.
 	Enabled map[string]bool `json:"enabled,omitempty"`
@@ -175,6 +180,7 @@ type ResolvedFunction struct {
 	ProvisionedConcurrency *int
 	Destinations           *Destinations
 	AllowUnsafeDeploy      bool
+	Tracing                string
 	LogRetentionDays       int
 	Architecture           string
 	Runtime                string
@@ -261,6 +267,7 @@ func (s *ServiceConfig) ResolveFunction(funcKey string) (ResolvedFunction, error
 		BuildTags:         s.BuildTags,
 		VPC:               s.VPC,
 		AllowUnsafeDeploy: fn.AllowUnsafeDeploy,
+		Tracing:           s.Tracing,
 		LogRetentionDays:  s.logRetention(fn),
 		SourceDir:         fn.SourceDir,
 	}
@@ -279,6 +286,9 @@ func (s *ServiceConfig) ResolveFunction(funcKey string) (ResolvedFunction, error
 	}
 	if fn.Role != "" {
 		resolved.Role = fn.Role
+	}
+	if fn.Tracing != "" {
+		resolved.Tracing = fn.Tracing
 	}
 	if fn.Concurrency != nil {
 		resolved.Concurrency = fn.Concurrency

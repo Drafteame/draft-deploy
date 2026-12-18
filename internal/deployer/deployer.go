@@ -26,18 +26,20 @@ import (
 type LogFunc func(format string, args ...any)
 
 type DeployParams struct {
-	FunctionName           string
-	Stage                  string
-	ZipFile                []byte
-	Alias                  string
-	Timeout                int
-	MemorySize             int
-	Role                   string
-	Runtime                string
-	Architecture           string
-	Environment            map[string]string
-	Layers                 []string
-	VPC                    *config.VPCConfig
+	FunctionName string
+	Stage        string
+	ZipFile      []byte
+	Alias        string
+	Timeout      int
+	MemorySize   int
+	Role         string
+	Runtime      string
+	Architecture string
+	Environment  map[string]string
+	Layers       []string
+	VPC          *config.VPCConfig
+	// Tracing is the TracingConfig mode ("Active" or "PassThrough"); empty leaves it as it is.
+	Tracing                string
 	Concurrency            *int
 	ProvisionedConcurrency *int
 	Events                 []map[string]any
@@ -192,6 +194,8 @@ func (d *Deployer) createFunction(ctx context.Context, params DeployParams) (str
 		input.Environment = &types.Environment{Variables: params.Environment}
 	}
 
+	input.TracingConfig = tracingConfig(params.Tracing)
+
 	if params.VPC != nil {
 		input.VpcConfig = &types.VpcConfig{
 			SecurityGroupIds: params.VPC.SecurityGroupIDs,
@@ -291,6 +295,8 @@ func (d *Deployer) updateConfiguration(ctx context.Context, params DeployParams)
 	if len(params.Environment) > 0 {
 		input.Environment = &types.Environment{Variables: params.Environment}
 	}
+
+	input.TracingConfig = tracingConfig(params.Tracing)
 
 	if params.VPC != nil {
 		input.VpcConfig = &types.VpcConfig{
@@ -655,4 +661,12 @@ func (d *Deployer) ensureAlias(ctx context.Context, functionName, alias, version
 	}
 
 	return aws.ToString(createOut.AliasArn), nil
+}
+
+// tracingConfig is the TracingConfig of a create or update call: nil when the service does not manage the mode.
+func tracingConfig(mode string) *types.TracingConfig {
+	if mode == "" {
+		return nil
+	}
+	return &types.TracingConfig{Mode: types.TracingMode(mode)}
 }

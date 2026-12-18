@@ -393,6 +393,9 @@ func manifestConfig(r config.ResolvedFunction, tags map[string]string) map[strin
 		"concurrency":            remove,
 		"provisionedConcurrency": remove,
 	}
+	if r.Tracing != "" {
+		cfg["tracing"] = set(r.Tracing)
+	}
 	if len(r.Environment) > 0 {
 		cfg["environment"] = set(r.Environment)
 	}

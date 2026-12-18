@@ -141,6 +141,7 @@ func deployFunction(ctx context.Context, d *deployer.Deployer, svcCfg *config.Se
 		Architecture:           resolved.Architecture,
 		Environment:            resolved.Environment,
 		VPC:                    resolved.VPC,
+		Tracing:                resolved.Tracing,
 		Layers:                 resolved.Layers,
 		Concurrency:            resolved.Concurrency,
 		ProvisionedConcurrency: resolved.ProvisionedConcurrency,

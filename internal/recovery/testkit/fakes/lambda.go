@@ -499,6 +499,9 @@ func (l *Lambda) CreateFunction(_ context.Context, in *lambda.CreateFunctionInpu
 		if in.Environment != nil {
 			cfg.Environment = &types.EnvironmentResponse{Variables: in.Environment.Variables}
 		}
+		if in.TracingConfig != nil {
+			cfg.TracingConfig = &types.TracingConfigResponse{Mode: in.TracingConfig.Mode}
+		}
 		for _, a := range in.Layers {
 			cfg.Layers = append(cfg.Layers, types.Layer{Arn: aws.String(a)})
 		}

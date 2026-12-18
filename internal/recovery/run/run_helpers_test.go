@@ -566,7 +566,10 @@ func (e *env) observeOn(ctx context.Context, r awsapi.LambdaReader, aliasName st
 					fs.CodeSHA256 = base64.StdEncoding.EncodeToString(latest[:])
 				}
 			}
-			fs.Latest.EphemeralStorageMB, fs.Latest.Tracing = 512, "PassThrough"
+			fs.Latest.EphemeralStorageMB = 512
+			if fs.Latest.Tracing == "" {
+				fs.Latest.Tracing = "PassThrough"
+			}
 			if len(fs.Latest.Architectures) == 0 {
 				fs.Latest.Architectures = []string{"arm64"} // the fake does not report it
 			}

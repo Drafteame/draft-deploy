@@ -27,6 +27,9 @@ func (s *ServiceConfig) Validate() error {
 	if err := s.validateConcurrency(); err != nil {
 		return err
 	}
+	if err := s.validateTracing(); err != nil {
+		return err
+	}
 	if err := s.validateSourceDirs(); err != nil {
 		return err
 	}
@@ -150,6 +153,21 @@ func (s *ServiceConfig) validateConcurrency() error {
 			return fmt.Errorf("function %q has concurrency %d in stage %q: a reserved concurrency below 1 is refused, "+
 				"because 0 throttles the function and no invocation runs. To have no reservation in this stage, leave concurrency out "+
 				"(the deploy removes a reservation the function has)", key, *c, s.Stage)
+		}
+	}
+	return nil
+}
+
+// validateTracing accepts "", "Active" and "PassThrough", the modes Lambda's TracingConfig takes, at the service and
+// at each function.
+func (s *ServiceConfig) validateTracing() error {
+	ok := func(v string) bool { return v == "" || v == "Active" || v == "PassThrough" }
+	if !ok(s.Tracing) {
+		return fmt.Errorf("tracing %q must be Active or PassThrough", s.Tracing)
+	}
+	for key, fn := range s.Functions {
+		if !ok(fn.Tracing) {
+			return fmt.Errorf("function %q: tracing %q must be Active or PassThrough", key, fn.Tracing)
 		}
 	}
 	return nil
