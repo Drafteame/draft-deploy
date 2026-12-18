@@ -126,10 +126,10 @@ func PointsAtAlias(arn, function, alias string) bool {
 //   - keepID is the id the alias target must have. The first match wins: a target
 //     that already points at function:alias (the one called "<rule>-target" wins
 //     when there are several, else the first by id); then the target called
-//     "<rule>-target", whatever its ARN; then the first target of the same function
-//     (any qualifier) by id. Adopting an id keeps it, so a target Serverless created
-//     keeps its own id and PutTargets moves it to the alias in place. With none, it
-//     is TargetID(rule).
+//     TargetID(rule) when it points at the same function (any qualifier); then the
+//     first target of the same function by id. Adopting an id keeps it, so a target
+//     Serverless created keeps its own id and PutTargets moves it to the alias in
+//     place. With none, it is TargetID(rule).
 //   - remove lists the other targets of the rule that point at the same function
 //     (any qualifier): a second target for the same function would deliver every
 //     event twice. Targets that point elsewhere are never touched.
