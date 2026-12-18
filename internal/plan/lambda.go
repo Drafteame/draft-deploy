@@ -63,8 +63,8 @@ func CompareLambda(desired config.ResolvedFunction, tags map[string]string, obse
 	add("runtime", observed.Runtime, desired.Runtime)
 	add("architecture", observed.Architecture, desired.Architecture)
 	add("execution role", observed.Role, desired.Role)
-	if !reflect.DeepEqual(observed.Environment, desired.Environment) {
-		change.Diffs = append(change.Diffs, Difference{Field: "environment", Observed: redactedEnvironment(observed.Environment, desired.Environment, true), Desired: redactedEnvironment(observed.Environment, desired.Environment, false)})
+	if obsEnv, wantEnv := withoutReleaseMetadata(observed.Environment, desired.Environment); !reflect.DeepEqual(obsEnv, wantEnv) {
+		change.Diffs = append(change.Diffs, Difference{Field: "environment", Observed: redactedEnvironment(obsEnv, wantEnv, true), Desired: redactedEnvironment(obsEnv, wantEnv, false)})
 	}
 	add("layers", sorted(observed.Layers), sorted(desired.Layers))
 	add("vpc", normalizeVPC(observed.VPC), normalizeVPC(desired.VPC))
@@ -108,12 +108,41 @@ func CompareLambdaLatest(desired config.ResolvedFunction, observed LambdaState) 
 	add("runtime", latest.Runtime, desired.Runtime)
 	add("architecture", latest.Architecture, desired.Architecture)
 	add("execution role", latest.Role, desired.Role)
-	if !reflect.DeepEqual(latest.Environment, desired.Environment) {
-		change.Diffs = append(change.Diffs, Difference{Field: "environment", Observed: redactedEnvironment(latest.Environment, desired.Environment, true), Desired: redactedEnvironment(latest.Environment, desired.Environment, false)})
+	if obsEnv, wantEnv := withoutReleaseMetadata(latest.Environment, desired.Environment); !reflect.DeepEqual(obsEnv, wantEnv) {
+		change.Diffs = append(change.Diffs, Difference{Field: "environment", Observed: redactedEnvironment(obsEnv, wantEnv, true), Desired: redactedEnvironment(obsEnv, wantEnv, false)})
 	}
 	add("layers", sorted(latest.Layers), sorted(desired.Layers))
 	add("vpc", normalizeVPC(latest.VPC), normalizeVPC(desired.VPC))
 	return change, len(change.Diffs) > 0
+}
+
+// withoutReleaseMetadata returns both environments without the release metadata variables that exist on both sides. The
+// deploy keeps the deployed values of those variables for a function whose code did not change, and plan cannot see the
+// code, so a difference in them only says that another commit was deployed. A variable the function does not have, or
+// the PKL does not declare, still differs. The maps passed in are not modified.
+func withoutReleaseMetadata(observed, desired map[string]string) (map[string]string, map[string]string) {
+	var drop []string
+	for _, name := range config.ReleaseMetadataVars {
+		_, inObserved := observed[name]
+		_, inDesired := desired[name]
+		if inObserved && inDesired {
+			drop = append(drop, name)
+		}
+	}
+	if len(drop) == 0 {
+		return observed, desired
+	}
+	strip := func(m map[string]string) map[string]string {
+		out := make(map[string]string, len(m))
+		for k, v := range m {
+			out[k] = v
+		}
+		for _, name := range drop {
+			delete(out, name)
+		}
+		return out
+	}
+	return strip(observed), strip(desired)
 }
 
 func redactedEnvironment(observed, desired map[string]string, observedSide bool) map[string]string {
