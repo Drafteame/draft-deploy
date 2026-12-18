@@ -4,7 +4,7 @@ package deploy
 import (
 	"errors"
 	"fmt"
-	"github.com/aws/smithy-go"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/triggers"
 	"os"
 	"strings"
 
@@ -151,25 +151,7 @@ func endOfDeploy(err error) (warn bool, line string, code int) {
 	if errors.As(err, &interrupted) {
 		return true, fmt.Sprintf("deploy interrupted: %v", err), code
 	}
-	return false, fmt.Sprintf("deploy failed: %v%s", err, awsDetail(err)), code
-}
-
-// awsDetail is the message AWS returned for the failure, for the log only: the step
-// error keeps the code, and the message says why (a bad parameter, a refused call).
-// It never goes to telemetry (see TestStepSpanTelemetry), so it is cut to 300 characters.
-func awsDetail(err error) string {
-	var api smithy.APIError
-	if !errors.As(err, &api) {
-		return ""
-	}
-	msg := strings.TrimSpace(api.ErrorMessage())
-	if msg == "" {
-		return ""
-	}
-	if len(msg) > 300 {
-		msg = msg[:300] + "..."
-	}
-	return fmt.Sprintf(" [aws %s: %s]", api.ErrorCode(), msg)
+	return false, fmt.Sprintf("deploy failed: %v%s", err, triggers.AWSDetail(err)), code
 }
 
 func GetCmd() *cobra.Command {
