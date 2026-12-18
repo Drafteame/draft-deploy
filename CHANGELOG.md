@@ -1,3 +1,9 @@
+## v0.22.3 (2026-12-18)
+
+### Bug Fixes
+
+- **rollback**: [DEV-1356] leave a moved mapping on the alias when the deploy changed $LATEST (#155)
+
 ## v0.22.2 (2026-12-18)
 
 ### Bug Fixes
