@@ -1,3 +1,9 @@
+## v0.22.1 (2026-12-18)
+
+### Bug Fixes
+
+- **eventrule**: keep EventBridge target ids within 64 chars [DEV-1189] (#151)
+
 ## v0.22.0 (2026-12-18)
 
 ### Features
