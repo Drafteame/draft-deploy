@@ -111,7 +111,7 @@ func TestPlanWithoutRuleNameStillProposesTheRenameAndWarnsAboutTheServerlessRule
 	}
 }
 
-func TestSecondTargetOfTheSameFunctionIsADeleteAndAMissingAliasTargetACreate(t *testing.T) {
+func TestUnqualifiedTargetIsAdoptedAndSecondTargetOfTheSameFunctionIsDeleted(t *testing.T) {
 	function := serverlessFunction(map[string]any{"ruleName": testRule})
 	unqualified := "arn:aws:lambda:us-east-2:111122223333:function:" + testFunction
 	got := CompareEventRules(function, []ObservedEventRule{serverlessRule(ObservedTarget{ID: "a", ARN: testAliasARN}, ObservedTarget{ID: "b", ARN: unqualified})}, policyFor("x", testRuleARN))
@@ -124,7 +124,7 @@ func TestSecondTargetOfTheSameFunctionIsADeleteAndAMissingAliasTargetACreate(t *
 		kinds = append(kinds, string(c.Action)+" "+c.Resource.Type)
 	}
 	sort.Strings(kinds)
-	if strings.Join(kinds, ",") != "CREATE EventBridge target,DELETE EventBridge target,UPDATE EventBridge rule" {
+	if strings.Join(kinds, ",") != "CREATE EventBridge target,UPDATE EventBridge rule" {
 		t.Fatalf("changes = %v", kinds)
 	}
 }

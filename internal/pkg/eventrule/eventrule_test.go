@@ -2,6 +2,7 @@ package eventrule
 
 import (
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -51,20 +52,44 @@ func TestPlanTargets(t *testing.T) {
 		keep   string
 		remove []string
 	}{
-		"none":                 {nil, "r-target", nil},
-		"own id on alias":      {[]Target{{"sls", alias}}, "sls", nil},
-		"draft id wins":        {[]Target{{"sls", alias}, {"r-target", alias}}, "r-target", []string{"sls"}},
-		"first by id":          {[]Target{{"b", alias}, {"a", alias}}, "a", []string{"b"}},
-		"unqualified replaced": {[]Target{{"sls", unq}}, "r-target", []string{"sls"}},
-		"foreign kept":         {[]Target{{"sls", alias}, {"x", "arn:aws:sqs:us-east-2:1:q"}}, "sls", nil},
-		"other alias is a dup": {[]Target{{"sls", alias}, {"v", "arn:aws:lambda:us-east-2:1:function:svc-dev-fn:other"}}, "sls", []string{"v"}},
-		"other function kept":  {[]Target{{"sls", alias}, {"o", "arn:aws:lambda:us-east-2:1:function:svc-dev-fn2:live"}}, "sls", nil},
+		"none":                   {nil, "r-target", nil},
+		"own id on alias":        {[]Target{{"sls", alias}}, "sls", nil},
+		"draft id wins":          {[]Target{{"sls", alias}, {"r-target", alias}}, "r-target", []string{"sls"}},
+		"first by id":            {[]Target{{"b", alias}, {"a", alias}}, "a", []string{"b"}},
+		"unqualified adopted":    {[]Target{{"sls", unq}}, "sls", nil},
+		"alias and unqualified":  {[]Target{{"sls", unq}, {"a", alias}}, "a", []string{"sls"}},
+		"unqualified and own id": {[]Target{{"sls", unq}, {"r-target", unq}}, "r-target", []string{"sls"}},
+		"foreign kept":           {[]Target{{"sls", alias}, {"x", "arn:aws:sqs:us-east-2:1:q"}}, "sls", nil},
+		"other alias is a dup":   {[]Target{{"sls", alias}, {"v", "arn:aws:lambda:us-east-2:1:function:svc-dev-fn:other"}}, "sls", []string{"v"}},
+		"other function kept":    {[]Target{{"sls", alias}, {"o", "arn:aws:lambda:us-east-2:1:function:svc-dev-fn2:live"}}, "sls", nil},
 	}
 	for name, c := range cases {
 		keep, remove := PlanTargets(c.in, "r", "svc-dev-fn", "live")
 		if keep != c.keep || !slices.Equal(remove, c.remove) {
 			t.Errorf("%s: keep=%q remove=%v, want %q %v", name, keep, remove, c.keep, c.remove)
 		}
+	}
+}
+
+func TestTargetIDCap(t *testing.T) {
+	long := strings.Repeat("r", 64)
+	if got := TargetID(long); len(got) != 64 || got != strings.Repeat("r", 57)+"-target" {
+		t.Errorf("64-char rule: %q (len %d)", got, len(got))
+	}
+	if got := TargetID("svc-rule"); got != "svc-rule-target" {
+		t.Errorf("short rule: %q", got)
+	}
+}
+
+func TestPlanTargetsLongRuleNoDrift(t *testing.T) {
+	long := "seasons-feature-TriggersyncleagueseasonsEventsRuleS-Rbz92qsJRCWw"
+	unq := "arn:aws:lambda:us-east-2:1:function:svc-dev-fn"
+	keep, remove := PlanTargets([]Target{{"triggersyncleagueseasonsSchedule", unq}}, long, "svc-dev-fn", "live")
+	if keep != "triggersyncleagueseasonsSchedule" || len(remove) != 0 {
+		t.Errorf("keep=%q remove=%v", keep, remove)
+	}
+	if len(TargetID(long)) > 64 {
+		t.Errorf("target id longer than 64: %d", len(TargetID(long)))
 	}
 }
 
