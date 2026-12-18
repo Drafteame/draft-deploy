@@ -1,3 +1,9 @@
+## v0.22.0 (2026-12-18)
+
+### Features
+
+- **triggers**: apply the enabled state an event sets to its trigger on every deploy [DEV-975] (#150)
+
 ## v0.21.0 (2026-12-17)
 
 ### Features
