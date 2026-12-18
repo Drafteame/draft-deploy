@@ -298,6 +298,9 @@ func (s *Session) Finish(err error) {
 const (
 	stableTries = 5
 	stableWait  = 10 * time.Second
+	// observeThrottleTries rounds of a whole observation when its reads end throttled, observeThrottleWait apart.
+	observeThrottleTries = 6
+	observeThrottleWait  = 30 * time.Second
 )
 
 // Run executes G1-A: see the package documentation. On error nothing is left
@@ -802,6 +805,15 @@ func (r *runner) writeFunctions(ctx context.Context, class planner.ClassifyResul
 // observe reads AWS (read-only) for the targets.
 func (r *runner) observe(targets []observe.Target) (model.Snapshot, error) {
 	snap, err := r.observeRaw(targets)
+	// A read that still ends in a throttle after the client's own 12 attempts (or its waiting budget)
+	// says nothing about AWS state: observe again, a bounded number of times, instead of blocking.
+	for try := 1; err != nil && try < observeThrottleTries && telemetry.ClassifyError(err) == telemetry.ClassThrottle; try++ {
+		if serr := r.clk.Sleep(r.ctx, observeThrottleWait); serr != nil {
+			return snap, serr
+		}
+		telemetry.ObserveRetry(r.ctx, observeThrottleWait)
+		snap, err = r.observeRaw(targets)
+	}
 	if err != nil {
 		return snap, err
 	}
