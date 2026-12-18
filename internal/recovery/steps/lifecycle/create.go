@@ -42,6 +42,7 @@ type CreateInput struct {
 	Env          map[string]string
 	SubnetIDs    []string
 	SecurityIDs  []string
+	Tracing      string // "Active" or "PassThrough"; empty leaves AWS's default
 	Code         Code
 	// CodeSHA256 is the ZipSHA256 of the manifest (hex, or Lambda's base64). When
 	// set, the verify requires the function to carry that code.
@@ -88,6 +89,9 @@ func (in CreateInput) lambdaInput() *lambda.CreateFunctionInput {
 	}
 	if len(in.Env) > 0 {
 		out.Environment = &lambdatypes.Environment{Variables: maps.Clone(in.Env)}
+	}
+	if in.Tracing != "" {
+		out.TracingConfig = &lambdatypes.TracingConfig{Mode: lambdatypes.TracingMode(in.Tracing)}
 	}
 	if len(in.SubnetIDs) > 0 || len(in.SecurityIDs) > 0 {
 		out.VpcConfig = &lambdatypes.VpcConfig{SubnetIds: slices.Clone(in.SubnetIDs), SecurityGroupIds: slices.Clone(in.SecurityIDs)}
@@ -323,6 +327,7 @@ func CreateFromManifest(fn model.ManifestFunction, code Code) (CreateInput, erro
 	str(planner.ClassifyKeyRuntime, &in.Runtime)
 	str(planner.ClassifyKeyRole, &in.Role)
 	str(planner.ClassifyKeyHandler, &in.Handler)
+	str(planner.ClassifyKeyTracing, &in.Tracing)
 	num(planner.ClassifyKeyMemory, &in.MemoryMB)
 	num(planner.ClassifyKeyTimeout, &in.TimeoutSec)
 	list(planner.ClassifyKeyLayers, &in.Layers)

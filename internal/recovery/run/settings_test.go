@@ -84,3 +84,29 @@ func TestRealL1ObservationBuildsThePlan(t *testing.T) {
 		t.Fatalf("info = %+v", s.Plan.Info)
 	}
 }
+
+func tracingManifest(mode string) model.ManifestFunction {
+	cfg := map[string]model.ManifestField{}
+	if mode != "" {
+		cfg["tracing"] = model.ManifestField{Action: model.FieldSet, Value: mode}
+	}
+	return model.ManifestFunction{Name: "svc-dev-a", Config: cfg}
+}
+
+func TestCreatedBaselineTracingFollowsTheManifestAndDefaultsToPassThrough(t *testing.T) {
+	if got := createdBaseline(tracingManifest("")).Tracing; got != "PassThrough" {
+		t.Fatalf("tracing = %q, want PassThrough", got)
+	}
+	if got := createdBaseline(tracingManifest("Active")).Tracing; got != "Active" {
+		t.Fatalf("tracing = %q, want Active", got)
+	}
+}
+
+func TestChangeSettingsCarriesTracingOnlyWhenItChanged(t *testing.T) {
+	if got := changeSettings(tracingManifest("Active"), []string{"tracing"}).Tracing; got != "Active" {
+		t.Fatalf("tracing = %q, want Active", got)
+	}
+	if got := changeSettings(tracingManifest("Active"), []string{"memorySize"}).Tracing; got != "" {
+		t.Fatalf("tracing = %q, want empty (preserve)", got)
+	}
+}

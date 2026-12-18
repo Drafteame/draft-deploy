@@ -28,6 +28,7 @@ type LambdaState struct {
 	Latest       *LambdaVersionState
 	Live         *LambdaVersionState
 	Destinations *config.Destinations
+	Tracing      string // Lambda TracingConfig mode of the observed version: Active or PassThrough
 	// AliasMissing: the function exists but the alias the PKL names does not (a function adopted from Serverless
 	// before its first deploy). The deploy creates the alias; nothing is live yet.
 	AliasMissing bool
@@ -68,6 +69,9 @@ func CompareLambda(desired config.ResolvedFunction, tags map[string]string, obse
 	}
 	add("layers", sorted(observed.Layers), sorted(desired.Layers))
 	add("vpc", normalizeVPC(observed.VPC), normalizeVPC(desired.VPC))
+	if desired.Tracing != "" {
+		add("tracing", observed.Tracing, desired.Tracing)
+	}
 	add("reservedConcurrency", valueOrNil(observed.Reserved), valueOrNil(desired.Concurrency))
 	add("provisionedConcurrency", valueOrNil(observed.Provisioned), valueOrNil(desired.ProvisionedConcurrency))
 	add("tags", managedTags(observed.Tags), managedTags(tags))
@@ -113,6 +117,9 @@ func CompareLambdaLatest(desired config.ResolvedFunction, observed LambdaState) 
 	}
 	add("layers", sorted(latest.Layers), sorted(desired.Layers))
 	add("vpc", normalizeVPC(latest.VPC), normalizeVPC(desired.VPC))
+	if desired.Tracing != "" {
+		add("tracing", latest.Tracing, desired.Tracing)
+	}
 	return change, len(change.Diffs) > 0
 }
 
