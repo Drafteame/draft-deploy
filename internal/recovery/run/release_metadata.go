@@ -3,14 +3,15 @@ package run
 import (
 	"context"
 
+	"github.com/Drafteame/draft-deploy/internal/config"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/planner"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
 // ReleaseMetadataVars are the environment variables that carry the release (the commit) and nothing the function reads
-// to behave. The list is fixed (DEV-1015): make it configurable only if a service needs it.
-var ReleaseMetadataVars = []string{"APP_VERSION", "DD_VERSION", "DD_GIT_COMMIT_SHA"}
+// to behave. The list lives in config so that plan can use it too (DEV-1366).
+var ReleaseMetadataVars = config.ReleaseMetadataVars
 
 // keepDeployedReleaseMetadata is the manifest the run plans with: for a function whose package has the same code as the
 // version the alias serves, the release metadata variables keep the values that are deployed, so a commit that did not
