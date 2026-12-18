@@ -1810,4 +1810,7 @@ on `deploy` and on `prepare` (recoverable mode only). Everything below is off wi
   created or updated and give the command that moves AWSCURRENT back (`aws secretsmanager update-secret-version-stage ...`), and name the
   keys the deploy deleted with the command that restores them. Nothing runs it.
 - **What never leaves memory.** The values. The ledger, the OP, the STATE, the report, the log, the spans and the error messages carry
-  names and versions; an AWS error carries its operation and code, not its text.
+  names and versions; an AWS error carries its operation and code, not its text. One exception, for the log line of a failed deploy
+  only: `triggers.AWSDetail` adds the AWS message of the EventBridge calls PutRule, PutTargets, RemoveTargets, DescribeRule,
+  ListTargetsByRule and DeleteRule (their inputs are rule names, target ids and ARNs), with `Value '...'` replaced and the text cut
+  to 300 characters. It never goes to the step error, the ledger or the spans.

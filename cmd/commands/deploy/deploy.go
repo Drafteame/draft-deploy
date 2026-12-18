@@ -4,6 +4,7 @@ package deploy
 import (
 	"errors"
 	"fmt"
+	"github.com/Drafteame/draft-deploy/internal/recovery/steps/triggers"
 	"os"
 	"strings"
 
@@ -150,7 +151,7 @@ func endOfDeploy(err error) (warn bool, line string, code int) {
 	if errors.As(err, &interrupted) {
 		return true, fmt.Sprintf("deploy interrupted: %v", err), code
 	}
-	return false, fmt.Sprintf("deploy failed: %v", err), code
+	return false, fmt.Sprintf("deploy failed: %v%s", err, triggers.AWSDetail(err)), code
 }
 
 func GetCmd() *cobra.Command {
