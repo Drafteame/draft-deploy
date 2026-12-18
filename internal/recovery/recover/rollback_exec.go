@@ -523,7 +523,8 @@ func (r *rollbacker) restoreFields() error {
 // undoTriggers puts back what the deploy's SYNC_TRIGGERS recorded for each function: the mappings it created are disabled (never
 // deleted) and the ones it updated get their previous values. A function the deploy created is skipped (deleting it removes its
 // mappings), and so is one whose undo is already confirmed (a resumed rollback). What the ledger does not record, or what no
-// client was given for, is not guessed: warnTriggers says it.
+// client was given for, is not guessed: warnTriggers says it. A mapping the deploy moved off the unqualified function stays on
+// the alias when the deploy changed $LATEST (leftOnAlias), and the result names it.
 func (r *rollbacker) undoTriggers() error {
 	if r.kit.undo == nil {
 		return nil
@@ -545,7 +546,16 @@ func (r *rollbacker) undoTriggers() error {
 		if alias == "" {
 			alias = att.Alias
 		}
-		if _, err := r.kit.undo.Undo(r.work, triggers.UndoInput{Function: name, Alias: alias, OpID: r.state.ActiveOperationID, Mappings: rec.Mappings}); err != nil {
+		// A mapping the deploy moved off the unqualified function stays on the alias when the deploy also changed $LATEST:
+		// moving it back would deliver its events to the code of the failed deploy (see leftOnAlias).
+		// Its batch, window and concurrency settings still go back to their previous values (Moved=false: fields only).
+		undo := slices.Clone(rec.Mappings)
+		for i := range undo {
+			if r.leftOnAlias(undo[i]) {
+				undo[i].Moved = false
+			}
+		}
+		if _, err := r.kit.undo.Undo(r.work, triggers.UndoInput{Function: name, Alias: alias, OpID: r.state.ActiveOperationID, Mappings: undo}); err != nil {
 			return err
 		}
 		if r.triggersUndone == nil {
@@ -554,6 +564,26 @@ func (r *rollbacker) undoTriggers() error {
 		r.triggersUndone[name] = true
 	}
 	return nil
+}
+
+// leftOnAlias reports whether undoing change would attach a mapping to $LATEST while the failed deploy changed $LATEST:
+// the deploy moved the mapping from the unqualified function to the alias (Moved), and its previous function has no
+// qualifier. Once the aliases are back on the published version, a mapping left on the alias delivers to that version;
+// one put back on the unqualified function would run the code or configuration the deploy left in $LATEST. The next
+// deploy synchronizes the mapping again.
+func (r *rollbacker) leftOnAlias(c triggers.MappingChange) bool {
+	return r.view.latestTouched && c.Moved && unqualifiedFunction(c.PreviousFunction)
+}
+
+// unqualifiedFunction reports whether a function name or ARN carries no version or alias qualifier.
+func unqualifiedFunction(f string) bool {
+	if f == "" {
+		return false
+	}
+	if strings.HasPrefix(f, "arn:") {
+		return strings.Count(f, ":") < 7 // arn:aws:lambda:region:account:function:name
+	}
+	return !strings.Contains(f, ":")
 }
 
 // warnTriggers says, in the result, what the rollback did to the triggers and what it left.
@@ -579,6 +609,11 @@ func (r *rollbacker) warnTriggers() {
 		case r.view.undone[name] || r.triggersUndone[name]:
 			for _, why := range triggers.Unrestorable(rec.Mappings) {
 				r.warn("triggers of %s: %s", name, why)
+			}
+			for _, c := range rec.Mappings {
+				if r.leftOnAlias(c) {
+					r.warn("triggers of %s: event source mapping %s left on :%s: putting it back on the unqualified function would deliver its events to $LATEST, which keeps the code or configuration of the failed deploy", name, c.UUID, orDefaultAlias(rec.Alias, r.in.aliasName()))
+				}
 			}
 		}
 	}
@@ -735,4 +770,11 @@ func (r *rollbacker) provisionedBack(name, aliasName string, want *int32) bool {
 		return false
 	}
 	return aws.ToInt32(out.RequestedProvisionedConcurrentExecutions) == *want && out.Status == lambdatypes.ProvisionedConcurrencyStatusEnumReady
+}
+
+func orDefaultAlias(alias, fallback string) string {
+	if alias != "" {
+		return alias
+	}
+	return fallback
 }
