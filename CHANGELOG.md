@@ -1,3 +1,10 @@
+## v0.22.2 (2026-12-18)
+
+### Bug Fixes
+
+- **deploy**: log the AWS error message of a failed deploy [DEV-1189] (#152)
+- **run**: [DEV-1358] retry the final observation on AWS throttling instead of blocking (#153)
+
 ## v0.22.1 (2026-12-18)
 
 ### Bug Fixes
