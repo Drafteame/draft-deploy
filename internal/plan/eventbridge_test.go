@@ -242,3 +242,27 @@ func TestReadEventRulesListsOtherRulesOfTheFunctionAliasOnly(t *testing.T) {
 		t.Fatalf("rules=%+v err=%v", rules, err)
 	}
 }
+
+func TestCompareEventRulesReportsTheStateOnlyWhenTheEventSetsOne(t *testing.T) {
+	target := ObservedTarget{ID: "t", ARN: testAliasARN}
+	disabled := serverlessRule(target)
+	disabled.State = string(ebtypes.RuleStateDisabled)
+	policy := policyFor("eb-"+testRule, testRuleARN)
+
+	for _, c := range CompareEventRules(serverlessFunction(map[string]any{"ruleName": testRule}), []ObservedEventRule{disabled}, policy).Changes {
+		if c.Action == Update {
+			t.Fatalf("no explicit state: %v", c)
+		}
+	}
+
+	got := CompareEventRules(serverlessFunction(map[string]any{"ruleName": testRule, "enabled": true}), []ObservedEventRule{disabled}, policy)
+	found := false
+	for _, c := range got.Changes {
+		if c.Action == Update && c.Resource.Name == testRule && len(c.Diffs) == 1 && c.Diffs[0].Field == "state" && c.Diffs[0].Desired == "ENABLED" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("changes=%v, want a state update", got.Changes)
+	}
+}
