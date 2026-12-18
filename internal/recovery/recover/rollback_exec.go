@@ -548,7 +548,13 @@ func (r *rollbacker) undoTriggers() error {
 		}
 		// A mapping the deploy moved off the unqualified function stays on the alias when the deploy also changed $LATEST:
 		// moving it back would deliver its events to the code of the failed deploy (see leftOnAlias).
-		undo := slices.DeleteFunc(slices.Clone(rec.Mappings), func(c triggers.MappingChange) bool { return r.leftOnAlias(c) })
+		// Its batch, window and concurrency settings still go back to their previous values (Moved=false: fields only).
+		undo := slices.Clone(rec.Mappings)
+		for i := range undo {
+			if r.leftOnAlias(undo[i]) {
+				undo[i].Moved = false
+			}
+		}
 		if _, err := r.kit.undo.Undo(r.work, triggers.UndoInput{Function: name, Alias: alias, OpID: r.state.ActiveOperationID, Mappings: undo}); err != nil {
 			return err
 		}

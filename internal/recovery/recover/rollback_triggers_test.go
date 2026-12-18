@@ -445,3 +445,23 @@ func TestRollbackOfAnAliasTheDeployCreatedStillRefusesBeforeAnyMappingWrite(t *t
 		t.Fatalf("%d mapping write(s) before the refusal", len(m.updates))
 	}
 }
+
+// A mapping left on the alias still gets the batch settings it had before the deploy; only its attachment stays.
+func TestRollbackRestoresTheFieldsOfAMappingLeftOnTheAlias(t *testing.T) {
+	alias := lambdaARN(rbName("a")) + ":live"
+	result := `{"events":1,"mappings":[{"uuid":"moved-1","source":"sqs","moved":true,"previousFunction":"` + rbName("a") + `","previousBatchSize":10}],"mode":"apply"}`
+	f := movedFixture(t, true, result)
+	moved := rbMovedMapping("moved-1", alias)
+	moved.BatchSize = aws.Int32(5) // the sync changed it from 10
+	m := newRBMappings(moved)
+
+	if _, err := f.rollbackWithTriggers(m); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if got := aws.ToString(m.byID["moved-1"].FunctionArn); got != alias {
+		t.Fatalf("the mapping delivers to %s, want it left on %s", got, alias)
+	}
+	if got := aws.ToInt32(m.byID["moved-1"].BatchSize); got != 10 {
+		t.Fatalf("batch size %d, want the previous 10", got)
+	}
+}
