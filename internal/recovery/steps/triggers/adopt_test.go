@@ -106,7 +106,7 @@ func TestAnEventBridgeRuleIsAdoptedToo(t *testing.T) {
 	}
 }
 
-func TestATargetOnTheUnqualifiedFunctionIsReplacedAfterTheAliasTargetIsPut(t *testing.T) {
+func TestATargetOnTheUnqualifiedFunctionIsAdoptedAndMovedToTheAlias(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
 	e.aws.seedServerless(slsRule, "sls-unqualified", unqualified)
@@ -115,12 +115,12 @@ func TestATargetOnTheUnqualifiedFunctionIsReplacedAfterTheAliasTargetIsPut(t *te
 		t.Fatal(err)
 	}
 	got := e.aws.targets[slsRule]
-	if len(got) != 1 || aws.ToString(got[0].Id) != slsRule+"-target" || aws.ToString(got[0].Arn) != aliasARN {
-		t.Fatalf("targets = %v, want one alias target", got)
+	if len(got) != 1 || aws.ToString(got[0].Id) != "sls-unqualified" || aws.ToString(got[0].Arn) != aliasARN {
+		t.Fatalf("targets = %v, want one alias target keeping its id", got)
 	}
 	ev := e.log.get()
-	if slices.Index(ev, "PutTargets") > slices.Index(ev, "RemoveTargets") || slices.Index(ev, "RemoveTargets") < 0 {
-		t.Fatalf("the alias target must be put before the old one is removed: %v", ev)
+	if slices.Index(ev, "PutTargets") < 0 || slices.Index(ev, "RemoveTargets") >= 0 {
+		t.Fatalf("the adopted target is moved in place, nothing removed: %v", ev)
 	}
 	for i, name := range ev {
 		if (name == "PutTargets" || name == "RemoveTargets" || name == "PutRule") && ev[i-1] != "guard" {

@@ -244,7 +244,7 @@ func TestAdoptedRuleKeepsItsOwnTargetIDWhateverItIs(t *testing.T) {
 	}
 }
 
-func TestAdoptedRuleReplacesATargetOnTheUnqualifiedFunction(t *testing.T) {
+func TestAdoptedRuleMovesATargetOnTheUnqualifiedFunctionToTheAlias(t *testing.T) {
 	eb, lam := newFakeEB(), &fakeLambda{}
 	seedServerless(eb, lam, "sls-target", "arn:aws:lambda:us-east-2:111122223333:function:"+testFn)
 	eb.targets["user-tracking-dev|"+slsRule] = append(eb.targets["user-tracking-dev|"+slsRule], ebtypes.Target{Id: aws.String("other"), Arn: aws.String("arn:aws:sqs:us-east-2:111122223333:q")})
@@ -258,9 +258,9 @@ func TestAdoptedRuleReplacesATargetOnTheUnqualifiedFunction(t *testing.T) {
 		ids = append(ids, aws.ToString(tg.Id)+"="+aws.ToString(tg.Arn))
 	}
 	slices.Sort(ids)
-	want := []string{"other=arn:aws:sqs:us-east-2:111122223333:q", "usertracking-dev-track-event-rule-1-target=" + testAliasARN}
+	want := []string{"other=arn:aws:sqs:us-east-2:111122223333:q", "sls-target=" + testAliasARN}
 	if !slices.Equal(ids, want) {
-		t.Fatalf("targets = %v, want %v: one alias target, the foreign target untouched, the unqualified one gone", ids, want)
+		t.Fatalf("targets = %v, want %v: the unqualified target keeps its id and moves to the alias, the foreign target untouched", ids, want)
 	}
 }
 

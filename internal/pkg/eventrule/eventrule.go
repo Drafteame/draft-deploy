@@ -61,8 +61,19 @@ func BuiltByDeploy(function, rule string) bool {
 	return strings.HasPrefix(rule, function+"-eb-") || strings.HasPrefix(rule, function+"-schedule-")
 }
 
-// TargetID is the id draft-deploy gives the target it creates on a rule.
-func TargetID(rule string) string { return rule + TargetSuffix }
+// maxTargetID is the longest target id EventBridge accepts.
+const maxTargetID = 64
+
+// TargetID is the id draft-deploy gives the target it creates on a rule: the rule
+// name and TargetSuffix. A rule name of 58 characters or more (Serverless truncates
+// names to 64) would make it longer than EventBridge accepts, so the rule part is
+// cut to fit. Every caller must use this function, or plans show drift.
+func TargetID(rule string) string {
+	if len(rule)+len(TargetSuffix) <= maxTargetID {
+		return rule + TargetSuffix
+	}
+	return rule[:maxTargetID-len(TargetSuffix)] + TargetSuffix
+}
 
 // BusName is the event bus name of an event bus given as a name or an ARN
 // ("arn:aws:events:region:account:event-bus/name"). The default bus is "".
@@ -112,29 +123,40 @@ func PointsAtAlias(arn, function, alias string) bool {
 
 // PlanTargets decides the targets of one rule of function:
 //
-//   - keepID is the id the alias target must have. An existing target that already
-//     points at function:alias is kept (its id is not changed, so a rule that
-//     Serverless created keeps its own target id); the one called "<rule>-target"
-//     wins when there are several, else the first by id. With none, it is
-//     "<rule>-target".
+//   - keepID is the id the alias target must have. The first match wins: a target
+//     that already points at function:alias (the one called "<rule>-target" wins
+//     when there are several, else the first by id); then the target called
+//     "<rule>-target", whatever its ARN; then the first target of the same function
+//     (any qualifier) by id. Adopting an id keeps it, so a target Serverless created
+//     keeps its own id and PutTargets moves it to the alias in place. With none, it
+//     is TargetID(rule).
 //   - remove lists the other targets of the rule that point at the same function
 //     (any qualifier): a second target for the same function would deliver every
 //     event twice. Targets that point elsewhere are never touched.
 func PlanTargets(existing []Target, rule, function, alias string) (keepID string, remove []string) {
-	var aliasIDs []string
+	var aliasIDs, fnIDs []string
 	for _, t := range existing {
-		if PointsAtAlias(t.ARN, function, alias) {
+		switch {
+		case PointsAtAlias(t.ARN, function, alias):
 			aliasIDs = append(aliasIDs, t.ID)
+		case pointsAtFunction(t.ARN, function):
+			fnIDs = append(fnIDs, t.ID)
 		}
 	}
 	slices.Sort(aliasIDs)
+	slices.Sort(fnIDs)
+	own := TargetID(rule)
 	switch {
-	case slices.Contains(aliasIDs, TargetID(rule)):
-		keepID = TargetID(rule)
+	case slices.Contains(aliasIDs, own):
+		keepID = own
 	case len(aliasIDs) > 0:
 		keepID = aliasIDs[0]
+	case slices.Contains(fnIDs, own):
+		keepID = own
+	case len(fnIDs) > 0:
+		keepID = fnIDs[0]
 	default:
-		keepID = TargetID(rule)
+		keepID = own
 	}
 	for _, t := range existing {
 		if t.ID != keepID && pointsAtFunction(t.ARN, function) {
