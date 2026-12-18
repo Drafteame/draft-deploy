@@ -59,6 +59,9 @@ func (m *rbMappings) UpdateEventSourceMapping(_ context.Context, in *lambda.Upda
 	if in.BatchSize != nil {
 		x.BatchSize = in.BatchSize
 	}
+	if in.FunctionName != nil {
+		x.FunctionArn = aws.String(lambdaARN(aws.ToString(in.FunctionName)))
+	}
 	return &lambda.UpdateEventSourceMappingOutput{}, nil
 }
 
@@ -321,5 +324,124 @@ func TestRollbackUndoesAFailedApplyWhenAnotherExecutorTookOver(t *testing.T) {
 	f.requireClosed(t, res)
 	if got := aws.ToString(m.byID["tagged-1"].State); got != "Disabled" {
 		t.Fatalf("the mapping the failed apply created is %s, want Disabled (warnings %v)", got, res.Warnings)
+	}
+}
+
+// --- mappings moved off the unqualified function -----------------------------------------------------------------
+
+func rbMovedMapping(id, arn string) *lambdatypes.EventSourceMappingConfiguration {
+	return &lambdatypes.EventSourceMappingConfiguration{UUID: aws.String(id), BatchSize: aws.Int32(10), State: aws.String("Enabled"), FunctionArn: aws.String(arn)}
+}
+
+// rbMovedResult is a SYNC_TRIGGERS result: mapping "moved-1" was moved from the unqualified function to the alias and
+// "old-1" had its batch changed.
+func rbMovedResult(previous string) string {
+	return `{"events":2,"mappings":[{"uuid":"moved-1","source":"sqs","moved":true,"previousFunction":"` + previous + `"},` +
+		`{"uuid":"old-1","source":"sqs","previousBatchSize":10}],"mode":"apply"}`
+}
+
+// movedFixture is a failed deploy that applied code to $LATEST (when latestTouched) and synchronized triggers.
+func movedFixture(t *testing.T, latestTouched bool, result string) *rbFx {
+	f := newRBFx(t, "a")
+	f.startDeploy(map[string]model.Classification{"a": model.ClassCodeOnly})
+	f.recordBaseline("a", "1", model.TrafficLow)
+	if latestTouched {
+		f.step(model.StepUpdateCode, model.StepConfirmed, map[string]any{"codeSha256": "x"})
+	}
+	f.moveToGreen("a", model.StepConfirmed)
+	f.syncWithResult(rbName("a"), result)
+	f.block()
+	return f
+}
+
+// The deploy changed $LATEST and moved a mapping to the alias: putting it back on the unqualified function would deliver
+// its events to the code of the failed deploy. The mapping stays on the alias (safe once the alias is back on the previous
+// version), the other mappings are still restored, and the result says what was left.
+func TestRollbackLeavesAMovedMappingOnTheAliasWhenTheDeployChangedLatest(t *testing.T) {
+	alias := lambdaARN(rbName("a")) + ":live"
+	f := movedFixture(t, true, rbMovedResult(rbName("a")))
+	changed := rbMovedMapping("old-1", alias)
+	changed.BatchSize = aws.Int32(5) // the sync changed it from 10
+	m := newRBMappings(rbMovedMapping("moved-1", alias), changed)
+
+	res, err := f.rollbackWithTriggers(m)
+
+	if err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	f.requireClosed(t, res)
+	if got := aws.ToString(m.byID["moved-1"].FunctionArn); got != alias {
+		t.Fatalf("the moved mapping delivers to %s, want it left on %s", got, alias)
+	}
+	for _, u := range m.updates {
+		if aws.ToString(u.UUID) == "moved-1" {
+			t.Fatalf("the moved mapping was written: %+v", u)
+		}
+	}
+	restored := false
+	for _, u := range m.updates {
+		restored = restored || (aws.ToString(u.UUID) == "old-1" && aws.ToInt32(u.BatchSize) == 10)
+	}
+	if !restored {
+		t.Fatal("the other mapping of the same sync was not restored")
+	}
+	if !containsAny(res.Warnings, "moved-1 left on :") {
+		t.Fatalf("warnings %v do not name the mapping left on the alias", res.Warnings)
+	}
+}
+
+// Without a change to $LATEST the old attachment is safe and the undo is the same as before.
+func TestRollbackMovesAMovedMappingBackWhenLatestWasNotChanged(t *testing.T) {
+	alias := lambdaARN(rbName("a")) + ":live"
+	f := movedFixture(t, false, rbMovedResult(rbName("a")))
+	m := newRBMappings(rbMovedMapping("moved-1", alias), rbMovedMapping("old-1", alias))
+
+	res, err := f.rollbackWithTriggers(m)
+
+	if err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	f.requireClosed(t, res)
+	if got := aws.ToString(m.byID["moved-1"].FunctionArn); got != lambdaARN(rbName("a")) {
+		t.Fatalf("the moved mapping delivers to %s, want the unqualified function", got)
+	}
+	if containsAny(res.Warnings, "left on :") {
+		t.Fatalf("warnings %v say a mapping was left on the alias", res.Warnings)
+	}
+}
+
+// A previous function that carries a qualifier is not $LATEST: it is restored as before.
+func TestRollbackMovesAMappingBackToAQualifiedPreviousFunction(t *testing.T) {
+	alias := lambdaARN(rbName("a")) + ":live"
+	f := movedFixture(t, true, rbMovedResult(rbName("a")+":other"))
+	m := newRBMappings(rbMovedMapping("moved-1", alias), rbMovedMapping("old-1", alias))
+
+	if _, err := f.rollbackWithTriggers(m); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if got := aws.ToString(m.byID["moved-1"].FunctionArn); got != lambdaARN(rbName("a")+":other") {
+		t.Fatalf("the moved mapping delivers to %s, want the previous qualified function", got)
+	}
+}
+
+// An alias the deploy created has no previous version: the rollback is refused before the triggers, as before, and no
+// mapping is written.
+func TestRollbackOfAnAliasTheDeployCreatedStillRefusesBeforeAnyMappingWrite(t *testing.T) {
+	alias := lambdaARN(rbName("a")) + ":live"
+	f := newRBFx(t, "a")
+	f.startDeploy(map[string]model.Classification{"a": model.ClassCodeOnly})
+	f.step(model.StepUpdateCode, model.StepConfirmed, map[string]any{"codeSha256": "x"})
+	f.moveToGreen("a", model.StepConfirmed) // no recordBaseline: the alias has no BlueVersion
+	f.syncWithResult(rbName("a"), rbMovedResult(rbName("a")))
+	f.block()
+	m := newRBMappings(rbMovedMapping("moved-1", alias), rbMovedMapping("old-1", alias))
+
+	_, err := f.rollbackWithTriggers(m)
+
+	if err == nil {
+		t.Fatal("rollback closed an alias without a previous version")
+	}
+	if len(m.updates) != 0 {
+		t.Fatalf("%d mapping write(s) before the refusal", len(m.updates))
 	}
 }
