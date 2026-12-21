@@ -1,3 +1,9 @@
+## v0.22.4 (2026-12-21)
+
+### Bug Fixes
+
+- **plan**: [DEV-1366] ignore release metadata differences in plan (#156)
+
 ## v0.22.3 (2026-12-18)
 
 ### Bug Fixes
