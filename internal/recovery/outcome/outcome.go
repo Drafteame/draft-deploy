@@ -228,7 +228,16 @@ func (f Facts) stateLine() string {
 	case same:
 		return "Nothing changed, still on v" + f.State[0].From + "."
 	}
-	return "Nothing changed, still on " + strings.Join(live, ", ") + "."
+	// Several previous versions: a line per function is unreadable at 35 functions, and nothing moved, so say how many stand still.
+	// Only the function the deploy stopped on is named.
+	line := fmt.Sprintf("Nothing changed: %d functions unchanged", len(live))
+	for _, s := range f.State {
+		if f.Function != "" && s.Name == f.Function && s.From != "" {
+			line = fmt.Sprintf("Nothing changed: %d functions unchanged, %s interrupted", len(live)-1, f.Function)
+			break
+		}
+	}
+	return line + "."
 }
 
 // stateAction is what to do with an open operation whose state is known: finish it or go back, and that deploys wait. Empty when the
