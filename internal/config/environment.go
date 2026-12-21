@@ -46,3 +46,8 @@ func ParseDeploySource(value string) (DeploySource, error) {
 		return DeploySourceUnknown, fmt.Errorf("unsupported deploy source %q: use local or CI", value)
 	}
 }
+
+// ReleaseMetadataVars are the environment variables that carry the release (the commit) and nothing the function reads
+// to behave. The list is fixed (DEV-1015): make it configurable only if a service needs it. The deploy keeps the deployed
+// values for a function whose code did not change, and plan does not report them (DEV-1366).
+var ReleaseMetadataVars = []string{"APP_VERSION", "DD_VERSION", "DD_GIT_COMMIT_SHA"}
