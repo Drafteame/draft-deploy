@@ -1,3 +1,9 @@
+## v0.22.7 (2026-12-21)
+
+### Bug Fixes
+
+- **httpapi**: [DEV-1396] retry throttled API Gateway reads in recoverable mode (#160)
+
 ## v0.22.6 (2026-12-21)
 
 ### Bug Fixes
