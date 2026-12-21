@@ -1,3 +1,9 @@
+## v0.22.6 (2026-12-21)
+
+### Bug Fixes
+
+- **outcome**: [DEV-1394] say how many functions stand still when nothing changed (#159)
+
 ## v0.22.5 (2026-12-21)
 
 ### Bug Fixes
