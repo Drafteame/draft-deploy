@@ -10,6 +10,12 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/triggers"
 )
 
+func onboardInput() triggers.SyncInput {
+	in := syncInput()
+	in.OnboardDeploy = true
+	return in
+}
+
 func stateOf(e *env, function string) []string {
 	var states []string
 	for _, m := range e.aws.mappings {
@@ -29,6 +35,7 @@ func TestAnEnabledMappingLeftOnTheUnqualifiedFunctionIsDisabledNotDeleted(t *tes
 	e.aws.seedMappingOn(fn, queue, 5)
 	var warnings []string
 	in := syncInput()
+	in.OnboardDeploy = true
 	in.Warn = func(msg string) { warnings = append(warnings, msg) }
 	res, err := e.steps(e.engine()).Sync(t.Context(), in)
 	if err != nil || res.Status != model.StepConfirmed {
@@ -64,7 +71,7 @@ func TestUndoEnablesTheDisabledDuplicateAgain(t *testing.T) {
 	e := newEnv(t)
 	e.aws.seedMappingOn(fn+":live", queue, 5)
 	e.aws.seedMappingOn(fn, queue, 5)
-	if _, err := e.steps(e.engine()).Sync(t.Context(), syncInput()); err != nil {
+	if _, err := e.steps(e.engine()).Sync(t.Context(), onboardInput()); err != nil {
 		t.Fatal(err)
 	}
 	changes, _ := triggers.RecordedMappings(e.ledger()[0].Result)
@@ -98,7 +105,7 @@ func TestADisabledDuplicateIsLeftAlone(t *testing.T) {
 			m.State = aws.String("Disabled")
 		}
 	}
-	if _, err := e.steps(e.engine()).Sync(t.Context(), syncInput()); err != nil {
+	if _, err := e.steps(e.engine()).Sync(t.Context(), onboardInput()); err != nil {
 		t.Fatal(err)
 	}
 	changes, _ := triggers.RecordedMappings(e.ledger()[0].Result)
@@ -115,8 +122,26 @@ func TestVerifySyncFailsWhileAnEnabledDuplicateRemains(t *testing.T) {
 	e := newEnv(t)
 	e.aws.seedMappingOn(fn+":live", queue, 10)
 	e.aws.seedMappingOn(fn, queue, 10)
-	ok, _, err := e.steps(e.engine()).VerifySync(syncInput())(t.Context())
+	ok, _, err := e.steps(e.engine()).VerifySync(onboardInput())(t.Context())
 	if ok || err != nil {
 		t.Fatalf("verify = %v, %v, want false while the duplicate is enabled", ok, err)
+	}
+}
+
+// A normal deploy (not the first after the onboarding) never looks for the duplicate: no extra read, nothing changed.
+func TestANormalDeployDoesNotLookForADuplicate(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.aws.seedMappingOn(fn+":live", queue, 5)
+	e.aws.seedMappingOn(fn, queue, 5)
+	if _, err := e.steps(e.engine()).Sync(t.Context(), syncInput()); err != nil {
+		t.Fatal(err)
+	}
+	if got := stateOf(e, fn); len(got) != 1 || got[0] == "Disabled" {
+		t.Fatalf("unqualified mapping states = %v, want it untouched", got)
+	}
+	// Only the alias list of findMapping: the unqualified function is not read.
+	if n := e.aws.count("ListEventSourceMappings"); n != 1 {
+		t.Fatalf("ListEventSourceMappings = %d, want 1", n)
 	}
 }

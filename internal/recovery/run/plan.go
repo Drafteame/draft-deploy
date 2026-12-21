@@ -370,7 +370,8 @@ func (pi planInput) syncInput(key string) (triggers.SyncInput, bool) {
 			events = append(events, obj)
 		}
 	}
-	return triggers.SyncInput{Function: m.Name, Alias: pi.in.Alias, AliasARN: pi.functionARN(m.Name) + ":" + pi.in.Alias, Events: events}, true
+	onboardDeploy := pi.manifest.BaseGeneration != nil && *pi.manifest.BaseGeneration == model.OnboardGeneration
+	return triggers.SyncInput{Function: m.Name, Alias: pi.in.Alias, AliasARN: pi.functionARN(m.Name) + ":" + pi.in.Alias, Events: events, OnboardDeploy: onboardDeploy}, true
 }
 
 // clearInput is the RemoveAll input of a function whose events became empty.

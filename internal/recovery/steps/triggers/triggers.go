@@ -250,6 +250,10 @@ type SyncInput struct {
 	Retry bool
 	// retried is set by Sync when this operation already has a FAILED apply of the function: the step is a retry.
 	retried bool
+	// OnboardDeploy says this is the first deploy after the onboarding of the service (STATE.generation is the onboarding's):
+	// the only deploy where a mapping Serverless created can still sit on the unqualified function next to the alias mapping.
+	// Only then the sync looks for it (one more ListEventSourceMappings per source); a normal deploy never does.
+	OnboardDeploy bool `json:"-"`
 	// Warn receives the warnings of the sync (a trigger left disabled). Optional.
 	Warn func(msg string) `json:"-"`
 }
@@ -581,10 +585,12 @@ func (s *Steps) apply(ctx context.Context, in SyncInput, p parsed) ([]MappingCha
 			return changes, err
 		}
 		changes = append(changes, ch)
-		dups, err := s.disableUnqualifiedDuplicates(ctx, in, "sqs", c.ARN, ch.UUID)
-		changes = append(changes, dups...)
-		if err != nil {
-			return changes, err
+		if in.OnboardDeploy {
+			dups, err := s.disableUnqualifiedDuplicates(ctx, in, "sqs", c.ARN, ch.UUID)
+			changes = append(changes, dups...)
+			if err != nil {
+				return changes, err
+			}
 		}
 	}
 	for _, c := range p.kinesis {
@@ -593,10 +599,12 @@ func (s *Steps) apply(ctx context.Context, in SyncInput, p parsed) ([]MappingCha
 			return changes, err
 		}
 		changes = append(changes, ch)
-		dups, err := s.disableUnqualifiedDuplicates(ctx, in, "kinesis", c.ARN, ch.UUID)
-		changes = append(changes, dups...)
-		if err != nil {
-			return changes, err
+		if in.OnboardDeploy {
+			dups, err := s.disableUnqualifiedDuplicates(ctx, in, "kinesis", c.ARN, ch.UUID)
+			changes = append(changes, dups...)
+			if err != nil {
+				return changes, err
+			}
 		}
 	}
 	for _, c := range p.eb {
@@ -1191,8 +1199,10 @@ func (s *Steps) VerifySync(in SyncInput) engine.VerifyFunc {
 			if !ok || err != nil {
 				return false, "", err
 			}
-			if dups, err := s.enabledOnUnqualified(ctx, in, c.ARN); len(dups) > 0 || err != nil {
-				return false, "", err
+			if in.OnboardDeploy {
+				if dups, err := s.enabledOnUnqualified(ctx, in, c.ARN); len(dups) > 0 || err != nil {
+					return false, "", err
+				}
 			}
 		}
 		for _, c := range p.kinesis {
@@ -1200,8 +1210,10 @@ func (s *Steps) VerifySync(in SyncInput) engine.VerifyFunc {
 			if !ok || err != nil {
 				return false, "", err
 			}
-			if dups, err := s.enabledOnUnqualified(ctx, in, c.ARN); len(dups) > 0 || err != nil {
-				return false, "", err
+			if in.OnboardDeploy {
+				if dups, err := s.enabledOnUnqualified(ctx, in, c.ARN); len(dups) > 0 || err != nil {
+					return false, "", err
+				}
 			}
 		}
 		doc, err := s.policy(ctx, in)

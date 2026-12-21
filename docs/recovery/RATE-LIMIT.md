@@ -542,7 +542,8 @@ route per function, 6 versions to prune; the fake Lambda counts what reaches AWS
 | prune: `ListVersionsByFunction` | 4 | control | list AFTER the publish; the close reuses it (patched by the deletes); it decides the deletes |
 | plan observation: `GetProvisionedConcurrencyConfig`, `GetFunctionEventInvokeConfig` | 4 + 4 | control | read once per function; main removes them when they exist |
 | prune: `ListAliases` | 3 | control | aliases protect versions; only for the functions with something to delete |
-| triggers: `ListEventSourceMappings` (apply, duplicates on the unqualified function, remove stale) | 1 + 1 + 1 | control | the stale list decides a deletion; the duplicates list decides whether an Enabled mapping left on the unqualified function is disabled (DEV-1390) |
+| triggers: `ListEventSourceMappings` (apply, remove stale) | 1 + 1 | control | the stale list decides a deletion |
+| triggers: `ListEventSourceMappings` of the unqualified function (only the first deploy after the onboarding) | 1 | control | a mapping Serverless created can still be Enabled there next to the alias mapping; it is disabled (DEV-1390). Normal deploys never read it |
 | `ListTags` | 1 | control | the tags permission check, once per deploy |
 | writes: `UpdateFunctionCode`, `UpdateFunctionConfiguration`, `PublishVersion`, `UpdateAlias` | 4 each | control | the deploy |
 | prune `DeleteFunction` | 6 | control | the deploy |
@@ -560,5 +561,5 @@ with the published version instead of listing after the publish (-1 per function
 ## Budgets of control-plane calls per function (owner's decision)
 
 - **Steady state:** at most 14 per function (12.6 was parity with `main`; the 5-stage progressive plan of the strict stages needs 14). Pinned by `TestRateLimitProfile` (code-only profile: 10 in `direct`, 14 in the progressive plan, plus one `ListTags` per deploy) and 12.5 in the tail scenario without the `AddPermission` of the HTTP API.
-- **First deploy of a service** (permissions of the HTTP API, tags, trigger mappings, versions to prune): at most 15.75 per function (63 calls for 4 functions: the 62 of the real smoke, 61 measured, 0 throttles, plus the duplicates list of DEV-1390). Pinned by `TestTailProfile`.
+- **First deploy of a service** (permissions of the HTTP API, tags, trigger mappings, versions to prune): at most 15.75 per function (63 calls for 4 functions: the 62 of the real smoke, 61 measured, 0 throttles, plus the one read of the unqualified function that only this deploy makes; DEV-1390). The steady-state budgets do not change. Pinned by `TestTailProfile`.
 - Declined, because they change decisions: reading the alias of the plan in the move (a foreign move would fail as a 412 instead of `ErrAliasDrift`) and patching the cached version list at publish (the prune would decide with a list older than the publish). Reading again what decides a deletion is not negotiable.
