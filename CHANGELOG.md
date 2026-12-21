@@ -1,3 +1,9 @@
+## v0.22.5 (2026-12-21)
+
+### Bug Fixes
+
+- **triggers**: [DEV-1390] disable an Enabled mapping left on the unqualified function (#157)
+
 ## v0.22.4 (2026-12-21)
 
 ### Bug Fixes
