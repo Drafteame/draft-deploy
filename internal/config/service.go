@@ -134,17 +134,20 @@ type VPCConfig struct {
 type FunctionConfig struct {
 	// SourceDir is the directory with the handler's main.go, relative to the
 	// service directory. Empty means cmd/**/<function key>/.
-	SourceDir              string            `json:"sourceDir,omitempty"`
-	MemorySize             *int              `json:"memorySize,omitempty"`
-	Timeout                *int              `json:"timeout,omitempty"`
-	Concurrency            *int              `json:"concurrency,omitempty"`
-	ProvisionedConcurrency *int              `json:"provisionedConcurrency,omitempty"`
-	Role                   string            `json:"role,omitempty"`
-	Environment            map[string]string `json:"environment,omitempty"`
-	Destinations           *Destinations     `json:"destinations,omitempty"`
-	AllowUnsafeDeploy      bool              `json:"allowUnsafeDeploy,omitempty"`
-	LogRetention           *int              `json:"logRetentionDays,omitempty"`
-	Events                 []map[string]any  `json:"events,omitempty"`
+	SourceDir              string `json:"sourceDir,omitempty"`
+	MemorySize             *int   `json:"memorySize,omitempty"`
+	Timeout                *int   `json:"timeout,omitempty"`
+	Concurrency            *int   `json:"concurrency,omitempty"`
+	ProvisionedConcurrency *int   `json:"provisionedConcurrency,omitempty"`
+	Role                   string `json:"role,omitempty"`
+	// VPC overrides the service VPC for this function. Empty security group and
+	// subnet lists mean no VPC: the function is detached from any VPC.
+	VPC               *VPCConfig        `json:"vpc,omitempty"`
+	Environment       map[string]string `json:"environment,omitempty"`
+	Destinations      *Destinations     `json:"destinations,omitempty"`
+	AllowUnsafeDeploy bool              `json:"allowUnsafeDeploy,omitempty"`
+	LogRetention      *int              `json:"logRetentionDays,omitempty"`
+	Events            []map[string]any  `json:"events,omitempty"`
 	// Enabled switches the function per stage. A missing stage means enabled
 	// and keys of other stages are ignored.
 	Enabled map[string]bool `json:"enabled,omitempty"`
@@ -279,6 +282,9 @@ func (s *ServiceConfig) ResolveFunction(funcKey string) (ResolvedFunction, error
 	}
 	if fn.Role != "" {
 		resolved.Role = fn.Role
+	}
+	if fn.VPC != nil {
+		resolved.VPC = fn.VPC
 	}
 	if fn.Concurrency != nil {
 		resolved.Concurrency = fn.Concurrency
