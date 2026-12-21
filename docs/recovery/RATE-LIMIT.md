@@ -203,6 +203,7 @@ Where each layer was before (`throttle-inventory`) and is now:
 | healthcheck `Invoke`, recoverable | raw client, 3 attempts | via the factory, 1 attempt at the transport + the healthcheck loop (12 attempts, throttle only, Retry-After) |
 | healthcheck `Invoke`, classic deployer | raw client, 3 attempts | 3 attempts (SDK default, unchanged), through the Limiter for the first one |
 | CloudWatch, API Gateway, DynamoDB, S3, STS, SSM, IAM, Logs, CFN, EventBridge | SDK default (3 attempts) | SDK, 10 attempts, 20 s backoff cap |
+| API Gateway (HTTP API) READS, recoverable deploy (`httpapi.NewClient` builds the config with the SDK retryer off) | 1 attempt: a `TooManyRequestsException` in the preflight failed the step (`VERIFIED_NOT_APPLIED`, DEV-1396) | per call `awsclient.ReadRetryer` (10 attempts, 20 s backoff cap, no Limiter, no shared budget); WRITES stay at 1 attempt for the engine |
 
 Failure policy under throttling (`internal/recovery/run`): a throttle that ran out its retries is a DEFINITE REJECTION (AWS refused the call before running it; the engine only
 repeats a call after a throttle or a busy function, never after a timeout or a 5xx, so an exhausted throttle never hides an applied attempt). With no alias

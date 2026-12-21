@@ -28,10 +28,14 @@ const (
 // AWSClient adapts the AWS SDK clients to the SDK-independent controller
 // contract. The controller remains testable without credentials or AWS calls.
 type AWSClient struct {
-	api     *apigatewayv2.Client
-	lambda  LambdaPermissionAPI
-	region  string
-	account string
+	api *apigatewayv2.Client
+	// readOpts are the options of every READ: the recoverable deploy builds the config with the SDK retryer off (its writes
+	// are the engine's to repeat), and these put the standard read retryer back per call, so a throttled read waits and
+	// tries again instead of failing the step.
+	readOpts []func(*apigatewayv2.Options)
+	lambda   LambdaPermissionAPI
+	region   string
+	account  string
 }
 
 // LambdaPermissionAPI is the part of Lambda the adapter uses: the invoke policy of a function.
@@ -48,7 +52,10 @@ func NewAWSClient(cfg awssdk.Config, account string) *AWSClient {
 // NewAWSClientWithLambda is NewAWSClient with the Lambda client of the caller (the one behind the process
 // Limiter, for the deploy commands).
 func NewAWSClientWithLambda(cfg awssdk.Config, account string, lam LambdaPermissionAPI) *AWSClient {
-	return &AWSClient{api: awsclient.APIGatewayV2(cfg), lambda: lam, region: cfg.Region, account: account}
+	return &AWSClient{
+		api: awsclient.APIGatewayV2(cfg), lambda: lam, region: cfg.Region, account: account,
+		readOpts: []func(*apigatewayv2.Options){func(o *apigatewayv2.Options) { o.Retryer = awsclient.ReadRetryer() }},
+	}
 }
 
 type mappingAPI interface {
@@ -90,15 +97,15 @@ func (e *MappingReadFailure) Error() string {
 func (e *MappingReadFailure) Unwrap() error { return e.Err }
 
 func (c *AWSClient) GetDomain(ctx context.Context, domain string) error {
-	return getDomain(ctx, c.api, domain)
+	return getDomain(ctx, c.api, domain, c.readOpts...)
 }
 
 func (c *AWSClient) ListAPIMappings(ctx context.Context, domain, token string) (MappingPage, error) {
-	return listAPIMappings(ctx, c.api, domain, token)
+	return listAPIMappings(ctx, c.api, domain, token, c.readOpts...)
 }
 
 func (c *AWSClient) ReadDomainMappings(ctx context.Context, domain string) ([]ObservedMapping, error) {
-	return readDomainMappings(ctx, c.api, domain)
+	return readDomainMappings(ctx, c.api, domain, c.readOpts...)
 }
 
 func (c *AWSClient) CreateAPIMapping(ctx context.Context, mapping MappingSpec) (string, error) {
@@ -112,13 +119,13 @@ func (c *AWSClient) CreateAPIMapping(ctx context.Context, mapping MappingSpec) (
 	return awssdk.ToString(out.ApiMappingId), nil
 }
 
-func readDomainMappings(ctx context.Context, client mappingAPI, domain string) ([]ObservedMapping, error) {
-	if err := getDomain(ctx, client, domain); err != nil {
+func readDomainMappings(ctx context.Context, client mappingAPI, domain string, opts ...func(*apigatewayv2.Options)) ([]ObservedMapping, error) {
+	if err := getDomain(ctx, client, domain, opts...); err != nil {
 		return nil, err
 	}
 	var mappings []ObservedMapping
 	for token := ""; ; {
-		page, err := listAPIMappings(ctx, client, domain, token)
+		page, err := listAPIMappings(ctx, client, domain, token, opts...)
 		if err != nil {
 			return nil, err
 		}
@@ -130,16 +137,16 @@ func readDomainMappings(ctx context.Context, client mappingAPI, domain string) (
 	}
 }
 
-func getDomain(ctx context.Context, client mappingAPI, domain string) error {
-	_, err := client.GetDomainName(ctx, &apigatewayv2.GetDomainNameInput{DomainName: awssdk.String(domain)})
+func getDomain(ctx context.Context, client mappingAPI, domain string, opts ...func(*apigatewayv2.Options)) error {
+	_, err := client.GetDomainName(ctx, &apigatewayv2.GetDomainNameInput{DomainName: awssdk.String(domain)}, opts...)
 	if err != nil {
 		return mappingReadFailure("GetDomainName", domain, err)
 	}
 	return nil
 }
 
-func listAPIMappings(ctx context.Context, client mappingAPI, domain, token string) (MappingPage, error) {
-	out, err := client.GetApiMappings(ctx, &apigatewayv2.GetApiMappingsInput{DomainName: awssdk.String(domain), NextToken: optionalString(token)})
+func listAPIMappings(ctx context.Context, client mappingAPI, domain, token string, opts ...func(*apigatewayv2.Options)) (MappingPage, error) {
+	out, err := client.GetApiMappings(ctx, &apigatewayv2.GetApiMappingsInput{DomainName: awssdk.String(domain), NextToken: optionalString(token)}, opts...)
 	if err != nil {
 		return MappingPage{}, mappingReadFailure("GetApiMappings", domain, err)
 	}
@@ -168,7 +175,7 @@ func mappingReadFailure(operation, resource string, err error) error {
 }
 
 func (c *AWSClient) ListAPIs(ctx context.Context, token string) (APIPage, error) {
-	out, err := c.api.GetApis(ctx, &apigatewayv2.GetApisInput{NextToken: optionalString(token)})
+	out, err := c.api.GetApis(ctx, &apigatewayv2.GetApisInput{NextToken: optionalString(token)}, c.readOpts...)
 	if err != nil {
 		return APIPage{}, err
 	}
@@ -181,7 +188,7 @@ func (c *AWSClient) ListAPIs(ctx context.Context, token string) (APIPage, error)
 
 // GetAPI reads one API by id (read only).
 func (c *AWSClient) GetAPI(ctx context.Context, id string) (API, error) {
-	out, err := c.api.GetApi(ctx, &apigatewayv2.GetApiInput{ApiId: awssdk.String(id)})
+	out, err := c.api.GetApi(ctx, &apigatewayv2.GetApiInput{ApiId: awssdk.String(id)}, c.readOpts...)
 	if err != nil {
 		return API{}, err
 	}
@@ -216,7 +223,7 @@ func (c *AWSClient) EnsureAPIStage(ctx context.Context, apiID, stage string) err
 }
 
 func (c *AWSClient) GetStage(ctx context.Context, apiID, stage string) (Observed, error) {
-	out, err := c.api.GetStage(ctx, &apigatewayv2.GetStageInput{ApiId: awssdk.String(apiID), StageName: awssdk.String(stage)})
+	out, err := c.api.GetStage(ctx, &apigatewayv2.GetStageInput{ApiId: awssdk.String(apiID), StageName: awssdk.String(stage)}, c.readOpts...)
 	if err != nil {
 		return Observed{}, err
 	}
@@ -228,7 +235,7 @@ func (c *AWSClient) GetStage(ctx context.Context, apiID, stage string) (Observed
 }
 
 func (c *AWSClient) GetAPISettings(ctx context.Context, apiID string) (map[string]any, error) {
-	out, err := c.api.GetApi(ctx, &apigatewayv2.GetApiInput{ApiId: awssdk.String(apiID)})
+	out, err := c.api.GetApi(ctx, &apigatewayv2.GetApiInput{ApiId: awssdk.String(apiID)}, c.readOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -259,7 +266,7 @@ func (c *AWSClient) GetAPISettings(ctx context.Context, apiID string) (map[strin
 }
 
 func (c *AWSClient) ListRoutes(ctx context.Context, apiID, token string) (RoutePage, error) {
-	out, err := c.api.GetRoutes(ctx, &apigatewayv2.GetRoutesInput{ApiId: awssdk.String(apiID), NextToken: optionalString(token)})
+	out, err := c.api.GetRoutes(ctx, &apigatewayv2.GetRoutesInput{ApiId: awssdk.String(apiID), NextToken: optionalString(token)}, c.readOpts...)
 	if err != nil {
 		return RoutePage{}, err
 	}
@@ -273,7 +280,7 @@ func (c *AWSClient) ListRoutes(ctx context.Context, apiID, token string) (RouteP
 // ListAuthorizers reads one page of the API's authorizers (apigateway:GET on
 // /apis/{id}/authorizers).
 func (c *AWSClient) ListAuthorizers(ctx context.Context, apiID, token string) (AuthorizerPage, error) {
-	out, err := c.api.GetAuthorizers(ctx, &apigatewayv2.GetAuthorizersInput{ApiId: awssdk.String(apiID), NextToken: optionalString(token)})
+	out, err := c.api.GetAuthorizers(ctx, &apigatewayv2.GetAuthorizersInput{ApiId: awssdk.String(apiID), NextToken: optionalString(token)}, c.readOpts...)
 	if err != nil {
 		return AuthorizerPage{}, err
 	}
@@ -285,7 +292,7 @@ func (c *AWSClient) ListAuthorizers(ctx context.Context, apiID, token string) (A
 }
 
 func (c *AWSClient) GetIntegration(ctx context.Context, apiID, integrationID string) (ObservedIntegration, error) {
-	out, err := c.api.GetIntegration(ctx, &apigatewayv2.GetIntegrationInput{ApiId: awssdk.String(apiID), IntegrationId: awssdk.String(integrationID)})
+	out, err := c.api.GetIntegration(ctx, &apigatewayv2.GetIntegrationInput{ApiId: awssdk.String(apiID), IntegrationId: awssdk.String(integrationID)}, c.readOpts...)
 	if err != nil {
 		return ObservedIntegration{}, err
 	}
@@ -331,7 +338,7 @@ func (c *AWSClient) WaitDeploymentReady(ctx context.Context, apiID, deploymentID
 	ticker := time.NewTicker(deploymentPollEvery)
 	defer ticker.Stop()
 	for {
-		out, err := c.api.GetDeployment(ctx, &apigatewayv2.GetDeploymentInput{ApiId: awssdk.String(apiID), DeploymentId: awssdk.String(deploymentID)})
+		out, err := c.api.GetDeployment(ctx, &apigatewayv2.GetDeploymentInput{ApiId: awssdk.String(apiID), DeploymentId: awssdk.String(deploymentID)}, c.readOpts...)
 		if err != nil {
 			return err
 		}
