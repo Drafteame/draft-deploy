@@ -629,10 +629,11 @@ func driftLines(r DriftReport) []string {
 const driftValueMax = 16
 
 func driftShort(v string) string {
-	if len(v) <= driftValueMax {
+	r := []rune(v)
+	if len(r) <= driftValueMax {
 		return v
 	}
-	return v[:driftValueMax] + "…"
+	return string(r[:driftValueMax]) + "…"
 }
 
 // driftOne is one drift in a few words: field, old value and new value (env values never).

@@ -3,6 +3,7 @@ package planner
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // The one-line drift names the function, the field and both values, bounds the values and the number of fields, and never
@@ -33,5 +34,16 @@ func TestDriftSummary(t *testing.T) {
 	env := &DriftError{Report: DriftReport{Drifts: []Drift{{Function: "a", Field: "env.values", Baseline: "(set)", Observed: "(set)", Sensitive: true}}}}
 	if got := env.Summary(); strings.Contains(got, "(set)") || !strings.Contains(got, "changed (value not shown)") {
 		t.Fatalf("summary of an env drift = %q", got)
+	}
+}
+
+// A value is cut on a character, never in the middle of one.
+func TestDriftShortKeepsCharactersWhole(t *testing.T) {
+	got := driftShort(strings.Repeat("ñ", 20))
+	if want := strings.Repeat("ñ", driftValueMax) + "…"; got != want {
+		t.Fatalf("driftShort = %q, want %q", got, want)
+	}
+	if !utf8.ValidString(got) {
+		t.Fatalf("driftShort = %q is not valid UTF-8", got)
 	}
 }
