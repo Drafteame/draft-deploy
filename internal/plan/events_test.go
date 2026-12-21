@@ -53,3 +53,16 @@ func TestCompareEventMappingsReportsTheStateOnlyWhenTheEventSetsOne(t *testing.T
 		t.Fatalf("already enabled: changes=%v", changes)
 	}
 }
+
+func TestDuplicateEventMappingWarningsOnlyForASourceTheAliasConsumes(t *testing.T) {
+	fn := config.ResolvedFunction{AWSName: "fn"}
+	onAlias := []EventMapping{{SourceARN: "queue-a"}}
+	onUnqualified := []EventMapping{{SourceARN: "queue-a"}, {SourceARN: "queue-b"}}
+	warnings := DuplicateEventMappingWarnings(fn, onAlias, onUnqualified)
+	if len(warnings) != 1 || warnings[0].Code != "event-mapping-duplicate" || warnings[0].Resource == nil || warnings[0].Resource.Name != "fn <- queue-a" {
+		t.Fatalf("warnings = %+v, want one for queue-a", warnings)
+	}
+	if got := DuplicateEventMappingWarnings(fn, nil, onUnqualified); len(got) != 0 {
+		t.Fatalf("warnings = %+v, want none without an alias mapping", got)
+	}
+}

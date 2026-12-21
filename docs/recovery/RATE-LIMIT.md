@@ -542,7 +542,7 @@ route per function, 6 versions to prune; the fake Lambda counts what reaches AWS
 | prune: `ListVersionsByFunction` | 4 | control | list AFTER the publish; the close reuses it (patched by the deletes); it decides the deletes |
 | plan observation: `GetProvisionedConcurrencyConfig`, `GetFunctionEventInvokeConfig` | 4 + 4 | control | read once per function; main removes them when they exist |
 | prune: `ListAliases` | 3 | control | aliases protect versions; only for the functions with something to delete |
-| triggers: `ListEventSourceMappings` (apply, remove stale) | 1 + 1 | control | the stale list decides a deletion |
+| triggers: `ListEventSourceMappings` (apply, duplicates on the unqualified function, remove stale) | 1 + 1 + 1 | control | the stale list decides a deletion; the duplicates list decides whether an Enabled mapping left on the unqualified function is disabled (DEV-1390) |
 | `ListTags` | 1 | control | the tags permission check, once per deploy |
 | writes: `UpdateFunctionCode`, `UpdateFunctionConfiguration`, `PublishVersion`, `UpdateAlias` | 4 each | control | the deploy |
 | prune `DeleteFunction` | 6 | control | the deploy |
@@ -551,7 +551,7 @@ route per function, 6 versions to prune; the fake Lambda counts what reaches AWS
 | `GetPolicy` (HTTP API permissions) | 4 | GetPolicy | read before each add |
 | `GetFunction` | 57 | GetFunction | observations (function, published version, existence checks), settle polls, move, revision reads |
 
-Total 62 control plane calls (15.5 per function; 28 are writes), 57 `GetFunction`, 4 `GetPolicy`: the real smoke made 61, 74 and 2. No call in the table is a
+Total 63 control plane calls (15.75 per function; 28 are writes), 57 `GetFunction`, 4 `GetPolicy`: the real smoke made 61, 74 and 2. No call in the table is a
 redundancy that can be removed without changing what the system reads or decides, so the 12.6 budget holds for the code-only profile (`TestRateLimitProfile`) and not for
 this scenario. Candidates that would move the number, each one a decision and not a free cut: the move taking the plan's alias state instead of its own `GetAlias`
 (-1 per function; a foreign move during the build would fail the `UpdateAlias` with a 412 instead of `ErrAliasDrift` before the write), and patching the version list
@@ -560,5 +560,5 @@ with the published version instead of listing after the publish (-1 per function
 ## Budgets of control-plane calls per function (owner's decision)
 
 - **Steady state:** at most 14 per function (12.6 was parity with `main`; the 5-stage progressive plan of the strict stages needs 14). Pinned by `TestRateLimitProfile` (code-only profile: 10 in `direct`, 14 in the progressive plan, plus one `ListTags` per deploy) and 12.5 in the tail scenario without the `AddPermission` of the HTTP API.
-- **First deploy of a service** (permissions of the HTTP API, tags, trigger mappings, versions to prune): at most 15.5 per function (62 calls for 4 functions in the real smoke: 61 measured, 0 throttles). Pinned by `TestTailProfile`.
+- **First deploy of a service** (permissions of the HTTP API, tags, trigger mappings, versions to prune): at most 15.75 per function (63 calls for 4 functions: the 62 of the real smoke, 61 measured, 0 throttles, plus the duplicates list of DEV-1390). Pinned by `TestTailProfile`.
 - Declined, because they change decisions: reading the alias of the plan in the move (a foreign move would fail as a 412 instead of `ErrAliasDrift`) and patching the cached version list at publish (the prune would decide with a list older than the publish). Reading again what decides a deletion is not negotiable.

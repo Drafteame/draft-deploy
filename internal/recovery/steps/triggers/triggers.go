@@ -581,6 +581,11 @@ func (s *Steps) apply(ctx context.Context, in SyncInput, p parsed) ([]MappingCha
 			return changes, err
 		}
 		changes = append(changes, ch)
+		dups, err := s.disableUnqualifiedDuplicates(ctx, in, "sqs", c.ARN, ch.UUID)
+		changes = append(changes, dups...)
+		if err != nil {
+			return changes, err
+		}
 	}
 	for _, c := range p.kinesis {
 		ch, err := s.syncKinesis(ctx, in, c)
@@ -588,6 +593,11 @@ func (s *Steps) apply(ctx context.Context, in SyncInput, p parsed) ([]MappingCha
 			return changes, err
 		}
 		changes = append(changes, ch)
+		dups, err := s.disableUnqualifiedDuplicates(ctx, in, "kinesis", c.ARN, ch.UUID)
+		changes = append(changes, dups...)
+		if err != nil {
+			return changes, err
+		}
 	}
 	for _, c := range p.eb {
 		rule := c.rule(in.Function)
@@ -657,6 +667,9 @@ type MappingChange struct {
 	// name it was attached to; the undo moves it back there.
 	Moved            bool   `json:"moved,omitempty"`
 	PreviousFunction string `json:"previousFunction,omitempty"`
+	// Duplicate: an Enabled mapping of the same source stayed attached to the unqualified function next to the alias mapping
+	// (two consumers of one queue) and the sync disabled it, never deleted it. Disabled is set too: the undo enables it again.
+	Duplicate bool `json:"duplicate,omitempty"`
 	// Previous* are the values an updated mapping had before the sync (absent when it had none).
 	PreviousBatchSize             *int32   `json:"previousBatchSize,omitempty"`
 	PreviousMaximumBatchingWindow *int32   `json:"previousMaximumBatchingWindow,omitempty"`
@@ -720,6 +733,51 @@ func createdOf(source string, out *lambda.CreateEventSourceMappingOutput) Mappin
 		ch.UUID = aws.ToString(out.UUID)
 	}
 	return ch
+}
+
+// enabledOnUnqualified returns the mappings of a source that are attached to the unqualified function and not disabled. The
+// alias mapping wins in findMapping, so one left there next to it is a second consumer of the same source (a CloudFormation
+// mapping Serverless created, kept when the stack was retained).
+func (s *Steps) enabledOnUnqualified(ctx context.Context, in SyncInput, arn string) ([]lambdatypes.EventSourceMappingConfiguration, error) {
+	onFunction, err := s.listOn(ctx, in.Function, arn)
+	if err != nil {
+		return nil, err
+	}
+	unqualifiedARN := strings.TrimSuffix(in.AliasARN, ":"+in.Alias)
+	var out []lambdatypes.EventSourceMappingConfiguration
+	for _, m := range onFunction {
+		if fa := aws.ToString(m.FunctionArn); (fa == in.Function || fa == unqualifiedARN) && !isDisabled(m) {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+
+// disableUnqualifiedDuplicates disables, never deletes, every Enabled mapping of the source that is still attached to the
+// unqualified function once the alias has its own (keep is the UUID of the alias mapping). Each one is recorded with its
+// state so the undo enables it again, and reported as a warning.
+func (s *Steps) disableUnqualifiedDuplicates(ctx context.Context, in SyncInput, source, arn, keep string) ([]MappingChange, error) {
+	dups, err := s.enabledOnUnqualified(ctx, in, arn)
+	if err != nil {
+		return nil, err
+	}
+	var changes []MappingChange
+	for _, m := range dups {
+		if aws.ToString(m.UUID) == keep {
+			continue
+		}
+		if err := s.guard(); err != nil {
+			return changes, err
+		}
+		if _, err := s.lam.UpdateEventSourceMapping(ctx, &lambda.UpdateEventSourceMappingInput{UUID: m.UUID, Enabled: aws.Bool(false)}, singleLambda); err != nil {
+			return changes, safe("UpdateEventSourceMapping", err)
+		}
+		ch := previousOf(source, m)
+		ch.Disabled, ch.Duplicate = true, true
+		changes = append(changes, ch)
+		in.warn("event source mapping %s of %s (%s) was Enabled on the unqualified function next to the alias mapping (two consumers of one source): disabled, not deleted; enable it again with the rollback of this deploy", aws.ToString(m.UUID), in.Function, aws.ToString(m.EventSourceArn))
+	}
+	return changes, nil
 }
 
 // updateMapping updates a mapping that exists already and says what it changed:
@@ -1133,10 +1191,16 @@ func (s *Steps) VerifySync(in SyncInput) engine.VerifyFunc {
 			if !ok || err != nil {
 				return false, "", err
 			}
+			if dups, err := s.enabledOnUnqualified(ctx, in, c.ARN); len(dups) > 0 || err != nil {
+				return false, "", err
+			}
 		}
 		for _, c := range p.kinesis {
 			ok, err := s.mappingIs(ctx, in, c.ARN, orDefault(c.BatchSize, 100), c.MaximumBatchingWindow, c.Enabled, nil)
 			if !ok || err != nil {
+				return false, "", err
+			}
+			if dups, err := s.enabledOnUnqualified(ctx, in, c.ARN); len(dups) > 0 || err != nil {
 				return false, "", err
 			}
 		}

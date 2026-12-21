@@ -164,6 +164,30 @@ func (u *Undoer) find(ctx context.Context, in UndoInput, uuid string) (lambdatyp
 	return lambdatypes.EventSourceMappingConfiguration{}, false, nil
 }
 
+// findChange finds the mapping a recorded change is about. A duplicate the sync disabled stays on the unqualified function;
+// every other change is about a mapping of the alias.
+func (u *Undoer) findChange(ctx context.Context, in UndoInput, c MappingChange) (lambdatypes.EventSourceMappingConfiguration, bool, error) {
+	if !c.Duplicate {
+		return u.find(ctx, in, c.UUID)
+	}
+	var marker *string
+	for {
+		page, err := u.lam.ListEventSourceMappings(ctx, &lambda.ListEventSourceMappingsInput{FunctionName: aws.String(in.Function), Marker: marker})
+		if err != nil {
+			return lambdatypes.EventSourceMappingConfiguration{}, false, safe("ListEventSourceMappings", err)
+		}
+		for _, m := range page.EventSourceMappings {
+			if aws.ToString(m.UUID) == c.UUID {
+				return m, true, nil
+			}
+		}
+		if page.NextMarker == nil || *page.NextMarker == "" {
+			return lambdatypes.EventSourceMappingConfiguration{}, false, nil
+		}
+		marker = page.NextMarker
+	}
+}
+
 // owned returns the mappings of the function alias that the operation created (op tag and owner tag), as Created changes
 // not already in in.Mappings. A mapping created without the owner tag (the deploy role lacked lambda:TagResource) is not
 // found here: it stays, and Unrestorable and the rollback say so.
@@ -217,7 +241,7 @@ func (u *Undoer) undoOne(ctx context.Context, in UndoInput, c MappingChange) err
 	if c.UUID == "" {
 		return nil // reported by Unrestorable
 	}
-	m, found, err := u.find(ctx, in, c.UUID)
+	m, found, err := u.findChange(ctx, in, c)
 	if err != nil || !found {
 		return err // a mapping that is gone is the wanted state
 	}
@@ -295,7 +319,7 @@ func (u *Undoer) VerifyUndo(in UndoInput) engine.VerifyFunc {
 			if c.UUID == "" {
 				continue
 			}
-			m, found, err := u.find(ctx, in, c.UUID)
+			m, found, err := u.findChange(ctx, in, c)
 			if err != nil {
 				return false, "", err
 			}

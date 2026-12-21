@@ -169,6 +169,14 @@ func ExecWith(ctx context.Context, opts Options, out io.Writer, deps deployactio
 			}
 			result.Changes = append(result.Changes, eventChanges...)
 			result.Warnings = append(result.Warnings, eventWarnings...)
+			if !observed.AliasMissing {
+				unqualified, unqualifiedErr := reader.ReadUnqualifiedEventMappings(ctx, desired.AWSName)
+				if unqualifiedErr != nil {
+					result.Errors = append(result.Errors, coreplan.ReadError{Resource: &resource, Operation: "Lambda event source mappings of the unqualified function", Err: unqualifiedErr})
+				} else {
+					result.Warnings = append(result.Warnings, coreplan.DuplicateEventMappingWarnings(desired, mappings, unqualified)...)
+				}
+			}
 		}
 		if len(coreplan.DesiredEventRules(desired)) > 0 {
 			rules, rulesErr := reader.ReadEventRules(ctx, desired)

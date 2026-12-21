@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/eventbridge"
@@ -136,6 +137,33 @@ func (r LambdaReader) ReadEventMappings(ctx context.Context, name, alias string)
 			st := awssdk.ToString(mapping.State)
 			item.Enabled = awssdk.Bool(st != "Disabled" && st != "Disabling")
 			result = append(result, item)
+		}
+		if awssdk.ToString(out.NextMarker) == "" {
+			return result, nil
+		}
+		marker = out.NextMarker
+	}
+}
+
+// ReadUnqualifiedEventMappings reads the Enabled mappings attached to the unqualified function itself (not to an alias or a
+// version): the ones Serverless created, still there next to the mappings of the alias.
+func (r LambdaReader) ReadUnqualifiedEventMappings(ctx context.Context, name string) ([]EventMapping, error) {
+	var result []EventMapping
+	var marker *string
+	for {
+		out, err := r.Client.ListEventSourceMappings(ctx, &lambda.ListEventSourceMappingsInput{FunctionName: awssdk.String(name), Marker: marker})
+		if err != nil {
+			return nil, fmt.Errorf("listing event source mappings for %s: %w", name, err)
+		}
+		for _, mapping := range out.EventSourceMappings {
+			arn := awssdk.ToString(mapping.FunctionArn)
+			if arn != name && !strings.HasSuffix(arn, ":function:"+name) {
+				continue
+			}
+			if st := awssdk.ToString(mapping.State); st == "Disabled" || st == "Disabling" {
+				continue
+			}
+			result = append(result, EventMapping{SourceARN: awssdk.ToString(mapping.EventSourceArn), Enabled: awssdk.Bool(true)})
 		}
 		if awssdk.ToString(out.NextMarker) == "" {
 			return result, nil
