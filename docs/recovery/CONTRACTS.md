@@ -1837,6 +1837,5 @@ Additive. When the alias already has a mapping for a source, `findMapping` keeps
 
 The run that finds a drift and every later run that finds the service BLOCKED by it end with `blocked.drift`. The `what` line (the one the Slack message shows) and the
 `why` carry the changes: `2 field(s) changed outside draft-deploy: launchgame alias.routing 1331=1 → 1332=1; launchgame code.publishedSha256 gUQJfzy/2VjwbFut… → UWnhe2i6ButYN3uo…` (`planner.DriftError.Summary`:
-function, field, old and new value, values cut at 16 characters, at most 3 fields and `and N more`, env values never). The `action` names how to continue: `adopt` with a reason, or deploy with
-`--adopt-drift --reason`, and says that resume and rollback do not apply. The blocking run writes the line in `OP.blockDetail` (`recover.BlockInput.Detail`); a later run reads it with the blocking
+function, field, old and new value, values cut at 16 characters, at most 3 fields and `and N more`, env values never). The `action` names how to continue: run `adopt` with a reason and deploy again (`deploy --adopt-drift --reason` adopts a drift in the same run only while the service is not blocked yet: on a BLOCKED service the deploy does not start), and says that resume and rollback do not apply. The blocking run writes the line in `OP.blockDetail` (`recover.BlockInput.Detail`); a later run reads it with the blocking
 operation (`ServiceBlockedError.Reason` and `.Detail`). An operation blocked by something else, or written before the field existed, keeps `blocked.other`.

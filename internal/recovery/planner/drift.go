@@ -673,7 +673,7 @@ func (e *DriftError) FirstFunction() string {
 	return e.Report.Drifts[0].Function
 }
 
-const driftHowTo = `To continue: deploy --adopt-drift --reason "...", or run adopt and then deploy.`
+const driftHowTo = `To continue: run adopt with a --reason and deploy again. (deploy --adopt-drift --reason adopts a drift in the same run only while the service is not blocked yet.)`
 
 // DriftError is returned by CheckDrift when AWS differs from the baseline.
 // errors.Is(err, ErrDrift) is true.

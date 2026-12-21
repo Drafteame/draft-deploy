@@ -398,7 +398,7 @@ var catalog = map[ID]entry{
 		func(f Facts) string { return f.subject() + " is blocked: AWS changed outside draft-deploy" },
 		detailOr("A resource changed in AWS since the last good deploy."),
 		func(f Facts) string {
-			return "Run " + f.status() + " to see the change, then adopt it (`adopt` with a reason, or deploy with `--adopt-drift --reason`) or undo it in AWS. Resume and rollback do not apply to a drift. Ask platform if you are unsure."
+			return "Run " + f.status() + " to see the change, then run `adopt` with a reason and deploy again (`deploy --adopt-drift --reason` adopts it in the same run only while the service is not blocked). Resume and rollback do not apply to a drift. Ask platform if you are unsure."
 		}, "runbook-emergency.md"},
 	BlockedRollbackFailed: {SeverityError,
 		func(f Facts) string {

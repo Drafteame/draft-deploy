@@ -77,7 +77,7 @@ func (e *ServiceBlockedError) Error() string {
 		if detail == "" {
 			detail = "AWS changed outside draft-deploy"
 		}
-		return fmt.Sprintf("%v: operation %q is blocked by a drift: %s. To continue: deploy --adopt-drift --reason \"...\", or run adopt and then deploy", ErrServiceBlocked, e.OpID, detail)
+		return fmt.Sprintf("%v: operation %q is blocked by a drift: %s. To continue: run adopt with a --reason and deploy again", ErrServiceBlocked, e.OpID, detail)
 	}
 	return fmt.Sprintf("%v: operation %q; run `status` to see why and the command to continue", ErrServiceBlocked, e.OpID)
 }

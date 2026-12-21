@@ -46,10 +46,10 @@ func TestDeployAgainstABlockedServiceEndsWithTheBlockedOutcome(t *testing.T) {
 	if o.What != o1.What {
 		t.Fatalf("what of the second run = %q, want the one of the run that found the drift: %q", o.What, o1.What)
 	}
-	if !strings.Contains(o.Action, "--adopt-drift") || strings.Contains(o.Action, "finish it with") {
-		t.Fatalf("action = %q, want adopt / --adopt-drift and no resume", o.Action)
+	if !strings.Contains(o.Action, "`adopt` with a reason") || strings.Contains(o.Action, "finish it with") {
+		t.Fatalf("action = %q, want adopt and no resume", o.Action)
 	}
-	if !strings.Contains(err.Error(), "blocked by a drift") || !strings.Contains(err.Error(), "--adopt-drift") {
+	if !strings.Contains(err.Error(), "blocked by a drift") || !strings.Contains(err.Error(), "run adopt with a --reason") {
 		t.Fatalf("error = %q, want it to say it is a drift and how to continue", err)
 	}
 }
