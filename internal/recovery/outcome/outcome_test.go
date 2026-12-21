@@ -156,6 +156,10 @@ func TestStateLineNothingMovedIsOneLine(t *testing.T) {
 	if want := "Nothing changed: 34 functions unchanged, fn07 interrupted."; o.Impact != want {
 		t.Fatalf("impact = %q, want %q", o.Impact, want)
 	}
+	two := outcome.Facts{Function: "a", State: []outcome.Function{{Name: "a", From: "4"}, {Name: "b", From: "7"}}}
+	if got, want := outcome.Build(outcome.Interrupted, two, 4, nil, nil, outcome.Env{}).Impact, "Nothing changed: 1 function unchanged, a interrupted."; got != want {
+		t.Fatalf("impact = %q, want %q", got, want)
+	}
 	if strings.Contains(o.Impact, "fn08") || len(o.Impact) > 80 {
 		t.Fatalf("impact lists the functions: %q", o.Impact)
 	}
