@@ -2,6 +2,7 @@ package outcome_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -140,6 +141,33 @@ func TestRecoveryActionsNameResumeAndRollback(t *testing.T) {
 	}
 }
 
+// Nothing moved and the functions are on several versions: one line with the count, and only the function the deploy stopped on by name.
+func TestStateLineNothingMovedIsOneLine(t *testing.T) {
+	var state []outcome.Function
+	for i := 0; i < 35; i++ {
+		state = append(state, outcome.Function{Name: fmt.Sprintf("fn%02d", i), From: fmt.Sprint(100 + i)})
+	}
+	f := outcome.Facts{Service: "osb-tickets", Stage: "dev", Operation: "op-1", State: state}
+	if got, want := outcome.Build(outcome.Interrupted, f, 4, nil, nil, outcome.Env{}).Impact, "Nothing changed: 35 functions unchanged."; got != want {
+		t.Fatalf("impact = %q, want %q", got, want)
+	}
+	f.Function = "fn07"
+	o := outcome.Build(outcome.Interrupted, f, 4, nil, nil, outcome.Env{})
+	if want := "Nothing changed: 34 functions unchanged, fn07 interrupted."; o.Impact != want {
+		t.Fatalf("impact = %q, want %q", o.Impact, want)
+	}
+	two := outcome.Facts{Function: "a", State: []outcome.Function{{Name: "a", From: "4"}, {Name: "b", From: "7"}}}
+	if got, want := outcome.Build(outcome.Interrupted, two, 4, nil, nil, outcome.Env{}).Impact, "Nothing changed: 1 function unchanged, a interrupted."; got != want {
+		t.Fatalf("impact = %q, want %q", got, want)
+	}
+	if strings.Contains(o.Impact, "fn08") || len(o.Impact) > 80 {
+		t.Fatalf("impact lists the functions: %q", o.Impact)
+	}
+	if want := "Resume to finish the deploy, or roll back to stay on the live versions. New deploys wait until then."; o.Action != want {
+		t.Fatalf("action = %q, want %q", o.Action, want)
+	}
+}
+
 // The state line names every function that moved; with several previous versions the action does not pick one.
 func TestStateLineOfSeveralFunctions(t *testing.T) {
 	f := outcome.Facts{Service: "svc", Stage: "dev", Operation: "op-1", State: []outcome.Function{
@@ -152,7 +180,7 @@ func TestStateLineOfSeveralFunctions(t *testing.T) {
 		t.Fatalf("action = %q, want %q", o.Action, want)
 	}
 	still := outcome.Facts{Operation: "op-1", State: []outcome.Function{{Name: "a", From: "4"}, {Name: "b", From: "7"}}}
-	if got := outcome.Build(outcome.Interrupted, still, 4, nil, nil, outcome.Env{}).Impact; got != "Nothing changed, still on a v4, b v7." {
+	if got := outcome.Build(outcome.Interrupted, still, 4, nil, nil, outcome.Env{}).Impact; got != "Nothing changed: 2 functions unchanged." {
 		t.Fatalf("impact = %q", got)
 	}
 	none := outcome.Facts{State: []outcome.Function{{Name: "a", From: "4"}}}
