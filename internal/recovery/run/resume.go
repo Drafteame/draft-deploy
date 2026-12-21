@@ -345,7 +345,7 @@ func (r *runner) blockAt(reason model.BlockReason, step int64, cause error) erro
 	}
 	bctx, cancel := context.WithTimeout(context.WithoutCancel(r.ctx), blockTimeout)
 	defer cancel()
-	if berr := recover.Block(bctx, r.d.Store, r.lease, recover.BlockInput{OpID: r.opID, Reason: reason, Step: step}); berr != nil {
+	if berr := recover.Block(bctx, r.d.Store, r.lease, recover.BlockInput{OpID: r.opID, Reason: reason, Step: step, Detail: blockDetailOf(cause)}); berr != nil {
 		return errors.Join(cause, fmt.Errorf("run: could not write the block: %w", berr))
 	}
 	telemetry.Event(r.rctx, telemetry.EventBlocked)

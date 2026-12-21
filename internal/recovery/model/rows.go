@@ -56,6 +56,10 @@ type Op struct {
 	PackageRef     string      `dynamodbav:"packageRef,omitempty"` // s3://.../manifest.json
 	BlockReason    BlockReason `dynamodbav:"blockReason,omitempty"`
 	BlockedStep    int64       `dynamodbav:"blockedStep,omitempty"`
+	// BlockDetail is the one line that says what blocked the op (for DRIFT: the function, field, old and new value of the first
+	// changes), written with BlockReason so a later run that finds the service blocked can say it. Bounded, no secrets, may be
+	// absent (rows written before the field existed).
+	BlockDetail string `dynamodbav:"blockDetail,omitempty"`
 	// BlockedAt is when the op was blocked, epoch milliseconds (UTC), written
 	// together with BlockReason. `status --blocked` (R6, C4) reports it as
 	// `since`. Zero (attribute absent) means "not recorded": rows written

@@ -590,3 +590,24 @@ func TestBlockOnAnInterruptedOnboardingExplainsItself(t *testing.T) {
 	}
 	rec.One(t, telemetry.SpanRun).RequireError(t, telemetry.ClassNotFound)
 }
+
+// The detail of the block (for a drift: function, field, old and new value) is written with the reason, bounded, and a block without
+// one leaves none behind.
+func TestBlockWritesTheBoundedDetail(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, model.OpRunning)
+	long := strings.Repeat("x", recover.MaxBlockDetail+100)
+	if err := recover.Block(t.Context(), e.store, e.lease, recover.BlockInput{OpID: opID, Reason: model.BlockDrift, Detail: long}); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.op().BlockDetail; got != long[:recover.MaxBlockDetail] {
+		t.Fatalf("BlockDetail has %d bytes, want %d", len(got), recover.MaxBlockDetail)
+	}
+	e2 := newEnv(t, model.OpRunning)
+	if err := e2.block(t.Context(), e2.lease, model.BlockDrift, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := e2.op().BlockDetail; got != "" {
+		t.Fatalf("BlockDetail = %q, want none", got)
+	}
+}

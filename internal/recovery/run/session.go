@@ -472,7 +472,7 @@ func (r *runner) proceed(s *Session) error {
 	// then the generation rule, before ANY effect.
 	switch state.Availability {
 	case model.AvailabilityBlocked:
-		return &ServiceBlockedError{OpID: state.ActiveOperationID}
+		return r.serviceBlocked(state.ActiveOperationID)
 	case model.AvailabilityBusy:
 		return &BusyError{OpID: state.ActiveOperationID, RunID: state.LeaseRunID, LeaseExpiresAt: state.LeaseExpiresAt}
 	}
@@ -624,7 +624,7 @@ func (r *runner) busyOrErr(ctx context.Context, err error, seen model.State, m m
 	if cur, ok := store.CurrentState(err); ok && cur.Availability != model.AvailabilityAvailable {
 		telemetry.Annotate(ctx, telemetry.LeaseInfo{Outcome: telemetry.LeaseBusy, HolderRunID: cur.LeaseRunID})
 		if cur.Availability == model.AvailabilityBlocked {
-			return &ServiceBlockedError{OpID: cur.ActiveOperationID}
+			return r.serviceBlocked(cur.ActiveOperationID)
 		}
 		return &BusyError{OpID: cur.ActiveOperationID, RunID: cur.LeaseRunID, LeaseExpiresAt: cur.LeaseExpiresAt}
 	}
@@ -644,7 +644,7 @@ func (r *runner) block(reason model.BlockReason, cause error) error {
 	if r.ctx.Err() != nil || errors.Is(cause, context.Canceled) {
 		return cause // canceled or lease lost: nothing can be written under the lease
 	}
-	if berr := recover.Block(r.ctx, r.d.Store, r.lease, recover.BlockInput{OpID: r.opID, Reason: reason}); berr != nil {
+	if berr := recover.Block(r.ctx, r.d.Store, r.lease, recover.BlockInput{OpID: r.opID, Reason: reason, Detail: blockDetailOf(cause)}); berr != nil {
 		return errors.Join(cause, fmt.Errorf("run: could not write the block: %w", berr))
 	}
 	telemetry.Event(r.rctx, telemetry.EventBlocked)
@@ -990,4 +990,19 @@ func strategyLabel(s deployer.RolloutStrategy) string {
 		return string(s)
 	}
 	return string(deployer.RolloutStrategyGradual)
+}
+
+// serviceBlocked is the error of a run that finds the service BLOCKED: it names the blocking operation and, when the ledger has them,
+// the reason and the detail it recorded (a drift is told as a drift, with the function and the values, not as an open operation).
+func (r *runner) serviceBlocked(opID string) *ServiceBlockedError {
+	e := &ServiceBlockedError{OpID: opID}
+	if opID == "" {
+		return e
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.ctx), 10*time.Second)
+	defer cancel()
+	if op, err := r.d.Store.GetOp(ctx, r.pk, opID); err == nil {
+		e.Reason, e.Detail = op.BlockReason, op.BlockDetail
+	}
+	return e
 }

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/planner"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
@@ -53,10 +54,31 @@ func (e *BusyError) Error() string {
 // Is makes errors.Is(err, ErrBusy) true.
 func (e *BusyError) Is(t error) bool { return t == ErrBusy }
 
-// ServiceBlockedError names the blocking operation.
-type ServiceBlockedError struct{ OpID string }
+// blockDetailOf is the line OP.blockDetail keeps of what blocked an operation: today the drift (function, field, old and new value).
+func blockDetailOf(cause error) string {
+	var d *planner.DriftError
+	if errors.As(cause, &d) {
+		return d.Summary()
+	}
+	return ""
+}
+
+// ServiceBlockedError names the blocking operation. Reason and Detail are what that operation recorded when it was blocked (empty
+// for an operation written before the ledger kept them, or when it could not be read).
+type ServiceBlockedError struct {
+	OpID   string
+	Reason model.BlockReason
+	Detail string
+}
 
 func (e *ServiceBlockedError) Error() string {
+	if e.Reason == model.BlockDrift {
+		detail := e.Detail
+		if detail == "" {
+			detail = "AWS changed outside draft-deploy"
+		}
+		return fmt.Sprintf("%v: operation %q is blocked by a drift: %s. To continue: run adopt with a --reason and deploy again", ErrServiceBlocked, e.OpID, detail)
+	}
 	return fmt.Sprintf("%v: operation %q; run `status` to see why and the command to continue", ErrServiceBlocked, e.OpID)
 }
 
