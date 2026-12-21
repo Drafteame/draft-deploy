@@ -1821,3 +1821,12 @@ on `deploy` and on `prepare` (recoverable mode only). Everything below is off wi
   only: `triggers.AWSDetail` adds the AWS message of the EventBridge calls PutRule, PutTargets, RemoveTargets, DescribeRule,
   ListTargetsByRule and DeleteRule (their inputs are rule names, target ids and ARNs), with `Value '...'` replaced and the text cut
   to 300 characters. It never goes to the step error, the ledger or the spans.
+
+## Enabled mapping left on the unqualified function (DEV-1390)
+
+Additive. When the alias already has a mapping for a source, `findMapping` keeps using it and used to ignore a mapping of the same source that was still attached to the unqualified function (a CloudFormation mapping retained from the Serverless stack): two Enabled consumers of one queue.
+
+- Only the first deploy after the onboarding (`SyncInput.OnboardDeploy`, STATE.generation is the onboarding's) looks for it, so normal deploys make no extra call. SYNC_TRIGGERS then disables (never deletes) every Enabled mapping of a declared source that remains on the unqualified function after the alias mapping is in place. Each one is recorded in the step result as a mapping change with `duplicate: true` and `disabled: true`, with its previous values, and reported as a warning.
+- The rollback enables it again (same undo as `disabled`); `VerifyUndo` reads it from the unqualified function. The record is part of the step result, so it exists only when the whole SYNC_TRIGGERS call succeeds: when a later write of the same call fails after the disable, nothing is recorded, the mapping stays disabled (the safe state) and the rollback does not enable it; enable it by hand if wanted. Older results have no `duplicate` field and behave as before.
+- `VerifySync` does not accept the step while an Enabled mapping of a declared source remains on the unqualified function.
+- `draft-deploy plan` warns `event-mapping-duplicate` for that case when the alias exists, before the deploy runs, on every plan run. A service already past its first deploy after the onboarding gets only that warning: the deploy does not touch the mapping, so it is disabled by hand (`aws lambda update-event-source-mapping --uuid <uuid> --no-enabled`).

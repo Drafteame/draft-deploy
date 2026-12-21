@@ -136,3 +136,21 @@ func intPtrValue(v *int) any {
 	}
 	return *v
 }
+
+// DuplicateEventMappingWarnings warns about an Enabled mapping left on the unqualified function for a source the alias already
+// consumes: two consumers of one queue. The deploy disables it (never deletes it).
+func DuplicateEventMappingWarnings(function config.ResolvedFunction, onAlias, onUnqualified []EventMapping) []Warning {
+	have := map[string]bool{}
+	for _, m := range onAlias {
+		have[m.SourceARN] = true
+	}
+	warnings := []Warning{}
+	for _, m := range onUnqualified {
+		if !have[m.SourceARN] {
+			continue
+		}
+		id := ResourceIdentity{Type: "Lambda event source mapping", Name: function.AWSName + " <- " + m.SourceARN}
+		warnings = append(warnings, Warning{Resource: &id, Code: "event-mapping-duplicate", Message: "an Enabled mapping of this source is attached to the unqualified function next to the alias mapping (two consumers of one source); the deploy disables it, never deletes it"})
+	}
+	return warnings
+}
