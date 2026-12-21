@@ -625,6 +625,54 @@ func driftLines(r DriftReport) []string {
 	return lines
 }
 
+// driftValueMax bounds a value in a one-line summary (a code hash is 44 characters).
+const driftValueMax = 16
+
+func driftShort(v string) string {
+	if len(v) <= driftValueMax {
+		return v
+	}
+	return v[:driftValueMax] + "…"
+}
+
+// driftOne is one drift in a few words: field, old value and new value (env values never).
+func driftOne(d Drift) string {
+	switch {
+	case d.Reason != "":
+		return d.Reason
+	case d.Sensitive:
+		return d.Field + " changed " + driftHidden
+	}
+	return fmt.Sprintf("%s %s → %s", d.Field, driftShort(d.Baseline), driftShort(d.Observed))
+}
+
+// Summary is the drift on ONE line for the outcome and the ledger: how many fields changed and the first ones with their function,
+// field, old and new value (`2 field(s) changed outside draft-deploy: launchgame alias.routing 1331=1 → 1332=1; launchgame
+// code.publishedSha256 gUQJfzy/2VjwbFut… → UWnhe2i6ButYN3uo…`). Bounded: at most 3 fields, then "and N more".
+func (e *DriftError) Summary() string {
+	ds := e.Report.Drifts
+	parts := make([]string, 0, 3)
+	for i, d := range ds {
+		if i == 3 {
+			break
+		}
+		parts = append(parts, d.Function+" "+driftOne(d))
+	}
+	line := fmt.Sprintf("%d field(s) changed outside draft-deploy: %s", len(ds), strings.Join(parts, "; "))
+	if len(ds) > 3 {
+		line += fmt.Sprintf("; and %d more", len(ds)-3)
+	}
+	return line
+}
+
+// FirstFunction is the function of the first drift ("" when there is none).
+func (e *DriftError) FirstFunction() string {
+	if len(e.Report.Drifts) == 0 {
+		return ""
+	}
+	return e.Report.Drifts[0].Function
+}
+
 const driftHowTo = `To continue: deploy --adopt-drift --reason "...", or run adopt and then deploy.`
 
 // DriftError is returned by CheckDrift when AWS differs from the baseline.
