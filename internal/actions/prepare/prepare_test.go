@@ -288,6 +288,22 @@ func TestPrepareManifestHasArchitectureAndSortedVPC(t *testing.T) {
 	}
 }
 
+func TestPrepareEmptyVPCWritesBothKeysToDetach(t *testing.T) {
+	t.Parallel()
+	svc := testService()
+	svc.VPC = &config.VPCConfig{}
+	res := runWith(t, svc)
+	cfg := res.Manifest.Functions["api"].Config
+	subnets, okS := cfg["vpcSubnetIds"]
+	groups, okG := cfg["vpcSecurityGroupIds"]
+	if !okS || !okG {
+		t.Fatalf("empty VPC must write both keys, got %v", cfg)
+	}
+	if fmt.Sprint(subnets.Value) != "[]" || fmt.Sprint(groups.Value) != "[]" {
+		t.Fatalf("vpc = %v %v", subnets.Value, groups.Value)
+	}
+}
+
 func runWith(t *testing.T, svc *config.ServiceConfig) *prepare.Result {
 	t.Helper()
 	build, _ := builder(map[string]string{"bootstrap": "x"})
