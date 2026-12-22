@@ -400,12 +400,16 @@ func manifestConfig(r config.ResolvedFunction, tags map[string]string) map[strin
 		cfg["layers"] = set(r.Layers)
 	}
 	if r.VPC != nil {
-		if len(r.VPC.SubnetIDs) > 0 {
-			cfg["vpcSubnetIds"] = set(sortedCopy(r.VPC.SubnetIDs))
+		// Both keys even when empty: an empty VPC detaches the function, and the recovery planner reads a missing key as "unchanged".
+		subnets, groups := sortedCopy(r.VPC.SubnetIDs), sortedCopy(r.VPC.SecurityGroupIDs)
+		if subnets == nil {
+			subnets = []string{}
 		}
-		if len(r.VPC.SecurityGroupIDs) > 0 {
-			cfg["vpcSecurityGroupIds"] = set(sortedCopy(r.VPC.SecurityGroupIDs))
+		if groups == nil {
+			groups = []string{}
 		}
+		cfg["vpcSubnetIds"] = set(subnets)
+		cfg["vpcSecurityGroupIds"] = set(groups)
 	}
 	if r.Concurrency != nil {
 		cfg["concurrency"] = set(*r.Concurrency)

@@ -195,7 +195,7 @@ func managedTags(values map[string]string) map[string]string {
 }
 
 func normalizeVPC(vpc *config.VPCConfig) any {
-	if vpc == nil {
+	if vpc == nil || (len(vpc.SecurityGroupIDs) == 0 && len(vpc.SubnetIDs) == 0) {
 		return nil
 	}
 	return map[string][]string{"securityGroupIds": sorted(vpc.SecurityGroupIDs), "subnetIds": sorted(vpc.SubnetIDs)}
