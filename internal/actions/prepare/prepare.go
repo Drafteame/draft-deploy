@@ -26,7 +26,6 @@ import (
 
 	"github.com/Drafteame/draft-deploy/internal/actions/deploy"
 	"github.com/Drafteame/draft-deploy/internal/config"
-	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/pkg/aws"
 	"github.com/Drafteame/draft-deploy/internal/pkg/build"
 	"github.com/Drafteame/draft-deploy/internal/pkg/heartbeat"
@@ -88,6 +87,9 @@ type Deps struct {
 	// GetItem only, so "read-only" is guaranteed by the compiler.
 	DynamoDB StateReader
 	Build    BuildFunc
+	// BuildGroup, when set, replaces Build: the functions of one module, tags and
+	// architecture are compiled together (see units.go). Nil: one compile each.
+	BuildGroup BuildGroupFunc
 	// SourceOf returns the source dir of a function key.
 	SourceOf func(serviceDir, funcKey string) (string, error)
 	// Sleep replaces the real wait between S3 write retries (tests only).
@@ -171,7 +173,7 @@ func Exec(ctx context.Context, opts Options) (*Result, error) {
 		var runErr error
 		res, runErr = Run(ctx, opts, Deps{
 			Service: svc, ServiceDir: serviceDir, Account: account, Region: cfg.Region,
-			S3: awsclient.S3(cfg), DynamoDB: ddb, Build: defaultBuild, SourceOf: svc.SourceDirOf,
+			S3: awsclient.S3(cfg), DynamoDB: ddb, Build: defaultBuild, BuildGroup: defaultBuildGroup, SourceOf: svc.SourceDirOf,
 		})
 		return runErr
 	})
@@ -280,40 +282,34 @@ func Run(ctx context.Context, opts Options, d Deps) (*Result, error) {
 		}
 		return fmt.Sprintf("package: compiled %d/%d functions", compiled.Load(), len(keys))
 	})
+	group := d.BuildGroup
+	units := planUnits(svc, d.ServiceDir, d.SourceOf, keys, group != nil, errs)
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, buildWorkers(opts, len(keys)))
-	for i, key := range keys {
+	sem := make(chan struct{}, buildWorkers(opts, len(units)))
+	for _, u := range units {
 		wg.Add(1)
 		sem <- struct{}{}
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			errs[i] = func() error {
-				resolved, err := svc.ResolveFunction(key)
+			raws, err := compileUnit(ctx, d, u, group)
+			for j, t := range u.targets {
 				if err != nil {
-					return err
+					errs[t.idx] = err
+					continue
 				}
-				src, err := d.SourceOf(d.ServiceDir, key)
+				norm, err := pkgstore.Normalize(raws[j])
 				if err != nil {
-					return err
-				}
-				log.Infof("[%s] compiling (%s)...", key, resolved.Architecture)
-				raw, err := d.Build(ctx, src, resolved.BuildTags, deployer.GoArch(resolved.Architecture))
-				if err != nil {
-					return fmt.Errorf("build %s: %w", key, err)
-				}
-				norm, err := pkgstore.Normalize(raw)
-				if err != nil {
-					return fmt.Errorf("normalizing zip of %s: %w", key, err)
+					errs[t.idx] = fmt.Errorf("normalizing zip of %s: %w", t.key, err)
+					continue
 				}
 				compiled.Add(1)
-				out[i] = built{zip: norm, fn: model.ManifestFunction{
-					Name:      resolved.AWSName,
+				out[t.idx] = built{zip: norm, fn: model.ManifestFunction{
+					Name:      t.resolved.AWSName,
 					ZipSHA256: pkgstore.SHA256Hex(norm),
-					Config:    manifestConfig(resolved, svc.Tags),
+					Config:    manifestConfig(t.resolved, svc.Tags),
 				}}
-				return nil
-			}()
+			}
 		}()
 	}
 	wg.Wait()
