@@ -308,8 +308,14 @@ type Limiter struct {
 	mu sync.Mutex
 	b  [numBuckets]bucket
 
+	shared Shared // optional: the control plane bucket shared by the release
+
 	ops opCounters // per operation, for the summary at close
 }
+
+// SetShared makes the control plane class also wait for the shared bucket. It is
+// set once, before the first call. Nil keeps the local limiter only.
+func (l *Limiter) SetShared(s Shared) { l.shared = s }
 
 // New builds a limiter.
 func New(cfg Config) (*Limiter, error) {
@@ -392,6 +398,19 @@ func (l *Limiter) Acquire(ctx context.Context, op string) (time.Time, error) {
 	if err := ctx.Err(); err != nil {
 		return time.Time{}, err
 	}
+	if l.shared != nil && c == ClassControl {
+		// A failing shared bucket must not stop the deploy: the local bucket decides.
+		if w, err := l.shared.Take(ctx, c); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return time.Time{}, ctxErr
+			}
+		} else if w > 0 {
+			if err := l.clk.Sleep(ctx, w); err != nil {
+				return time.Time{}, err
+			}
+			l.ops.of(op).waitedNs.Add(int64(w))
+		}
+	}
 	l.mu.Lock()
 	b := &l.b[c]
 	now := l.clk.Now()
@@ -434,6 +453,10 @@ func (l *Limiter) Report(op string, sent time.Time, err error) {
 	c := ClassOf(op)
 	if c == ClassUnlimited || err == nil || !IsThrottle(err) {
 		return
+	}
+	if ra, ok := RetryAfter(err); ok && l.shared != nil && c == ClassControl {
+		// Outside the lock: the shared store may be slow. Its failure changes nothing here.
+		_ = l.shared.Pause(context.Background(), c, l.clk.Now().Add(min(ra, l.cfg.MaxHold)))
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
