@@ -156,11 +156,27 @@ func (x *executor) observeFinal(forward bool) (model.Snapshot, error) {
 	}
 	pending, settled := 0, 0
 	reobserve := false // the observation that first saw READY read the versions before it: read again
+	fullRead := false  // the pass after that re-read: READY moves the RevisionIds of the whole alias
+	var prev *model.Snapshot
 	for {
-		snap, err := x.r.observe(targets)
-		if err != nil {
-			return snap, err
+		// The first pass reads every function. A later pass reads only the functions that were
+		// still unsettled in the previous one; the others keep their first reading (a function
+		// that was Active and settled is not read again: a change made by someone else to it
+		// during the wait is not seen by this close).
+		want := targets
+		if prev != nil && !reobserve && !fullRead {
+			want = unsettledTargets(*prev, targets)
 		}
+		fullRead = false
+		fresh, err := x.r.observe(want)
+		if err != nil {
+			return fresh, err
+		}
+		snap := fresh
+		if prev != nil {
+			snap = mergeReadings(*prev, fresh, want)
+		}
+		prev = &snap
 		_, cerr := planner.Classify(planner.ClassifyInput{Manifest: x.s.Manifest, Snapshot: snap})
 		switch {
 		case errors.Is(cerr, planner.ErrClassifyPending) && pending+1 < stableTries:
@@ -181,6 +197,7 @@ func (x *executor) observeFinal(forward bool) (model.Snapshot, error) {
 			return snap, &FinalStateError{Reason: "a function is not Active with a successful last update"}
 		case reobserve:
 			reobserve = false
+			fullRead = true
 		case forward && provisionedSettling(snap):
 			// The wait is exhausted: whether or not the package asks for provisioned concurrency
 			// (checkFinal only compares what it asks), the baseline would carry IN_PROGRESS and the
@@ -190,6 +207,35 @@ func (x *executor) observeFinal(forward bool) (model.Snapshot, error) {
 			return snap, nil
 		}
 	}
+}
+
+// unsettledTargets is the subset of targets that the previous reading left unsettled: a
+// function still Pending or with an update in progress, or whose provisioned concurrency is
+// IN_PROGRESS, and any target it did not read.
+func unsettledTargets(prev model.Snapshot, targets []observe.Target) []observe.Target {
+	var out []observe.Target
+	for _, t := range targets {
+		fs, ok := prev.Functions[t.Key]
+		if !ok || (fs.Exists && (fs.State == "Pending" || fs.LastUpdateStatus == "InProgress" ||
+			(fs.ProvisionedConcurrency != nil && fs.ProvisionedStatus == "IN_PROGRESS"))) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// mergeReadings is the previous reading with the functions of reread replaced by the fresh ones.
+func mergeReadings(prev, fresh model.Snapshot, reread []observe.Target) model.Snapshot {
+	out := model.Snapshot{Functions: make(map[string]model.FunctionSnapshot, len(prev.Functions))}
+	for k, fs := range prev.Functions {
+		out.Functions[k] = fs
+	}
+	for _, t := range reread {
+		if fs, ok := fresh.Functions[t.Key]; ok {
+			out.Functions[t.Key] = fs
+		}
+	}
+	return out
 }
 
 // IncompleteBaselineError says which function the final observation cannot turn
