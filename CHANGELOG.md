@@ -1,3 +1,9 @@
+## v0.23.0 (2026-12-23)
+
+### Features
+
+- **config**: per-function VPC override with an explicit no-VPC [DEV-1329] (#158)
+
 ## v0.22.7 (2026-12-21)
 
 ### Bug Fixes
