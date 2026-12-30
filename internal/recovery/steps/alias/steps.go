@@ -493,15 +493,15 @@ func (c *Controller) updateAlias(ctx context.Context, m Move, cur aliasState) er
 	}
 }
 
-// ownTransition: the alias serves the target of this move, with only the weights AWS shows while it
-// re-provisions a move away from the blue version. Those reads come from this move, not from a change
-// of someone else, so a 412 that follows them is resent.
+// ownTransition: the alias serves the target of this move with weights on the version it left (From,
+// or Blue for a partial move), which is what AWS shows while it re-provisions the move. Those reads come
+// from this move, not from a change of someone else, so a 412 that follows them is resent.
 func (a aliasState) ownTransition(m Move) bool {
-	if a.version != m.Version {
+	if a.version != m.Version || len(a.weights) == 0 {
 		return false
 	}
 	for v := range a.weights {
-		if m.Blue == "" || v != m.Blue {
+		if v != m.From && (m.Blue == "" || v != m.Blue) {
 			return false
 		}
 	}
