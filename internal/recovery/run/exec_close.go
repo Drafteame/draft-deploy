@@ -25,15 +25,12 @@ func (x *executor) finish() (*Result, error) {
 	if err := x.ctx.Err(); err != nil {
 		return x.fail(err)
 	}
-	_ = x.timedFinal("log retention", func() error { x.applyLogRetention(); return nil })
-	_ = x.timedFinal("prune", func() error { x.prune(); return nil })
-	_ = x.timedFinal("prune secrets", func() error { x.pruneSecrets(); return nil })
+	x.timedFinal("log retention", x.applyLogRetention)
+	x.timedFinal("prune", x.prune)
+	x.timedFinal("prune secrets", x.pruneSecrets)
 	var res *Result
 	var err error
-	_ = x.timedFinal("close", func() error {
-		res, err = x.closeWith(model.DirectionForward, nil)
-		return nil
-	})
+	x.timedFinal("close", func() { res, err = x.closeWith(model.DirectionForward, nil) })
 	return res, err
 }
 
@@ -44,10 +41,7 @@ func (x *executor) finish() (*Result, error) {
 func (x *executor) closeWith(dir model.Direction, cause error) (*Result, error) {
 	var final model.Snapshot
 	var err error
-	_ = x.timedFinal("final observation", func() error {
-		final, err = x.observeFinal(dir == model.DirectionForward)
-		return nil
-	})
+	x.timedFinal("final observation", func() { final, err = x.observeFinal(dir == model.DirectionForward) })
 	if err != nil {
 		return x.fail(fmt.Errorf("observing AWS after the steps: %w", err))
 	}
