@@ -1,12 +1,19 @@
 package deploy
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strings"
 
 	"github.com/Drafteame/draft-deploy/internal/httpapi"
+	"github.com/Drafteame/draft-deploy/internal/pkg/awsclient"
+	"github.com/Drafteame/draft-deploy/internal/recovery"
+	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/recover"
+	"github.com/Drafteame/draft-deploy/internal/recovery/run"
+	httpapisteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/httpapi"
+	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
@@ -55,3 +62,39 @@ func routeRemovalLogLine(actor telemetry.Actor, reason string, routes []string) 
 
 // classicActor is the actor of the log line in the classic mode, where there is no ledger: the same hash or role the recoverable mode stores.
 func classicActor() telemetry.Actor { return recover.CancelActorFromEnv(os.Getenv) }
+
+// routeOwnership reads, from the ledger, the routes every earlier deploy of the service declared, and the origin of this
+// deploy. Read only. Steps written before the routes were recorded make the record incomplete: nothing is removed
+// automatically then (fail closed), until they are backfilled.
+func (r *Recovery) routeOwnership(ctx context.Context, rcfg recovery.Config, rr recoveryRun) (*httpapi.Ownership, error) {
+	if !rr.httpAPI.Adopted {
+		return nil, nil
+	}
+	if r.RouteOwnership != nil {
+		return r.RouteOwnership(ctx, rcfg, rr)
+	}
+	st, err := store.New(awsclient.DynamoDB(rr.cfg), rcfg.StateTable)
+	if err != nil {
+		return nil, fmt.Errorf("reading the HTTP API routes declared by earlier deploys: %w", err)
+	}
+	pk := model.PartitionKey(rr.accountID, rr.cfg.Region, rr.svcCfg.Name, rr.svcCfg.Stage)
+	steps, err := st.ListStepsOfKind(ctx, pk, model.StepReconcileHTTPAPI)
+	if err != nil {
+		return nil, fmt.Errorf("reading the HTTP API routes declared by earlier deploys: %w", err)
+	}
+	decls, complete := httpapisteps.Declarations(steps, nil)
+	origin := httpapi.Origin{Branch: run.DeployBranch(r.env), Trigger: run.DeployTrigger(r.env)}
+	return httpapi.NewOwnership(origin, decls, complete), nil
+}
+
+// automaticRouteRemovalLogLine is the CI log line of routes removed without the flag: each one with the deploy that
+// declared it (branch, trigger, revision), so the removal is traceable.
+func automaticRouteRemovalLogLine(routes []string, own *httpapi.Ownership) string {
+	parts := make([]string, 0, len(routes))
+	for _, key := range routes {
+		d := own.Last[key]
+		parts = append(parts, fmt.Sprintf("%s (declared by branch=%q trigger=%q revision=%q)", key, d.Origin.Branch, d.Origin.Trigger, d.Revision))
+	}
+	return fmt.Sprintf("the HTTP API reimport removes %d live route(s) that an earlier deploy declared and the PKL no longer does (automatic, no flag): %s",
+		len(routes), strings.Join(parts, "; "))
+}

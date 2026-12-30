@@ -75,6 +75,12 @@ type guardRun struct {
 // step that writes: the client factory, the package and run.Deploy count as "wrote".
 func execGuard(t *testing.T, api *guardAPI, opts Options, resume bool) guardRun {
 	t.Helper()
+	return execGuardOwned(t, api, opts, resume, httpapi.NewOwnership(httpapi.Origin{}, nil, true))
+}
+
+// execGuardOwned is execGuard with the ledger's record of which deploy declared each route.
+func execGuardOwned(t *testing.T, api *guardAPI, opts Options, resume bool, own *httpapi.Ownership) guardRun {
+	t.Helper()
 	var c seamCounting
 	out := guardRun{api: api}
 	r := &Recovery{
@@ -90,6 +96,10 @@ func execGuard(t *testing.T, api *guardAPI, opts Options, resume bool) guardRun 
 			return runpkg.Report{}, nil
 		},
 		DeferSplitAlias: resume,
+		// No ledger in these tests: an empty, complete record (nothing declared, so nothing is removed automatically).
+		RouteOwnership: func(context.Context, recovery.Config, recoveryRun) (*httpapi.Ownership, error) {
+			return own, nil
+		},
 	}
 	svc := &config.ServiceConfig{Name: "svc", Stage: "dev", Region: "us-east-1", HTTPAPI: &config.HTTPAPIConfig{}}
 	dir := t.TempDir()
@@ -190,5 +200,31 @@ func TestResumeSkipsThePreWriteGuard(t *testing.T) {
 	got := execGuard(t, &guardAPI{routes: liveRoutes("GET /a", "GET /old")}, Options{}, true)
 	if got.packages != 1 {
 		t.Fatalf("err = %v packages = %d, want the resume to reach the package", got.err, got.packages)
+	}
+}
+
+// A route main declared and the PKL no longer does is removed by a main deploy without the flag: the guard lets the
+// deploy reach the package.
+func TestRecoverableMainDeployRemovesARouteTheLedgerProvesDeclared(t *testing.T) {
+	mainDeclared := httpapi.Declaration{Routes: []string{"GET /old"}, Origin: httpapi.Origin{Branch: "main", Trigger: "merge"}, Epoch: 1}
+	own := httpapi.NewOwnership(httpapi.Origin{Branch: "main", Trigger: "merge"}, []httpapi.Declaration{mainDeclared}, true)
+	got := execGuardOwned(t, &guardAPI{routes: liveRoutes("GET /a", "GET /old")}, Options{}, false, own)
+	if got.err == nil || !strings.Contains(got.err.Error(), "stop at the package") || got.packages != 1 {
+		t.Fatalf("err = %v packages = %d: the owned route should not block", got.err, got.packages)
+	}
+}
+
+// A branch deploy does not remove a route main declared: the guard still refuses it, before any write.
+func TestRecoverableBranchDeployDoesNotRemoveMainRoutes(t *testing.T) {
+	mainDeclared := httpapi.Declaration{Routes: []string{"GET /old"}, Origin: httpapi.Origin{Branch: "main", Trigger: "merge"}, Epoch: 1}
+	own := httpapi.NewOwnership(httpapi.Origin{Branch: "feat/y", Trigger: "manual"}, []httpapi.Declaration{mainDeclared}, true)
+	api := &guardAPI{routes: liveRoutes("GET /a", "GET /old")}
+	got := execGuardOwned(t, api, Options{}, false, own)
+	var blocked *httpapi.ReimportBlockedError
+	if !errors.As(got.err, &blocked) || len(blocked.UndeclaredRoutes) != 1 || blocked.UndeclaredRoutes[0] != "GET /old" {
+		t.Fatalf("err = %v, want GET /old blocked", got.err)
+	}
+	if got.factories != 0 || got.packages != 0 || got.deploys != 0 || api.writes != 0 {
+		t.Fatalf("something was written before the refusal")
 	}
 }

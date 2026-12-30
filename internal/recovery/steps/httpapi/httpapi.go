@@ -176,6 +176,9 @@ type ReconcileInput struct {
 	// Retry is the explicit retry of a step that verify found not applied (the
 	// previous step is FAILED).
 	Retry bool
+	// Origin is the branch and trigger of this deploy, recorded with its routes so a
+	// later deploy knows who declared each one (see Declarations).
+	Origin apiv2.Origin
 }
 
 func (in ReconcileInput) validate() error {
@@ -217,6 +220,7 @@ func (s *Steps) Reconcile(ctx context.Context, in ReconcileInput) (engine.Result
 		Desired: canonical(map[string]any{
 			"action": actionReconcile, "apiId": desired.APIID, "name": desired.Name, "stage": string(apiv2.DefaultStage),
 			"openapiHash": desired.Hash, "revision": in.Revision, "previousDeployment": previous,
+			"routes": routeKeys(in.Desired.Routes), "branch": in.Origin.Branch, "trigger": in.Origin.Trigger,
 		}),
 		AfterFailed: in.Retry,
 		Verify:      s.VerifyReconcile(in.Desired, previous),

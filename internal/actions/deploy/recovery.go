@@ -67,6 +67,9 @@ type Recovery struct {
 	Deploy func(ctx context.Context, d run.Deps, in run.Input) (run.Report, error)
 	// HTTPClient builds the read client of the HTTP API guard (nil: the AWS client); tests replace it.
 	HTTPClient func(cfg awssdk.Config, account string) httpapi.APIGatewayV2
+	// RouteOwnership reads, from the ledger, which deploy declared each HTTP API route (nil: the ledger of the
+	// service, see routeOwnership). Tests replace it.
+	RouteOwnership func(context.Context, recovery.Config, recoveryRun) (*httpapi.Ownership, error)
 	// DeferSplitAlias is set by resume: an alias that splits traffic does not stop it in the preflight when the operation it takes
 	// over split it itself (a gradual stage the dead process left). run.CheckSplitAliases decides with the ledger, and
 	// refuses any other split with the same error the preflight gives.
@@ -187,7 +190,7 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 	// and the aliases of the functions. A resume skips it: the operation it takes over may already have moved aliases, and
 	// the guard of the RECONCILE_HTTP_API step still applies with the authorization the OP holds.
 	if !r.DeferSplitAlias && rr.httpAPI.Adopted {
-		if rr.httpAPI, err = r.checkHTTPAPI(ctx, rr); err != nil {
+		if rr.httpAPI, err = r.checkHTTPAPI(ctx, rcfg, rr); err != nil {
 			r.writeOutcome(err, run.Report{ExitCode: run.ExitFailed}, run.Input{Service: rr.svcCfg.Name, Stage: rr.svcCfg.Stage})
 			return err
 		}
@@ -216,7 +219,11 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 		log.Info(iamRemovalLogLine(in.IAMActor, in.IAMReason))
 	}
 	if len(rr.httpAPI.RoutesToRemove) > 0 {
-		log.Info(routeRemovalLogLine(in.RouteRemovalActor, in.RouteRemovalReason, rr.httpAPI.RoutesToRemove))
+		if rr.httpAPI.AllowRouteRemoval {
+			log.Info(routeRemovalLogLine(in.RouteRemovalActor, in.RouteRemovalReason, rr.httpAPI.RoutesToRemove))
+		} else {
+			log.Info(automaticRouteRemovalLogLine(rr.httpAPI.RoutesToRemove, rr.httpAPI.Ownership))
+		}
 	}
 	if r.Package == nil {
 		return fmt.Errorf("the recoverable mode needs the package of `prepare`, and none was wired")
@@ -461,13 +468,20 @@ func (r *Recovery) input(ctx context.Context, rr recoveryRun, owner store.Owner,
 		if err != nil {
 			return run.Input{}, fmt.Errorf("resolving HTTP API revision: %w", err)
 		}
-		in.HTTPAPI = &httpapisteps.ReconcileInput{Desired: rr.httpAPI, Revision: revision}
+		in.HTTPAPI = &httpapisteps.ReconcileInput{Desired: rr.httpAPI, Revision: revision, Origin: httpapi.Origin{Branch: run.DeployBranch(r.env), Trigger: run.DeployTrigger(r.env)}}
 	}
 	return in, nil
 }
 
 // checkHTTPAPI is the read-only preflight of an adopted HTTP API (httpapi.Preflight: Observe and the reimport guard).
-func (r *Recovery) checkHTTPAPI(ctx context.Context, rr recoveryRun) (httpapi.Desired, error) {
+// The ledger is read first: the record of which deploy declared each route decides what the guard may remove. Only reads
+// happen before the first write of the deploy.
+func (r *Recovery) checkHTTPAPI(ctx context.Context, rcfg recovery.Config, rr recoveryRun) (httpapi.Desired, error) {
+	own, err := r.routeOwnership(ctx, rcfg, rr)
+	if err != nil {
+		return rr.httpAPI, err
+	}
+	rr.httpAPI.Ownership = own
 	var client httpapi.APIGatewayV2
 	if r.HTTPClient != nil {
 		client = r.HTTPClient(rr.cfg, rr.accountID)

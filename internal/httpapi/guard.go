@@ -86,7 +86,7 @@ func CheckReimportSafe(observed Observed, authorizers []ObservedAuthorizer, desi
 		}
 	}
 	if _, _, lost := RouteDiff(desired, observed); !desired.AllowRouteRemoval {
-		blocked.UndeclaredRoutes = lost
+		blocked.UndeclaredRoutes = subtract(lost, desired.Ownership.Removable(lost))
 	}
 	sort.Strings(blocked.Authorizers)
 	sort.Strings(blocked.AuthorizedRoutes)
@@ -122,13 +122,32 @@ func CheckReimport(ctx context.Context, client APIGatewayV2, observed Observed, 
 	return CheckReimportSafe(observed, authorizers, desired)
 }
 
-// RoutesToRemove lists the live routes of an adopted API that the reimport drops
-// because desired.AllowRouteRemoval says so. Empty when the flag is off: then
-// CheckReimportSafe blocks on them instead.
+// RoutesToRemove lists the live routes of an adopted API that the reimport drops:
+// all of the lost ones with desired.AllowRouteRemoval, else only those the
+// ownership record proves a deploy declared (Ownership.Removable). Anything else
+// is left to CheckReimportSafe, which blocks on it.
 func RoutesToRemove(observed Observed, desired Desired) []string {
-	if !desired.Adopted || !desired.AllowRouteRemoval {
+	if !desired.Adopted {
 		return nil
 	}
 	_, _, lost := RouteDiff(desired, observed)
-	return lost
+	if desired.AllowRouteRemoval {
+		return lost
+	}
+	return desired.Ownership.Removable(lost)
+}
+
+// subtract returns the keys of all that are not in drop, in order.
+func subtract(all, drop []string) []string {
+	skip := make(map[string]bool, len(drop))
+	for _, k := range drop {
+		skip[k] = true
+	}
+	var out []string
+	for _, k := range all {
+		if !skip[k] {
+			out = append(out, k)
+		}
+	}
+	return out
 }

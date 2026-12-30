@@ -30,13 +30,18 @@ type Desired struct {
 	// RoutesToRemove is what Preflight found that the reimport will drop, when
 	// AllowRouteRemoval is set (for the log and the audit; not an input).
 	RoutesToRemove []string
-	AutoDeploy     bool
-	Metrics        bool
-	Routes         []Route
-	CORS           map[string]any
-	OpenAPI        []byte
-	Hash           string
-	Mapping        *MappingSpec
+	// Ownership is what the ledger says about the routes (who declared each one).
+	// Live routes that the PKL does not declare and that this record proves were
+	// declared by a deploy may be removed without the flag (see Ownership.Removable).
+	// Nil means no record: nothing is removed without AllowRouteRemoval.
+	Ownership  *Ownership
+	AutoDeploy bool
+	Metrics    bool
+	Routes     []Route
+	CORS       map[string]any
+	OpenAPI    []byte
+	Hash       string
+	Mapping    *MappingSpec
 }
 
 // MappingSpec identifies an API Gateway API mapping. DomainName is an
