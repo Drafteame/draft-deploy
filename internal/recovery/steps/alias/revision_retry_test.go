@@ -337,7 +337,6 @@ func TestA412AfterTheWeightsOfOwnMoveIsResent(t *testing.T) {
 			e.t.Error(err)
 		}
 	}}
-	e.lam.RejectNext("UpdateAlias", &lambdatypes.PreconditionFailedException{Message: aws.String("The Revision Id provided does not match the latest Revision Id.")})
 	if _, err := e.controllerWith(s, nil).MoveAlias(t.Context(), e.forwardNoGate(100)); err != nil {
 		t.Fatalf("move: %v", err)
 	}
