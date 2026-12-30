@@ -82,7 +82,8 @@ func (r *Recovery) routeOwnership(ctx context.Context, rcfg recovery.Config, rr 
 	if err != nil {
 		return nil, fmt.Errorf("reading the HTTP API routes declared by earlier deploys: %w", err)
 	}
-	decls, complete := httpapisteps.Declarations(steps, nil)
+	derive := backfillDerive(gitDefinitionAt(ctx, rr.serviceDir, rr.svcCfg.Stage, rr.accountID, rr.cfg.Region))
+	decls, complete := httpapisteps.Declarations(steps, derive)
 	origin := httpapi.Origin{Branch: run.DeployBranch(r.env), Trigger: run.DeployTrigger(r.env)}
 	return httpapi.NewOwnership(origin, decls, complete), nil
 }
