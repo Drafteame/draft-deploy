@@ -55,3 +55,21 @@ func (l *staleLambda) GetAlias(ctx context.Context, in *lambda.GetAliasInput, op
 	out.RoutingConfig = nil
 	return out, nil
 }
+
+// provision gives the alias "live" of a function provisioned concurrency of one unit, so a move of the
+// alias re-provisions it.
+func (f *rbFx) provision(key string) {
+	f.t.Helper()
+	if _, err := f.lam.PutProvisionedConcurrencyConfig(f.t.Context(), &lambda.PutProvisionedConcurrencyConfigInput{
+		FunctionName: aws.String(rbName(key)), Qualifier: aws.String("live"), ProvisionedConcurrentExecutions: aws.Int32(1)}); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// provisionAll is the prep of a fixture whose aliases all have provisioned concurrency, with the fake
+// showing the routing of each move for a few reads.
+func provisionAll(f *rbFx) {
+	f.provision("a")
+	f.provision("b")
+	f.lam.SetWeightedAfterMove(3)
+}

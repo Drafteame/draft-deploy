@@ -20,9 +20,12 @@ import (
 
 // blockedDeploy is the common start: functions a and b, both moved to a new version
 // by the deploy that then failed, each with its alias baseline recorded.
-func blockedDeploy(t *testing.T) *rbFx {
+func blockedDeploy(t *testing.T) *rbFx { t.Helper(); return blockedDeployWith(t, nil) }
+
+// blockedDeployWith is blockedDeploy with prep applied to the functions before the baseline.
+func blockedDeployWith(t *testing.T, prep func(*rbFx)) *rbFx {
 	t.Helper()
-	f := newRBFx(t, "a", "b")
+	f := newRBFxWith(t, prep, "a", "b")
 	f.startDeploy(map[string]model.Classification{"a": model.ClassCodeOnly, "b": model.ClassCodeOnly})
 	f.recordBaseline("a", "1", model.TrafficLow)
 	f.recordBaseline("b", "1", model.TrafficWithTraffic)
@@ -354,6 +357,22 @@ func (h *rbHookLambda) GetFunction(ctx context.Context, in *lambda.GetFunctionIn
 func TestRollbackSettlesAStaleAliasReadAfterTheMove(t *testing.T) {
 	f := blockedDeploy(t)
 	f.staleReads(2)
+	res, err := f.rollback("exec-2")
+	if err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	f.requireClosed(t, res)
+	for _, k := range []string{"a", "b"} {
+		if v := f.aliasVersion(k); v != "1" {
+			t.Fatalf("alias of %s serves %s, want the baseline version 1", k, v)
+		}
+	}
+}
+
+// The alias of each function has provisioned concurrency, so the rollback's move re-provisions it and
+// the routing between the two versions shows for a few reads: the close waits for it to settle.
+func TestRollbackSettlesTheRoutingOfAProvisionedMove(t *testing.T) {
+	f := blockedDeployWith(t, provisionAll)
 	res, err := f.rollback("exec-2")
 	if err != nil {
 		t.Fatalf("rollback: %v", err)

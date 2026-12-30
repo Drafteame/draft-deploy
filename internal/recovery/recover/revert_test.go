@@ -682,3 +682,23 @@ func TestRevertSettlesAStaleAliasReadAfterTheMove(t *testing.T) {
 		}
 	}
 }
+
+// The aliases have provisioned concurrency: the release and the revert re-provision them, and the
+// revert waits for the routing between the two versions to settle.
+func TestRevertSettlesTheRoutingOfAProvisionedMove(t *testing.T) {
+	t.Parallel()
+	f := newRBFxWith(t, provisionAll, "a", "b")
+	if g := f.release(rvRelease{op: "op-B", sha: rvSHA1}); g != 2 {
+		t.Fatalf("release closed generation %d, want 2", g)
+	}
+	res, err := f.revert(nil)
+	if err != nil {
+		t.Fatalf("revert: %v", err)
+	}
+	f.requireReverted(t, res, res.OpID, 2, 1)
+	for _, k := range []string{"a", "b"} {
+		if v := f.alias(k); v != "1" {
+			t.Fatalf("alias of %s = %s, want the version of generation 1", k, v)
+		}
+	}
+}
