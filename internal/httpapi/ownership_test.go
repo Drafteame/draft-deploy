@@ -1,131 +1,119 @@
 package httpapi
 
 import (
+	"context"
 	"reflect"
+	"strings"
 	"testing"
 )
 
 const (
 	routeA = "GET /a"
-	routeB = "GET /b"
 	routeS = "GET /suggestions"
 )
 
-var (
-	mainOrigin   = Origin{Branch: "main", Trigger: "merge"}
-	branchX      = Origin{Branch: "feat/x", Trigger: "manual"}
-	branchY      = Origin{Branch: "feat/y", Trigger: "manual"}
-	deployedFrom = func(o Origin, epoch int64, routes ...string) Declaration {
-		return Declaration{Routes: routes, Origin: o, Epoch: epoch}
-	}
-)
-
-func TestRemovable(t *testing.T) {
-	cases := []struct {
-		name  string
-		decls []Declaration
-		check Origin
-		lost  []string
-		want  []string
-	}{
-		{
-			name:  "a route main declared and left the PKL is removed by main",
-			decls: []Declaration{deployedFrom(mainOrigin, 1, routeA)},
-			check: mainOrigin, lost: []string{routeA}, want: []string{routeA},
-		},
-		{
-			name:  "a route a branch created is removed by main",
-			decls: []Declaration{deployedFrom(branchX, 1, routeS)},
-			check: mainOrigin, lost: []string{routeS}, want: []string{routeS},
-		},
-		{
-			name:  "a route with no record is never removed (foreign)",
-			decls: nil,
-			check: mainOrigin, lost: []string{routeS}, want: nil,
-		},
-		{
-			name:  "a branch never removes what main declared",
-			decls: []Declaration{deployedFrom(mainOrigin, 1, routeA)},
-			check: branchX, lost: []string{routeA}, want: nil,
-		},
-		{
-			name:  "two branches at once: each only removes its own routes",
-			decls: []Declaration{deployedFrom(branchX, 1, routeS), deployedFrom(branchY, 2, routeB)},
-			check: branchY, lost: []string{routeS, routeB}, want: []string{routeB},
-		},
-		{
-			name:  "a branch does not remove a route another branch declared",
-			decls: []Declaration{deployedFrom(branchX, 1, routeS)},
-			check: branchY, lost: []string{routeS}, want: nil,
-		},
-		{
-			name: "the last declaration decides the owner",
-			decls: []Declaration{
-				deployedFrom(mainOrigin, 1, routeS),
-				deployedFrom(branchX, 2, routeS),
-			},
-			check: branchY, lost: []string{routeS}, want: nil,
-		},
-		{
-			name:  "an incomplete record removes nothing",
-			decls: []Declaration{deployedFrom(mainOrigin, 1, routeA)},
-			check: mainOrigin, lost: []string{routeA}, want: nil,
-		},
-		{
-			name:  "a deploy with no origin removes nothing",
-			decls: []Declaration{deployedFrom(mainOrigin, 1, routeA)},
-			check: Origin{}, lost: []string{routeA}, want: nil,
-		},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			complete := c.name != "an incomplete record removes nothing"
-			own := NewOwnership(c.check, c.decls, complete)
-			if got := own.Removable(c.lost); !reflect.DeepEqual(got, c.want) {
-				t.Fatalf("Removable = %v, want %v", got, c.want)
-			}
-		})
+// countingOwner returns res and counts how many times the ledger was asked.
+func countingOwner(res Resolution, calls *int) Owner {
+	return func(context.Context, []string) (Resolution, error) {
+		*calls++
+		return res, nil
 	}
 }
 
-func TestNilOwnershipRemovesNothing(t *testing.T) {
-	var own *Ownership
-	if got := own.Removable([]string{routeA}); got != nil {
-		t.Fatalf("nil ownership removed %v", got)
+// Nothing is dropped: the ledger is not read at all.
+func TestPreflightDoesNotAskTheOwnerWhenNothingIsDropped(t *testing.T) {
+	fake := newGuardFake(live(nil, routeA))
+	calls := 0
+	desired := adoptedDesired(routeA)
+	desired.Owner = countingOwner(Resolution{}, &calls)
+	got, err := Preflight(context.Background(), fake, desired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 || got.Resolved != nil {
+		t.Fatalf("owner asked %d time(s) with nothing to drop; resolved=%v", calls, got.Resolved)
+	}
+	if !got.Preflighted {
+		t.Fatal("preflight must mark the state as checked")
 	}
 }
 
-// The guard removes a route the record proves and still blocks an authorized route.
-func TestGuardRemovesOwnedRouteButNotAuthorized(t *testing.T) {
-	observed := Observed{APIID: "api1", Routes: []ObservedRoute{
-		{RouteKey: routeS, AuthorizationType: "NONE"},
-		{RouteKey: routeB, AuthorizationType: "JWT"},
-	}}
-	own := NewOwnership(mainOrigin, []Declaration{deployedFrom(branchX, 1, routeS, routeB)}, true)
-	desired := Desired{Adopted: true, Ownership: own}
-	err := CheckReimportSafe(observed, nil, desired)
+// A live route the PKL drops: the ledger is asked once, and the second preflight of the same state does not ask again.
+func TestPreflightAsksTheOwnerOnceAndRemovesWhatItProves(t *testing.T) {
+	fake := newGuardFake(live(nil, routeA, routeS))
+	calls := 0
+	desired := adoptedDesired(routeA)
+	desired.Owner = countingOwner(Resolution{Removable: []string{routeS}}, &calls)
+	got, err := Preflight(context.Background(), fake, desired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := Preflight(context.Background(), fake, got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("owner asked %d times, want 1", calls)
+	}
+	if !reflect.DeepEqual(again.RoutesToRemove, []string{routeS}) {
+		t.Fatalf("RoutesToRemove = %v", again.RoutesToRemove)
+	}
+}
+
+// A route whose owner is unknown blocks, and the error names the route and the reason.
+func TestPreflightBlocksAnUnresolvedRouteAndNamesIt(t *testing.T) {
+	fake := newGuardFake(live(nil, routeA, routeS))
+	calls := 0
+	desired := adoptedDesired(routeA)
+	desired.Owner = countingOwner(Resolution{Unresolved: map[string]string{routeS: "time limit of 60s reached"}}, &calls)
+	_, err := Preflight(context.Background(), fake, desired)
 	if err == nil {
-		t.Fatal("want the authorized route to block")
+		t.Fatal("want the unresolved route to block")
 	}
-	blocked := err.(*ReimportBlockedError)
-	if len(blocked.UndeclaredRoutes) != 0 {
-		t.Fatalf("owned route still blocked: %v", blocked.UndeclaredRoutes)
-	}
-	if !reflect.DeepEqual(blocked.AuthorizedRoutes, []string{routeB + " (JWT)"}) {
-		t.Fatalf("authorized routes = %v", blocked.AuthorizedRoutes)
-	}
-	if got := RoutesToRemove(observed, desired); !reflect.DeepEqual(got, []string{routeB, routeS}) {
-		t.Fatalf("RoutesToRemove = %v", got)
+	msg := err.Error()
+	for _, want := range []string{routeS, "time limit of 60s reached", "owner of these live routes not determined", "--allow-route-removal"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("error %q lacks %q", msg, want)
+		}
 	}
 }
 
-// A route with no record still blocks, as before.
-func TestGuardBlocksForeignRoute(t *testing.T) {
-	observed := Observed{APIID: "api1", Routes: []ObservedRoute{{RouteKey: routeS, AuthorizationType: "NONE"}}}
-	desired := Desired{Adopted: true, Ownership: NewOwnership(mainOrigin, nil, true)}
+// With the flag, the owner is not asked and every route the PKL drops goes.
+func TestPreflightWithTheFlagDoesNotAskTheOwner(t *testing.T) {
+	fake := newGuardFake(live(nil, routeA, routeS))
+	calls := 0
+	desired := withRouteRemoval(adoptedDesired(routeA))
+	desired.Owner = countingOwner(Resolution{}, &calls)
+	got, err := Preflight(context.Background(), fake, desired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 {
+		t.Fatalf("owner asked %d times with the flag", calls)
+	}
+	if !reflect.DeepEqual(got.RoutesToRemove, []string{routeS}) {
+		t.Fatalf("RoutesToRemove = %v", got.RoutesToRemove)
+	}
+}
+
+// The guard removes only what the resolution proves; authorized routes keep blocking.
+func TestGuardRemovesOnlyResolvedRoutes(t *testing.T) {
+	observed := Observed{APIID: "api1", Routes: []ObservedRoute{
+		{RouteKey: routeA, AuthorizationType: "NONE"},
+		{RouteKey: routeS, AuthorizationType: "NONE"},
+		{RouteKey: "GET /b", AuthorizationType: "JWT"},
+	}}
+	desired := Desired{Adopted: true, Routes: routes(routeA)}
+	desired.Resolved = &Resolution{Removable: []string{routeS, "GET /b"}}
 	err := CheckReimportSafe(observed, nil, desired)
 	blocked, ok := err.(*ReimportBlockedError)
-	if !ok || !reflect.DeepEqual(blocked.UndeclaredRoutes, []string{routeS}) {
-		t.Fatalf("want %s blocked, got %v", routeS, err)
+	if !ok {
+		t.Fatalf("want the authorized route to block, got %v", err)
+	}
+	if len(blocked.UndeclaredRoutes) != 0 || !reflect.DeepEqual(blocked.AuthorizedRoutes, []string{"GET /b (JWT)"}) {
+		t.Fatalf("blocked = %+v", blocked)
+	}
+	if got := RoutesToRemove(observed, desired); !reflect.DeepEqual(got, []string{routeS, "GET /b"}) {
+		t.Fatalf("RoutesToRemove = %v", got)
 	}
 }

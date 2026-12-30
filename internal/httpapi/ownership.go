@@ -1,6 +1,6 @@
 package httpapi
 
-import "sort"
+import "context"
 
 // Origin is where a deploy comes from: the branch it deploys (DEPLOY_BRANCH) and
 // what started it (DEPLOY_TRIGGER: manual, merge, tag or recover).
@@ -18,9 +18,16 @@ func (o Origin) IsMain() bool {
 	return o.Branch == DefaultBranch || o.Trigger == "merge" || o.Trigger == "tag"
 }
 
+// CountsAsMain reports whether a declaration recorded with this origin is main's:
+// a deploy of main, a merge or a tag, or a declaration rebuilt from an earlier
+// revision, which has no origin and is counted as main.
+func (o Origin) CountsAsMain() bool {
+	return o.Branch == "" || o.IsMain()
+}
+
 // Declaration is what one deploy recorded: the routes its PKL declared, from
-// which branch and commit. Epoch orders the deploys of a service (the lease epoch
-// of the ledger step): the highest one is the last declaration of a route.
+// which origin and commit. Epoch orders the deploys of a service (the lease epoch
+// of the ledger step).
 type Declaration struct {
 	Routes   []string // "METHOD path" keys
 	Origin   Origin
@@ -28,59 +35,35 @@ type Declaration struct {
 	Epoch    int64
 }
 
-// Ownership is what the ledger says about the routes of an adopted HTTP API.
-// It decides which live routes the PKL does not declare may be removed without
-// the explicit flag. A route with no recorded declaration is never removed
-// automatically (fail closed), and neither is any route while the record is
-// incomplete (a deploy recorded before routes were kept and not backfilled).
-type Ownership struct {
-	// Origin of the deploy being checked.
-	Origin Origin
-	// Last is the last declaration of each route key.
-	Last map[string]Declaration
-	// Complete is false when some deploy's routes are unknown.
-	Complete bool
+// Resolution is the ledger's answer for the live routes a deploy would drop.
+type Resolution struct {
+	// Removable are the routes this deploy may remove without the flag, sorted.
+	// Declared holds the declaration that proves each one.
+	Removable []string
+	Declared  map[string]Declaration
+	// Unresolved are the routes whose owner could not be determined, with the
+	// reason. They stay blocked: nothing is removed for them without the flag.
+	Unresolved map[string]string
 }
 
-// NewOwnership builds the ownership of one check from every declaration of the
-// API. Declarations may come in any order.
-func NewOwnership(origin Origin, decls []Declaration, complete bool) *Ownership {
-	o := &Ownership{Origin: origin, Last: map[string]Declaration{}, Complete: complete}
-	for _, d := range decls {
-		for _, key := range d.Routes {
-			if prev, ok := o.Last[key]; !ok || d.Epoch >= prev.Epoch {
-				o.Last[key] = d
-			}
-		}
-	}
-	return o
-}
+// Owner answers Resolution for the routes lost. It reads the ledger only as far
+// as the answer needs. Preflight calls it at most once per deploy, and only when
+// some live route would be dropped and AllowRouteRemoval is not set.
+type Owner func(ctx context.Context, lost []string) (Resolution, error)
 
-// Removable returns the lost routes (live, not declared by the PKL being
-// deployed) that this deploy may remove on its own:
-//   - nothing when the record is incomplete or the deploy has no origin;
-//   - a deploy from main removes any route a deploy declared (from main or a branch);
-//   - a deploy from a branch removes only the routes its own branch declared.
-//
-// A deploy from a branch never removes what main or another branch declared.
-// A route with no declaration is never returned.
-func (o *Ownership) Removable(lost []string) []string {
-	if o == nil || !o.Complete {
+// removable returns the removable routes; nil-safe.
+func (r *Resolution) removable() []string {
+	if r == nil {
 		return nil
 	}
-	var out []string
-	for _, key := range lost {
-		decl, ok := o.Last[key]
-		if !ok {
-			continue
-		}
-		switch {
-		case o.Origin.IsMain():
-			out = append(out, key)
-		case o.Origin.Branch != "" && decl.Origin.Branch == o.Origin.Branch:
-			out = append(out, key)
-		}
+	return r.Removable
+}
+
+// unresolvedReason returns why a route's owner is unknown, if it is; nil-safe.
+func (r *Resolution) unresolvedReason(key string) (string, bool) {
+	if r == nil {
+		return "", false
 	}
-	sort.Strings(out)
-	return out
+	reason, ok := r.Unresolved[key]
+	return reason, ok
 }

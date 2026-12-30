@@ -67,9 +67,9 @@ type Recovery struct {
 	Deploy func(ctx context.Context, d run.Deps, in run.Input) (run.Report, error)
 	// HTTPClient builds the read client of the HTTP API guard (nil: the AWS client); tests replace it.
 	HTTPClient func(cfg awssdk.Config, account string) httpapi.APIGatewayV2
-	// RouteOwnership reads, from the ledger, which deploy declared each HTTP API route (nil: the ledger of the
-	// service, see routeOwnership). Tests replace it.
-	RouteOwnership func(context.Context, recovery.Config, recoveryRun) (*httpapi.Ownership, error)
+	// RouteOwner is the ledger's answer to who declared the live routes (nil: the ledger of the service, see routeOwner).
+	// Tests replace it.
+	RouteOwner func(recovery.Config, recoveryRun) httpapi.Owner
 	// DeferSplitAlias is set by resume: an alias that splits traffic does not stop it in the preflight when the operation it takes
 	// over split it itself (a gradual stage the dead process left). run.CheckSplitAliases decides with the ledger, and
 	// refuses any other split with the same error the preflight gives.
@@ -222,7 +222,7 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 		if rr.httpAPI.AllowRouteRemoval {
 			log.Info(routeRemovalLogLine(in.RouteRemovalActor, in.RouteRemovalReason, rr.httpAPI.RoutesToRemove))
 		} else {
-			log.Info(automaticRouteRemovalLogLine(rr.httpAPI.RoutesToRemove, rr.httpAPI.Ownership))
+			log.Info(automaticRouteRemovalLogLine(rr.httpAPI.RoutesToRemove, rr.httpAPI.Resolved))
 		}
 	}
 	if r.Package == nil {
@@ -478,14 +478,16 @@ func (r *Recovery) input(ctx context.Context, rr recoveryRun, owner store.Owner,
 }
 
 // checkHTTPAPI is the read-only preflight of an adopted HTTP API (httpapi.Preflight: Observe and the reimport guard).
-// The ledger is read first: the record of which deploy declared each route decides what the guard may remove. Only reads
-// happen before the first write of the deploy.
+// The ledger is asked only when a live route would be dropped (httpapi.Preflight). Only reads happen before the first
+// write of the deploy, and a state the common preflight already checked is taken as it is.
 func (r *Recovery) checkHTTPAPI(ctx context.Context, rcfg recovery.Config, rr recoveryRun) (httpapi.Desired, error) {
-	own, err := r.routeOwnership(ctx, rcfg, rr)
-	if err != nil {
-		return rr.httpAPI, err
+	if rr.httpAPI.Preflighted {
+		// The preflight of the deploy already checked this state, and asked the ledger if it had to: it is not repeated.
+		return rr.httpAPI, nil
 	}
-	rr.httpAPI.Ownership = own
+	if !rr.httpAPI.AllowRouteRemoval && rr.httpAPI.Owner == nil {
+		rr.httpAPI.Owner = r.routeOwner(rcfg, rr)
+	}
 	var client httpapi.APIGatewayV2
 	if r.HTTPClient != nil {
 		client = r.HTTPClient(rr.cfg, rr.accountID)

@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -9,88 +10,138 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 )
 
-func reconcileStep(epoch int64, status model.StepStatus, desired map[string]any) model.Step {
-	b, _ := json.Marshal(desired)
-	return model.Step{Kind: model.StepReconcileHTTPAPI, Status: status, LeaseEpoch: epoch, Desired: string(b)}
+const routeX = "GET /x"
+
+var (
+	mainOrigin   = apiv2.Origin{Branch: "main", Trigger: "merge"}
+	branchOrigin = apiv2.Origin{Branch: "feat/x", Trigger: "manual"}
+)
+
+// declaredStep is a RECONCILE step written with its routes, from a branch (or main when branch is "main").
+func declaredStep(epoch int64, branch string, routes ...string) model.Step {
+	trigger := "manual"
+	if branch == "main" {
+		trigger = "merge"
+	}
+	desired := map[string]any{"action": "reconcile", "revision": fmt.Sprintf("rev-%d", epoch), "openapiHash": "h", "routes": routes, "branch": branch, "trigger": trigger}
+	return reconcileStep(epoch, desired)
 }
 
-func TestDeclarationsReadsRecordedRoutesAndOrigin(t *testing.T) {
-	steps := []model.Step{reconcileStep(7, model.StepConfirmed, map[string]any{
-		"action": actionReconcile, "revision": "abc", "openapiHash": "h1",
-		"routes": []string{"GET /a", "GET /b"}, "branch": "feat/x", "trigger": "manual",
-	})}
-	decls, complete := Declarations(steps, nil)
-	want := []apiv2.Declaration{{
-		Routes: []string{"GET /a", "GET /b"}, Origin: apiv2.Origin{Branch: "feat/x", Trigger: "manual"},
-		Revision: "abc", Epoch: 7,
-	}}
-	if !complete || !reflect.DeepEqual(decls, want) {
-		t.Fatalf("decls = %+v complete=%v", decls, complete)
+// legacyStep is a RECONCILE step written before the routes were recorded.
+func legacyStep(epoch int64) model.Step {
+	return reconcileStep(epoch, map[string]any{"action": "reconcile", "revision": fmt.Sprintf("rev-%d", epoch), "openapiHash": fmt.Sprintf("h-%d", epoch)})
+}
+
+func reconcileStep(epoch int64, desired map[string]any) model.Step {
+	raw := mustJSON(desired)
+	return model.Step{Kind: model.StepReconcileHTTPAPI, Status: model.StepConfirmed, Desired: raw, LeaseEpoch: epoch}
+}
+
+func mustJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return string(b)
+}
+
+// derivesTo rebuilds every legacy step as routes, counting the calls.
+func derivesTo(calls *int, routes ...string) Derive {
+	return func(string, string) ([]string, bool) {
+		*calls++
+		return routes, true
 	}
 }
 
-// A rollback (action restore) and a step that was never applied declare nothing.
-func TestDeclarationsIgnoresRestoreAndFailed(t *testing.T) {
+// Main removes a route from the newest declaration that proves it, and does not read older steps.
+func TestMainRemovesTheNewestDeclarationAndStops(t *testing.T) {
 	steps := []model.Step{
-		reconcileStep(1, model.StepConfirmed, map[string]any{"action": actionRestore, "deployment": "d1"}),
-		reconcileStep(2, model.StepFailed, map[string]any{
-			"action": actionReconcile, "routes": []string{"GET /never"}, "branch": "feat/x",
-		}),
+		declaredStep(3, "feat/x", routeX),
+		declaredStep(2, "main", routeX),
+		legacyStep(1),
 	}
-	decls, complete := Declarations(steps, nil)
-	if !complete || len(decls) != 0 {
-		t.Fatalf("decls = %+v complete=%v", decls, complete)
-	}
-}
-
-// A deploy that rolled back still declared its routes: the API keeps them until a
-// later deploy removes them, so they still count as declared by it.
-func TestRolledBackDeployKeepsItsDeclaration(t *testing.T) {
-	steps := []model.Step{
-		reconcileStep(3, model.StepConfirmed, map[string]any{
-			"action": actionReconcile, "routes": []string{"GET /new"}, "branch": "feat/x", "trigger": "manual",
-		}),
-		reconcileStep(4, model.StepConfirmed, map[string]any{"action": actionRestore, "deployment": "d0"}),
-	}
-	decls, complete := Declarations(steps, nil)
-	if !complete || len(decls) != 1 || decls[0].Routes[0] != "GET /new" {
-		t.Fatalf("decls = %+v complete=%v", decls, complete)
-	}
-}
-
-// Steps written before the routes were recorded make the record incomplete, unless
-// they can be backfilled from their revision.
-func TestOldStepsAreIncompleteWithoutBackfill(t *testing.T) {
-	old := reconcileStep(1, model.StepConfirmed, map[string]any{"action": actionReconcile, "revision": "r1", "openapiHash": "h1"})
-	if _, complete := Declarations([]model.Step{old}, nil); complete {
-		t.Fatal("an unrecorded step must make the record incomplete")
-	}
-}
-
-func TestBackfillRebuildsOnlyWhenTheHashMatches(t *testing.T) {
-	old := reconcileStep(1, model.StepConfirmed, map[string]any{"action": actionReconcile, "revision": "r1", "openapiHash": "h1"})
-	derive := func(revision, hash string) ([]string, bool) {
-		if revision == "r1" && hash == "h1" {
-			return []string{"GET /main"}, true
-		}
+	calls := 0
+	res := Resolve(steps, mainOrigin, []string{routeX}, func(string, string) ([]string, bool) {
+		calls++
 		return nil, false
+	}, nil)
+	if !reflect.DeepEqual(res.Removable, []string{routeX}) || len(res.Unresolved) != 0 {
+		t.Fatalf("resolution = %+v", res)
 	}
-	decls, complete := Declarations([]model.Step{old}, derive)
-	if !complete || len(decls) != 1 || decls[0].Routes[0] != "GET /main" || decls[0].Origin != (apiv2.Origin{}) {
-		t.Fatalf("backfilled decls = %+v complete=%v", decls, complete)
+	if res.Declared[routeX].Origin.Branch != "feat/x" || res.Declared[routeX].Epoch != 3 {
+		t.Fatalf("declared by %+v, want the newest branch declaration", res.Declared[routeX])
 	}
-	// A revision the repo no longer has cannot be rebuilt: the record stays incomplete.
-	gone := reconcileStep(2, model.StepConfirmed, map[string]any{"action": actionReconcile, "revision": "gone", "openapiHash": "h2"})
-	if _, complete := Declarations([]model.Step{gone}, derive); complete {
-		t.Fatal("an unrebuildable revision must make the record incomplete")
+	if calls != 0 {
+		t.Fatalf("older steps were read: %d derive calls", calls)
 	}
 }
 
-// Desired of a new RECONCILE carries the route keys and the origin.
-func TestReconcileDesiredRecordsRoutesAndOrigin(t *testing.T) {
-	d := apiv2.Desired{Routes: []apiv2.Route{{Key: "GET /b"}, {Key: "GET /a"}}}
-	keys := routeKeys(d.Routes)
-	if !reflect.DeepEqual(keys, []string{"GET /a", "GET /b"}) {
-		t.Fatalf("keys = %v", keys)
+// A branch removes its own route when no declaration of main exists in the whole history.
+func TestBranchRemovesItsOwnRouteWhenMainNeverDeclaredIt(t *testing.T) {
+	steps := []model.Step{declaredStep(2, "feat/x", routeX), declaredStep(1, "feat/x", routeX)}
+	res := Resolve(steps, branchOrigin, []string{routeX}, nil, nil)
+	if !reflect.DeepEqual(res.Removable, []string{routeX}) {
+		t.Fatalf("Removable = %v", res.Removable)
+	}
+}
+
+// A branch that redeploys after main declared the route does not remove it, even when its own newest declaration has it.
+func TestBranchRedeployDoesNotRemoveWhatMainDeclared(t *testing.T) {
+	steps := []model.Step{declaredStep(3, "feat/x", routeX), declaredStep(2, "feat/x"), declaredStep(1, "main", routeX)}
+	res := Resolve(steps, branchOrigin, []string{routeX}, nil, nil)
+	if len(res.Removable) != 0 || len(res.Unresolved) != 0 {
+		t.Fatalf("branch removed main's route: %+v", res)
+	}
+}
+
+// A declaration rebuilt from an earlier revision has no origin and counts as main.
+func TestRebuiltDeclarationCountsAsMain(t *testing.T) {
+	steps := []model.Step{declaredStep(2, "feat/x", routeX), legacyStep(1)}
+	calls := 0
+	res := Resolve(steps, branchOrigin, []string{routeX}, derivesTo(&calls, routeX), nil)
+	if len(res.Removable) != 0 {
+		t.Fatalf("branch removed a route a rebuilt (main) declaration holds: %+v", res)
+	}
+	if calls != 1 {
+		t.Fatalf("legacy step rebuilt %d times, want 1", calls)
+	}
+}
+
+// A step that cannot be read might have declared an open route: that route is unresolved, with the reason.
+func TestUnreadableStepLeavesOpenRoutesUnresolved(t *testing.T) {
+	steps := []model.Step{declaredStep(3, "feat/x", routeX), legacyStep(2)}
+	res := Resolve(steps, branchOrigin, []string{routeX}, func(string, string) ([]string, bool) { return nil, false }, nil)
+	if len(res.Removable) != 0 {
+		t.Fatalf("Removable = %v", res.Removable)
+	}
+	if res.Unresolved[routeX] == "" {
+		t.Fatalf("unresolved = %v", res.Unresolved)
+	}
+}
+
+// The time limit leaves every open route unresolved, and says so.
+func TestTimeLimitLeavesOpenRoutesUnresolved(t *testing.T) {
+	steps := []model.Step{declaredStep(3, "main", routeX)}
+	res := Resolve(steps, mainOrigin, []string{routeX}, nil, func() bool { return true })
+	if len(res.Removable) != 0 || res.Unresolved[routeX] == "" {
+		t.Fatalf("resolution = %+v", res)
+	}
+}
+
+// A route no step declares is neither removable nor unresolved.
+func TestUndeclaredRouteIsNeitherRemovableNorUnresolved(t *testing.T) {
+	steps := []model.Step{declaredStep(1, "main", routeX)}
+	res := Resolve(steps, mainOrigin, []string{"GET /outside"}, nil, nil)
+	if len(res.Removable) != 0 || len(res.Unresolved) != 0 {
+		t.Fatalf("resolution = %+v", res)
+	}
+}
+
+// A branch deploy with no branch name owns nothing.
+func TestDeployWithoutBranchOwnsNothing(t *testing.T) {
+	steps := []model.Step{declaredStep(1, "feat/x", routeX)}
+	res := Resolve(steps, apiv2.Origin{Trigger: "manual"}, []string{routeX}, nil, nil)
+	if len(res.Removable) != 0 {
+		t.Fatalf("Removable = %v", res.Removable)
 	}
 }

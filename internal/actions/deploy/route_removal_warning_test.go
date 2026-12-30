@@ -9,10 +9,13 @@ import (
 )
 
 func TestRouteRemovalWarningNamesTheDeployThatDeclaredTheRoute(t *testing.T) {
-	own := httpapi.NewOwnership(httpapi.Origin{Branch: "main"}, []httpapi.Declaration{{
-		Routes: []string{"GET /old"}, Origin: httpapi.Origin{Branch: "rd/x", Trigger: "manual"}, Revision: "abc", Epoch: 3,
-	}}, true)
-	d := httpapi.Desired{Adopted: true, RoutesToRemove: []string{"GET /old"}, Ownership: own}
+	res := &httpapi.Resolution{
+		Removable: []string{"GET /old"},
+		Declared: map[string]httpapi.Declaration{"GET /old": {
+			Routes: []string{"GET /old"}, Origin: httpapi.Origin{Branch: "rd/x", Trigger: "manual"}, Revision: "abc", Epoch: 3,
+		}},
+	}
+	d := httpapi.Desired{Adopted: true, RoutesToRemove: []string{"GET /old"}, Resolved: res}
 	got := routeRemovalWarning(d, run.Input{})
 	for _, want := range []string{"GET /old", `branch="rd/x"`, `revision="abc"`, "automatic, no flag"} {
 		if !strings.Contains(got, want) {
