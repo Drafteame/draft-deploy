@@ -429,7 +429,7 @@ func TestExecuteRefusesToCloseWhenTheAliasWasMovedBySomeoneElse(t *testing.T) {
 	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
 	d := e.finalObserve(func(s *model.Snapshot) {
 		fs := s.Functions["a"]
-		fs.AliasRouting = map[string]float64{"1": 1}
+		fs.AliasRouting = map[string]float64{"99": 1}
 		s.Functions["a"] = fs
 	})(e.execDeps())
 	s, err := Run(t.Context(), d, e.execInput(h, "x1"))

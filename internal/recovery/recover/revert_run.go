@@ -11,6 +11,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/baseline"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
@@ -116,8 +117,10 @@ type reverter struct {
 	work    context.Context
 	renewal *renewal
 	rb      *rollbacker
-	res     RevertResult
-	mu      sync.Mutex // protects res while the pool runs
+	// prior is what each alias served when its move read it (the version it moves away from), by function key.
+	prior map[string][]string
+	res   RevertResult
+	mu    sync.Mutex // protects res while the pool runs
 }
 
 // revertFn is one function the revert moves: where its alias must end.
@@ -643,6 +646,7 @@ func (v *reverter) moveOne(fn revertFn) (moved bool, err error) {
 		return false, fmt.Errorf("recover: read the alias of %s: %w", fn.name, err)
 	}
 	live := aws.ToString(out.FunctionVersion)
+	v.notePrior(fn.key, live, out.RoutingConfig)
 	var extra []string
 	if out.RoutingConfig != nil {
 		extra = sortedKeys(out.RoutingConfig.AdditionalVersionWeights)
@@ -725,8 +729,42 @@ func (v *reverter) checkFinal(final model.Snapshot) error {
 			return fmt.Errorf("%w: function %q: no alias after the revert", errManual, fn.key)
 		}
 		if w, only := fs.AliasRouting[fn.version]; len(fs.AliasRouting) != 1 || !only || w != 1 {
-			return fmt.Errorf("%w: the alias of %q does not serve only the target version (%s) after the revert", errManual, fn.key, fn.version)
+			// The versions the alias may show while AWS settles: the target, and what the alias served
+			// before the move. A read of any other version is refused at once.
+			accept := []string{fn.version}
+			for _, pv := range v.prior[fn.key] {
+				if !slices.Contains(accept, pv) {
+					accept = append(accept, pv)
+				}
+			}
+			clk := v.d.clock()
+			reads, wait := observe.SettleBounds(fs.ProvisionedConcurrency != nil)
+			settled, st, err := observe.SettleAlias(v.work, v.d.Clients.reader(), fs.AliasName, observe.Target{Key: fn.key, Name: fn.name},
+				observe.AliasWant{Want: fn.version, Accept: accept, First: fs.AliasRouting}, clk.Sleep, clk.Now, reads, wait)
+			if err != nil {
+				return err
+			}
+			if st.Outcome != observe.SettleMatched {
+				return fmt.Errorf("%w: the alias of %q does not serve only the target version after the revert: %s",
+					errManual, fn.key, st.Describe(fn.name, fs.AliasName, fn.version, fs.AliasRouting))
+			}
+			final.Functions[fn.key] = settled
 		}
 	}
 	return nil
+}
+
+// notePrior records the versions an alias served when its move read it, so that the check after
+// the move accepts a read that still shows one of them.
+func (v *reverter) notePrior(key, live string, routing *lambdatypes.AliasRoutingConfiguration) {
+	served := []string{live}
+	if routing != nil {
+		served = append(served, sortedKeys(routing.AdditionalVersionWeights)...)
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.prior == nil {
+		v.prior = map[string][]string{}
+	}
+	v.prior[key] = append(v.prior[key], served...)
 }

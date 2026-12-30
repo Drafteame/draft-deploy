@@ -665,3 +665,40 @@ func TestRevertNotesWhenTheLedgerCannotTellWhetherConfigChanged(t *testing.T) {
 		t.Fatalf("warnings = %q: with no record at the target nothing may be claimed", res.Warnings)
 	}
 }
+
+// The revert's final check reads the alias right after each move, and AWS can still show the version
+// it served before the move: the re-reads settle on the target and the revert closes.
+func TestRevertSettlesAStaleAliasReadAfterTheMove(t *testing.T) {
+	f := twoReleases(t)
+	f.staleReads(2)
+	res, err := f.revert(nil)
+	if err != nil {
+		t.Fatalf("revert: %v", err)
+	}
+	f.requireReverted(t, res, res.OpID, 2, 1)
+	for _, k := range []string{"a", "b"} {
+		if v := f.alias(k); v != "1" {
+			t.Fatalf("alias of %s = %s, want the version of generation 1", k, v)
+		}
+	}
+}
+
+// The aliases have provisioned concurrency: the release and the revert re-provision them, and the
+// revert waits for the routing between the two versions to settle.
+func TestRevertSettlesTheRoutingOfAProvisionedMove(t *testing.T) {
+	t.Parallel()
+	f := newRBFxWith(t, provisionAll, "a", "b")
+	if g := f.release(rvRelease{op: "op-B", sha: rvSHA1}); g != 2 {
+		t.Fatalf("release closed generation %d, want 2", g)
+	}
+	res, err := f.revert(nil)
+	if err != nil {
+		t.Fatalf("revert: %v", err)
+	}
+	f.requireReverted(t, res, res.OpID, 2, 1)
+	for _, k := range []string{"a", "b"} {
+		if v := f.alias(k); v != "1" {
+			t.Fatalf("alias of %s = %s, want the version of generation 1", k, v)
+		}
+	}
+}

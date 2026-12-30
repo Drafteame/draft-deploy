@@ -132,11 +132,19 @@ func (e *FinalStateError) Is(t error) bool { return t == ErrAliasMismatch }
 // step's own wait (runtime.DefaultPollTimeout).
 const provisionedFinalTries = 90
 
-// provisionedSettling: a function of the observation has provisioned concurrency that
-// has not reached READY (or FAILED) yet.
-func provisionedSettling(snap model.Snapshot) bool {
-	for _, fs := range snap.Functions {
-		if fs.Exists && fs.ProvisionedConcurrency != nil && fs.ProvisionedStatus == "IN_PROGRESS" {
+// provisionedSettling: a function of the observation has provisioned concurrency that has not
+// reached READY (or FAILED) yet, or whose alias still routes between the version of this run and the
+// one before it while the move re-provisions it. A routing with any other version is not waited for:
+// checkFinal refuses it at once.
+func (x *executor) provisionedSettling(snap model.Snapshot) bool {
+	for key, fs := range snap.Functions {
+		if !fs.Exists || fs.ProvisionedConcurrency == nil {
+			continue
+		}
+		if fs.ProvisionedStatus == "IN_PROGRESS" {
+			return true
+		}
+		if v := x.versions[key]; v != "" && !x.restored[key] && len(fs.AliasRouting) > 1 && observe.AllAccepted(fs.AliasRouting, x.acceptFor(key, v)) {
 			return true
 		}
 	}
@@ -177,7 +185,7 @@ func (x *executor) observeFinal(forward bool) (model.Snapshot, error) {
 				return snap, err
 			}
 			telemetry.ObserveRetry(x.ctx, stableWait)
-		case provisionedSettling(snap) && settled < provisionedFinalTries:
+		case x.provisionedSettling(snap) && settled < provisionedFinalTries:
 			// Not a failure and not the baseline yet: the RevisionIds change when it is READY.
 			settled++
 			reobserve = true
@@ -190,7 +198,7 @@ func (x *executor) observeFinal(forward bool) (model.Snapshot, error) {
 			return snap, &FinalStateError{Reason: "a function is not Active with a successful last update"}
 		case reobserve:
 			reobserve = false
-		case forward && provisionedSettling(snap):
+		case forward && x.provisionedSettling(snap):
 			// The wait is exhausted: whether or not the package asks for provisioned concurrency
 			// (checkFinal only compares what it asks), the baseline would carry IN_PROGRESS and the
 			// RevisionIds from before it settles, which the next deploy would read as drift.
@@ -249,7 +257,17 @@ func (x *executor) checkFinal(final model.Snapshot, forward bool) error {
 		}
 		if v := x.versions[key]; v != "" && !x.restored[key] {
 			if w, only := fs.AliasRouting[v]; len(fs.AliasRouting) != 1 || !only || w != 1 {
-				return fmt.Errorf("%w: the alias of %q does not serve only the version this run published", ErrAliasMismatch, key)
+				first := fs.AliasRouting
+				settled, st, err := x.settleAlias(key, v, fs, first)
+				if err != nil {
+					return err
+				}
+				if st.Outcome != observe.SettleMatched {
+					return x.aliasMismatch(key, v, first, st)
+				}
+				x.warn(x.settledLine(key, v, first, st))
+				final.Functions[key] = settled
+				fs = settled
 			}
 		}
 		m := x.s.Manifest.Functions[key]

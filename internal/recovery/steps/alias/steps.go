@@ -487,7 +487,7 @@ func (c *Controller) updateAlias(ctx context.Context, m Move, cur aliasState) er
 			return err
 		}
 		now, ok, rerr := c.getAlias(ctx, m.Function, m.Alias)
-		if rerr != nil || !ok || !cur.sameRouting(now) || now.revision == state.revision {
+		if rerr != nil || !ok || now.revision == state.revision || !(cur.sameRouting(now) || now.ownTransition(m)) {
 			return err
 		}
 		if gerr := c.cfg.Engine.GuardCall(); gerr != nil {
@@ -495,6 +495,21 @@ func (c *Controller) updateAlias(ctx context.Context, m Move, cur aliasState) er
 		}
 		state = now
 	}
+}
+
+// ownTransition: the alias serves the target of this move with weights on the version it left (From,
+// or Blue for a partial move), which is what AWS shows while it re-provisions the move. Those reads come
+// from this move, not from a change of someone else, so a 412 that follows them is resent.
+func (a aliasState) ownTransition(m Move) bool {
+	if a.version != m.Version || len(a.weights) == 0 {
+		return false
+	}
+	for v := range a.weights {
+		if v != m.From && (m.Blue == "" || v != m.Blue) {
+			return false
+		}
+	}
+	return true
 }
 
 func moveResult(m Move) string {

@@ -20,7 +20,6 @@ import (
 const (
 	finalTries = 5
 	finalWait  = 2 * time.Second
-
 	// provisionedTries and provisionedWait bound the wait for provisioned concurrency
 	// that is still IN_PROGRESS: restoring an alias that has it re-provisions it (about 3
 	// minutes on AWS) and the RevisionIds of the alias and of both versions settle only
@@ -193,7 +192,26 @@ func (r *rollbacker) checkFinal(final model.Snapshot) error {
 			continue
 		}
 		if w, only := fs.AliasRouting[b.BlueVersion]; len(fs.AliasRouting) != 1 || !only || w != 1 {
-			return fmt.Errorf("%w: the alias of %q does not serve only the version it had before the deploy (%s)", errManual, key, b.BlueVersion)
+			// The versions the alias may show while AWS settles: the target, and the version it served
+			// just before this rollback move, which is the version the deploy moved it to.
+			accept := []string{b.BlueVersion}
+			for _, m := range moves {
+				if m.Version != "" && !slices.Contains(accept, m.Version) {
+					accept = append(accept, m.Version)
+				}
+			}
+			clk := r.d.clock()
+			reads, wait := observe.SettleBounds(fs.ProvisionedConcurrency != nil)
+			settled, st, err := observe.SettleAlias(r.work, r.d.Clients.reader(), fs.AliasName, observe.Target{Key: key, Name: name},
+				observe.AliasWant{Want: b.BlueVersion, Accept: accept, First: fs.AliasRouting}, clk.Sleep, clk.Now, reads, wait)
+			if err != nil {
+				return err
+			}
+			if st.Outcome != observe.SettleMatched {
+				return fmt.Errorf("%w: the alias of %q does not serve only the version it had before the deploy: %s",
+					errManual, key, st.Describe(name, fs.AliasName, b.BlueVersion, fs.AliasRouting))
+			}
+			final.Functions[key] = settled
 		}
 	}
 	return nil

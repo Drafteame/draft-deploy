@@ -321,3 +321,29 @@ func TestA412WithTheSameAliasRevisionIsNotResent(t *testing.T) {
 		t.Fatalf("steps = %s", got)
 	}
 }
+
+// A 412 that follows the weights of this same move (the alias serves the target with the blue version
+// at weight 1, as AWS shows while the provisioned concurrency re-provisions) is resent, not taken as a
+// change of someone else.
+func TestA412AfterTheWeightsOfOwnMoveIsResent(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, false)
+	s := &scriptLambda{Lambda: e.lam, before: func(n int) {
+		if n != 1 {
+			return
+		}
+		if _, err := e.lam.UpdateAlias(e.t.Context(), &lambda.UpdateAliasInput{FunctionName: aws.String(fnName), Name: aws.String(live), FunctionVersion: aws.String(e.green),
+			RoutingConfig: &lambdatypes.AliasRoutingConfiguration{AdditionalVersionWeights: map[string]float64{e.blue: 1}}}); err != nil {
+			e.t.Error(err)
+		}
+	}}
+	if _, err := e.controllerWith(s, nil).MoveAlias(t.Context(), e.forwardNoGate(100)); err != nil {
+		t.Fatalf("move: %v", err)
+	}
+	if s.count() != 2 {
+		t.Fatalf("UpdateAlias calls = %d, want 2", s.count())
+	}
+	if v, w := e.aliasState(); v != e.green || len(w) != 0 {
+		t.Fatalf("alias = %s %v, want the target alone", v, w)
+	}
+}
