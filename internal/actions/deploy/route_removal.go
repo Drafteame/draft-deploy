@@ -105,3 +105,12 @@ func automaticRouteRemovalLogLine(routes []string, own *httpapi.Ownership) strin
 	return fmt.Sprintf("the HTTP API reimport removes %d live route(s) that an earlier deploy declared and the PKL no longer does (automatic, no flag): %s",
 		len(routes), strings.Join(parts, "; "))
 }
+
+// routeRemovalWarning is the warning of a successful deploy that removed live routes: the flagged removal names the
+// reason, the automatic one names the deploy that declared each route.
+func routeRemovalWarning(d httpapi.Desired, in run.Input) string {
+	if d.AllowRouteRemoval {
+		return routeRemovalLogLine(in.RouteRemovalActor, in.RouteRemovalReason, d.RoutesToRemove)
+	}
+	return automaticRouteRemovalLogLine(d.RoutesToRemove, d.Ownership)
+}

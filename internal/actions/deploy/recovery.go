@@ -327,6 +327,10 @@ func (r *Recovery) exec(ctx context.Context, rcfg recovery.Config, rr recoveryRu
 // conclude is the end of every recoverable deploy: the log, the result file, outcome.json and the exit code.
 func (r *Recovery) conclude(err error, rep run.Report, in run.Input, rr recoveryRun, notes []string) error {
 	rep.Warnings = append(rep.Warnings, notes...)
+	if err == nil && len(rr.httpAPI.RoutesToRemove) > 0 {
+		// A removed route is not a failure, but it changes what the service serves: the warning reaches outcome.json and the Slack thread.
+		rep.Warnings = append(rep.Warnings, routeRemovalWarning(rr.httpAPI, in))
+	}
 	if rr.svcCfg != nil && rr.opts.Function == "" {
 		rep.SkippedFunctions = rr.svcCfg.Skipped
 		if len(rep.SkippedFunctions) > 0 {
