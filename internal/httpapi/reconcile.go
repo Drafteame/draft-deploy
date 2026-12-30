@@ -43,6 +43,14 @@ func Preflight(ctx context.Context, client APIGatewayV2, desired Desired) (Desir
 		if err != nil {
 			return desired, fmt.Errorf("reading adopted HTTP API %s: %w", desired.APIID, err)
 		}
+		// The ledger is asked only when a live route would go, and at most once: the answer stays with the desired state.
+		if _, _, lost := RouteDiff(desired, observed); !desired.AllowRouteRemoval && desired.Resolved == nil && desired.Owner != nil && len(lost) > 0 {
+			res, err := desired.Owner(ctx, lost)
+			if err != nil {
+				return desired, fmt.Errorf("finding the deploy that declared the live routes of HTTP API %s: %w", observed.APIID, err)
+			}
+			desired.Resolved = &res
+		}
 		if err := CheckReimport(ctx, client, observed, desired); err != nil {
 			return desired, err
 		}
@@ -75,6 +83,7 @@ func Preflight(ctx context.Context, client APIGatewayV2, desired Desired) (Desir
 			token = page.Next
 		}
 	}
+	desired.Preflighted = true
 	return desired, nil
 }
 

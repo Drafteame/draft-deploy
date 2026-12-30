@@ -1,12 +1,21 @@
 package deploy
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/Drafteame/draft-deploy/internal/httpapi"
+	"github.com/Drafteame/draft-deploy/internal/pkg/awsclient"
+	"github.com/Drafteame/draft-deploy/internal/pkg/log"
+	"github.com/Drafteame/draft-deploy/internal/recovery"
+	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/recover"
+	"github.com/Drafteame/draft-deploy/internal/recovery/run"
+	httpapisteps "github.com/Drafteame/draft-deploy/internal/recovery/steps/httpapi"
+	"github.com/Drafteame/draft-deploy/internal/recovery/store"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
@@ -55,3 +64,59 @@ func routeRemovalLogLine(actor telemetry.Actor, reason string, routes []string) 
 
 // classicActor is the actor of the log line in the classic mode, where there is no ledger: the same hash or role the recoverable mode stores.
 func classicActor() telemetry.Actor { return recover.CancelActorFromEnv(os.Getenv) }
+
+// routeOwnerTimeout bounds the reading that answers which deploy declared the live routes a deploy would drop. Past it,
+// the routes still open are blocked and named, never removed.
+var routeOwnerTimeout = 60 * time.Second
+
+// routeOwner is the httpapi.Owner of a deploy. It reads the RECONCILE steps of the ledger, newest first, and stops for each
+// route as soon as the answer is known; older definitions are rebuilt only while a route still has no answer, and each
+// revision once. Read only: the old steps are never written.
+func (r *Recovery) routeOwner(rcfg recovery.Config, rr recoveryRun) httpapi.Owner {
+	if r.RouteOwner != nil {
+		return r.RouteOwner(rcfg, rr)
+	}
+	return func(ctx context.Context, lost []string) (httpapi.Resolution, error) {
+		ctx, cancel := context.WithTimeout(ctx, routeOwnerTimeout)
+		defer cancel()
+		st, err := store.New(awsclient.DynamoDB(rr.cfg), rcfg.StateTable)
+		if err != nil {
+			return httpapi.Resolution{}, fmt.Errorf("reading the HTTP API routes declared by earlier deploys: %w", err)
+		}
+		pk := model.PartitionKey(rr.accountID, rr.cfg.Region, rr.svcCfg.Name, rr.svcCfg.Stage)
+		steps, err := st.ListStepsOfKind(ctx, pk, model.StepReconcileHTTPAPI)
+		if err != nil {
+			return httpapi.Resolution{}, fmt.Errorf("reading the HTTP API routes declared by earlier deploys: %w", err)
+		}
+		derive := backfillDerive(gitDefinitionAt(ctx, rr.serviceDir, rr.svcCfg.Stage, rr.accountID, rr.cfg.Region),
+			func(revision string, err error) {
+				log.Warnf("the routes of the deploy at revision %s could not be rebuilt: %v", revision, err)
+			})
+		origin := httpapi.Origin{Branch: run.DeployBranch(r.env), Trigger: run.DeployTrigger(r.env)}
+		return httpapisteps.Resolve(steps, origin, lost, derive, func() bool { return ctx.Err() != nil }), nil
+	}
+}
+
+// automaticRouteRemovalLogLine is the CI log line of routes removed without the flag: each one with the deploy that
+// declared it (branch, trigger, revision), so the removal is traceable.
+func automaticRouteRemovalLogLine(routes []string, res *httpapi.Resolution) string {
+	parts := make([]string, 0, len(routes))
+	for _, key := range routes {
+		d := httpapi.Declaration{}
+		if res != nil {
+			d = res.Declared[key]
+		}
+		parts = append(parts, fmt.Sprintf("%s (declared by branch=%q trigger=%q revision=%q)", key, d.Origin.Branch, d.Origin.Trigger, d.Revision))
+	}
+	return fmt.Sprintf("the HTTP API reimport removes %d live route(s) that an earlier deploy declared and the PKL no longer does (automatic, no flag): %s",
+		len(routes), strings.Join(parts, "; "))
+}
+
+// routeRemovalWarning is the warning of a successful deploy that removed live routes: the flagged removal names the
+// reason, the automatic one names the deploy that declared each route.
+func routeRemovalWarning(d httpapi.Desired, in run.Input) string {
+	if d.AllowRouteRemoval {
+		return routeRemovalLogLine(in.RouteRemovalActor, in.RouteRemovalReason, d.RoutesToRemove)
+	}
+	return automaticRouteRemovalLogLine(d.RoutesToRemove, d.Resolved)
+}

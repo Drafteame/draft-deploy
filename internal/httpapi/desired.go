@@ -30,13 +30,22 @@ type Desired struct {
 	// RoutesToRemove is what Preflight found that the reimport will drop, when
 	// AllowRouteRemoval is set (for the log and the audit; not an input).
 	RoutesToRemove []string
-	AutoDeploy     bool
-	Metrics        bool
-	Routes         []Route
-	CORS           map[string]any
-	OpenAPI        []byte
-	Hash           string
-	Mapping        *MappingSpec
+	// Owner says which deploy declared the live routes the PKL does not declare.
+	// Preflight asks it once, and only when there are such routes and no
+	// AllowRouteRemoval. Nil: nothing is removed without AllowRouteRemoval.
+	Owner Owner
+	// Resolved is Owner's answer for the routes Preflight found to drop. Nil: not asked.
+	Resolved *Resolution
+	// Preflighted is true once Preflight has checked this state against AWS, so the
+	// recoverable steps take it as it is instead of checking it again.
+	Preflighted bool
+	AutoDeploy  bool
+	Metrics     bool
+	Routes      []Route
+	CORS        map[string]any
+	OpenAPI     []byte
+	Hash        string
+	Mapping     *MappingSpec
 }
 
 // MappingSpec identifies an API Gateway API mapping. DomainName is an

@@ -389,6 +389,11 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 		// the API does not exist yet) refuses the deploy here, not in the middle of it, after the role and the functions
 		// were written. The recoverable mode runs the same check again inside its RECONCILE_HTTP_API step (the world can
 		// change in between) but only this one comes before ENSURE_IAM and the functions.
+		if rec.Enabled() && httpDesired.Adopted && !httpDesired.AllowRouteRemoval {
+			// Which deploy declared the live routes is asked only if a route would go (httpapi.Preflight), and at most once:
+			// the answer comes back with the preflighted state, which the recoverable mode takes as it is.
+			httpDesired.Owner = deps.Recovery.routeOwner(rec, recoveryRun{cfg: cfg, accountID: accountID, serviceDir: serviceDir, svcCfg: svcCfg})
+		}
 		client := httpapi.NewAWSClientWithLambda(cfg, accountID, lambdaclient.ClassicLambda(cfg, nil))
 		preflighted, preflightErr := httpapi.Preflight(ctx, client, httpDesired)
 		if preflightErr != nil {
@@ -398,12 +403,9 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 			}
 			return err
 		}
-		if !rec.Enabled() {
-			// The recoverable steps resolve the API themselves from the desired state they were planned with.
-			httpDesired = preflighted
-			if len(httpDesired.RoutesToRemove) > 0 {
-				log.Info(routeRemovalLogLine(classicActor(), routeReason, httpDesired.RoutesToRemove))
-			}
+		httpDesired = preflighted
+		if !rec.Enabled() && len(httpDesired.RoutesToRemove) > 0 {
+			log.Info(routeRemovalLogLine(classicActor(), routeReason, httpDesired.RoutesToRemove))
 		}
 	}
 	if rec.Enabled() {

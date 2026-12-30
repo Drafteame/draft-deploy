@@ -17,6 +17,9 @@ type ReimportBlockedError struct {
 	Authorizers      []string // "name (TYPE)"
 	AuthorizedRoutes []string // "ROUTE (AuthorizationType)"
 	UndeclaredRoutes []string // live routes the PKL does not declare
+	// UnresolvedRoutes are the live routes the PKL does not declare whose owner the
+	// ledger could not determine ("ROUTE (reason)"): they block like the others.
+	UnresolvedRoutes []string
 }
 
 func (e *ReimportBlockedError) Error() string {
@@ -29,6 +32,10 @@ func (e *ReimportBlockedError) Error() string {
 	}
 	if len(e.UndeclaredRoutes) > 0 {
 		parts = append(parts, "live routes not declared in service.pkl: "+strings.Join(e.UndeclaredRoutes, ", "))
+	}
+	if len(e.UnresolvedRoutes) > 0 {
+		parts = append(parts, "owner of these live routes not determined: "+strings.Join(e.UnresolvedRoutes, ", ")+
+			"; check that nothing uses them, then deploy again with --allow-route-removal and --reason to remove them, or declare them in service.pkl")
 	}
 	return fmt.Sprintf("refusing to reimport HTTP API %s: %s", e.APIID, strings.Join(parts, "; "))
 }
@@ -86,7 +93,12 @@ func CheckReimportSafe(observed Observed, authorizers []ObservedAuthorizer, desi
 		}
 	}
 	if _, _, lost := RouteDiff(desired, observed); !desired.AllowRouteRemoval {
-		blocked.UndeclaredRoutes = lost
+		blocked.UndeclaredRoutes = subtract(lost, desired.Resolved.removable())
+		for _, key := range blocked.UndeclaredRoutes {
+			if reason, ok := desired.Resolved.unresolvedReason(key); ok {
+				blocked.UnresolvedRoutes = append(blocked.UnresolvedRoutes, key+" ("+reason+")")
+			}
+		}
 	}
 	sort.Strings(blocked.Authorizers)
 	sort.Strings(blocked.AuthorizedRoutes)
@@ -122,13 +134,32 @@ func CheckReimport(ctx context.Context, client APIGatewayV2, observed Observed, 
 	return CheckReimportSafe(observed, authorizers, desired)
 }
 
-// RoutesToRemove lists the live routes of an adopted API that the reimport drops
-// because desired.AllowRouteRemoval says so. Empty when the flag is off: then
-// CheckReimportSafe blocks on them instead.
+// RoutesToRemove lists the live routes of an adopted API that the reimport drops:
+// all of the lost ones with desired.AllowRouteRemoval, else only those the
+// ledger answer proves a deploy declared (desired.Resolved.Removable). Anything else
+// is left to CheckReimportSafe, which blocks on it.
 func RoutesToRemove(observed Observed, desired Desired) []string {
-	if !desired.Adopted || !desired.AllowRouteRemoval {
+	if !desired.Adopted {
 		return nil
 	}
 	_, _, lost := RouteDiff(desired, observed)
-	return lost
+	if desired.AllowRouteRemoval {
+		return lost
+	}
+	return desired.Resolved.removable()
+}
+
+// subtract returns the keys of all that are not in drop, in order.
+func subtract(all, drop []string) []string {
+	skip := make(map[string]bool, len(drop))
+	for _, k := range drop {
+		skip[k] = true
+	}
+	var out []string
+	for _, k := range all {
+		if !skip[k] {
+			out = append(out, k)
+		}
+	}
+	return out
 }
