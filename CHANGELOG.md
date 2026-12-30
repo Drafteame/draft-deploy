@@ -1,3 +1,9 @@
+## v0.23.1 (2026-12-30)
+
+### Bug Fixes
+
+- **recovery**: fail at once on an interrupted operation that has no lease (#164)
+
 ## v0.23.0 (2026-12-23)
 
 ### Features
