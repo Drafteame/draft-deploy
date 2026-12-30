@@ -196,20 +196,26 @@ func (r *rollbacker) checkFinal(final model.Snapshot) error {
 			continue
 		}
 		if w, only := fs.AliasRouting[b.BlueVersion]; len(fs.AliasRouting) != 1 || !only || w != 1 {
-			first := fs.AliasRouting
-				clk := r.d.clock()
-				settled, st, err := observe.SettleAlias(r.work, r.d.Clients.reader(), fs.AliasName, observe.Target{Key: key, Name: name},
-					observe.AliasWant{Want: b.BlueVersion, Accept: []string{b.BlueVersion}}, clk.Sleep, clk.Now, settleReads, settleWait)
-				if err != nil {
-					return err
+			// The versions the alias may show while AWS settles: the target, and the version it served
+			// before this rollback move. A move that records no previous version accepts only the target,
+			// so a read of any other version is refused at once.
+			accept := []string{b.BlueVersion}
+			for _, m := range moves {
+				if m.From != "" && !slices.Contains(accept, m.From) {
+					accept = append(accept, m.From)
 				}
-				if st.Outcome != observe.SettleMatched {
-					return fmt.Errorf("%w: the alias of %q does not serve only the version it had before the deploy (%s): function %q, alias %q, expected version %s, read version %s, weights %v, RevisionId %s, read at %s, re-reads %d (%s); first observation: weights %v",
-						errManual, key, b.BlueVersion, name, fs.AliasName, b.BlueVersion, st.Version, st.Weights, st.RevisionID,
-						st.ReadAt.UTC().Format(time.RFC3339), st.Reads, st.Outcome, first)
-				}
-				final.Functions[key] = settled
-				fs = settled
+			}
+			clk := r.d.clock()
+			settled, st, err := observe.SettleAlias(r.work, r.d.Clients.reader(), fs.AliasName, observe.Target{Key: key, Name: name},
+				observe.AliasWant{Want: b.BlueVersion, Accept: accept, First: fs.AliasRouting}, clk.Sleep, clk.Now, settleReads, settleWait)
+			if err != nil {
+				return err
+			}
+			if st.Outcome != observe.SettleMatched {
+				return fmt.Errorf("%w: the alias of %q does not serve only the version it had before the deploy: %s",
+					errManual, key, st.Describe(name, fs.AliasName, b.BlueVersion, fs.AliasRouting))
+			}
+			final.Functions[key] = settled
 		}
 	}
 	return nil

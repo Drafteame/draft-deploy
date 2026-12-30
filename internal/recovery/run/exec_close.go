@@ -240,8 +240,8 @@ func (x *executor) checkFinal(final model.Snapshot, forward bool) error {
 		}
 		if v := x.versions[key]; v != "" && !x.restored[key] {
 			if w, only := fs.AliasRouting[v]; len(fs.AliasRouting) != 1 || !only || w != 1 {
-				first := fs
-				settled, st, err := x.settleAlias(key, v)
+				first := fs.AliasRouting
+				settled, st, err := x.settleAlias(key, v, first)
 				if err != nil {
 					return err
 				}

@@ -14,18 +14,18 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/testkit/fakes"
 )
 
-// staleAlias answers the first staleN GetAlias calls with the alias as it was before the move.
-type staleAlias struct {
+// scriptedAlias answers the GetAlias calls listed in stale (by call number, from 1) with the alias as
+// it was before the move; every other call reads AWS.
+type scriptedAlias struct {
 	awsapi.LambdaReader
-	stale  *lambda.GetAliasOutput
-	staleN int
-	calls  int
+	stale map[int]*lambda.GetAliasOutput
+	calls int
 }
 
-func (s *staleAlias) GetAlias(ctx context.Context, in *lambda.GetAliasInput, opts ...func(*lambda.Options)) (*lambda.GetAliasOutput, error) {
+func (s *scriptedAlias) GetAlias(ctx context.Context, in *lambda.GetAliasInput, opts ...func(*lambda.Options)) (*lambda.GetAliasOutput, error) {
 	s.calls++
-	if s.calls <= s.staleN {
-		return s.stale, nil
+	if out, ok := s.stale[s.calls]; ok {
+		return out, nil
 	}
 	return s.LambdaReader.GetAlias(ctx, in, opts...)
 }
@@ -54,7 +54,8 @@ func recordSleep(calls *[]time.Duration) func(context.Context, time.Duration) er
 func TestSettleAliasStaleReadIsCorrectedAndFunctionIsObservedAgain(t *testing.T) {
 	t.Parallel()
 	l, v1, v2 := settleSetup(t)
-	reader := &staleAlias{LambdaReader: l, staleN: 2, stale: &lambda.GetAliasOutput{FunctionVersion: aws.String(v1), Name: aws.String(aliasLive)}}
+	old := &lambda.GetAliasOutput{FunctionVersion: aws.String(v1), Name: aws.String(aliasLive)}
+	reader := &scriptedAlias{LambdaReader: l, stale: map[int]*lambda.GetAliasOutput{1: old, 2: old}}
 	var sleeps []time.Duration
 	fs, st, err := observe.SettleAlias(t.Context(), reader, aliasLive, observe.Target{Key: "h", Name: "fn"},
 		observe.AliasWant{Want: v2, Accept: []string{v2, v1}}, recordSleep(&sleeps), time.Now, 5, 3*time.Second)
@@ -126,5 +127,40 @@ func TestSettleAliasCancelledContextStopsWithoutReading(t *testing.T) {
 	}
 	if st.Reads != 0 {
 		t.Errorf("reads %d after cancel, want 0", st.Reads)
+	}
+}
+
+func TestSettleAliasStaleObservationIsNotMatched(t *testing.T) {
+	t.Parallel()
+	l, v1, v2 := settleSetup(t)
+	old := &lambda.GetAliasOutput{FunctionVersion: aws.String(v1), Name: aws.String(aliasLive)}
+	// Read 1 (the re-read) is current; the full observation that follows it reads the alias before
+	// the move. That observation must not count as matched: the next re-read settles it.
+	reader := &scriptedAlias{LambdaReader: l, stale: map[int]*lambda.GetAliasOutput{2: old}}
+	var sleeps []time.Duration
+	fs, st, err := observe.SettleAlias(t.Context(), reader, aliasLive, observe.Target{Key: "h", Name: "fn"},
+		observe.AliasWant{Want: v2, Accept: []string{v2, v1}}, recordSleep(&sleeps), time.Now, 5, 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Outcome != observe.SettleMatched || st.Reads != 2 {
+		t.Fatalf("outcome %q after %d reads, want matched after 2", st.Outcome, st.Reads)
+	}
+	if fs.AliasRouting[v2] != 1 || len(fs.AliasRouting) != 1 {
+		t.Errorf("snapshot routing %v, want only %s", fs.AliasRouting, v2)
+	}
+}
+
+func TestSettleAliasForeignFirstObservationIsNotReread(t *testing.T) {
+	t.Parallel()
+	l, v1, v2 := settleSetup(t)
+	var sleeps []time.Duration
+	_, st, err := observe.SettleAlias(t.Context(), l, aliasLive, observe.Target{Key: "h", Name: "fn"},
+		observe.AliasWant{Want: v2, Accept: []string{v2, v1}, First: map[string]float64{"99": 1}}, recordSleep(&sleeps), time.Now, 5, 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Outcome != observe.SettleForeign || st.Reads != 0 || len(sleeps) != 0 {
+		t.Errorf("outcome %q, reads %d, waits %d; want foreign with no read", st.Outcome, st.Reads, len(sleeps))
 	}
 }

@@ -2,7 +2,9 @@ package observe
 
 import (
 	"context"
+	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -13,10 +15,12 @@ import (
 
 // AliasWant is what a final read of an alias must show: the alias serves only Want, with weight 1.
 // Accept lists the versions a re-read may show while AWS settles: Want, and the version the alias
-// served before the move. Any other version is foreign to this operation and is not retried.
+// served before the move. First is the routing of the observation that asked for the re-reads; a
+// version in it that is not in Accept is foreign, and nothing is re-read.
 type AliasWant struct {
 	Want   string
 	Accept []string
+	First  map[string]float64
 }
 
 // Outcomes of SettleAlias.
@@ -30,20 +34,26 @@ const (
 type AliasSettle struct {
 	Reads      int                // re-reads made; the observation before them is not counted
 	Outcome    string             // SettleMatched, SettleDiffers or SettleForeign
-	Version    string             // FunctionVersion of the last read
+	Version    string             // FunctionVersion of the last read (or the foreign one)
 	Weights    map[string]float64 // routing of the last read
 	RevisionID string             // RevisionId of the alias in the last read
 	ReadAt     time.Time          // when the last read was made
 }
 
 // SettleAlias re-reads one alias directly from AWS (GetAlias, not cached), waiting wait before each
-// read and making at most maxReads of them. A read that matches want is followed by a full
-// observation of the function, so the snapshot the baseline is written from carries that read's
-// RevisionIds, version and configuration, not the ones from before it. A read that shows a version
-// outside want.Accept stops at once. sleep and now are injected.
+// read and making at most maxReads of them. A read that shows only want is followed by a full
+// observation of the function; the outcome is matched only if that observation also shows only
+// want, so the snapshot the baseline is written from is not one read before the move. A read that
+// shows a version outside Accept stops at once. sleep and now are injected.
 func SettleAlias(ctx context.Context, r awsapi.LambdaReader, aliasName string, t Target, want AliasWant,
 	sleep func(context.Context, time.Duration) error, now func() time.Time, maxReads int, wait time.Duration) (model.FunctionSnapshot, AliasSettle, error) {
 	var st AliasSettle
+	for v := range want.First {
+		if !slices.Contains(want.Accept, v) {
+			st.Outcome, st.Version, st.Weights = SettleForeign, v, want.First
+			return model.FunctionSnapshot{}, st, nil
+		}
+	}
 	for st.Reads < maxReads {
 		if err := sleep(ctx, wait); err != nil {
 			return model.FunctionSnapshot{}, st, err
@@ -66,8 +76,12 @@ func SettleAlias(ctx context.Context, r awsapi.LambdaReader, aliasName string, t
 			if err != nil {
 				return model.FunctionSnapshot{}, st, err
 			}
-			st.Outcome = SettleMatched
-			return fs, st, nil
+			if onlyWeight(fs.AliasRouting, want.Want) {
+				st.Outcome = SettleMatched
+				return fs, st, nil
+			}
+			st.Weights = fs.AliasRouting
+			continue
 		}
 		if !slices.Contains(want.Accept, st.Version) {
 			st.Outcome = SettleForeign
@@ -78,8 +92,35 @@ func SettleAlias(ctx context.Context, r awsapi.LambdaReader, aliasName string, t
 	return model.FunctionSnapshot{}, st, nil
 }
 
+// Describe is the one text of a refused alias, shared by every check that refuses it: the function,
+// the alias, what was expected, what the last read saw and when, and what the first observation saw.
+func (st AliasSettle) Describe(function, alias, want string, first map[string]float64) string {
+	return fmt.Sprintf("function %q, alias %q, expected version %s, read version %s, weights %s, RevisionId %s, read at %s, re-reads %d (%s); first observation: weights %s",
+		function, alias, want, st.Version, weights(st.Weights), st.RevisionID, st.ReadAt.UTC().Format(time.RFC3339), st.Reads, st.Outcome, weights(first))
+}
+
 // onlyWeight: the routing is exactly {v: 1}.
 func onlyWeight(w map[string]float64, v string) bool {
 	x, ok := w[v]
 	return len(w) == 1 && ok && x == 1
+}
+
+func weights(w map[string]float64) string {
+	if len(w) == 0 {
+		return "none"
+	}
+	parts := make([]string, 0, len(w))
+	for _, k := range sortedVersions(w) {
+		parts = append(parts, fmt.Sprintf("%s=%g", k, w[k]))
+	}
+	return strings.Join(parts, ",")
+}
+
+func sortedVersions(w map[string]float64) []string {
+	keys := make([]string, 0, len(w))
+	for k := range w {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
 }
