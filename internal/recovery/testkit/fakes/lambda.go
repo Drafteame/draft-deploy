@@ -54,6 +54,10 @@ type alias struct {
 	version     string
 	weights     map[string]float64
 	revisionID  string
+	// transit is how many GetAlias reads still show the routing of the move that re-provisioned
+	// the alias (transitOld, weighted), before the alias reads as the single new version.
+	transit    int
+	transitOld string
 }
 
 // provConfig is one provisioned concurrency configuration.
@@ -137,6 +141,9 @@ type Lambda struct {
 	reject map[string][]error
 
 	provReadyAfter int
+	// weightedReads is how many GetAlias reads show the routing between the old and the new version
+	// after a move of an alias that has provisioned concurrency.
+	weightedReads int
 	// noListTags models a role without lambda:ListTags: ListTags is AccessDenied and GetFunction
 	// silently omits Tags (documented AWS behavior; the omission is not measured by T0).
 	noListTags    bool
@@ -739,7 +746,9 @@ func aliasOutput(f *function, a *alias) lambda.GetAliasOutput {
 		FunctionVersion: aws.String(a.version),
 		RevisionId:      aws.String(a.revisionID),
 	}
-	if len(a.weights) > 0 {
+	if a.transit > 0 {
+		out.RoutingConfig = &types.AliasRoutingConfiguration{AdditionalVersionWeights: map[string]float64{a.transitOld: 0.5}}
+	} else if len(a.weights) > 0 {
 		w := make(map[string]float64, len(a.weights))
 		for k, v := range a.weights {
 			w[k] = v
@@ -821,11 +830,13 @@ func (l *Lambda) UpdateAlias(_ context.Context, in *lambda.UpdateAliasInput, _ .
 		oldVersion := a.version
 		a.version = newVersion
 		a.weights = newWeights
+		a.transit, a.transitOld = 0, ""
 		if in.Description != nil {
 			a.description = *in.Description
 		}
 		a.revisionID = l.nextRev()
 		if p := f.provisioned[a.name]; p != nil && newVersion != oldVersion {
+			a.transit, a.transitOld = l.weightedReads, oldVersion
 			f.reprovision(l, a, p, oldVersion)
 		}
 		return copyFields(&lambda.UpdateAliasOutput{}, aliasOutput(f, a)), nil
@@ -1071,6 +1082,9 @@ func (l *Lambda) GetAlias(_ context.Context, in *lambda.GetAliasInput, _ ...func
 			return nil, notFound("Cannot find alias arn: " + aws.ToString(in.Name))
 		}
 		out := aliasOutput(f, a)
+		if a.transit > 0 {
+			a.transit--
+		}
 		return &out, nil
 	})
 }
@@ -1231,6 +1245,16 @@ func (l *Lambda) SetProvisionedReadyAfter(n int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.provReadyAfter = n
+}
+
+// SetWeightedAfterMove makes an alias move that re-provisions provisioned concurrency show, in its
+// next n GetAlias reads, the routing between the old version and the new one (the weights AWS
+// shows while the move settles). The count is the fake's own, not measured on AWS. The default, 0,
+// shows no weights.
+func (l *Lambda) SetWeightedAfterMove(n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.weightedReads = n
 }
 
 // putInProgressMessage is the message of the fake's rejection. The measurement

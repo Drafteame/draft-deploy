@@ -738,8 +738,9 @@ func (v *reverter) checkFinal(final model.Snapshot) error {
 				}
 			}
 			clk := v.d.clock()
+			reads, wait := observe.SettleBounds(fs.ProvisionedConcurrency != nil)
 			settled, st, err := observe.SettleAlias(v.work, v.d.Clients.reader(), fs.AliasName, observe.Target{Key: fn.key, Name: fn.name},
-				observe.AliasWant{Want: fn.version, Accept: accept, First: fs.AliasRouting}, clk.Sleep, clk.Now, settleReads, settleWait)
+				observe.AliasWant{Want: fn.version, Accept: accept, First: fs.AliasRouting}, clk.Sleep, clk.Now, reads, wait)
 			if err != nil {
 				return err
 			}

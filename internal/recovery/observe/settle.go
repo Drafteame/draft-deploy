@@ -40,19 +40,38 @@ type AliasSettle struct {
 	ReadAt     time.Time          // when the last read was made
 }
 
+// Re-read bounds. An alias that has provisioned concurrency is re-provisioned by its move: AWS
+// shows the routing between the two versions for minutes, so it gets the bound of the wait for
+// that concurrency (90 reads 10 s apart, the runtime step's own 15 minutes). Any other alias
+// settles in about 15 s.
+const (
+	shortSettleReads       = 5
+	shortSettleWait        = 3 * time.Second
+	provisionedSettleReads = 90
+	provisionedSettleWait  = 10 * time.Second
+)
+
+// SettleBounds returns the re-reads and the wait between them for an alias, by whether its function has
+// provisioned concurrency.
+func SettleBounds(provisioned bool) (int, time.Duration) {
+	if provisioned {
+		return provisionedSettleReads, provisionedSettleWait
+	}
+	return shortSettleReads, shortSettleWait
+}
+
 // SettleAlias re-reads one alias directly from AWS (GetAlias, not cached), waiting wait before each
-// read and making at most maxReads of them. A read that shows only want is followed by a full
-// observation of the function; the outcome is matched only if that observation also shows only
-// want, so the snapshot the baseline is written from is not one read before the move. A read that
-// shows a version outside Accept stops at once. sleep and now are injected.
+// read and making at most maxReads of them. A read whose routing is only want is followed by a full
+// observation of the function; the outcome is matched only if that observation also shows only want,
+// so the snapshot the baseline is written from is not one read before the move. A routing with a
+// version outside Accept, in a read or in that observation, stops at once. A routing between Accept
+// versions is waited for. sleep and now are injected.
 func SettleAlias(ctx context.Context, r awsapi.LambdaReader, aliasName string, t Target, want AliasWant,
 	sleep func(context.Context, time.Duration) error, now func() time.Time, maxReads int, wait time.Duration) (model.FunctionSnapshot, AliasSettle, error) {
 	var st AliasSettle
-	for v := range want.First {
-		if !slices.Contains(want.Accept, v) {
-			st.Outcome, st.Version, st.Weights = SettleForeign, v, want.First
-			return model.FunctionSnapshot{}, st, nil
-		}
+	if v, ok := foreignKey(want.First, want.Accept); ok {
+		st.Outcome, st.Version, st.Weights = SettleForeign, v, want.First
+		return model.FunctionSnapshot{}, st, nil
 	}
 	for st.Reads < maxReads {
 		if err := sleep(ctx, wait); err != nil {
@@ -71,25 +90,45 @@ func SettleAlias(ctx context.Context, r awsapi.LambdaReader, aliasName string, t
 		st.Version = aws.ToString(out.FunctionVersion)
 		st.Weights = routing(out)
 		st.RevisionID = aws.ToString(out.RevisionId)
-		if onlyWeight(st.Weights, want.Want) {
-			fs, err := observeFunction(ctx, r, aliasName, t.Name)
-			if err != nil {
-				return model.FunctionSnapshot{}, st, err
-			}
-			if onlyWeight(fs.AliasRouting, want.Want) {
-				st.Outcome = SettleMatched
-				return fs, st, nil
-			}
-			st.Weights = fs.AliasRouting
+		if v, ok := foreignKey(st.Weights, want.Accept); ok {
+			st.Outcome, st.Version = SettleForeign, v
+			return model.FunctionSnapshot{}, st, nil
+		}
+		if !onlyWeight(st.Weights, want.Want) {
 			continue
 		}
-		if !slices.Contains(want.Accept, st.Version) {
-			st.Outcome = SettleForeign
+		fs, err := observeFunction(ctx, r, aliasName, t.Name)
+		if err != nil {
+			return model.FunctionSnapshot{}, st, err
+		}
+		st.Weights = fs.AliasRouting
+		if v, ok := foreignKey(fs.AliasRouting, want.Accept); ok {
+			st.Outcome, st.Version = SettleForeign, v
 			return model.FunctionSnapshot{}, st, nil
+		}
+		if onlyWeight(fs.AliasRouting, want.Want) {
+			st.Outcome = SettleMatched
+			return fs, st, nil
 		}
 	}
 	st.Outcome = SettleDiffers
 	return model.FunctionSnapshot{}, st, nil
+}
+
+// AllAccepted reports whether every version of a routing is in accept.
+func AllAccepted(w map[string]float64, accept []string) bool {
+	_, foreign := foreignKey(w, accept)
+	return !foreign
+}
+
+// foreignKey returns the lowest version of a routing that accept does not list, if there is one.
+func foreignKey(w map[string]float64, accept []string) (string, bool) {
+	for _, k := range sortedVersions(w) {
+		if !slices.Contains(accept, k) {
+			return k, true
+		}
+	}
+	return "", false
 }
 
 // Describe is the one text of a refused alias, shared by every check that refuses it: the function,

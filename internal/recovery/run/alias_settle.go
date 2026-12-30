@@ -2,29 +2,29 @@ package run
 
 import (
 	"fmt"
-	"time"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
 )
 
-// A final read of an alias can lag the move that the deploy just made (AWS is eventually
-// consistent): these bounds cover about 15 s of re-reads.
-const (
-	aliasSettleReads = 5
-	aliasSettleWait  = 3 * time.Second
-)
-
-// settleAlias re-reads the alias of key until it serves only v, or until a read or observation
-// shows a version that is neither v nor the one the alias served before this deploy.
-func (x *executor) settleAlias(key, v string, first map[string]float64) (model.FunctionSnapshot, observe.AliasSettle, error) {
+// acceptFor lists the versions the alias of key may show while AWS settles after the move to v: v,
+// and the version the alias served before this deploy.
+func (x *executor) acceptFor(key, v string) []string {
 	accept := []string{v}
 	if prev := x.baselines[key].BlueVersion; prev != "" && prev != v {
 		accept = append(accept, prev)
 	}
+	return accept
+}
+
+// settleAlias re-reads the alias of key until it serves only v, or until a read or observation
+// shows a version that is neither v nor the one the alias served before this deploy. The bounds
+// depend on whether the function has provisioned concurrency (see observe.SettleBounds).
+func (x *executor) settleAlias(key, v string, fs model.FunctionSnapshot, first map[string]float64) (model.FunctionSnapshot, observe.AliasSettle, error) {
 	target := observe.Target{Key: key, Name: x.nameOf(key)}
+	reads, wait := observe.SettleBounds(fs.ProvisionedConcurrency != nil)
 	return observe.SettleAlias(x.ctx, x.r.d.Clients.reader(), x.r.in.Alias, target,
-		observe.AliasWant{Want: v, Accept: accept, First: first}, x.r.clk.Sleep, x.r.clk.Now, aliasSettleReads, aliasSettleWait)
+		observe.AliasWant{Want: v, Accept: x.acceptFor(key, v), First: first}, x.r.clk.Sleep, x.r.clk.Now, reads, wait)
 }
 
 // aliasMismatch is the refusal of checkFinal when the alias does not settle.

@@ -9,6 +9,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
@@ -178,5 +179,84 @@ func TestSettleAliasDescribeWithoutReadsSaysNotReread(t *testing.T) {
 		if strings.Contains(msg, bad) {
 			t.Fatalf("message = %q, contains %q of a read that did not happen", msg, bad)
 		}
+	}
+}
+
+// settleProvisioned is settleSetup for an alias that has provisioned concurrency: the move re-provisions
+// it, and the fake shows the routing between the two versions in its next weighted GetAlias reads.
+func settleProvisioned(t *testing.T, weighted int) (*fakes.Lambda, string, string) {
+	t.Helper()
+	l := newFake()
+	create(t, l, "fn")
+	v1 := publish(t, l, "fn")
+	v2 := publishNew(t, l, "fn", 256)
+	makeAlias(t, l, "fn", v1, nil)
+	if _, err := l.PutProvisionedConcurrencyConfig(t.Context(), &lambda.PutProvisionedConcurrencyConfigInput{
+		FunctionName: aws.String("fn"), Qualifier: aws.String(aliasLive), ProvisionedConcurrentExecutions: aws.Int32(1)}); err != nil {
+		t.Fatal(err)
+	}
+	l.SetWeightedAfterMove(weighted)
+	if _, err := l.UpdateAlias(t.Context(), &lambda.UpdateAliasInput{FunctionName: aws.String("fn"), Name: aws.String(aliasLive), FunctionVersion: aws.String(v2)}); err != nil {
+		t.Fatal(err)
+	}
+	return l, v1, v2
+}
+
+// The routing between the old and the new version of a provisioned alias is waited for with the
+// provisioned bounds, and the settled alias is observed again in full.
+func TestSettleAliasWaitsForTheRoutingOfAProvisionedMove(t *testing.T) {
+	t.Parallel()
+	l, v1, v2 := settleProvisioned(t, 8)
+	reads, wait := observe.SettleBounds(true)
+	var sleeps []time.Duration
+	fs, st, err := observe.SettleAlias(t.Context(), l, aliasLive, observe.Target{Key: "fn", Name: "fn"},
+		observe.AliasWant{Want: v2, Accept: []string{v2, v1}, First: map[string]float64{v1: 0.5, v2: 0.5}},
+		recordSleep(&sleeps), time.Now, reads, wait)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Outcome != observe.SettleMatched || st.Reads != 9 || len(sleeps) != 9 {
+		t.Fatalf("outcome %s after %d reads (%d sleeps), want matched after 9", st.Outcome, st.Reads, len(sleeps))
+	}
+	if fs.AliasRouting[v2] != 1 || len(fs.AliasRouting) != 1 {
+		t.Fatalf("routing = %v, want only %s", fs.AliasRouting, v2)
+	}
+}
+
+// The short bounds of a function without provisioned concurrency give up before the routing of a
+// provisioned move settles.
+func TestSettleAliasShortBoundsGiveUpBeforeTheRoutingOfAProvisionedMoveSettles(t *testing.T) {
+	t.Parallel()
+	l, v1, v2 := settleProvisioned(t, 8)
+	reads, wait := observe.SettleBounds(false)
+	var sleeps []time.Duration
+	_, st, err := observe.SettleAlias(t.Context(), l, aliasLive, observe.Target{Key: "fn", Name: "fn"},
+		observe.AliasWant{Want: v2, Accept: []string{v2, v1}, First: map[string]float64{v1: 0.5, v2: 0.5}},
+		recordSleep(&sleeps), time.Now, reads, wait)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Outcome != observe.SettleDiffers || st.Reads != 5 {
+		t.Fatalf("outcome %s after %d reads, want differs after 5", st.Outcome, st.Reads)
+	}
+}
+
+// A version outside Accept that shows up in the weights, not only as the FunctionVersion, is refused
+// at the read that shows it.
+func TestSettleAliasForeignVersionInTheWeightsIsRefusedAtOnce(t *testing.T) {
+	t.Parallel()
+	l, v1, v2 := settleSetup(t)
+	foreign := &lambda.GetAliasOutput{FunctionVersion: aws.String(v2), Name: aws.String(aliasLive),
+		RoutingConfig: &lambdatypes.AliasRoutingConfiguration{AdditionalVersionWeights: map[string]float64{"99": 0.5}}}
+	reader := &scriptedAlias{LambdaReader: l, stale: map[int]*lambda.GetAliasOutput{1: foreign}}
+	var sleeps []time.Duration
+	_, st, err := observe.SettleAlias(t.Context(), reader, aliasLive, observe.Target{Key: "fn", Name: "fn"},
+		observe.AliasWant{Want: v2, Accept: []string{v2, v1}, First: map[string]float64{v1: 1}},
+		recordSleep(&sleeps), time.Now, 5, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Outcome != observe.SettleForeign || st.Reads != 1 || st.Version != "99" {
+		t.Fatalf("outcome %s after %d reads, version %s; want foreign-version after 1 read on 99", st.Outcome, st.Reads, st.Version)
 	}
 }

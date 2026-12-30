@@ -20,10 +20,6 @@ import (
 const (
 	finalTries = 5
 	finalWait  = 2 * time.Second
-	// settleReads and settleWait bound the re-reads of an alias that does not match at the close (about 15 s).
-	settleReads = 5
-	settleWait  = 3 * time.Second
-
 	// provisionedTries and provisionedWait bound the wait for provisioned concurrency
 	// that is still IN_PROGRESS: restoring an alias that has it re-provisions it (about 3
 	// minutes on AWS) and the RevisionIds of the alias and of both versions settle only
@@ -205,8 +201,9 @@ func (r *rollbacker) checkFinal(final model.Snapshot) error {
 				}
 			}
 			clk := r.d.clock()
+			reads, wait := observe.SettleBounds(fs.ProvisionedConcurrency != nil)
 			settled, st, err := observe.SettleAlias(r.work, r.d.Clients.reader(), fs.AliasName, observe.Target{Key: key, Name: name},
-				observe.AliasWant{Want: b.BlueVersion, Accept: accept, First: fs.AliasRouting}, clk.Sleep, clk.Now, settleReads, settleWait)
+				observe.AliasWant{Want: b.BlueVersion, Accept: accept, First: fs.AliasRouting}, clk.Sleep, clk.Now, reads, wait)
 			if err != nil {
 				return err
 			}
