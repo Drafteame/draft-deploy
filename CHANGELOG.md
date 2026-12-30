@@ -1,3 +1,10 @@
+## v0.24.0 (2026-12-30)
+
+### Features
+
+- **ratelimit**: report rate and calls per phase, and time finalize sub-steps [DEV-1503] (#165)
+- **outcome**: [DEV-1408] name function, field and values of a drift block, and say drift in the later blocked runs (#161)
+
 ## v0.23.1 (2026-12-30)
 
 ### Bug Fixes
