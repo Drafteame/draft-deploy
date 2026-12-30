@@ -665,3 +665,20 @@ func TestRevertNotesWhenTheLedgerCannotTellWhetherConfigChanged(t *testing.T) {
 		t.Fatalf("warnings = %q: with no record at the target nothing may be claimed", res.Warnings)
 	}
 }
+
+// The revert's final check reads the alias right after each move, and AWS can still show the version
+// it served before the move: the re-reads settle on the target and the revert closes.
+func TestRevertSettlesAStaleAliasReadAfterTheMove(t *testing.T) {
+	f := twoReleases(t)
+	f.staleReads(2)
+	res, err := f.revert(nil)
+	if err != nil {
+		t.Fatalf("revert: %v", err)
+	}
+	f.requireReverted(t, res, res.OpID, 2, 1)
+	for _, k := range []string{"a", "b"} {
+		if v := f.alias(k); v != "1" {
+			t.Fatalf("alias of %s = %s, want the version of generation 1", k, v)
+		}
+	}
+}

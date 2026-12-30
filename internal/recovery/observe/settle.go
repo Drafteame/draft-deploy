@@ -95,6 +95,10 @@ func SettleAlias(ctx context.Context, r awsapi.LambdaReader, aliasName string, t
 // Describe is the one text of a refused alias, shared by every check that refuses it: the function,
 // the alias, what was expected, what the last read saw and when, and what the first observation saw.
 func (st AliasSettle) Describe(function, alias, want string, first map[string]float64) string {
+	if st.Reads == 0 {
+		return fmt.Sprintf("function %q, alias %q, expected version %s, not re-read: the first observation already shows a version outside the accepted ones, weights %s",
+			function, alias, want, weights(first))
+	}
 	return fmt.Sprintf("function %q, alias %q, expected version %s, read version %s, weights %s, RevisionId %s, read at %s, re-reads %d (%s); first observation: weights %s",
 		function, alias, want, st.Version, weights(st.Weights), st.RevisionID, st.ReadAt.UTC().Format(time.RFC3339), st.Reads, st.Outcome, weights(first))
 }

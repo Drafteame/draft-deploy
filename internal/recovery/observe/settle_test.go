@@ -3,6 +3,7 @@ package observe_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -162,5 +163,20 @@ func TestSettleAliasForeignFirstObservationIsNotReread(t *testing.T) {
 	}
 	if st.Outcome != observe.SettleForeign || st.Reads != 0 || len(sleeps) != 0 {
 		t.Errorf("outcome %q, reads %d, waits %d; want foreign with no read", st.Outcome, st.Reads, len(sleeps))
+	}
+}
+
+// A first observation that already shows a foreign version says that nothing was re-read, and does not
+// print the zero ReadAt or an empty RevisionId of a read that never happened.
+func TestSettleAliasDescribeWithoutReadsSaysNotReread(t *testing.T) {
+	t.Parallel()
+	msg := observe.AliasSettle{Outcome: observe.SettleForeign}.Describe("fn", "live", "2", map[string]float64{"99": 1})
+	if !strings.Contains(msg, "not re-read") || !strings.Contains(msg, "99=1") {
+		t.Fatalf("message = %q", msg)
+	}
+	for _, bad := range []string{"0001-01-01", "RevisionId", "read version"} {
+		if strings.Contains(msg, bad) {
+			t.Fatalf("message = %q, contains %q of a read that did not happen", msg, bad)
+		}
 	}
 }

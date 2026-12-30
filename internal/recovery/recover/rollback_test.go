@@ -348,3 +348,20 @@ func (h *rbHookLambda) GetFunction(ctx context.Context, in *lambda.GetFunctionIn
 	}
 	return h.Lambda.GetFunction(ctx, in, o...)
 }
+
+// The rollback's final check reads the alias right after the move, and AWS can still show the version
+// the deploy had served: the re-reads settle on the baseline version and the rollback closes.
+func TestRollbackSettlesAStaleAliasReadAfterTheMove(t *testing.T) {
+	f := blockedDeploy(t)
+	f.staleReads(2)
+	res, err := f.rollback("exec-2")
+	if err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	f.requireClosed(t, res)
+	for _, k := range []string{"a", "b"} {
+		if v := f.aliasVersion(k); v != "1" {
+			t.Fatalf("alias of %s serves %s, want the baseline version 1", k, v)
+		}
+	}
+}

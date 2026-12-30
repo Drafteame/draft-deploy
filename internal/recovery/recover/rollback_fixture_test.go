@@ -128,6 +128,8 @@ type rbFx struct {
 	keys []string
 	// order of the functions that moved (the lease writes follow it).
 	baseSnap model.Snapshot
+	// stale, when set, is the Lambda client the rollback and revert use (see staleReads).
+	stale *staleLambda
 }
 
 func rbName(key string) string { return "svc-dev-" + key }
@@ -347,13 +349,24 @@ func (f *rbFx) createLate(key string) {
 	f.step(model.StepUpdateAlias, model.StepConfirmed, map[string]any{"alias": "live", "blue": "", "from": "", "function": name, "greenPercent": 100, "version": "1"})
 }
 
+// staleReads makes the next n GetAlias reads after each alias move show the version the alias served before it.
+func (f *rbFx) staleReads(n int) { f.stale = newStaleLambda(f.lam, n) }
+
+// lambda is the client the rollback and revert write and read through.
+func (f *rbFx) lambda() awsapi.Lambda {
+	if f.stale != nil {
+		return f.stale
+	}
+	return f.lam
+}
+
 func (f *rbFx) deps() RollbackDeps {
 	return RollbackDeps{
 		Store: f.st, Baseline: f.bl, GitHub: f.gh, Clock: f.clk,
 		Sleep:         f.clk.waitFor,
 		TakeoverSleep: func(context.Context, time.Duration) error { return nil },
 		Clients: RollbackClients{
-			Lambda: f.lam, Invoker: f.lam, Metrics: rbMetrics{}, Aliases: f.lst, Lifecycle: f.lst, API: f.api,
+			Lambda: f.lambda(), Invoker: f.lam, Metrics: rbMetrics{}, Aliases: f.lst, Lifecycle: f.lst, API: f.api,
 		},
 		PollEvery: time.Second, WaitMax: 3 * time.Second,
 	}
