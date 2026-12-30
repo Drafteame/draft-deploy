@@ -99,7 +99,7 @@ func classifyOutcome(err error, rep Report, service, stage string) (outcome.ID, 
 	case errors.As(err, &blocked):
 		f.Operation = blocked.OpID
 		if errors.As(err, &drift) {
-			f.Detail = firstLine(drift)
+			f.Detail = drift.Summary()
 			return outcome.BlockedDrift, f
 		}
 		f.Detail = fmt.Sprintf("block reason %s", blocked.Reason)
@@ -112,6 +112,11 @@ func classifyOutcome(err error, rep Report, service, stage string) (outcome.ID, 
 		return outcome.BlockedOther, f
 	case errors.As(err, &sb):
 		f.Operation = sb.OpID
+		if sb.Reason == model.BlockDrift {
+			// The operation that blocked the service was a drift: say so, with what changed, and not "resume or roll back".
+			f.Detail = sb.Detail
+			return outcome.BlockedDrift, f
+		}
 		f.Detail = fmt.Sprintf("operation %s left the service blocked", sb.OpID)
 		return outcome.BlockedOther, f
 	case errors.As(err, &busy):

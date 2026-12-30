@@ -1517,7 +1517,7 @@ func (x *executor) block(reason model.BlockReason, step int64, cause error) (*Re
 	bctx, cancel := context.WithTimeout(context.WithoutCancel(x.ctx), blockTimeout)
 	defer cancel()
 	res := x.result()
-	if berr := recover.Block(bctx, x.r.d.Store, x.s.Lease, recover.BlockInput{OpID: x.opID, Reason: reason, Step: step}); berr != nil {
+	if berr := recover.Block(bctx, x.r.d.Store, x.s.Lease, recover.BlockInput{OpID: x.opID, Reason: reason, Step: step, Detail: blockDetailOf(cause)}); berr != nil {
 		telemetry.FinishRun(x.s.Ctx, telemetry.RunResult{Outcome: telemetry.OutcomeFailed, BlockReason: reason, BlockStep: step})
 		res.BlockReason, res.BlockStep = reason, step // what it would have written
 		return res, errors.Join(cause, fmt.Errorf("run: could not write the block (%s): %w", reason, berr))

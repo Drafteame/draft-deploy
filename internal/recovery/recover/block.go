@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/store"
@@ -54,7 +55,12 @@ type BlockInput struct {
 	// Step is OP.blockedStep: the sequence number of the doubtful step, 0 when
 	// the op blocked before any step (DRIFT, UNSUPPORTED_CHANGE).
 	Step int64
+	// Detail is OP.blockDetail: one short line of what blocked it (bounded to MaxBlockDetail bytes). Empty removes a stale one.
+	Detail string
 }
+
+// MaxBlockDetail bounds OP.blockDetail.
+const MaxBlockDetail = 600
 
 // blockable lists the op statuses that can become BLOCKED. A rollback that
 // fails also blocks (an op ends FAILED only through store.CloseFailed, when no traffic ever changed: contract-12); its direction stays ROLLBACK.
@@ -115,6 +121,14 @@ func Block(ctx context.Context, s *store.Store, l *store.Lease, in BlockInput) (
 		store.Set("status", model.OpBlocked),
 		store.Set("blockReason", in.Reason),
 		store.Set("blockedAt", s.NowMillis()),
+	}
+	if d := in.Detail; d != "" {
+		if len(d) > MaxBlockDetail {
+			d = d[:MaxBlockDetail]
+		}
+		opChanges = append(opChanges, store.Set("blockDetail", strings.ToValidUTF8(d, "")))
+	} else {
+		opChanges = append(opChanges, store.Remove("blockDetail"))
 	}
 	if in.Step > 0 {
 		opChanges = append(opChanges, store.Set("blockedStep", in.Step))
