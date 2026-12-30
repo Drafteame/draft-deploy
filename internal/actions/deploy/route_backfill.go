@@ -68,6 +68,9 @@ func definitionAt(ctx context.Context, serviceDir, revision, stage, accountID, r
 	if err != nil {
 		return pastDefinition{}, err
 	}
+	if err := ensureCommit(ctx, top, revision); err != nil {
+		return pastDefinition{}, err
+	}
 	tmp, err := os.MkdirTemp("", "draft-deploy-backfill-")
 	if err != nil {
 		return pastDefinition{}, err
@@ -111,6 +114,22 @@ func definitionAt(ctx context.Context, serviceDir, revision, stage, accountID, r
 
 // sharedPKLDir is the repository directory the services' PKL modules import from, relative to the repository root.
 const sharedPKLDir = "config"
+
+// ensureCommit makes revision available in the repository at top. A deploy checks its branch out shallow, so the
+// commits of earlier deploys are usually missing: they are fetched by SHA from origin, without blobs (git archive
+// fetches the blobs it reads).
+func ensureCommit(ctx context.Context, top, revision string) error {
+	if _, err := gitOutput(ctx, top, "cat-file", "-e", revision+"^{commit}"); err == nil {
+		return nil
+	}
+	if _, err := gitOutput(ctx, top, "fetch", "--depth=1", "--filter=blob:none", "--no-tags", "origin", revision); err != nil {
+		return fmt.Errorf("fetching %s from origin: %w", revision, err)
+	}
+	if _, err := gitOutput(ctx, top, "cat-file", "-e", revision+"^{commit}"); err != nil {
+		return fmt.Errorf("%s is not in the repository after fetching it: %w", revision, err)
+	}
+	return nil
+}
 
 func gitOutput(ctx context.Context, dir string, args ...string) (string, error) {
 	out, err := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...).Output()
