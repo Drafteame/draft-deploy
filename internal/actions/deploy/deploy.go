@@ -389,6 +389,17 @@ func ExecWith(ctx context.Context, opts Options, deps Deps) (err error) {
 		// the API does not exist yet) refuses the deploy here, not in the middle of it, after the role and the functions
 		// were written. The recoverable mode runs the same check again inside its RECONCILE_HTTP_API step (the world can
 		// change in between) but only this one comes before ENSURE_IAM and the functions.
+		if rec.Enabled() && httpDesired.Adopted {
+			// The routes an earlier deploy declared decide what may go without the flag (see checkHTTPAPI). This check
+			// refuses before the recoverable mode runs, so it needs the same record, or it refuses routes that were proven.
+			own, ownErr := deps.Recovery.routeOwnership(ctx, rec, recoveryRun{cfg: cfg, accountID: accountID, serviceDir: serviceDir, svcCfg: svcCfg, httpAPI: httpDesired})
+			if ownErr != nil {
+				err := fmt.Errorf("preflighting HTTP API: %w", ownErr)
+				deps.Recovery.writeOutcome(err, run.Report{ExitCode: run.ExitFailed}, run.Input{Service: svcCfg.Name, Stage: svcCfg.Stage})
+				return err
+			}
+			httpDesired.Ownership = own
+		}
 		client := httpapi.NewAWSClientWithLambda(cfg, accountID, lambdaclient.ClassicLambda(cfg, nil))
 		preflighted, preflightErr := httpapi.Preflight(ctx, client, httpDesired)
 		if preflightErr != nil {
