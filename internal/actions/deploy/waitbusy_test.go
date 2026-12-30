@@ -29,7 +29,7 @@ func (l *ledgerSim) GetState(context.Context, string) (model.State, error) {
 	defer l.mu.Unlock()
 	st := model.State{Generation: l.gen, Availability: model.AvailabilityAvailable}
 	if l.busy {
-		st.Availability, st.ActiveOperationID, st.LeaseRunID = model.AvailabilityBusy, "op-a", "100/1"
+		st.Availability, st.ActiveOperationID, st.LeaseOwner, st.LeaseRunID = model.AvailabilityBusy, "op-a", "100/1/e1", "100/1"
 		st.LeaseExpiresAt = l.now.Add(time.Hour).UnixMilli()
 	}
 	return st, nil
