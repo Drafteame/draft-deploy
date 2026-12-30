@@ -80,6 +80,10 @@ type Facts struct {
 	HolderRunURL string
 	// LeaseExpired: the lease of the holder ran out but its operation is still open (the run is probably dead).
 	LeaseExpired bool
+	// Interrupted: the holder's operation was left open by a run that stopped at a clean cut (DEV-1521); HolderCommit is the
+	// commit it was deploying, empty when unknown.
+	Interrupted  bool
+	HolderCommit string
 	// Waited and WaitCap are how long a busy wait has lasted and its cap.
 	Waited, WaitCap time.Duration
 	// LiveSHA is the commit that is live (superseded).
@@ -525,7 +529,26 @@ func (f Facts) givenNote() string {
 	return ""
 }
 
+// interruptedWhy names the operation that was left open, the commit it deployed and the run that stopped, and says how to
+// finish it. The deploy does not resume it on its own.
+func interruptedWhy(f Facts) string {
+	s := fmt.Sprintf("Operation %s was interrupted and nobody is running it", f.HolderOp)
+	if f.HolderCommit != "" {
+		s += fmt.Sprintf(" (it was deploying commit %s", f.HolderCommit)
+		if f.HolderRun != "" {
+			s += fmt.Sprintf(", run %s", runRef(f))
+		}
+		s += ")"
+	} else if f.HolderRun != "" {
+		s += fmt.Sprintf(" (run %s)", runRef(f))
+	}
+	return s + ". Run resume with recover_service.yml (action resume, this service and stage) to finish it."
+}
+
 func busyWhy(f Facts) string {
+	if f.Interrupted {
+		return interruptedWhy(f)
+	}
 	s := "Another deploy holds the service"
 	switch {
 	case f.HolderOp != "" && f.HolderRun != "":

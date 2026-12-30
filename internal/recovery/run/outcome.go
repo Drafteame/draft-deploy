@@ -120,6 +120,7 @@ func classifyOutcome(err error, rep Report, service, stage string) (outcome.ID, 
 			f.LeaseExpiresAt = time.UnixMilli(busy.LeaseExpiresAt)
 		}
 		f.Waited, f.LeaseExpired = busy.Waited, busy.LeaseExpired
+		f.Interrupted, f.HolderCommit = busy.Interrupted, busy.Commit
 		return outcome.Busy, f
 	case errors.Is(err, ErrOnboardBusy):
 		return outcome.Busy, f

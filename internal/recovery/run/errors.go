@@ -44,6 +44,10 @@ type BusyError struct {
 	// because the holder's lease ran out while the operation stayed open: nobody is running it, waiting longer is useless.
 	Waited       time.Duration
 	LeaseExpired bool
+	// Interrupted: the operation was left open by a run that stopped at a clean cut and nobody runs it (DEV-1521). RunID is
+	// then the run that stopped, and Commit the commit it was deploying (empty when unknown). Resume or takeover frees it.
+	Interrupted bool
+	Commit      string
 }
 
 func (e *BusyError) Error() string {
