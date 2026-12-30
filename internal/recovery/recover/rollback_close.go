@@ -197,12 +197,11 @@ func (r *rollbacker) checkFinal(final model.Snapshot) error {
 		}
 		if w, only := fs.AliasRouting[b.BlueVersion]; len(fs.AliasRouting) != 1 || !only || w != 1 {
 			// The versions the alias may show while AWS settles: the target, and the version it served
-			// before this rollback move. A move that records no previous version accepts only the target,
-			// so a read of any other version is refused at once.
+			// just before this rollback move, which is the version the deploy moved it to.
 			accept := []string{b.BlueVersion}
 			for _, m := range moves {
-				if m.From != "" && !slices.Contains(accept, m.From) {
-					accept = append(accept, m.From)
+				if m.Version != "" && !slices.Contains(accept, m.Version) {
+					accept = append(accept, m.Version)
 				}
 			}
 			clk := r.d.clock()

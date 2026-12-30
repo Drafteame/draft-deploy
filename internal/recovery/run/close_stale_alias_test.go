@@ -1,8 +1,6 @@
 package run
 
 import (
-	"context"
-	"sync"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -11,63 +9,19 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 )
 
-// staleAliasLambda is shaLambda with a lagging GetAlias: after an UpdateAlias of a function, its
-// next reads show the version the alias served before the move, as AWS can for a few seconds.
-type staleAliasLambda struct {
-	shaLambda
-	reads int
-	mu    sync.Mutex
-	left  map[string]int
-	old   map[string]string
-}
-
-func (l *staleAliasLambda) UpdateAlias(ctx context.Context, in *lambda.UpdateAliasInput, opts ...func(*lambda.Options)) (*lambda.UpdateAliasOutput, error) {
-	name := aws.ToString(in.FunctionName)
-	prev, perr := l.shaLambda.GetAlias(ctx, &lambda.GetAliasInput{FunctionName: in.FunctionName, Name: in.Name})
-	out, err := l.shaLambda.UpdateAlias(ctx, in, opts...)
-	if err == nil && perr == nil {
-		l.mu.Lock()
-		l.left[name] = l.reads
-		l.old[name] = aws.ToString(prev.FunctionVersion)
-		l.mu.Unlock()
-	}
-	return out, err
-}
-
-func (l *staleAliasLambda) GetAlias(ctx context.Context, in *lambda.GetAliasInput, opts ...func(*lambda.Options)) (*lambda.GetAliasOutput, error) {
-	name := aws.ToString(in.FunctionName)
-	l.mu.Lock()
-	stale := l.left[name] > 0
-	if stale {
-		l.left[name]--
-	}
-	old := l.old[name]
-	l.mu.Unlock()
-	out, err := l.shaLambda.GetAlias(ctx, in, opts...)
-	if err != nil || !stale {
-		return out, err
-	}
-	out.FunctionVersion = aws.String(old)
-	out.RoutingConfig = nil
-	return out, nil
-}
-
-// The final check of a deploy reads the alias right after the move, and AWS can still show the
-// version served before it. The close re-reads until the alias serves the new version, and says so
-// in the job log.
+// The observation at the close reads the alias right after the move, and AWS can still show the
+// version the alias served before the deploy. The close re-reads until the alias serves the new
+// version, and the job log says so.
 func TestExecuteSettlesAStaleAliasReadAtTheFinalCheck(t *testing.T) {
 	e := newEnv(t)
 	e.serverlessFn("a", "code-a")
 	e.seedService()
-	cfg := baseConfig()
-	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2", config: cfg})
-
-	d := e.execDeps()
-	base, ok := d.Clients.Lambda.(shaLambda)
-	if !ok {
-		t.Fatalf("Lambda client is %T, want shaLambda", d.Clients.Lambda)
-	}
-	d.Clients.Lambda = &staleAliasLambda{shaLambda: base, reads: 2, left: map[string]int{}, old: map[string]string{}}
+	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2"})
+	d := e.finalObserve(func(s *model.Snapshot) {
+		fs := s.Functions["a"]
+		fs.AliasRouting = map[string]float64{"1": 1}
+		s.Functions["a"] = fs
+	})(e.execDeps())
 	s, err := Run(t.Context(), d, e.execInput(h, "x1"))
 	if err != nil {
 		t.Fatalf("Run: %v", err)
