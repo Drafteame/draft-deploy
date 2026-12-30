@@ -20,6 +20,9 @@ import (
 const (
 	finalTries = 5
 	finalWait  = 2 * time.Second
+	// settleReads and settleWait bound the re-reads of an alias that does not match at the close (about 15 s).
+	settleReads = 5
+	settleWait  = 3 * time.Second
 
 	// provisionedTries and provisionedWait bound the wait for provisioned concurrency
 	// that is still IN_PROGRESS: restoring an alias that has it re-provisions it (about 3
@@ -193,7 +196,20 @@ func (r *rollbacker) checkFinal(final model.Snapshot) error {
 			continue
 		}
 		if w, only := fs.AliasRouting[b.BlueVersion]; len(fs.AliasRouting) != 1 || !only || w != 1 {
-			return fmt.Errorf("%w: the alias of %q does not serve only the version it had before the deploy (%s)", errManual, key, b.BlueVersion)
+			first := fs.AliasRouting
+				clk := r.d.clock()
+				settled, st, err := observe.SettleAlias(r.work, r.d.Clients.reader(), fs.AliasName, observe.Target{Key: key, Name: name},
+					observe.AliasWant{Want: b.BlueVersion, Accept: []string{b.BlueVersion}}, clk.Sleep, clk.Now, settleReads, settleWait)
+				if err != nil {
+					return err
+				}
+				if st.Outcome != observe.SettleMatched {
+					return fmt.Errorf("%w: the alias of %q does not serve only the version it had before the deploy (%s): function %q, alias %q, expected version %s, read version %s, weights %v, RevisionId %s, read at %s, re-reads %d (%s); first observation: weights %v",
+						errManual, key, b.BlueVersion, name, fs.AliasName, b.BlueVersion, st.Version, st.Weights, st.RevisionID,
+						st.ReadAt.UTC().Format(time.RFC3339), st.Reads, st.Outcome, first)
+				}
+				final.Functions[key] = settled
+				fs = settled
 		}
 	}
 	return nil

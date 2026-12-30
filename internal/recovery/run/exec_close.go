@@ -240,7 +240,17 @@ func (x *executor) checkFinal(final model.Snapshot, forward bool) error {
 		}
 		if v := x.versions[key]; v != "" && !x.restored[key] {
 			if w, only := fs.AliasRouting[v]; len(fs.AliasRouting) != 1 || !only || w != 1 {
-				return fmt.Errorf("%w: the alias of %q does not serve only the version this run published", ErrAliasMismatch, key)
+				first := fs
+				settled, st, err := x.settleAlias(key, v)
+				if err != nil {
+					return err
+				}
+				if st.Outcome != observe.SettleMatched {
+					return x.aliasMismatch(key, v, first, st)
+				}
+				x.warn(x.settledLine(key, v, first, st))
+				final.Functions[key] = settled
+				fs = settled
 			}
 		}
 		m := x.s.Manifest.Functions[key]

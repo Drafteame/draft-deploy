@@ -725,7 +725,20 @@ func (v *reverter) checkFinal(final model.Snapshot) error {
 			return fmt.Errorf("%w: function %q: no alias after the revert", errManual, fn.key)
 		}
 		if w, only := fs.AliasRouting[fn.version]; len(fs.AliasRouting) != 1 || !only || w != 1 {
-			return fmt.Errorf("%w: the alias of %q does not serve only the target version (%s) after the revert", errManual, fn.key, fn.version)
+			first := fs.AliasRouting
+				clk := v.d.clock()
+				settled, st, err := observe.SettleAlias(v.work, v.d.Clients.reader(), fs.AliasName, observe.Target{Key: fn.key, Name: fn.name},
+					observe.AliasWant{Want: fn.version, Accept: []string{fn.version}}, clk.Sleep, clk.Now, settleReads, settleWait)
+				if err != nil {
+					return err
+				}
+				if st.Outcome != observe.SettleMatched {
+					return fmt.Errorf("%w: the alias of %q does not serve only the target version (%s) after the revert: function %q, alias %q, expected version %s, read version %s, weights %v, RevisionId %s, read at %s, re-reads %d (%s); first observation: weights %v",
+						errManual, fn.key, fn.version, fn.name, fs.AliasName, fn.version, st.Version, st.Weights, st.RevisionID,
+						st.ReadAt.UTC().Format(time.RFC3339), st.Reads, st.Outcome, first)
+				}
+				final.Functions[fn.key] = settled
+				fs = settled
 		}
 	}
 	return nil
