@@ -76,12 +76,54 @@ func TestMainRemovesTheNewestDeclarationAndStops(t *testing.T) {
 	}
 }
 
-// A branch removes its own route when no declaration of main exists in the whole history.
-func TestBranchRemovesItsOwnRouteWhenMainNeverDeclaredIt(t *testing.T) {
+// A branch removes its own route when the newest definition main deployed does not hold it.
+func TestBranchRemovesItsOwnRouteWhenTheLastMainDefinitionLacksIt(t *testing.T) {
+	steps := []model.Step{declaredStep(4, "feat/x", routeX), declaredStep(3, "main"), declaredStep(2, "main", routeX)}
+	res := Resolve(steps, branchOrigin, []string{routeX}, nil, nil)
+	if !reflect.DeepEqual(res.Removable, []string{routeX}) || res.Declared[routeX].Origin.Branch != "feat/x" {
+		t.Fatalf("resolution = %+v", res)
+	}
+}
+
+// A branch does not remove a route the newest definition main deployed still holds, even if main held it only before.
+func TestBranchKeepsARouteTheLastMainDefinitionHolds(t *testing.T) {
+	steps := []model.Step{declaredStep(3, "feat/x", routeX), declaredStep(2, "main", routeX)}
+	res := Resolve(steps, branchOrigin, []string{routeX}, nil, nil)
+	if len(res.Removable) != 0 || len(res.Unresolved) != 0 {
+		t.Fatalf("resolution = %+v", res)
+	}
+}
+
+// Without any definition of main in the history the branch's route stays blocked, with the reason.
+func TestBranchWithoutAnyMainDefinitionIsBlocked(t *testing.T) {
 	steps := []model.Step{declaredStep(2, "feat/x", routeX), declaredStep(1, "feat/x", routeX)}
 	res := Resolve(steps, branchOrigin, []string{routeX}, nil, nil)
-	if !reflect.DeepEqual(res.Removable, []string{routeX}) {
-		t.Fatalf("Removable = %v", res.Removable)
+	if len(res.Removable) != 0 || res.Unresolved[routeX] == "" {
+		t.Fatalf("resolution = %+v", res)
+	}
+}
+
+// The first step without origin that holds the route is the cut: the branch stays blocked, one rebuild.
+func TestFirstOriginlessStepHoldingTheRouteBlocksTheBranch(t *testing.T) {
+	steps := []model.Step{declaredStep(3, "feat/x", routeX), legacyStep(2), declaredStep(1, "feat/x", routeX)}
+	calls := 0
+	res := Resolve(steps, branchOrigin, []string{routeX}, derivesTo(&calls, routeX), nil)
+	if len(res.Removable) != 0 || calls != 1 {
+		t.Fatalf("resolution = %+v, rebuilds = %d", res, calls)
+	}
+}
+
+// A 500-step history costs one rebuild: the reading stops at the first definition main deployed.
+func TestLongHistoryRebuildsOnlyTheCut(t *testing.T) {
+	steps := []model.Step{declaredStep(500, "feat/x", routeX)}
+	for e := int64(499); e >= 2; e-- {
+		steps = append(steps, declaredStep(e, "feat/x"))
+	}
+	steps = append(steps, legacyStep(1))
+	calls := 0
+	res := Resolve(steps, branchOrigin, []string{routeX}, derivesTo(&calls), nil)
+	if !reflect.DeepEqual(res.Removable, []string{routeX}) || calls != 1 {
+		t.Fatalf("resolution = %+v, rebuilds = %d", res, calls)
 	}
 }
 

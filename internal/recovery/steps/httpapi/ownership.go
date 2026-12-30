@@ -16,17 +16,17 @@ import (
 // cannot be rebuilt.
 type Derive func(revision, openapiHash string) (routes []string, ok bool)
 
-// Resolve answers, for the live routes a deploy would drop (lost), which deploy
-// declared each one. It reads the RECONCILE steps from the newest to the oldest and
-// stops for each route as soon as its answer is known:
-//   - a deploy from main removes a route that any declaration of it proves (the newest one found);
-//   - a deploy from a branch removes a route only when its newest declaration is from that branch
-//     and no declaration of main, or rebuilt without origin, exists anywhere in the history. That
-//     needs the whole history, so such a route is answered only when the history is read to the end.
+// Resolve answers, for the live routes a deploy would drop (lost), which deploy declared each one.
+// It reads the RECONCILE steps from the newest to the oldest and stops for each route as soon as its answer is known:
+//   - a deploy from main removes a route that the newest declaration holding it proves;
+//   - a deploy from a branch removes a route when its newest declaration is from that branch, and the newest
+//     definition main deployed does not hold it. The reading stops at that definition, so at most one older step is
+//     rebuilt. A declaration without origin (written before the routes and the branch were recorded) counts as main,
+//     so the first one met is that definition. Without any definition of main in the history, or when that step
+//     cannot be rebuilt, the route stays blocked.
 //
-// A step that cannot be read might declare any route still open, so those routes are reported as
-// unresolved with the reason; timeUp stops the reading the same way. A route no step declares is
-// neither removable nor unresolved: it stays undeclared.
+// A step that cannot be read might declare an open route, so those routes are reported as unresolved with the
+// reason; timeUp stops the reading the same way. A route no step declares is neither removable nor unresolved.
 func Resolve(steps []model.Step, origin apiv2.Origin, lost []string, derive Derive, timeUp func() bool) apiv2.Resolution {
 	res := apiv2.Resolution{Declared: map[string]apiv2.Declaration{}, Unresolved: map[string]string{}}
 	open := map[string]bool{}
@@ -39,7 +39,6 @@ func Resolve(steps []model.Step, origin apiv2.Origin, lost []string, derive Deri
 	}
 	newest := map[string]apiv2.Declaration{} // branch deploys: the newest declaration of each route
 	seen := map[string]bool{}
-	mainSeen := map[string]bool{}
 	broken := ""
 	for _, st := range reconcileSteps(steps) {
 		if len(open) == 0 {
@@ -54,40 +53,44 @@ func Resolve(steps []model.Step, origin apiv2.Origin, lost []string, derive Deri
 			broken = fmt.Sprintf("the definition of the deploy at revision %s could not be rebuilt", revisionOf(st))
 			break
 		}
-		for _, key := range sortedKeys(open) {
-			if !contains(decl.Routes, key) {
-				continue
-			}
-			if origin.IsMain() {
-				res.Removable = append(res.Removable, key)
-				res.Declared[key] = decl
-				delete(open, key)
-				continue
-			}
-			if decl.Origin.CountsAsMain() {
-				mainSeen[key] = true
-				delete(open, key)
-				continue
-			}
-			if !seen[key] {
-				seen[key] = true
-				newest[key] = decl
-				if decl.Origin.Branch != origin.Branch {
-					delete(open, key) // another branch owns it now
+		if origin.IsMain() {
+			for _, key := range sortedKeys(open) {
+				if contains(decl.Routes, key) {
+					res.Removable = append(res.Removable, key)
+					res.Declared[key] = decl
+					delete(open, key)
 				}
+			}
+			continue
+		}
+		if decl.Origin.CountsAsMain() {
+			// The newest definition main deployed (or the first one without origin): the reading ends here.
+			for _, key := range sortedKeys(open) {
+				if !contains(decl.Routes, key) && seen[key] && newest[key].Origin.Branch == origin.Branch {
+					res.Removable = append(res.Removable, key)
+					res.Declared[key] = newest[key]
+				}
+				delete(open, key)
+			}
+			break
+		}
+		for _, key := range sortedKeys(open) {
+			if !contains(decl.Routes, key) || seen[key] {
+				continue
+			}
+			seen[key] = true
+			newest[key] = decl
+			if decl.Origin.Branch != origin.Branch {
+				delete(open, key) // another branch declared it last
 			}
 		}
 	}
-	if broken != "" {
-		for key := range open {
+	for _, key := range sortedKeys(open) {
+		switch {
+		case broken != "":
 			res.Unresolved[key] = broken
-		}
-	} else if !origin.IsMain() {
-		for key := range open {
-			if seen[key] && !mainSeen[key] && newest[key].Origin.Branch == origin.Branch {
-				res.Removable = append(res.Removable, key)
-				res.Declared[key] = newest[key]
-			}
+		case seen[key]:
+			res.Unresolved[key] = "no deploy of main is in the ledger history to compare with"
 		}
 	}
 	sort.Strings(res.Removable)
