@@ -184,7 +184,7 @@ func TestSettleAliasDescribeWithoutReadsSaysNotReread(t *testing.T) {
 
 // settleProvisioned is settleSetup for an alias that has provisioned concurrency: the move re-provisions
 // it, and the fake shows the routing between the two versions in its next weighted GetAlias reads.
-func settleProvisioned(t *testing.T, weighted int) (*fakes.Lambda, string, string) {
+func settleProvisioned(t *testing.T, one, zero int) (*fakes.Lambda, string, string) {
 	t.Helper()
 	l := newFake()
 	create(t, l, "fn")
@@ -195,7 +195,7 @@ func settleProvisioned(t *testing.T, weighted int) (*fakes.Lambda, string, strin
 		FunctionName: aws.String("fn"), Qualifier: aws.String(aliasLive), ProvisionedConcurrentExecutions: aws.Int32(1)}); err != nil {
 		t.Fatal(err)
 	}
-	l.SetWeightedAfterMove(weighted)
+	l.SetWeightedAfterMove(one, zero)
 	if _, err := l.UpdateAlias(t.Context(), &lambda.UpdateAliasInput{FunctionName: aws.String("fn"), Name: aws.String(aliasLive), FunctionVersion: aws.String(v2)}); err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +206,7 @@ func settleProvisioned(t *testing.T, weighted int) (*fakes.Lambda, string, strin
 // provisioned bounds, and the settled alias is observed again in full.
 func TestSettleAliasWaitsForTheRoutingOfAProvisionedMove(t *testing.T) {
 	t.Parallel()
-	l, v1, v2 := settleProvisioned(t, 8)
+	l, v1, v2 := settleProvisioned(t, 4, 4)
 	reads, wait := observe.SettleBounds(true)
 	var sleeps []time.Duration
 	fs, st, err := observe.SettleAlias(t.Context(), l, aliasLive, observe.Target{Key: "fn", Name: "fn"},
@@ -227,7 +227,7 @@ func TestSettleAliasWaitsForTheRoutingOfAProvisionedMove(t *testing.T) {
 // provisioned move settles.
 func TestSettleAliasShortBoundsGiveUpBeforeTheRoutingOfAProvisionedMoveSettles(t *testing.T) {
 	t.Parallel()
-	l, v1, v2 := settleProvisioned(t, 8)
+	l, v1, v2 := settleProvisioned(t, 4, 4)
 	reads, wait := observe.SettleBounds(false)
 	var sleeps []time.Duration
 	_, st, err := observe.SettleAlias(t.Context(), l, aliasLive, observe.Target{Key: "fn", Name: "fn"},
@@ -258,5 +258,31 @@ func TestSettleAliasForeignVersionInTheWeightsIsRefusedAtOnce(t *testing.T) {
 	}
 	if st.Outcome != observe.SettleForeign || st.Reads != 1 || st.Version != "99" {
 		t.Fatalf("outcome %s after %d reads, version %s; want foreign-version after 1 read on 99", st.Outcome, st.Reads, st.Version)
+	}
+}
+
+// The reads AWS showed for a provisioned move (E27): the new version with the old one at weight 1.0,
+// then at 0.0 while the provisioned concurrency is IN_PROGRESS and then READY, then the single new
+// version. The settle matches on the fourth read, after the observation of the function.
+func TestSettleAliasFollowsTheMeasuredSequenceOfAProvisionedMove(t *testing.T) {
+	t.Parallel()
+	l, v1, v2 := settleSetup(t)
+	routed := func(old float64) *lambda.GetAliasOutput {
+		return &lambda.GetAliasOutput{FunctionVersion: aws.String(v2), Name: aws.String(aliasLive),
+			RoutingConfig: &lambdatypes.AliasRoutingConfiguration{AdditionalVersionWeights: map[string]float64{v1: old}}}
+	}
+	reader := &scriptedAlias{LambdaReader: l, stale: map[int]*lambda.GetAliasOutput{1: routed(1), 2: routed(0), 3: routed(0)}}
+	var sleeps []time.Duration
+	fs, st, err := observe.SettleAlias(t.Context(), reader, aliasLive, observe.Target{Key: "fn", Name: "fn"},
+		observe.AliasWant{Want: v2, Accept: []string{v2, v1}, First: map[string]float64{v1: 1}},
+		recordSleep(&sleeps), time.Now, 9, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Outcome != observe.SettleMatched || st.Reads != 4 {
+		t.Fatalf("outcome %s after %d reads, want matched after 4", st.Outcome, st.Reads)
+	}
+	if len(fs.AliasRouting) != 1 || fs.AliasRouting[v2] != 1 {
+		t.Fatalf("routing = %v, want only %s", fs.AliasRouting, v2)
 	}
 }

@@ -54,10 +54,11 @@ type alias struct {
 	version     string
 	weights     map[string]float64
 	revisionID  string
-	// transit is how many GetAlias reads still show the routing of the move that re-provisioned
-	// the alias (transitOld, weighted), before the alias reads as the single new version.
-	transit    int
-	transitOld string
+	// transitOne and transitZero are how many GetAlias reads still show the routing of the move that
+	// re-provisioned the alias: the old version with weight 1, then with weight 0 (transitOld), before
+	// the alias reads as the single new version.
+	transitOne, transitZero int
+	transitOld              string
 }
 
 // provConfig is one provisioned concurrency configuration.
@@ -141,9 +142,9 @@ type Lambda struct {
 	reject map[string][]error
 
 	provReadyAfter int
-	// weightedReads is how many GetAlias reads show the routing between the old and the new version
-	// after a move of an alias that has provisioned concurrency.
-	weightedReads int
+	// weightedOne and weightedZero are how many GetAlias reads show the old version with weight 1, then
+	// with weight 0, after a move of an alias that has provisioned concurrency.
+	weightedOne, weightedZero int
 	// noListTags models a role without lambda:ListTags: ListTags is AccessDenied and GetFunction
 	// silently omits Tags (documented AWS behavior; the omission is not measured by T0).
 	noListTags    bool
@@ -746,8 +747,10 @@ func aliasOutput(f *function, a *alias) lambda.GetAliasOutput {
 		FunctionVersion: aws.String(a.version),
 		RevisionId:      aws.String(a.revisionID),
 	}
-	if a.transit > 0 {
-		out.RoutingConfig = &types.AliasRoutingConfiguration{AdditionalVersionWeights: map[string]float64{a.transitOld: 0.5}}
+	if a.transitOne > 0 {
+		out.RoutingConfig = &types.AliasRoutingConfiguration{AdditionalVersionWeights: map[string]float64{a.transitOld: 1}}
+	} else if a.transitZero > 0 {
+		out.RoutingConfig = &types.AliasRoutingConfiguration{AdditionalVersionWeights: map[string]float64{a.transitOld: 0}}
 	} else if len(a.weights) > 0 {
 		w := make(map[string]float64, len(a.weights))
 		for k, v := range a.weights {
@@ -830,13 +833,13 @@ func (l *Lambda) UpdateAlias(_ context.Context, in *lambda.UpdateAliasInput, _ .
 		oldVersion := a.version
 		a.version = newVersion
 		a.weights = newWeights
-		a.transit, a.transitOld = 0, ""
+		a.transitOne, a.transitZero, a.transitOld = 0, 0, ""
 		if in.Description != nil {
 			a.description = *in.Description
 		}
 		a.revisionID = l.nextRev()
 		if p := f.provisioned[a.name]; p != nil && newVersion != oldVersion {
-			a.transit, a.transitOld = l.weightedReads, oldVersion
+			a.transitOne, a.transitZero, a.transitOld = l.weightedOne, l.weightedZero, oldVersion
 			f.reprovision(l, a, p, oldVersion)
 		}
 		return copyFields(&lambda.UpdateAliasOutput{}, aliasOutput(f, a)), nil
@@ -1082,8 +1085,10 @@ func (l *Lambda) GetAlias(_ context.Context, in *lambda.GetAliasInput, _ ...func
 			return nil, notFound("Cannot find alias arn: " + aws.ToString(in.Name))
 		}
 		out := aliasOutput(f, a)
-		if a.transit > 0 {
-			a.transit--
+		if a.transitOne > 0 {
+			a.transitOne--
+		} else if a.transitZero > 0 {
+			a.transitZero--
 		}
 		return &out, nil
 	})
@@ -1248,13 +1253,14 @@ func (l *Lambda) SetProvisionedReadyAfter(n int) {
 }
 
 // SetWeightedAfterMove makes an alias move that re-provisions provisioned concurrency show, in its
-// next n GetAlias reads, the routing between the old version and the new one (the weights AWS
-// shows while the move settles). The count is the fake's own, not measured on AWS. The default, 0,
-// shows no weights.
-func (l *Lambda) SetWeightedAfterMove(n int) {
+// next reads, the routing AWS showed in the measured move (E27, dev, 2026-12-30): the old version
+// with weight 1.0 for the first one reads, then with weight 0.0 for the next zero reads, then the single new version.
+// The read counts are the fake's; the measured move lasted about 85 s and then 94 to 99 s. The
+// default, 0 and 0, shows no weights.
+func (l *Lambda) SetWeightedAfterMove(one, zero int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.weightedReads = n
+	l.weightedOne, l.weightedZero = one, zero
 }
 
 // putInProgressMessage is the message of the fake's rejection. The measurement

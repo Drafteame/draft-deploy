@@ -69,7 +69,7 @@ func provisionedMove(t *testing.T, e *env, edit func(*model.Snapshot)) *Session 
 	t.Helper()
 	e.serverlessFn("a", "code-a")
 	e.seedServiceWithPC(2)
-	e.lam.SetWeightedAfterMove(2)
+	e.lam.SetWeightedAfterMove(1, 1)
 	cfg := baseConfig()
 	cfg["provisionedConcurrency"] = set(2)
 	h := e.uploadPkg(i64(1), pkgFn{key: "a", code: "code-a2", config: cfg})

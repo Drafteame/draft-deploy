@@ -71,5 +71,5 @@ func (f *rbFx) provision(key string) {
 func provisionAll(f *rbFx) {
 	f.provision("a")
 	f.provision("b")
-	f.lam.SetWeightedAfterMove(3)
+	f.lam.SetWeightedAfterMove(2, 2)
 }
