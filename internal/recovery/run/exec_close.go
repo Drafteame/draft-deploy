@@ -25,10 +25,13 @@ func (x *executor) finish() (*Result, error) {
 	if err := x.ctx.Err(); err != nil {
 		return x.fail(err)
 	}
-	x.applyLogRetention()
-	x.prune()
-	x.pruneSecrets()
-	return x.closeWith(model.DirectionForward, nil)
+	x.timedFinal("log retention", x.applyLogRetention)
+	x.timedFinal("prune", x.prune)
+	x.timedFinal("prune secrets", x.pruneSecrets)
+	var res *Result
+	var err error
+	x.timedFinal("close", func() { res, err = x.closeWith(model.DirectionForward, nil) })
+	return res, err
 }
 
 // closeWith is the end of an operation: a NEW observation of AWS (checked), the
@@ -36,7 +39,9 @@ func (x *executor) finish() (*Result, error) {
 // the lease in the same transaction. A FORWARD close ends SUCCEEDED; a ROLLBACK close
 // (the operation was moved to ROLLING_BACK first) ends ROLLED_BACK with cause.
 func (x *executor) closeWith(dir model.Direction, cause error) (*Result, error) {
-	final, err := x.observeFinal(dir == model.DirectionForward)
+	var final model.Snapshot
+	var err error
+	x.timedFinal("final observation", func() { final, err = x.observeFinal(dir == model.DirectionForward) })
 	if err != nil {
 		return x.fail(fmt.Errorf("observing AWS after the steps: %w", err))
 	}
@@ -148,6 +153,8 @@ func provisionedSettling(snap model.Snapshot) bool {
 // package asking for provisioned concurrency or not; a rollback close does not (it writes what
 // AWS has).
 func (x *executor) observeFinal(forward bool) (model.Snapshot, error) {
+	x.r.finalizing = true
+	defer func() { x.r.finalizing = false }()
 	targets := targetsFor(x.s.Manifest, nil)
 	for _, f := range x.plan.Functions {
 		if f.Class == model.ClassDelete {
@@ -165,6 +172,7 @@ func (x *executor) observeFinal(forward bool) (model.Snapshot, error) {
 		switch {
 		case errors.Is(cerr, planner.ErrClassifyPending) && pending+1 < stableTries:
 			pending++
+			x.fixedWait(stableWait)
 			if err := x.r.clk.Sleep(x.ctx, stableWait); err != nil {
 				return snap, err
 			}
@@ -173,6 +181,7 @@ func (x *executor) observeFinal(forward bool) (model.Snapshot, error) {
 			// Not a failure and not the baseline yet: the RevisionIds change when it is READY.
 			settled++
 			reobserve = true
+			x.fixedWait(stableWait)
 			if err := x.r.clk.Sleep(x.ctx, stableWait); err != nil {
 				return snap, err
 			}

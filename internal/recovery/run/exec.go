@@ -106,7 +106,10 @@ func newExecutor(s *Session) *executor {
 // (exec_parallel.go) the lane workers share the maps below under mu, and the aggregation after the join
 // reads them quiescent.
 type executor struct {
-	mu sync.Mutex // the per-function maps and warnings; never held across a call to AWS or a sleep
+	// finFixed is the fixed waits of the finalize phase so far (the stable waits of the final observation),
+	// for the split logged by timedFinal. Written by the run goroutine only.
+	finFixed time.Duration
+	mu       sync.Mutex // the per-function maps and warnings; never held across a call to AWS or a sleep
 	// parallel is set while the phases run in a worker pool: a failing function does not restore its own
 	// alias in the step (the restore of every moved alias is one pooled pass after the join).
 	parallel bool

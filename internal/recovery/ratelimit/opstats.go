@@ -87,5 +87,33 @@ func lines(st []OpStats) []string {
 	return out
 }
 
-// MergeSummary is the log lines of MergeOpStats(ls...).
-func MergeSummary(ls ...*Limiter) []string { return lines(MergeOpStats(ls...)) }
+// MergeSummary is the log lines of MergeOpStats(ls...), then the rate of each quota class (RateLines)
+// and the calls of each operation per phase (PhaseLines).
+func MergeSummary(ls ...*Limiter) []string {
+	out := append(lines(MergeOpStats(ls...)), RateLines(ls...)...)
+	return append(out, PhaseLines(ls...)...)
+}
+
+// RateLines is one line per quota class: the rate it started with (the first Limiter), the rate it
+// ended with (the last one) and the lowest and highest rate of all of them.
+func RateLines(ls ...*Limiter) []string {
+	if len(ls) == 0 {
+		return nil
+	}
+	first, last := ls[0].Stats(), ls[len(ls)-1].Stats()
+	names := []string{"control", "getfunction", "getpolicy"}
+	pick := func(s Stats) []ClassStats { return []ClassStats{s.Control, s.GetFunction, s.GetPolicy} }
+	f, e := pick(first), pick(last)
+	out := make([]string, 0, len(names))
+	for i, name := range names {
+		minR, maxR := f[i].MinRate, f[i].MaxRate
+		for _, l := range ls[1:] {
+			s := pick(l.Stats())[i]
+			minR, maxR = min(minR, s.MinRate), max(maxR, s.MaxRate)
+		}
+		minR, maxR = min(minR, e[i].MinRate), max(maxR, e[i].MaxRate)
+		out = append(out, fmt.Sprintf("limiter-rate class=%s initial=%.2f final=%.2f min=%.2f max=%.2f",
+			name, f[i].Initial, e[i].Rate, minR, maxR))
+	}
+	return out
+}

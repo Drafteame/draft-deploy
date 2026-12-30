@@ -243,32 +243,54 @@ func (x *executor) executeParallel() (*Result, error) {
 		}
 	}
 	x.r.prog.swapDone()
-	// P3: tail.
+	// P3: tail. The steps are timed and logged by kind, whether the tail ends or stops early.
 	tailStart := x.r.clk.Now()
-	for _, ps := range tail {
-		if err := x.ctx.Err(); err != nil {
-			return x.fail(err)
-		}
-		if err := x.enterPhase(ps.Kind); err != nil {
-			return x.fail(err)
-		}
-		var f []laneFailure
-		if ps.Kind == model.StepValidateService {
-			f = x.validateServiceParallel()
-		} else if err := x.step(ps); err != nil {
-			x.noteFailedOf(ps.Function)
-			f = []laneFailure{{key: ps.Function, err: err}}
-			x.kit.Stopper.Set(err)
-		}
-		if len(f) > 0 {
-			return x.failParallel(f)
-		}
+	st := newTailStats()
+	if done, res, err := x.runTail(tail, st); done {
+		st.log(x)
+		return res, err
 	}
+	st.log(x)
 	res, err := x.finish()
 	if err == nil {
 		x.r.prog.finalizeDone(tailStart)
 	}
 	return res, err
+}
+
+// runTail runs the tail steps in order, timing each one into st. done is true when the tail ended the
+// operation (a failure or a cancel) with res and err; false when every step ran.
+func (x *executor) runTail(tail []PlanStep, st *tailStats) (done bool, res *Result, err error) {
+	for _, ps := range tail {
+		if err := x.ctx.Err(); err != nil {
+			res, err := x.fail(err)
+			return true, res, err
+		}
+		if err := x.enterPhase(ps.Kind); err != nil {
+			res, err := x.fail(err)
+			return true, res, err
+		}
+		var f []laneFailure
+		var stepErr error
+		t := x.timeStep(func() {
+			if ps.Kind == model.StepValidateService {
+				f = x.validateServiceParallel()
+			} else {
+				stepErr = x.step(ps)
+			}
+		})
+		st.add(ps, t)
+		if stepErr != nil {
+			x.noteFailedOf(ps.Function)
+			f = []laneFailure{{key: ps.Function, err: stepErr}}
+			x.kit.Stopper.Set(stepErr)
+		}
+		if len(f) > 0 {
+			res, err := x.failParallel(f)
+			return true, res, err
+		}
+	}
+	return false, nil, nil
 }
 
 // countSteps is how many steps of kind the lanes have.
