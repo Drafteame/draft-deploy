@@ -253,12 +253,19 @@ func (x *executor) executeParallel() (*Result, error) {
 			return x.fail(err)
 		}
 		var f []laneFailure
-		if ps.Kind == model.StepValidateService {
-			f = x.validateServiceParallel()
-		} else if err := x.step(ps); err != nil {
+		var stepErr error
+		_ = x.timedFinal(string(ps.Kind), func() error {
+			if ps.Kind == model.StepValidateService {
+				f = x.validateServiceParallel()
+			} else {
+				stepErr = x.step(ps)
+			}
+			return nil
+		})
+		if stepErr != nil {
 			x.noteFailedOf(ps.Function)
-			f = []laneFailure{{key: ps.Function, err: err}}
-			x.kit.Stopper.Set(err)
+			f = []laneFailure{{key: ps.Function, err: stepErr}}
+			x.kit.Stopper.Set(stepErr)
 		}
 		if len(f) > 0 {
 			return x.failParallel(f)

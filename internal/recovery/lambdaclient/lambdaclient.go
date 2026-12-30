@@ -10,6 +10,7 @@ package lambdaclient
 import (
 	"context"
 	"sync"
+	"time"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
@@ -67,6 +68,22 @@ func Summary() []string {
 		ls = ls[:len(ls)-1]
 	}
 	return ratelimit.MergeSummary(ls...)
+}
+
+// Waited is the time the process's calls spent waiting at the limiter so far, summed over the calls (a call
+// that waits in parallel with others adds its own wait). Zero when no client was built.
+func Waited() time.Duration {
+	procMu.Lock()
+	ls := append([]*ratelimit.Limiter(nil), retired...)
+	if procLimiter != nil {
+		ls = append(ls, procLimiter)
+	}
+	procMu.Unlock()
+	var total time.Duration
+	for _, s := range ratelimit.MergeOpStats(ls...) {
+		total += s.Waited
+	}
+	return total
 }
 
 func mustLimiter(n int) *ratelimit.Limiter {

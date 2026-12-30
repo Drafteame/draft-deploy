@@ -56,10 +56,11 @@ func TestProgressLinesOfADirectDeploy(t *testing.T) {
 			t.Errorf("no progress line starting %q in %q", want, pl.lines)
 		}
 	}
-	// About one line per 10 functions: 25 functions make 2 intermediate lines per phase, never 25 (19 lines: the 11 of the phases,
-	// 5 sub-steps of prepare, 2 of the baselines and the Rollout line).
-	if n := len(pl.lines); n != 19 {
-		t.Errorf("%d progress lines, want 19: %q", n, pl.lines)
+	// About one line per 10 functions: 25 functions make 2 intermediate lines per phase, never 25 (25 lines: the 11 of the phases,
+	// 5 sub-steps of prepare, 2 of the baselines, the Rollout line and the 6 finalize sub-steps: tail step, log retention,
+	// prune, prune secrets, final observation, close).
+	if n := len(pl.lines); n != 25 {
+		t.Errorf("%d progress lines, want 25: %q", n, pl.lines)
 	}
 	for _, bad := range []string{"prepare: observed 25/25", "publish: 5/25", "publish: 11/25", "traffic swap: 25/25"} {
 		if pl.has(bad) {

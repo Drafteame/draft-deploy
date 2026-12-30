@@ -25,10 +25,16 @@ func (x *executor) finish() (*Result, error) {
 	if err := x.ctx.Err(); err != nil {
 		return x.fail(err)
 	}
-	x.applyLogRetention()
-	x.prune()
-	x.pruneSecrets()
-	return x.closeWith(model.DirectionForward, nil)
+	_ = x.timedFinal("log retention", func() error { x.applyLogRetention(); return nil })
+	_ = x.timedFinal("prune", func() error { x.prune(); return nil })
+	_ = x.timedFinal("prune secrets", func() error { x.pruneSecrets(); return nil })
+	var res *Result
+	var err error
+	_ = x.timedFinal("close", func() error {
+		res, err = x.closeWith(model.DirectionForward, nil)
+		return nil
+	})
+	return res, err
 }
 
 // closeWith is the end of an operation: a NEW observation of AWS (checked), the
@@ -36,7 +42,12 @@ func (x *executor) finish() (*Result, error) {
 // the lease in the same transaction. A FORWARD close ends SUCCEEDED; a ROLLBACK close
 // (the operation was moved to ROLLING_BACK first) ends ROLLED_BACK with cause.
 func (x *executor) closeWith(dir model.Direction, cause error) (*Result, error) {
-	final, err := x.observeFinal(dir == model.DirectionForward)
+	var final model.Snapshot
+	var err error
+	_ = x.timedFinal("final observation", func() error {
+		final, err = x.observeFinal(dir == model.DirectionForward)
+		return nil
+	})
 	if err != nil {
 		return x.fail(fmt.Errorf("observing AWS after the steps: %w", err))
 	}
@@ -167,6 +178,7 @@ func (x *executor) observeFinal(forward bool) (model.Snapshot, error) {
 		switch {
 		case errors.Is(cerr, planner.ErrClassifyPending) && pending+1 < stableTries:
 			pending++
+			x.fixedWait(stableWait)
 			if err := x.r.clk.Sleep(x.ctx, stableWait); err != nil {
 				return snap, err
 			}
@@ -175,6 +187,7 @@ func (x *executor) observeFinal(forward bool) (model.Snapshot, error) {
 			// Not a failure and not the baseline yet: the RevisionIds change when it is READY.
 			settled++
 			reobserve = true
+			x.fixedWait(stableWait)
 			if err := x.r.clk.Sleep(x.ctx, stableWait); err != nil {
 				return snap, err
 			}
