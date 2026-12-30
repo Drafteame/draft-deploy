@@ -148,6 +148,8 @@ func provisionedSettling(snap model.Snapshot) bool {
 // package asking for provisioned concurrency or not; a rollback close does not (it writes what
 // AWS has).
 func (x *executor) observeFinal(forward bool) (model.Snapshot, error) {
+	x.r.finalizing = true
+	defer func() { x.r.finalizing = false }()
 	targets := targetsFor(x.s.Manifest, nil)
 	for _, f := range x.plan.Functions {
 		if f.Class == model.ClassDelete {

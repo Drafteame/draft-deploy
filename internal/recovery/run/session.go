@@ -20,6 +20,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
 	"github.com/Drafteame/draft-deploy/internal/recovery/pkgstore"
 	"github.com/Drafteame/draft-deploy/internal/recovery/planner"
+	"github.com/Drafteame/draft-deploy/internal/recovery/ratelimit"
 	"github.com/Drafteame/draft-deploy/internal/recovery/readcache"
 	"github.com/Drafteame/draft-deploy/internal/recovery/recover"
 	"github.com/Drafteame/draft-deploy/internal/recovery/steps/alias"
@@ -395,6 +396,9 @@ func checkProceedClass(c store.RequestClass) error {
 
 // runner carries the state of one Run.
 type runner struct {
+	// finalizing: the observation is the final one of the close (observeFinal), for the limiter's phase.
+	finalizing bool
+
 	clk      engine.Clock
 	d        Deps
 	in       Input
@@ -825,6 +829,11 @@ func (r *runner) observe(targets []observe.Target) (model.Snapshot, error) {
 
 func (r *runner) observeRaw(targets []observe.Target) (model.Snapshot, error) {
 	ctx := r.prog.observing(r.ctx, len(targets))
+	phase := "observe"
+	if r.finalizing {
+		phase = "finalize"
+	}
+	ctx = ratelimit.WithPhase(ctx, phase)
 	if r.d.Observe != nil {
 		return r.d.Observe(ctx, r.in.Alias, targets)
 	}

@@ -282,6 +282,8 @@ type bucket struct {
 type ClassStats struct {
 	// Rate is the current rate, in requests per second.
 	Rate float64
+	// Initial is the rate the class started with (InitialRate).
+	Initial float64
 	// MinRate and MaxRate are the lowest and highest rate the class has had.
 	MinRate, MaxRate float64
 	// Calls is how many calls went through; Waited how many of them had to wait
@@ -308,7 +310,8 @@ type Limiter struct {
 	mu sync.Mutex
 	b  [numBuckets]bucket
 
-	ops opCounters // per operation, for the summary at close
+	ops    opCounters    // per operation, for the summary at close
+	phases phaseCounters // per operation and phase (WithPhase), for the summary at close
 }
 
 // New builds a limiter.
@@ -322,7 +325,7 @@ func New(cfg Config) (*Limiter, error) {
 	for i, cc := range []ClassConfig{cfg.Control, cfg.GetFunction, cfg.GetPolicy} {
 		r := InitialRate(cc, cfg.ParallelDeploys)
 		l.b[i] = bucket{cfg: cc, rate: r, tokens: cfg.Burst, last: now, lastEvent: now,
-			st: ClassStats{Rate: r, MinRate: r, MaxRate: r}}
+			st: ClassStats{Rate: r, Initial: r, MinRate: r, MaxRate: r}}
 	}
 	return l, nil
 }
@@ -392,6 +395,7 @@ func (l *Limiter) Acquire(ctx context.Context, op string) (time.Time, error) {
 	if err := ctx.Err(); err != nil {
 		return time.Time{}, err
 	}
+	l.phases.add(op, PhaseOf(ctx))
 	l.mu.Lock()
 	b := &l.b[c]
 	now := l.clk.Now()

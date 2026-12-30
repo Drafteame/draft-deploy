@@ -17,6 +17,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/deployer"
 	"github.com/Drafteame/draft-deploy/internal/recovery/engine"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
+	"github.com/Drafteame/draft-deploy/internal/recovery/ratelimit"
 	"github.com/Drafteame/draft-deploy/internal/recovery/strategy"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
@@ -201,6 +202,7 @@ func preflightDesiredOf(function, version string) string {
 // version, before it gets any traffic. A pass is recorded in the ledger; that
 // record is what MoveAlias requires.
 func (c *Controller) Preflight(ctx context.Context, p Params, b Baseline) (err error) {
+	ctx = ratelimit.WithPhase(ctx, "preflight")
 	info := c.trafficInfo(b)
 	end, finish := startValidation(ctx, &info, &err, true)
 	defer telemetry.EndWith(end, &err)()
@@ -332,6 +334,7 @@ func (c *Controller) cleared(ctx context.Context, function, version string) erro
 // MoveAlias runs one UPDATE_ALIAS. Everything that can refuse the move runs before
 // the engine writes anything. See the package documentation.
 func (c *Controller) MoveAlias(ctx context.Context, m Move) (engine.Result, error) {
+	ctx = ratelimit.WithPhase(ctx, "move")
 	if m.Rollback {
 		return engine.Result{}, fmt.Errorf("%w: rollback is not a public move, use RollbackAlias", ErrInvalidMove)
 	}
@@ -343,6 +346,7 @@ func (c *Controller) MoveAlias(ctx context.Context, m Move) (engine.Result, erro
 // caller lost the Baseline, the origin of a CONFIRMED UPDATE_ALIAS of this function
 // and alias that moved TO p.Version in the ledger. Nothing else is accepted.
 func (c *Controller) RollbackAlias(ctx context.Context, p Params, b Baseline) (engine.Result, error) {
+	ctx = ratelimit.WithPhase(ctx, "rollback")
 	dest := b.BlueVersion
 	if dest == "" {
 		var err error

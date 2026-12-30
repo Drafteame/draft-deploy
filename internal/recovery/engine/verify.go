@@ -14,6 +14,7 @@ import (
 	"github.com/Drafteame/draft-deploy/internal/recovery/awsapi"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/observe"
+	"github.com/Drafteame/draft-deploy/internal/recovery/ratelimit"
 	"github.com/Drafteame/draft-deploy/internal/recovery/telemetry"
 )
 
@@ -134,7 +135,7 @@ func WithGuard(g func() error) VerifierOption { return func(v *Verifier) { v.gua
 func NewVerifier(r awsapi.LambdaReader, aliasName string, opts ...VerifierOption) *Verifier {
 	v := &Verifier{alias: aliasName, settle: DefaultSettle, sleep: ctxSleep}
 	v.observe = func(ctx context.Context, a string, ts []observe.Target) (model.Snapshot, error) {
-		return observe.Observe(ctx, r, a, ts)
+		return observe.Observe(ratelimit.WithPhase(ctx, "verify"), r, a, ts)
 	}
 	for _, o := range opts {
 		o(v)
