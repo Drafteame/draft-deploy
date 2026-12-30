@@ -8,6 +8,7 @@ import (
 
 	"github.com/Drafteame/draft-deploy/internal/httpapi"
 	"github.com/Drafteame/draft-deploy/internal/pkg/awsclient"
+	"github.com/Drafteame/draft-deploy/internal/pkg/log"
 	"github.com/Drafteame/draft-deploy/internal/recovery"
 	"github.com/Drafteame/draft-deploy/internal/recovery/model"
 	"github.com/Drafteame/draft-deploy/internal/recovery/recover"
@@ -82,8 +83,13 @@ func (r *Recovery) routeOwnership(ctx context.Context, rcfg recovery.Config, rr 
 	if err != nil {
 		return nil, fmt.Errorf("reading the HTTP API routes declared by earlier deploys: %w", err)
 	}
-	derive := backfillDerive(gitDefinitionAt(ctx, rr.serviceDir, rr.svcCfg.Stage, rr.accountID, rr.cfg.Region))
+	var unknown []string
+	derive := backfillDerive(gitDefinitionAt(ctx, rr.serviceDir, rr.svcCfg.Stage, rr.accountID, rr.cfg.Region),
+		func(revision string, err error) { unknown = append(unknown, fmt.Sprintf("%s: %v", revision, err)) })
 	decls, complete := httpapisteps.Declarations(steps, derive)
+	if !complete {
+		log.Warnf("the HTTP API routes of earlier deploys are not all known, so no route is removed without the flag: %s", strings.Join(unknown, "; "))
+	}
 	origin := httpapi.Origin{Branch: run.DeployBranch(r.env), Trigger: run.DeployTrigger(r.env)}
 	return httpapi.NewOwnership(origin, decls, complete), nil
 }

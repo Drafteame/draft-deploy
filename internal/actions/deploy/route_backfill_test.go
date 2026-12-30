@@ -20,7 +20,7 @@ func TestBackfillDeriveKeepsRoutesOnlyWhenTheHashMatches(t *testing.T) {
 			return pastDefinition{err: errNotFound}
 		}
 	}
-	derive := backfillDerive(at)
+	derive := backfillDerive(at, nil)
 
 	if routes, ok := derive("r1", "h1"); !ok || !reflect.DeepEqual(routes, []string{"GET /a"}) {
 		t.Fatalf("r1 = %v %v, want the routes", routes, ok)

@@ -24,7 +24,8 @@ type pastDefinition struct {
 // backfillDerive rebuilds the routes a RECONCILE step declared, for steps written before the routes were recorded.
 // It asks at for the definition at the step's revision and keeps the routes only when that definition hashes to the
 // one the step recorded. Each revision is rebuilt once.
-func backfillDerive(at func(revision string) pastDefinition) httpapisteps.Derive {
+// report, when set, is told each revision that could not be rebuilt and why.
+func backfillDerive(at func(revision string) pastDefinition, report func(revision string, err error)) httpapisteps.Derive {
 	cache := map[string]pastDefinition{}
 	return func(revision, openapiHash string) ([]string, bool) {
 		if revision == "" || openapiHash == "" {
@@ -35,7 +36,13 @@ func backfillDerive(at func(revision string) pastDefinition) httpapisteps.Derive
 			past = at(revision)
 			cache[revision] = past
 		}
-		if past.err != nil || past.hash != openapiHash {
+		if past.err == nil && past.hash != openapiHash {
+			past.err = fmt.Errorf("the rebuilt hash %s is not the recorded %s", past.hash, openapiHash)
+		}
+		if past.err != nil {
+			if report != nil {
+				report(revision, past.err)
+			}
 			return nil, false
 		}
 		return past.routes, true
