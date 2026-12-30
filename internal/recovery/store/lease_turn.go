@@ -140,6 +140,7 @@ func (l *Lease) ReturnTurn(ctx context.Context) error {
 func (l *Lease) YieldWrite() Write {
 	return UpdateState(l.PK, l.Fence(), []Change{
 		Remove(attrLeaseOwner), Remove(attrLeaseExpiresAt), Remove(attrLeaseRunID),
+		Set("yieldedRunId", l.RunID),
 	}, Eq(attrAvailability, model.AvailabilityBusy))
 }
 

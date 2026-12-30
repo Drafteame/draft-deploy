@@ -36,7 +36,53 @@ func (c *fakeClock) Sleep(_ context.Context, d time.Duration) error {
 }
 
 func busyState(c *fakeClock, leaseIn time.Duration) model.State {
-	return model.State{Availability: model.AvailabilityBusy, ActiveOperationID: "op-a", LeaseRunID: "77/1", LeaseExpiresAt: c.now.Add(leaseIn).UnixMilli()}
+	return model.State{Availability: model.AvailabilityBusy, ActiveOperationID: "op-a", LeaseOwner: "77/1/e1", LeaseRunID: "77/1", LeaseExpiresAt: c.now.Add(leaseIn).UnixMilli()}
+}
+
+// opScripted is a scriptedState that can also read the operation row, as the store does.
+type opScripted struct {
+	scriptedState
+	sha string
+}
+
+func (s *opScripted) GetOp(context.Context, string, string) (model.Op, error) {
+	return model.Op{ReleaseSHA: s.sha}, nil
+}
+
+// An operation left open by a run that stopped at a clean cut (YieldWrite): BUSY, the operation still there, no leaseOwner.
+// The deploy must fail at once, name the stopped run and its commit, and not wait for the cap.
+func TestWaitIdleFailsAtOnceForAnInterruptedOperationWithoutLease(t *testing.T) {
+	c := &fakeClock{now: time.Unix(1_000_000, 0)}
+	yielded := model.State{Availability: model.AvailabilityBusy, ActiveOperationID: "op-a", YieldedRunID: "52528618364/1"}
+	st := &opScripted{scriptedState: scriptedState{reads: []model.State{yielded}}, sha: "ca9b9f0a4bed353aa796bbffe2ff7f69df99fa38"}
+	waited, err := WaitIdle(t.Context(), st, "pk", WaitOptions{Cap: 15 * time.Minute, Poll: 15 * time.Second, Now: c.Now, Sleep: c.Sleep})
+	var busy *BusyError
+	if !errors.As(err, &busy) || !busy.Interrupted {
+		t.Fatalf("err = %v, want an interrupted BusyError", err)
+	}
+	if waited != 0 || !c.now.Equal(time.Unix(1_000_000, 0)) {
+		t.Errorf("waited %s and the clock moved to %s: it must not wait", waited, c.now)
+	}
+	if busy.OpID != "op-a" || busy.RunID != "52528618364/1" || busy.Commit != "ca9b9f0a4bed353aa796bbffe2ff7f69df99fa38" {
+		t.Errorf("busy error names op %q, run %q, commit %q", busy.OpID, busy.RunID, busy.Commit)
+	}
+}
+
+// A just-created operation has its lease in the same write that made it BUSY: it has an owner and a future expiry, so it
+// is alive and the wait keeps going until the cap, as before.
+func TestWaitIdleDoesNotTreatAJustCreatedOperationAsDead(t *testing.T) {
+	c := &fakeClock{now: time.Unix(1_000_000, 0)}
+	fresh := busyState(c, time.Hour) // owner and a lease that outlives the cap
+	waited, err := WaitIdle(t.Context(), &scriptedState{reads: []model.State{fresh}}, "pk", WaitOptions{
+		Cap: 15 * time.Minute, Poll: 15 * time.Second, Now: c.Now, Sleep: c.Sleep,
+	})
+	var busy *BusyError
+	if !errors.As(err, &busy) || busy.Interrupted || busy.LeaseExpired {
+		t.Fatalf("err = %v, want a plain BusyError at the cap", err)
+	}
+	if waited != 15*time.Minute {
+		t.Errorf("waited %s, want the whole cap", waited)
+	}
 }
 
 func TestWaitIdleWaitsUntilTheServiceIsFreeAndNotifiesEveryMinute(t *testing.T) {

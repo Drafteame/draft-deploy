@@ -65,6 +65,22 @@ type StateReader interface {
 	GetState(ctx context.Context, pk string) (model.State, error)
 }
 
+// opCommit is the commit an open operation deploys, read from its OP row when the state reader can read operations (the
+// store can). Empty when it cannot: the busy error then names the run only.
+func opCommit(ctx context.Context, st StateReader, pk, opID string) string {
+	r, ok := st.(interface {
+		GetOp(ctx context.Context, pk, opID string) (model.Op, error)
+	})
+	if !ok {
+		return ""
+	}
+	op, err := r.GetOp(ctx, pk, opID)
+	if err != nil {
+		return ""
+	}
+	return op.ReleaseSHA
+}
+
 // WaitOptions configure WaitIdle. Zero values take the defaults; Now and Sleep are injectable so tests do not wait.
 type WaitOptions struct {
 	Cap, Poll time.Duration
@@ -130,6 +146,18 @@ func WaitIdle(ctx context.Context, st StateReader, pk string, opts WaitOptions) 
 		now := o.Now()
 		waited = now.Sub(start)
 		busy := &BusyError{OpID: state.ActiveOperationID, RunID: state.LeaseRunID, LeaseExpiresAt: state.LeaseExpiresAt, Waited: waited}
+		// A BUSY service with an open operation and no leaseOwner was given up by a run that stopped at a clean cut
+		// (YieldWrite, DEV-1521). Nothing runs it and no lease will expire, so waiting cannot free it: resume or takeover
+		// does, and this wait fails at once. A live holder never looks like this: acquire and take-turn write the owner,
+		// the expiry and BUSY in one conditional write, and the state is read with a consistent read, so there is no
+		// window in which a live operation has no owner.
+		if state.LeaseOwner == "" && state.ActiveOperationID != "" {
+			busy.Interrupted = true
+			busy.RunID = state.YieldedRunID
+			busy.Commit = opCommit(ctx, st, pk, state.ActiveOperationID)
+			err = busy
+			return waited, err
+		}
 		expires := time.UnixMilli(state.LeaseExpiresAt)
 		// A live holder renews its lease constantly. A lease that ended more than one poll ago with the state still BUSY
 		// belongs to a run that died with its operation open.

@@ -27,6 +27,9 @@ type State struct {
 	LeaseEpoch        int64  `dynamodbav:"leaseEpoch"`               // fencing turn; +1 per acquire/takeover
 	LeaseExpiresAt    int64  `dynamodbav:"leaseExpiresAt,omitempty"` // epoch milliseconds (UTC); compared in conditions
 	LeaseRunID        string `dynamodbav:"leaseRunId,omitempty"`     // "<github run>/<attempt>"
+	// YieldedRunID is the run ("<github run>/<attempt>") that gave up the reservation of its open operation at a clean cut
+	// (DEV-1521). Only YieldWrite sets it: a BUSY service with an operation and no leaseOwner names the run that stopped.
+	YieldedRunID string `dynamodbav:"yieldedRunId,omitempty"`
 	// Exited marks a service that left draft-deploy (DEV-964, `exit`): every command but the
 	// re-onboarding refuses it. The other fields say when, from which generation and stack, and
 	// which EXIT operation; they stay after the re-onboarding as audit, only Exited is cleared.
